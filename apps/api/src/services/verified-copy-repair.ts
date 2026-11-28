@@ -17,6 +17,7 @@ import {
   updateOrderFromHistory,
   type StoreOrderInput,
 } from "../repos/orders-repo.js";
+import { enqueueLimitlessPositionProjection } from "../repos/limitless-position-projection-repo.js";
 import type { RetainedLimitlessClobSubmission } from "./limitless-clob-evidence-identity.js";
 import {
   inspectLimitlessFreshCollateralHistory,
@@ -599,6 +600,7 @@ export async function repairUnrecordedCopies(
               );
               if (!lease.rowCount) return null;
               const stored = await storeOrderInTransaction(client, recovered);
+              await enqueueLimitlessPositionProjection(client, stored.order.id);
               if (stored.kind === "exists")
                 await updateOrderFromHistory(client, {
                   id: stored.order.id,

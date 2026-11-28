@@ -109,6 +109,8 @@ export interface PositionActionVenueDriver {
       db: Pool;
       userId: string;
       walletAddress: string;
+      tokenId?: string;
+      receiptBlock?: number;
     }>,
   ): Promise<void>;
 }

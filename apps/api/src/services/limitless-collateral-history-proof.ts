@@ -2,7 +2,10 @@ import type { Pool } from "@hunch/infra";
 import { Interface } from "ethers";
 import { isRecord } from "../lib/type-guards.js";
 import { fetchLimitlessHistoryReceiptCandidates } from "../repos/limitless-history-receipt-locators.js";
-import { readRetainedLimitlessClobSubmission } from "./limitless-clob-evidence-identity.js";
+import {
+  readRetainedLimitlessClobSubmission,
+  type RetainedLimitlessClobSubmission,
+} from "./limitless-clob-evidence-identity.js";
 import { readCanonicalFinalizedBuyReceipt } from "./verified-buy-evm-receipt.js";
 import { createEvmRpcProvider } from "./rpc-client-factory.js";
 import { fundingSidecarRuntimeConfig } from "../funding/runtime/sidecar-runtime-config.js";
@@ -88,6 +91,58 @@ const fillInterface = new Interface([
 ]);
 const orderIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
+export function readExactLimitlessExchangeFill(
+  logs: readonly { address: string; topics: readonly string[]; data: string }[],
+  frozen: RetainedLimitlessClobSubmission,
+  side: "BUY" | "SELL",
+) {
+  const tokenId = BigInt(frozen.order.tokenId);
+  const owner = frozen.order.maker.toLowerCase();
+  const exchange = frozen.context.exchangeAddress.toLowerCase();
+  const matching = logs.flatMap((log) => {
+    if (
+      log.address.toLowerCase() !== exchange ||
+      log.topics[1]?.toLowerCase() !== frozen.context.orderHash
+    )
+      return [];
+    try {
+      const fill = fillInterface.parseLog({
+        topics: [...log.topics],
+        data: log.data,
+      });
+      if (!fill || String(fill.args.maker).toLowerCase() !== owner) return [];
+      const buy = side === "BUY";
+      if (
+        fill.args.makerAssetId !== (buy ? 0n : tokenId) ||
+        fill.args.takerAssetId !== (buy ? tokenId : 0n) ||
+        fill.args.makerAmountFilled <= 0n ||
+        fill.args.takerAmountFilled <= 0n ||
+        fill.args.makerAmountFilled > BigInt(frozen.order.makerAmount)
+      )
+        return [];
+      return [
+        {
+          shares: Number(
+            buy ? fill.args.takerAmountFilled : fill.args.makerAmountFilled,
+          ),
+          usd: Number(
+            buy ? fill.args.makerAmountFilled : fill.args.takerAmountFilled,
+          ),
+        },
+      ];
+    } catch {
+      return [];
+    }
+  });
+  const fill = matching.length === 1 ? matching[0] : undefined;
+  return fill &&
+    Number.isSafeInteger(fill.shares) &&
+    Number.isSafeInteger(fill.usd) &&
+    fill.usd <= fill.shares
+    ? fill
+    : null;
+}
+
 /** The row gives us an exact client/provider binding and locator, not
  * execution proof. Only the matching frozen order in a finalized receipt
  * can complete an otherwise ambiguous FOK. No signing or submit dependency. */
@@ -127,7 +182,6 @@ export async function observeLimitlessCollateralHistoryFill(input: {
   });
   if (!frozen?.context.collateralFeeModule || frozen.order.takerAmount !== "1")
     return null;
-  const tokenId = BigInt(frozen.order.tokenId);
   const owner = frozen.order.maker.toLowerCase();
   const exchange = frozen.context.exchangeAddress.toLowerCase();
   const local = await fetchLimitlessHistoryReceiptCandidates(input.db, {
@@ -172,51 +226,12 @@ export async function observeLimitlessCollateralHistoryFill(input: {
         log.topics[0] === fillInterface.getEvent("OrderFilled")?.topicHash,
     );
     input.onLocatorResult?.(txHash, hasExactEvent ? "matched" : "unmatched");
-    const matching = observed.receipt.logs.flatMap((log) => {
-      if (
-        log.address.toLowerCase() !== exchange ||
-        log.topics[1]?.toLowerCase() !== frozen.context.orderHash
-      )
-        return [];
-      try {
-        const fill = fillInterface.parseLog({
-          topics: [...log.topics],
-          data: log.data,
-        });
-        if (!fill || String(fill.args.maker).toLowerCase() !== owner) return [];
-        const buy = input.side === "BUY";
-        const makerAsset = buy ? 0n : tokenId;
-        const takerAsset = buy ? tokenId : 0n;
-        if (
-          fill.args.makerAssetId !== makerAsset ||
-          fill.args.takerAssetId !== takerAsset ||
-          fill.args.makerAmountFilled <= 0n ||
-          fill.args.takerAmountFilled <= 0n ||
-          fill.args.makerAmountFilled > BigInt(frozen.order.makerAmount)
-        )
-          return [];
-        return [
-          {
-            shares: Number(
-              buy ? fill.args.takerAmountFilled : fill.args.makerAmountFilled,
-            ),
-            usd: Number(
-              buy ? fill.args.makerAmountFilled : fill.args.takerAmountFilled,
-            ),
-          },
-        ];
-      } catch {
-        return [];
-      }
-    });
-    const fill = matching.length === 1 ? matching[0] : undefined;
-    if (
-      !fill ||
-      !Number.isSafeInteger(fill.shares) ||
-      !Number.isSafeInteger(fill.usd) ||
-      fill.usd > fill.shares
-    )
-      continue;
+    const fill = readExactLimitlessExchangeFill(
+      observed.receipt.logs,
+      frozen,
+      input.side,
+    );
+    if (!fill) continue;
     const boundIds = input.observeUnboundLocators
       ? new Set(
           candidates

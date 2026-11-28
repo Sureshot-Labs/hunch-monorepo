@@ -932,6 +932,14 @@ export class PositionActionRuntimeService {
         db: this.db,
         userId,
         walletAddress: operation.ownerAddress,
+        tokenId:
+          typeof operation.planSnapshot.tokenId === "string"
+            ? operation.planSnapshot.tokenId
+            : undefined,
+        receiptBlock:
+          typeof receipt.evidence.blockNumber === "number"
+            ? receipt.evidence.blockNumber
+            : undefined,
       });
     } catch {
       operation = await failPositionActionEffect(this.db, {

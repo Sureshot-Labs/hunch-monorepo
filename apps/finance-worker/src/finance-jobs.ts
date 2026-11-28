@@ -55,6 +55,7 @@ type PrivyDeletionReconcileOptions = {
 };
 
 type FinanceJobsModule = {
+  runLimitlessPositionProjectionJob: () => Promise<{ claimed: number }>;
   runVerifiedBuyRepairJob: () => Promise<unknown>;
   runStandaloneFinancialReconciliationJob: () => Promise<unknown>;
   runFeesCollectJob: (
@@ -89,6 +90,7 @@ type FinanceJobsModuleLoader = () => Promise<FinanceJobsModule>;
 let modulePromise: Promise<FinanceJobsModule> | null = null;
 let standaloneJobPromise: Promise<unknown> | null = null;
 let verifiedBuyJobPromise: Promise<unknown> | null = null;
+let limitlessPositionJobPromise: Promise<{ claimed: number }> | null = null;
 let financeJobsModuleLoader: FinanceJobsModuleLoader =
   loadFinanceJobsModuleDefault;
 
@@ -148,6 +150,17 @@ export function runVerifiedBuyRepairJob(): Promise<unknown> {
       verifiedBuyJobPromise = null;
     });
   return verifiedBuyJobPromise;
+}
+
+export function runLimitlessPositionProjectionJob(): Promise<{
+  claimed: number;
+}> {
+  limitlessPositionJobPromise ??= getFinanceJobsModule()
+    .then((jobs) => jobs.runLimitlessPositionProjectionJob())
+    .finally(() => {
+      limitlessPositionJobPromise = null;
+    });
+  return limitlessPositionJobPromise;
 }
 
 export async function runFeesCollectJob(

@@ -22,6 +22,10 @@ import {
 } from "../lib/wallet-address.js";
 import type { Position } from "../order-types.js";
 import type { PgParams } from "../server-types.js";
+import {
+  listLimitlessProjectionScopes,
+  wakeLimitlessPositionProjection,
+} from "./limitless-position-projection-repo.js";
 
 type PositionRow = {
   id: string;
@@ -1282,12 +1286,64 @@ export async function syncWalletPositionsFromTokenBalances(
     pool,
     { userId: inputs.userId, venue: inputs.venue },
     async (client: PoolClient) => {
+      const observed = inputs.flattenMissingTokenIds;
+      const fenced =
+        inputs.venue === "limitless" && positionScope === "own"
+          ? await listLimitlessProjectionScopes(client, {
+              userId: inputs.userId,
+              wallet: walletAddress,
+              tokenIds: Array.from(
+                new Set([...heldTokenIds, ...(observed ?? [])]),
+              ),
+            })
+          : [];
+      const projected = new Set(fenced.map((scope) => scope.token_id));
+      if (fenced.length && observed?.length) {
+        // A provider snapshot can never downgrade a blockchain-backed scope.
+        // A differing Base sample wakes the same canonical writer; it does not
+        // write here, because this RPC ran outside the position lock.
+        const observedSet = new Set(observed);
+        const freshScopes = fenced.filter((scope) =>
+          observedSet.has(scope.token_id),
+        );
+        const balances = new Map(
+          filteredTokenBalances.map((item) => [
+            item.tokenId,
+            Number(item.size),
+          ]),
+        );
+        const current = await client.query<{ token_id: string; size: string }>(
+          `select token_id,size::text from positions
+           where user_id=$1 and venue='limitless' and position_scope='own'
+             and lower(wallet_address)=$2 and token_id=any($3::text[])`,
+          [
+            inputs.userId,
+            walletAddress,
+            freshScopes.map((scope) => scope.token_id),
+          ],
+        );
+        const sizes = new Map(
+          current.rows.map((item) => [item.token_id, Number(item.size)]),
+        );
+        await wakeLimitlessPositionProjection(
+          client,
+          freshScopes
+            .filter(
+              (scope) =>
+                (sizes.get(scope.token_id) ?? 0) !==
+                (balances.get(scope.token_id) ?? 0),
+            )
+            .map((scope) => scope.order_id),
+        );
+      }
       const upsertedPositions = await upsertLongPositionsInTx(client, {
         userId: inputs.userId,
         walletAddress,
         venue: inputs.venue,
         positionScope,
-        positions: knownTokenBalances,
+        positions: knownTokenBalances.filter(
+          (balance) => !projected.has(balance.tokenId),
+        ),
         protectRecentFlatsSec: inputs.protectRecentFlatsSec,
       });
 
@@ -1300,7 +1356,9 @@ export async function syncWalletPositionsFromTokenBalances(
               venue: inputs.venue,
               positionScope,
               heldTokenIds,
-              observedTokenIds: inputs.flattenMissingTokenIds,
+              observedTokenIds: observed?.filter(
+                (token) => !projected.has(token),
+              ),
               positionContract: inputs.positionContract,
               tokenIdLike: inputs.tokenIdLike,
               flattenGraceSec: inputs.flattenGraceSec,

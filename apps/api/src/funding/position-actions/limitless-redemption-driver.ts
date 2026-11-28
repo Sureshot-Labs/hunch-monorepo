@@ -9,6 +9,10 @@ import { buildLimitlessRedemptionPlan } from "../../services/limitless-redemptio
 import { fetchLimitlessAccountRoute } from "../../services/limitless-trading-execution-service.js";
 import { syncPositionsForUserWallet } from "../../services/positions-sync.js";
 import {
+  createLimitlessPositionBalanceReader,
+  refreshLimitlessRedeemedPosition,
+} from "../../services/limitless-position-projection.js";
+import {
   buildUnavailableRedemptionPlan,
   type RedemptionPlan,
 } from "../../services/redemption-plan.js";
@@ -92,6 +96,9 @@ async function buildPlan(input: {
 }
 
 const observeReceipt = createEvmPositionActionReceiptObserver(8453);
+let readRedeemedBalance:
+  | ReturnType<typeof createLimitlessPositionBalanceReader>
+  | undefined;
 
 export function createLimitlessPositionActionVenueDriver(): PositionActionVenueDriver {
   return {
@@ -127,6 +134,23 @@ export function createLimitlessPositionActionVenueDriver(): PositionActionVenueD
     }),
     observeReceipt,
     refreshPositions: async (input) => {
+      if (input.tokenId && input.receiptBlock !== undefined) {
+        readRedeemedBalance ??= createLimitlessPositionBalanceReader({
+          rpcUrl: env.baseRpcUrl,
+          contract: env.limitlessConditionalTokensAddress,
+          timeoutMs: Math.min(env.baseRpcTimeoutMs, 2_500),
+        });
+        await refreshLimitlessRedeemedPosition(
+          input.db,
+          {
+            ...input,
+            tokenId: input.tokenId,
+            receiptBlock: input.receiptBlock,
+          },
+          readRedeemedBalance,
+        );
+        return;
+      }
       await syncPositionsForUserWallet(input.db, {
         userId: input.userId,
         walletAddress: input.walletAddress,

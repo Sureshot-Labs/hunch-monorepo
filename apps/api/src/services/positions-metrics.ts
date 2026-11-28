@@ -538,7 +538,12 @@ function computeMetrics(
 
 async function fetchPositionSnapshots(
   db: Queryable,
-  inputs: { userId: string; walletAddress: string; venue: string },
+  inputs: {
+    userId: string;
+    walletAddress: string;
+    venue: string;
+    tokenId?: string;
+  },
 ): Promise<PositionSnapshot[]> {
   const walletAddress = normalizeWalletForStorage(inputs.walletAddress);
   const { rows } = await db.query<{
@@ -553,9 +558,15 @@ async function fetchPositionSnapshots(
         and (wallet_address is null or wallet_address = $2)
         and venue = $3
         and position_scope = 'own'
+        ${inputs.tokenId == null ? "" : "and token_id = $4"}
       order by token_id
     `,
-    [inputs.userId, walletAddress, inputs.venue],
+    [
+      inputs.userId,
+      walletAddress,
+      inputs.venue,
+      ...(inputs.tokenId == null ? [] : [inputs.tokenId]),
+    ],
   );
 
   return rows.map((row) => ({
@@ -803,6 +814,7 @@ export async function recomputePositionMetricsForWalletInTx(
     userId: string;
     walletAddress: string;
     venue: "polymarket" | "kalshi" | "limitless";
+    tokenId?: string;
   },
 ): Promise<void> {
   const walletAddress = normalizeWalletForStorage(inputs.walletAddress);

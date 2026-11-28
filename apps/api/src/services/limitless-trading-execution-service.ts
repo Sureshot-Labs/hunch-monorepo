@@ -5416,6 +5416,7 @@ export async function submitLimitlessClientSignedOrder(input: {
           price: storedPrice,
           size: storedSize,
           filledAt: confirmedFillAt,
+          repairPosition: reconciledExactStatus,
         }).catch(keepDirectPendingOnPersistenceError)
       : false;
   if (journalId && directJournalClientOrderId && !promotedDirectJournal) {
@@ -5454,6 +5455,7 @@ export async function submitLimitlessClientSignedOrder(input: {
     fundingReservation,
     fundingTradeAttemptId,
     fundingTradeReconciliationClaimToken,
+    repairLimitlessPosition: reconciledExactStatus,
     telegramAppHandoffV2DirectTrade:
       directHandoffBinding && directHandoffSubmission && !fundingReservation
         ? { ...directHandoffBinding, ...directHandoffSubmission }
@@ -5565,7 +5567,7 @@ export async function submitLimitlessClientSignedOrder(input: {
       );
     }
     let optimisticApplied = false;
-    if (confirmedImmediateFill) {
+    if (confirmedImmediateFill && !reconciledExactStatus) {
       try {
         const optimisticResult = await applyOptimisticPositionTradeOnce(
           input.pool,
@@ -8167,6 +8169,9 @@ async function persistTrade(
     limitlessClobSubmissionContext: payload.submissionContext,
     limitlessReceiptLocatorHashes:
       input.submitResult.limitlessReceiptLocatorHashes,
+    repairLimitlessPosition:
+      input.submitResult.status === "filled" &&
+      (input.submitResult.price == null || input.submitResult.size == null),
     orderHash: input.submitResult.orderHash,
     fundingReservation:
       input.submitResult.status === "no_fill"

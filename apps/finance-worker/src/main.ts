@@ -5,6 +5,7 @@ import {
   runFeesCollectJob,
   runFeesReconcileJob,
   runKalshiExecutionReconcileJob,
+  runLimitlessPositionProjectionJob,
   runPositionResolutionNotificationJob,
   runPrivyDeletionReconcileJob,
   runRewardsPayoutJob,
@@ -202,6 +203,17 @@ export function buildJobs(workerEnv: FinanceWorkerEnv = env): ScheduledJob[] {
   }
   return [
     verifiedBuyJob,
+    {
+      name: "limitless_position_projection",
+      enabled: Boolean(workerEnv.databaseUrl),
+      intervalSec: 15,
+      timeoutSec: 55,
+      maxRetries: 0,
+      retryBackoffSec: workerEnv.retryBackoffSec,
+      jitterSec: 0,
+      run: runLimitlessPositionProjectionJob,
+      isNoopResult: (result) => !hasPositiveActivity(result, ["claimed"]),
+    },
     {
       name: "standalone_financial_reconciliation",
       enabled:

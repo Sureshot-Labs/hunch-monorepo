@@ -171,27 +171,18 @@ function resolveLimitlessMarketTokenId(
   return fallback;
 }
 
-function mergeWalletTokenBalances(
-  ...sources: WalletTokenBalance[][]
+export function mergeLimitlessWalletBalances(
+  venueSnapshot: WalletTokenBalance[],
+  chainBalances: WalletTokenBalance[],
+  observedTokenIds: readonly string[],
 ): WalletTokenBalance[] {
-  const merged = new Map<string, { numeric: number; size: string }>();
-  for (const source of sources) {
-    for (const balance of source) {
-      const tokenId = balance.tokenId;
-      const size = balance.size;
-      if (!tokenId || !size) continue;
-      const numeric = Number(size);
-      if (!Number.isFinite(numeric) || numeric <= 0) continue;
-      const existing = merged.get(tokenId);
-      if (!existing || numeric > existing.numeric) {
-        merged.set(tokenId, { numeric, size });
-      }
-    }
-  }
-  return Array.from(merged.entries()).map(([tokenId, value]) => ({
-    tokenId,
-    size: value.size,
-  }));
+  const observed = new Set(observedTokenIds);
+  // A fully observed token with no positive balance on Base is zero.
+  // The venue snapshot is a fallback only for tokens we could not read.
+  return [
+    ...venueSnapshot.filter((balance) => !observed.has(balance.tokenId)),
+    ...chainBalances,
+  ];
 }
 
 function shouldLogLimitlessHistorySyncWarning(
@@ -2767,9 +2758,10 @@ async function syncLimitlessPositionsFromPortfolio(
     onchainMs = Date.now() - onchainStartedAt;
     console.error("Limitless on-chain balance sync failed", error);
   }
-  const tokenBalances = mergeWalletTokenBalances(
+  const tokenBalances = mergeLimitlessWalletBalances(
     snapshotTokenBalances,
     onchainTokenBalances,
+    observedOnchainTokenIds,
   );
 
   const refreshCandidatesStartedAt = Date.now();
