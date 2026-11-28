@@ -760,7 +760,37 @@ function buildWalletActivitySummaryStatsParams(
   return [walletIds, options.windowHours, options.baselineDays];
 }
 
-function buildWalletActivityBaseSql(topChangesOnly = false): string {
+function walletActivityThresholdSql(usdParam: string, sharesParam: string) {
+  return `(
+      ${usdParam}::numeric <= 0 and ${sharesParam}::numeric <= 0
+    )
+    or coalesce(sum(abs(wah.signed_delta_usd)), 0) >= ${usdParam}::numeric
+    or coalesce(sum(abs(wah.signed_delta_shares)), 0) >= ${sharesParam}::numeric`;
+}
+
+type ActiveWalletThresholds = {
+  minActivityUsd: number;
+  minActivityShares: number;
+};
+
+export async function fetchActiveWalletActivityIds(
+  client: PoolClient,
+  windowHours: number,
+  thresholds: ActiveWalletThresholds,
+): Promise<string[]> {
+  const { rows } = await client.query<{ wallet_id: string }>(
+    `select wah.wallet_id
+    from wallet_activity_hourly wah
+    where wah.activity_type in ('delta', 'trade')
+      and wah.hour_bucket >= now() - ($1::text || ' hours')::interval
+    group by wah.wallet_id
+    having ${walletActivityThresholdSql("$2", "$3")}`,
+    [windowHours, thresholds.minActivityUsd, thresholds.minActivityShares],
+  );
+  return rows.map((row) => row.wallet_id);
+}
+
+function buildWalletActivityHistoryInputsSql(materialized = false): string {
   return `
   with wallet_set as (
     select unnest($1::uuid[]) as wallet_id
@@ -768,7 +798,7 @@ function buildWalletActivityBaseSql(topChangesOnly = false): string {
   window_start as (
     select now() - ($2::text || ' hours')::interval as ts
   ),
-  history as (
+  history as ${materialized ? "materialized " : ""}(
     with history_events as (
       select
         wah.wallet_id,
@@ -791,7 +821,15 @@ function buildWalletActivityBaseSql(topChangesOnly = false): string {
     from wallet_set ws
     left join history_events he on he.wallet_id = ws.wallet_id
     group by ws.wallet_id
-  ),
+  ),`;
+}
+
+function buildWalletActivityBaseSql(
+  topChangesOnly = false,
+  useSharedHistory = false,
+): string {
+  return `
+  ${useSharedHistory ? "with" : buildWalletActivityHistoryInputsSql()}
   profiles as (
     select
       wp.wallet_id,
@@ -1192,11 +1230,23 @@ ${FETCH_WALLET_ACTIVITY_SUMMARY_CTE_SQL}
   left join top_changes tc on tc.wallet_id = s.wallet_id
 `;
 
-function buildWalletActivitySummaryStatsSql(paged = false): string {
+function buildWalletActivitySummaryStatsSql(
+  variant: "all" | "paged" | "active" = "all",
+): string {
+  const active = variant === "active";
+  const paged = variant !== "all";
+  const windowHoursParam = active ? "$1" : "$2";
+  const baselineDaysParam = active ? "$2" : "$3";
+  const limitParam = active ? "$3" : "$4";
+  const offsetParam = active ? "$4" : "$5";
   return `
-  with wallet_set as (
+  with ${
+    active
+      ? ""
+      : `wallet_set as (
     select unnest($1::uuid[]) as wallet_id
-  ),
+  ),`
+  }
   ${
     paged
       ? ""
@@ -1236,10 +1286,11 @@ function buildWalletActivitySummaryStatsSql(paged = false): string {
       0::int as counts_flip,
       max(coalesce(wah.max_abs_delta_usd, 0)) as max_abs_delta_usd_window
     from wallet_activity_hourly wah
-    join wallet_set ws on ws.wallet_id = wah.wallet_id
+    ${active ? "" : "join wallet_set ws on ws.wallet_id = wah.wallet_id"}
     where wah.activity_type in ('delta', 'trade')
-      and wah.hour_bucket >= now() - ($2::text || ' hours')::interval
+      and wah.hour_bucket >= now() - (${windowHoursParam}::text || ' hours')::interval
     group by wah.wallet_id
+    ${active ? `having ${walletActivityThresholdSql("$5", "$6")}` : ""}
   )
   ${
     paged
@@ -1251,7 +1302,7 @@ function buildWalletActivitySummaryStatsSql(paged = false): string {
     order by date_trunc('milliseconds', last_activity_at) desc,
       case when net_change_usd::text in ('NaN', 'Infinity', '-Infinity') then 0
         else abs(net_change_usd::double precision) end desc, wallet_id
-    limit $4::int offset $5::int
+    limit ${limitParam}::int offset ${offsetParam}::int
   )`
       : ""
   }
@@ -1279,7 +1330,7 @@ function buildWalletActivitySummaryStatsSql(paged = false): string {
     wis.metrics_resolved_edge_z_score_30d,
     wis.metrics_resolved_stake_usd_30d
   from ${paged ? "paged_summary" : "summary"} s
-  ${paged ? "left join wallet_activity_baseline b on b.wallet_id = s.wallet_id and b.window_days = $3::int" : "left join baseline b on b.wallet_id = s.wallet_id"}
+  ${paged ? `left join wallet_activity_baseline b on b.wallet_id = s.wallet_id and b.window_days = ${baselineDaysParam}::int` : "left join baseline b on b.wallet_id = s.wallet_id"}
   left join wallet_intel_selector_snapshot wis on wis.wallet_id = s.wallet_id
 `;
 }
@@ -1287,10 +1338,13 @@ function buildWalletActivitySummaryStatsSql(paged = false): string {
 const FETCH_WALLET_ACTIVITY_SUMMARY_STATS_SQL =
   buildWalletActivitySummaryStatsSql();
 const FETCH_WALLET_ACTIVITY_SUMMARY_STATS_PAGE_SQL =
-  buildWalletActivitySummaryStatsSql(true);
+  buildWalletActivitySummaryStatsSql("paged");
+const FETCH_ACTIVE_WALLET_ACTIVITY_SUMMARY_PAGE_SQL =
+  buildWalletActivitySummaryStatsSql("active");
 
-const FETCH_WALLET_ACTIVITY_SUMMARY_TOP_CHANGES_SQL = `
-${buildWalletActivityBaseSql(true)}
+function buildWalletActivityTopChangesSql(useSharedHistory = false): string {
+  return `
+${buildWalletActivityBaseSql(true, useSharedHistory)}
 ${FETCH_WALLET_ACTIVITY_RANKED_CLASSIFIED_SQL}
 ${FETCH_WALLET_ACTIVITY_TOP_CHANGES_CTE_SQL}
   select
@@ -1298,32 +1352,35 @@ ${FETCH_WALLET_ACTIVITY_TOP_CHANGES_CTE_SQL}
     tc.top_changes
   from top_changes tc
 `;
+}
 
-const FETCH_WALLET_ACTIVITY_SIGNAL_SUMMARY_SQL = `
-${FETCH_WALLET_ACTIVITY_BASE_SQL}
+function buildWalletActivitySignalSummarySql(useSharedHistory = false): string {
+  const topLimit = useSharedHistory ? "$20" : "$4";
+  return `
+${buildWalletActivityBaseSql(false, useSharedHistory)}
 ${FETCH_WALLET_ACTIVITY_RANKED_CLASSIFIED_SQL}
   select
     cc.wallet_id,
     count(*) filter (
-      where cc.rn <= $4 and cc.accepting_orders = true and cc.signal_score >= 0.9
+      where cc.rn <= ${topLimit} and cc.accepting_orders = true and cc.signal_score >= 0.9
     )::int as critical_signals_30d,
     avg(cc.signal_score) filter (
-      where cc.rn <= $4 and cc.accepting_orders = true
+      where cc.rn <= ${topLimit} and cc.accepting_orders = true
     )::text as avg_signal_score_30d,
     bool_or(
       coalesce(cc.idle_days, 0) >= $12::numeric
     ) filter (
-      where cc.rn <= $4 and cc.accepting_orders = true
+      where cc.rn <= ${topLimit} and cc.accepting_orders = true
     ) as has_reactivated_after_idle,
     bool_or(
       cc.entered_late or cc.late_bucket in ('late', 'very_late')
     ) filter (
-      where cc.rn <= $4 and cc.accepting_orders = true
+      where cc.rn <= ${topLimit} and cc.accepting_orders = true
     ) as has_late_entry,
     bool_or(
       cc.late_bucket = 'very_late'
     ) filter (
-      where cc.rn <= $4 and cc.accepting_orders = true
+      where cc.rn <= ${topLimit} and cc.accepting_orders = true
     ) as has_very_late_entry,
     bool_or(
       cc.unusual_size
@@ -1334,10 +1391,33 @@ ${FETCH_WALLET_ACTIVITY_RANKED_CLASSIFIED_SQL}
       )
       or cc.is_high_risk
     ) filter (
-      where cc.rn <= $4 and cc.accepting_orders = true
+      where cc.rn <= ${topLimit} and cc.accepting_orders = true
     ) as has_unusual_behavior
   from classified_changes cc
   group by cc.wallet_id
+`;
+}
+
+const FETCH_WALLET_ACTIVITY_SUMMARY_TOP_CHANGES_SQL =
+  buildWalletActivityTopChangesSql();
+const FETCH_WALLET_ACTIVITY_SIGNAL_SUMMARY_SQL =
+  buildWalletActivitySignalSummarySql();
+const FETCH_WALLET_ACTIVITY_SUMMARY_PAGE_DETAILS_SQL = `
+  ${buildWalletActivityHistoryInputsSql(true)}
+  page_top_changes as (${buildWalletActivityTopChangesSql(true)}),
+  page_signal_summary as (${buildWalletActivitySignalSummarySql(true)})
+  select coalesce(tc.wallet_id, ss.wallet_id) as wallet_id,
+    tc.wallet_id is not null as has_top_changes,
+    ss.wallet_id is not null as has_signal_summary,
+    tc.top_changes,
+    ss.critical_signals_30d,
+    ss.avg_signal_score_30d,
+    ss.has_reactivated_after_idle,
+    ss.has_late_entry,
+    ss.has_very_late_entry,
+    ss.has_unusual_behavior
+  from page_top_changes tc
+  full join page_signal_summary ss on ss.wallet_id = tc.wallet_id
 `;
 
 const FETCH_WALLET_ACTIVITY_SIGNAL_ROWS_SQL = `
@@ -1527,6 +1607,11 @@ export const FETCH_WALLET_ACTIVITY_SIGNAL_ROWS_FAST_SQL = `
     from events_window ew
     left join unified_markets um on um.id = ew.market_id
     left join unified_events ue on ue.id = um.event_id
+    -- These checks need only the window aggregate. Unknown prices still use
+    -- the market/outcome fallback before the final odds check.
+    where ew.change_action in ('OPENED', 'INCREASED')
+      and coalesce(ew.gross_abs_delta_usd, abs(ew.signed_delta_usd), 0) >= $6::numeric
+      and (ew.last_price is null or ew.last_price <= $5::numeric)
   ),
   eligible_window as materialized (
     select
@@ -2036,8 +2121,36 @@ export async function fetchWalletActivitySummaryStats(
         : []),
     ],
   );
+  return mapWalletActivitySummaryStats(result.rows, resolved);
+}
+
+export async function fetchActiveWalletActivitySummaryPage(
+  client: PoolClient,
+  options: WalletActivityQueryOptions,
+  page: { limit: number; offset: number },
+  thresholds: ActiveWalletThresholds,
+): Promise<Map<string, WalletActivitySummaryStats>> {
+  const resolved = resolveWalletActivityQuery(options);
+  const { rows } = await client.query<WalletActivitySummaryStatsDbRow>(
+    FETCH_ACTIVE_WALLET_ACTIVITY_SUMMARY_PAGE_SQL,
+    [
+      resolved.windowHours,
+      resolved.baselineDays,
+      page.limit,
+      page.offset,
+      thresholds.minActivityUsd,
+      thresholds.minActivityShares,
+    ],
+  );
+  return mapWalletActivitySummaryStats(rows, resolved);
+}
+
+function mapWalletActivitySummaryStats(
+  rows: WalletActivitySummaryStatsDbRow[],
+  resolved: ReturnType<typeof resolveWalletActivityQuery>,
+): Map<string, WalletActivitySummaryStats> {
   const map = new Map<string, WalletActivitySummaryStats>();
-  for (const row of result.rows) {
+  for (const row of rows) {
     map.set(
       row.wallet_id,
       parseSummaryStatsRow(
@@ -2081,19 +2194,58 @@ export async function fetchWalletActivitySignalSummary(
   );
   const map = new Map<string, WalletActivitySignalSummary>();
   for (const row of result.rows) {
-    map.set(row.wallet_id, {
-      criticalSignals30d: Math.max(
-        0,
-        Math.trunc(row.critical_signals_30d ?? 0),
-      ),
-      avgSignalScore30d: parseNumber(row.avg_signal_score_30d),
-      hasReactivatedAfterIdle: row.has_reactivated_after_idle === true,
-      hasLateEntry: row.has_late_entry === true,
-      hasVeryLateEntry: row.has_very_late_entry === true,
-      hasUnusualBehavior: row.has_unusual_behavior === true,
-    });
+    map.set(row.wallet_id, parseWalletActivitySignalSummary(row));
   }
   return map;
+}
+
+function parseWalletActivitySignalSummary(
+  row: WalletActivitySignalSummaryDbRow,
+): WalletActivitySignalSummary {
+  return {
+    criticalSignals30d: Math.max(0, Math.trunc(row.critical_signals_30d ?? 0)),
+    avgSignalScore30d: parseNumber(row.avg_signal_score_30d),
+    hasReactivatedAfterIdle: row.has_reactivated_after_idle === true,
+    hasLateEntry: row.has_late_entry === true,
+    hasVeryLateEntry: row.has_very_late_entry === true,
+    hasUnusualBehavior: row.has_unusual_behavior === true,
+  };
+}
+
+export async function fetchWalletActivitySummaryPageDetails(
+  client: PoolClient,
+  walletIds: string[],
+  options: WalletActivityQueryOptions,
+  signalSummaryTopChanges: number,
+): Promise<{
+  pageTopChangesMap: Map<string, WalletActivityTopChange[]>;
+  pageSignalSummaryMap: Map<string, WalletActivitySignalSummary>;
+}> {
+  const pageTopChangesMap = new Map<string, WalletActivityTopChange[]>();
+  const pageSignalSummaryMap = new Map<string, WalletActivitySignalSummary>();
+  if (walletIds.length > 0) {
+    const resolved = resolveWalletActivityQuery(options);
+    const { rows } = await client.query<
+      WalletActivityTopChangesDbRow &
+        WalletActivitySignalSummaryDbRow & {
+          has_top_changes: boolean;
+          has_signal_summary: boolean;
+        }
+    >(FETCH_WALLET_ACTIVITY_SUMMARY_PAGE_DETAILS_SQL, [
+      ...buildWalletActivityParams(walletIds, resolved),
+      Math.max(1, Math.trunc(signalSummaryTopChanges)),
+    ]);
+    for (const row of rows) {
+      if (row.has_top_changes)
+        pageTopChangesMap.set(row.wallet_id, parseTopChanges(row.top_changes));
+      if (row.has_signal_summary)
+        pageSignalSummaryMap.set(
+          row.wallet_id,
+          parseWalletActivitySignalSummary(row),
+        );
+    }
+  }
+  return { pageTopChangesMap, pageSignalSummaryMap };
 }
 
 export async function fetchWalletActivitySignalRows(

@@ -156,6 +156,9 @@ try {
     create table unified_event_trade_24h (
       event_id text primary key, volume_24h numeric, updated_at timestamptz
     );
+    create table unified_market_trade_24h (
+      market_id text primary key, volume_24h numeric, updated_at timestamptz
+    );
 
     insert into unified_events(id, title, liquidity, volume_total, open_interest)
     values
@@ -504,7 +507,9 @@ try {
   await client.query(`insert into unified_events(id,title) values ('compact-kalshi-event','DFlow fixture');
     insert into unified_markets(id,event_id,venue_market_id,title,venue,metadata,volume_total)
       values ('compact-kalshi','compact-kalshi-event','compact-kalshi','DFlow market','kalshi',
-        '{"dflowNativeAcceptingOrders":true}',100);`);
+        '{"dflowNativeAcceptingOrders":true}',100);
+    insert into unified_market_trade_24h(market_id,volume_24h,updated_at)
+      values ('compact-kalshi',12,now()), ('book-canonical',9,now()-interval '2 hours');`);
   const compactIds = [
     ...selectedEvents,
     ...metadataEventIds,
@@ -529,6 +534,8 @@ try {
   );
   const publicProjection = (row: FeedMarketRow) => ({
     ...row,
+    // Trending representative data is deliberately available only in compact mode.
+    representative_volume_24h: undefined,
     market_metadata:
       row.venue?.toLowerCase() === "kalshi" ? row.market_metadata : null,
     venue_exchange: row.venue === "limitless" ? row.venue_exchange : null,
@@ -539,6 +546,14 @@ try {
   assert.deepEqual(
     compact.map(publicProjection),
     fullResponse.map(publicProjection),
+  );
+  assert.equal(
+    marketRow(compact, "compact-kalshi").representative_volume_24h,
+    "12",
+  );
+  assert.equal(
+    marketRow(compact, "book-canonical").representative_volume_24h,
+    null,
   );
   assert.ok(
     compact.every(
@@ -847,7 +862,13 @@ try {
     [],
   ];
   const fanoutPage = ["unselected-event", ...batchEvents.slice(0, 99)];
-  const planCases = [
+  const planCases: Array<{
+    eventIds: string[];
+    input: FeedInputs;
+    expectedRows: number;
+    eligibleChildren: number;
+    compactResponseMetadata?: boolean;
+  }> = [
     ...smallPlanPages.map((eventIds) => ({
       eventIds,
       input: baseInputs,
@@ -878,6 +899,7 @@ try {
       input: baseInputs,
       expectedRows: 1090,
       eligibleChildren: 60990,
+      compactResponseMetadata: true,
     },
     {
       eventIds: fanoutPage,
@@ -896,11 +918,24 @@ try {
   };
   await client.query("set work_mem = '32MB'");
   await client.query("set jit = off");
-  for (const { eventIds, input, expectedRows, eligibleChildren } of planCases) {
+  for (const {
+    eventIds,
+    input,
+    expectedRows,
+    eligibleChildren,
+    compactResponseMetadata,
+  } of planCases) {
     await assertEquivalent("bounded catalog page", input, eventIds);
     for (const mode of ["force_custom_plan", "force_generic_plan"]) {
       await client.query(`set plan_cache_mode = '${mode}'`);
-      const expected = await fetchFeedMarkets(fixturePool, input, eventIds);
+      const options = { compactResponseMetadata };
+      const batchSize = compactResponseMetadata ? 50 : 20;
+      const expected = await fetchFeedMarkets(
+        fixturePool,
+        input,
+        eventIds,
+        options,
+      );
       const actualStatements: Array<{ sql: string; params: unknown[] }> = [];
       const traceQuery = async (sql: string, params: unknown[] = []) => {
         if (sql.trim().startsWith("with "))
@@ -915,19 +950,20 @@ try {
         tracedPool,
         input,
         eventIds,
+        options,
       );
       assert.deepEqual(
         batched,
         expected,
         `Complete ordered batch equivalence: ${mode}, ${eventIds.length} events`,
       );
-      if (eventIds.length > 20) {
+      if (eventIds.length > batchSize) {
         assert.ok(actualStatements.length > 1);
         let totalRows = 0,
           totalBuffers = 0,
           totalMs = 0;
         for (const statement of actualStatements) {
-          assert.ok((statement.params[0] as string[]).length <= 20);
+          assert.ok((statement.params[0] as string[]).length <= batchSize);
           await client.query(
             `prepare fixture_feed_actual_batch as ${statement.sql}`,
           );
