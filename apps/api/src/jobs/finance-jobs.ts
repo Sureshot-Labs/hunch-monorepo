@@ -44,6 +44,34 @@ import { runStandaloneReconciliationBatch } from "../funding/worker/standalone-r
 import { reconcileOrphanPolymarketAttempts } from "../funding/reconciliation/polymarket-orphan-attempt-reconciler.js";
 import { reconcileLegacyDebridgeEvidence } from "../funding/legacy/debridge-evidence-reconciler.js";
 import { runVerifiedBuyRepairJob as repairVerifiedBuyFacts } from "../services/verified-buy-runtime.js";
+import { env } from "../env.js";
+import {
+  createLimitlessPositionBalanceReader,
+  createLimitlessPositionEvidenceReader,
+  runLimitlessPositionProjectionBatch,
+} from "../services/limitless-position-projection.js";
+
+let positionEvidence:
+  | ReturnType<typeof createLimitlessPositionEvidenceReader>
+  | undefined;
+let positionBalance:
+  | ReturnType<typeof createLimitlessPositionBalanceReader>
+  | undefined;
+
+export async function runLimitlessPositionProjectionJob() {
+  const rpc = {
+    rpcUrl: env.baseRpcUrl,
+    contract: env.limitlessConditionalTokensAddress,
+    timeoutMs: Math.min(env.baseRpcTimeoutMs, 2_500),
+  };
+  positionEvidence ??= createLimitlessPositionEvidenceReader(rpc);
+  positionBalance ??= createLimitlessPositionBalanceReader(rpc);
+  return runLimitlessPositionProjectionBatch(
+    pool,
+    positionEvidence,
+    positionBalance,
+  );
+}
 
 export async function runVerifiedBuyRepairJob() {
   return repairVerifiedBuyFacts(pool);

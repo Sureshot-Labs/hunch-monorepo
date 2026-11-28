@@ -29,6 +29,7 @@ import {
 } from "./telegram-app-handoff-v2-direct-trade-repository.js";
 import type { OrderHistoryRow, OrderRow, PgParams } from "../server-types.js";
 import { acquirePositionMutationLock } from "./positions-repo.js";
+import { enqueueLimitlessPositionProjection } from "./limitless-position-projection-repo.js";
 import {
   appendLimitlessObservedLocatorSql,
   readLimitlessObservedLocator,
@@ -530,6 +531,8 @@ export type StoreOrderInput = {
   }> | null;
   fundingTradeAttemptId?: string | null;
   fundingTradeReconciliationClaimToken?: string | null;
+  /** A status lookup recovered this Limitless FOK, rather than a fresh submit. */
+  repairLimitlessPosition?: boolean;
   /** Evidence repair links funding separately under its immutable claim fence. */
   fundingRecoveryMode?: "explicit_only";
   /**
@@ -1026,6 +1029,8 @@ export async function storeOrder(
   try {
     await client.query("BEGIN");
     const result = await storeOrderInTransaction(client, inputs);
+    if (inputs.venue === "limitless" && inputs.repairLimitlessPosition)
+      await enqueueLimitlessPositionProjection(client, result.order.id);
     await client.query("COMMIT");
     return result;
   } catch (error) {
@@ -1131,6 +1136,7 @@ export async function promoteLimitlessDirectOrderJournal(
     negativeCheckedHashes?: readonly string[];
     rejectConcurrentOrderEvidence?: boolean;
     expectedDirectLocator?: unknown;
+    repairPosition?: boolean;
   },
 ): Promise<boolean> {
   return tx(pool, async (db) => {
@@ -1191,7 +1197,11 @@ export async function promoteLimitlessDirectOrderJournal(
           : JSON.stringify(input.expectedDirectLocator),
       ],
     );
-    if (updated.rowCount === 1) return true;
+    if (updated.rowCount === 1) {
+      if (input.repairPosition && input.status === "filled")
+        await enqueueLimitlessPositionProjection(db, input.journalId);
+      return true;
+    }
     if (!input.providerOrderId) return false;
     // Open-order sync can store the provider UUID before the journal
     // resolves. Adopt that exact scoped row under its existing order lock.
@@ -1301,6 +1311,8 @@ export async function promoteLimitlessDirectOrderJournal(
       filledAt: input.filledAt ?? null,
       lastUpdate: new Date(),
     });
+    if (input.repairPosition && input.status === "filled")
+      await enqueueLimitlessPositionProjection(db, target.id);
     return true;
   });
 }
@@ -1516,7 +1528,7 @@ export async function findLimitlessHistoryMatch(
 }
 
 export async function markOrderPositionDeltaApplied(
-  pool: Pool,
+  pool: Pick<Pool, "query">,
   inputs: { id: string; appliedAt?: Date },
 ): Promise<boolean> {
   const appliedAt = (inputs.appliedAt ?? new Date()).toISOString();

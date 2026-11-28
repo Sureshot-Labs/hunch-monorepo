@@ -126,7 +126,7 @@ export function createEvmRpcProvider(
   rpcUrl: string,
   chainId: number,
   source = captureRpcDiagnosticSource(),
-  options?: { timeoutMs: number },
+  options?: { timeoutMs: number; disableReadCache?: boolean },
 ): JsonRpcProvider {
   const request = new FetchRequest(rpcUrl);
   if (options) {
@@ -161,7 +161,10 @@ export function createEvmRpcProvider(
       throw error;
     }
   };
-  return new JsonRpcProvider(request, chainId, { staticNetwork: true });
+  return new JsonRpcProvider(request, chainId, {
+    staticNetwork: true,
+    ...(options?.disableReadCache ? { cacheTimeout: -1 } : {}),
+  });
 }
 
 function requestBody(init: RequestInit | undefined): unknown {

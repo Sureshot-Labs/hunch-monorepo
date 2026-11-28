@@ -7,6 +7,7 @@ import {
 } from "../schemas/social-trade.js";
 import { verifiedBuyRetrySeconds } from "./verified-buy-retry.js";
 import { copyPurchaseIsTimelySql } from "./copy-purchase-timing.js";
+import { positionDeltaAppliedSqlExpression } from "../repos/orders-repo.js";
 import {
   limitlessReceiptSearchSchema,
   type LimitlessReceiptSearch,
@@ -336,6 +337,22 @@ export async function repairVerifiedBuys(
             }
         where id = $1 and user_id = $6 and verified_buy_lease_token = $7
           and verified_buy_lease_until > now() returning id,verified_buy_state,verified_buy_facts),
+        ${
+          kind === "order"
+            ? `queued_position as (
+              insert into limitless_position_projection_jobs (order_id)
+              select stored_purchase.id from stored_purchase
+              join orders prior_purchase on prior_purchase.id=stored_purchase.id
+              where prior_purchase.venue='limitless' and prior_purchase.side='BUY'
+                and prior_purchase.order_type='FOK' and stored_purchase.verified_buy_state='verified'
+                and stored_purchase.verified_buy_facts->>'canonicalPurchaseKey'=
+                    'limitless:clob:8453:'||prior_purchase.venue_order_id
+                and (prior_purchase.status is distinct from 'filled' or prior_purchase.filled_size is null)
+                and not (${positionDeltaAppliedSqlExpression("prior_purchase.order_payload")})
+              on conflict (order_id) do nothing
+            ),`
+            : ""
+        }
         projected_theses as (
           update user_theses thesis_row set proof_invalidated_at=case
             when (thesis_row.buy_snapshot->'evidenceIds') ?| $8::text[]

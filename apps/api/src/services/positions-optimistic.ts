@@ -16,6 +16,12 @@ import {
   positionDeltaAppliedSqlExpression,
 } from "../repos/orders-repo.js";
 import { recomputePositionMetricsForWallet } from "./positions-metrics.js";
+import {
+  enqueueLimitlessPositionProjection,
+  listLimitlessProjectionScopes,
+  usesLimitlessExactPositionProjection,
+  wakeLimitlessPositionProjection,
+} from "../repos/limitless-position-projection-repo.js";
 
 type SupportedVenue = "polymarket" | "kalshi" | "limitless";
 type TradeSide = "BUY" | "SELL";
@@ -81,7 +87,7 @@ function isEthAddress(value: string): boolean {
   return isEvmAddress(value);
 }
 
-async function selectPositionForUpdate(
+async function selectPositionRowsForUpdate(
   client: PoolClient,
   inputs: {
     userId: string;
@@ -89,8 +95,9 @@ async function selectPositionForUpdate(
     venue: SupportedVenue;
     tokenId: string;
     assetContext?: PolymarketAssetContext;
+    preferCanonicalWallet?: boolean;
   },
-): Promise<PositionRow | null> {
+): Promise<PositionRow[]> {
   const walletClause = isEthAddress(inputs.walletAddress)
     ? "lower(wallet_address) = lower($2)"
     : "wallet_address = $2";
@@ -104,7 +111,7 @@ async function selectPositionForUpdate(
         and token_id = $4
         and position_contract = $5
         and position_scope = 'own'
-      order by token_id, id
+      order by token_id, ${inputs.preferCanonicalWallet ? "(wallet_address=$2) desc, " : ""}id
       for update
     `,
     [
@@ -115,7 +122,14 @@ async function selectPositionForUpdate(
       positionStorageContract(inputs),
     ],
   );
-  return rows[0] ?? null;
+  return rows;
+}
+
+async function selectPositionForUpdate(
+  client: PoolClient,
+  inputs: Parameters<typeof selectPositionRowsForUpdate>[1],
+): Promise<PositionRow | null> {
+  return (await selectPositionRowsForUpdate(client, inputs))[0] ?? null;
 }
 
 async function insertLongPosition(
@@ -442,6 +456,19 @@ export async function applyOptimisticPositionTradeOnce(
                 ? "position_delta_already_applied"
                 : "position_delta_needs_wallet_sync",
           };
+        // Read after obtaining the order lock: an active recovery may have
+        // committed its projection marker while the previous query waited.
+        if (
+          await usesLimitlessExactPositionProjection(client, {
+            userId: tradeInput.userId,
+            wallet: walletAddress,
+            tokenId: tradeInput.tokenId,
+            orderId: input.orderId,
+          })
+        ) {
+          await enqueueLimitlessPositionProjection(client, input.orderId);
+          return { applied: false, reason: "position_delta_needs_wallet_sync" };
+        }
       }
 
       const applyResult = await applyPositionTradeDeltaInTx(client, tradeInput);
@@ -490,8 +517,9 @@ export async function applyVenueConfirmedPositionTrade(
   return applyPositionTradeDelta(pool, input);
 }
 
-export async function reconcileExactPositionBalance(
-  pool: Pool,
+/** Caller holds the user/venue position-mutation lock. */
+export async function reconcileExactPositionBalanceInTransaction(
+  client: PoolClient,
   input: ReconcileExactPositionBalanceInput,
 ): Promise<OptimisticPositionTradeResult> {
   const walletAddress = normalizeWalletForStorage(input.walletAddress);
@@ -504,36 +532,43 @@ export async function reconcileExactPositionBalance(
   if (!tokenId) return { applied: false, reason: "token_missing" };
   if (exactSize == null) return { applied: false, reason: "size_invalid" };
 
-  const result = await withPositionMutationLock(
-    pool,
-    { userId: input.userId, venue: input.venue },
-    async (client: PoolClient) => {
-      const current = await selectPositionForUpdate(client, {
-        userId: input.userId,
-        walletAddress,
-        venue: input.venue,
-        tokenId,
-        assetContext: input.assetContext,
-      });
-
-      if (exactSize < MIN_POSITION_SIZE) {
-        if (!current) return { applied: false, reason: "position_not_found" };
-
-        const currentSize = parseNumber(current.size);
-        if (current.side === "FLAT" && currentSize <= 0) {
-          return { applied: false, reason: "position_already_flat" };
-        }
-
+  const [current, ...aliases] = await selectPositionRowsForUpdate(client, {
+    userId: input.userId,
+    walletAddress,
+    venue: input.venue,
+    tokenId,
+    assetContext: input.assetContext,
+    preferCanonicalWallet: input.venue === "limitless",
+  });
+  // Legacy case variants represent the same Limitless holding. Keeping an
+  // active alias after a full SELL makes the portfolio still show shares.
+  if (input.venue === "limitless")
+    for (const alias of aliases) {
+      if (alias.side !== "FLAT" || parseNumber(alias.size) > 0)
         await markPositionFlatByIdInTx(client, {
-          positionId: current.id,
+          positionId: alias.id,
           clearAveragePrice: true,
         });
-        return { applied: true };
-      }
+    }
 
-      if (!current) {
-        await client.query(
-          `
+  if (exactSize < MIN_POSITION_SIZE) {
+    if (!current) return { applied: false, reason: "position_not_found" };
+
+    const currentSize = parseNumber(current.size);
+    if (current.side === "FLAT" && currentSize <= 0) {
+      return { applied: false, reason: "position_already_flat" };
+    }
+
+    await markPositionFlatByIdInTx(client, {
+      positionId: current.id,
+      clearAveragePrice: true,
+    });
+    return { applied: true };
+  }
+
+  if (!current) {
+    await client.query(
+      `
             insert into positions (
               id,
               user_id,
@@ -586,22 +621,22 @@ export async function reconcileExactPositionBalance(
               end,
               updated_at = now()
           `,
-          [
-            input.userId,
-            walletAddress,
-            input.venue,
-            tokenId,
-            exactSize,
-            averagePrice,
-            positionStorageContract(input),
-            input.assetContext ? JSON.stringify(input.assetContext) : null,
-          ],
-        );
-        return { applied: true };
-      }
+      [
+        input.userId,
+        walletAddress,
+        input.venue,
+        tokenId,
+        exactSize,
+        averagePrice,
+        positionStorageContract(input),
+        input.assetContext ? JSON.stringify(input.assetContext) : null,
+      ],
+    );
+    return { applied: true };
+  }
 
-      await client.query(
-        `
+  await client.query(
+    `
           update positions
           set
             side = 'LONG',
@@ -628,15 +663,42 @@ export async function reconcileExactPositionBalance(
             updated_at = now()
           where id = $1
         `,
-        [current.id, exactSize, averagePrice],
-      );
+    [current.id, exactSize, averagePrice],
+  );
 
-      return { applied: true };
+  return { applied: true };
+}
+
+export async function reconcileExactPositionBalance(
+  pool: Pool,
+  input: ReconcileExactPositionBalanceInput,
+): Promise<OptimisticPositionTradeResult> {
+  const result = await withPositionMutationLock(
+    pool,
+    { userId: input.userId, venue: input.venue },
+    async (client): Promise<OptimisticPositionTradeResult> => {
+      if (input.venue === "limitless") {
+        const fenced = await listLimitlessProjectionScopes(client, {
+          userId: input.userId,
+          wallet: input.walletAddress,
+          tokenIds: [input.tokenId],
+        });
+        if (fenced.length) {
+          await wakeLimitlessPositionProjection(
+            client,
+            fenced.map((scope) => scope.order_id),
+          );
+          return { applied: false, reason: "position_delta_needs_wallet_sync" };
+        }
+      }
+      return reconcileExactPositionBalanceInTransaction(client, input);
     },
   );
 
   if (!result.applied) return result;
 
+  const walletAddress = normalizeWalletForStorage(input.walletAddress);
+  const tokenId = input.tokenId.trim();
   try {
     await recomputePositionMetricsForWallet(pool, {
       userId: input.userId,

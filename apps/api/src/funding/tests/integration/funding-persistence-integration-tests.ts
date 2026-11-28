@@ -8817,6 +8817,16 @@ async function testFundedTradeTerminalLockRace(): Promise<void> {
       assert.equal(merged?.status, "filled");
       assert.equal(merged?.order_hash, filledTx);
       assert.ok(merged?.filled_at);
+      assert.equal(
+        (
+          await mergeClient.query(
+            "select 1 from limitless_position_projection_jobs where order_id=$1",
+            [orderId],
+          )
+        ).rowCount,
+        1,
+        "funded status recovery persists repair work in the fill transaction",
+      );
       assert.deepEqual(
         await readLimitlessFundedOrderStatus(mergeClient, {
           userId,

@@ -115,6 +115,46 @@ export async function readCanonicalFinalizedBuyReceipt(
   hash: string,
   beforeRead: () => void,
 ) {
+  const observed = await readCanonicalReceiptAtHead(
+    provider,
+    hash,
+    beforeRead,
+    "finalized",
+  );
+  return observed
+    ? canonicalReceiptValue(observed.receipt, observed.block)
+    : null;
+}
+
+export async function readCanonicalRecentBuyReceipt(
+  provider: Pick<VerifiedBuyEvmProvider, "getTransactionReceipt"> & {
+    getBlock(block: number | "latest"): Promise<EvidenceBlock | null>;
+  },
+  hash: string,
+  beforeRead: () => void,
+) {
+  const observed = await readCanonicalReceiptAtHead(
+    provider,
+    hash,
+    beforeRead,
+    "latest",
+  );
+  return observed
+    ? {
+        ...canonicalReceiptValue(observed.receipt, observed.block),
+        head: observed.head,
+      }
+    : null;
+}
+
+async function readCanonicalReceiptAtHead<Head extends "latest" | "finalized">(
+  provider: Pick<VerifiedBuyEvmProvider, "getTransactionReceipt"> & {
+    getBlock(block: number | Head): Promise<EvidenceBlock | null>;
+  },
+  hash: string,
+  beforeRead: () => void,
+  selector: Head,
+) {
   beforeRead();
   const receipt = await provider.getTransactionReceipt(hash);
   if (
@@ -125,11 +165,11 @@ export async function readCanonicalFinalizedBuyReceipt(
   )
     return null;
   beforeRead();
-  const finalized = await provider.getBlock("finalized");
+  const head = await provider.getBlock(selector);
   if (
-    !finalized ||
-    !Number.isSafeInteger(finalized.number) ||
-    receipt.blockNumber > finalized.number
+    !head ||
+    !Number.isSafeInteger(head.number) ||
+    receipt.blockNumber > head.number
   )
     return null;
   beforeRead();
@@ -140,5 +180,5 @@ export async function readCanonicalFinalizedBuyReceipt(
     block.hash?.toLowerCase() !== receipt.blockHash.toLowerCase()
   )
     return null;
-  return canonicalReceiptValue(receipt, block);
+  return { receipt, block, head };
 }

@@ -1,5 +1,6 @@
 import { tx, type Pool, type PoolClient } from "@hunch/infra";
 import { isRecord } from "../../lib/type-guards.js";
+import { enqueueLimitlessPositionProjection } from "../../repos/limitless-position-projection-repo.js";
 
 import { normalizeLimitlessScopedTokenId } from "../../lib/limitless-token.js";
 import {
@@ -296,6 +297,7 @@ export async function persistLimitlessReconciledOrderInTransaction(
       orderHash: input.orderHash ?? null,
       orderPayload: input.orderPayload,
     });
+  await enqueueLimitlessPositionProjection(client, stored.order.id);
   return stored;
 }
 
@@ -1453,6 +1455,7 @@ export async function reconcileLimitlessDirectOrderJournals(
             providerOrderId: status.item.providerOrderId,
             orderHash: parsed.txHash,
             status: "filled",
+            repairPosition: true,
             price: fill?.averagePrice,
             size: fill?.shares,
             filledAt: now,
@@ -1547,6 +1550,7 @@ export async function reconcileLimitlessDirectOrderJournals(
           providerOrderId: proof.providerOrderId,
           orderHash: proof.txHash,
           status: "filled",
+          repairPosition: true,
           price: proof.price,
           size: proof.size,
           filledAt: proof.settledAt,

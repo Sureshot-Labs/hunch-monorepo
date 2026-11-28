@@ -398,6 +398,33 @@ try {
   ).rows[0];
   assert.equal(projected.status, "filled");
   assert.equal(Number(projected.filled_size), 11.695903);
+  const queueState = async () =>
+    (
+      await client.query(
+        "select due_at is not null as pending from limitless_position_projection_jobs where order_id=$1",
+        [orderId],
+      )
+    ).rows;
+  assert.deepEqual(await queueState(), [{ pending: true }]);
+  await client.query(
+    "update limitless_position_projection_jobs set due_at=null where order_id=$1",
+    [orderId],
+  );
+  await requestVerifiedBuyRefresh(db, { userId, purchaseRef: ref });
+  assert.equal(
+    (
+      await repairVerifiedBuys(db, {
+        ...policy,
+        observe: createVerifiedBuyObserver(db, discoveryDeps),
+      })
+    ).verified,
+    1,
+  );
+  assert.deepEqual(
+    await queueState(),
+    [{ pending: false }],
+    "Evidence rechecks do not re-arm a completed projection",
+  );
   assert.ok(Number(projected.average_fill_price) > 0);
   assert.equal(
     projected.canonical_cadence,

@@ -1668,6 +1668,15 @@ try {
     (await readOrder(scopedClaim.order.id)).order_hash,
     scopedTxHash,
   );
+  assert.equal(
+    (
+      await client.query(
+        "select 1 from limitless_position_projection_jobs where order_id=$1",
+        [scopedClaim.order.id],
+      )
+    ).rowCount,
+    1,
+  );
   await db.query("ROLLBACK TO SAVEPOINT direct_scoped_status");
   await db.query("RELEASE SAVEPOINT direct_scoped_status");
   const secondClaim = await claimLimitlessDirectOrderJournal(
@@ -1821,6 +1830,15 @@ try {
       status: "filled",
       venue_order_id: secondVenueId,
     },
+  );
+  assert.equal(
+    (
+      await client.query(
+        "select 1 from limitless_position_projection_jobs where order_id=$1",
+        [secondClaim.order.id],
+      )
+    ).rowCount,
+    1,
   );
   const contradictoryId = `hunch-direct-${randomUUID().replaceAll("-", "")}`;
   const contradictoryVenueId = randomUUID();

@@ -10,6 +10,7 @@ import {
   extractLimitlessTokenBalances,
   fetchPolymarketDataApiSnapshotsForOwnersForTests,
   isLimitlessPublicPortfolioUserNotFound,
+  mergeLimitlessWalletBalances,
   normalizePositionRefreshTokenIds,
   prefetchPolymarketOwnerBalancesForWallets,
   resetPolymarketDataApiSnapshotCachesForTests,
@@ -22,6 +23,21 @@ assert.throws(
   () => assertCompleteTokenBalanceRead(["17", "70"], new Map([["17", 1n]])),
   /does not cover/,
   "an omitted RPC token is unavailable, not a zero balance",
+);
+assert.deepEqual(
+  mergeLimitlessWalletBalances(
+    [
+      { tokenId: "limitless:1", size: "90" },
+      { tokenId: "limitless:2", size: "40" },
+      { tokenId: "limitless:3", size: "50" },
+    ],
+    [{ tokenId: "limitless:2", size: "7" }],
+    ["limitless:1", "limitless:2"],
+  ),
+  [
+    { tokenId: "limitless:3", size: "50" },
+    { tokenId: "limitless:2", size: "7" },
+  ],
 );
 
 async function test(name: string, fn: () => void | Promise<void>) {

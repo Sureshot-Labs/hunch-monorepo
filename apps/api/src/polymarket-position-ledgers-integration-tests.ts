@@ -52,12 +52,17 @@ import {
 } from "./funding/preparation/runtime-service.js";
 import type { UserWallet } from "./auth.js";
 import type { DestinationOptionsInput } from "./funding/domain/contracts.js";
+import { offlineDataApiAdmission } from "./polymarket-data-api-admission-test-fixtures.js";
+import { replaceDataApiAdmissionForTests } from "./services/polymarket-data-api-admission-runtime.js";
 
 const db = await createIntegrationTestPool({
   max: 4,
   options: "-c statement_timeout=10000",
 });
 const suffix = randomUUID();
+const originalDataApiAdmission = replaceDataApiAdmissionForTests(
+  offlineDataApiAdmission,
+);
 const marketId = `polymarket:position-ledger-${suffix}`;
 const eventId = `polymarket:position-ledger-event-${suffix}`;
 const condition =
@@ -1240,6 +1245,7 @@ try {
     "[polymarket-position-ledgers] ledger collision, frozen-side PNL, scoped metrics/optimistic/sync and exact reconciliation passed",
   );
 } finally {
+  replaceDataApiAdmissionForTests(originalDataApiAdmission);
   globalThis.fetch = originalFetch;
   env.priceRefreshQueueEnabled = originalPriceRefreshQueueEnabled;
   if (walletId) await db.query("delete from wallets where id=$1", [walletId]);

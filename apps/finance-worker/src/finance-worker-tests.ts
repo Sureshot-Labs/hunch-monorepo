@@ -88,6 +88,7 @@ function buildFinanceJobsFixture(
   return {
     runVerifiedBuyRepairJob: noop,
     runStandaloneFinancialReconciliationJob: noop,
+    runLimitlessPositionProjectionJob: async () => ({ claimed: 0 }),
     runApiCacheWarmJob: noop,
     runFeesCollectJob: async () => ({
       collected: 0,
