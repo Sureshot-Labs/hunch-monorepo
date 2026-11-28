@@ -3,13 +3,19 @@ import assert from "node:assert/strict";
 import type { PoolClient } from "pg";
 import {
   compareWalletActivitySummaryStats,
+  fetchActiveWalletActivityIds,
+  fetchActiveWalletActivitySummaryPage,
   fetchWalletActivitySummaries,
+  fetchWalletActivitySummaryPageDetails,
   fetchWalletActivitySummaryStats,
+  fetchWalletActivitySignalRowsFast,
+  fetchWalletActivitySignalSummary,
   fetchWalletActivityTopChanges,
 } from "./services/wallet-activity-summary.js";
 import { createIntegrationTestPool } from "./test-database-target.js";
 import {
   activityFixtureWalletIds,
+  captureActivitySql,
   withWalletActivityFixture,
 } from "./wallet-activity-sql-fixtures.js";
 
@@ -35,6 +41,125 @@ try {
   );
   await client.query("SET LOCAL statement_timeout = '8s'");
   await client.query("SET LOCAL jit = off");
+  const byLastActivity = (
+    a: Parameters<typeof compareWalletActivitySummaryStats>[0],
+    b: Parameters<typeof compareWalletActivitySummaryStats>[1],
+  ) => compareWalletActivitySummaryStats(a, b, "last_activity");
+  for (const windowHours of [1, 24, 168]) {
+    const options = { windowHours, topChanges: 3 };
+    for (const [minActivityUsd, minActivityShares] of [
+      [0, 0],
+      [0.1, 0.01],
+      [1e9, 0.01],
+      [0.1, 1e9],
+      [1e10, 1e10],
+    ] as const) {
+      const thresholds = { minActivityUsd, minActivityShares };
+      const active = await fetchActiveWalletActivityIds(
+        fixtureClient(),
+        windowHours,
+        thresholds,
+      );
+      for (const offset of [0, 2, 100]) {
+        const page = { limit: 2, offset };
+        const reference = await fetchWalletActivitySummaryStats(
+          fixtureClient(),
+          active,
+          options,
+          page,
+        );
+        const actual = await fetchActiveWalletActivitySummaryPage(
+          fixtureClient(),
+          options,
+          page,
+          thresholds,
+        );
+        assert.deepEqual(
+          [...actual.values()].sort(byLastActivity),
+          [...reference.values()].sort(byLastActivity),
+        );
+        checks++;
+      }
+    }
+  }
+  for (const retentionDaysActivity of [0, 7, 30]) {
+    for (const [topChanges, signalTop] of [
+      [1, 5],
+      [3, 5],
+      [10, 10],
+    ]) {
+      const options = {
+        windowHours: 24,
+        topChanges: topChanges!,
+        signalConfig: { retentionDaysActivity },
+      };
+      for (const ids of [
+        activityFixtureWalletIds,
+        activityFixtureWalletIds.slice(-1),
+        [],
+      ]) {
+        const actual = await fetchWalletActivitySummaryPageDetails(
+          fixtureClient(),
+          ids,
+          options,
+          signalTop!,
+        );
+        assert.deepEqual(
+          actual.pageTopChangesMap,
+          await fetchWalletActivityTopChanges(fixtureClient(), ids, options),
+        );
+        assert.deepEqual(
+          actual.pageSignalSummaryMap,
+          await fetchWalletActivitySignalSummary(fixtureClient(), ids, {
+            ...options,
+            topChanges: signalTop!,
+          }),
+        );
+        checks++;
+      }
+    }
+  }
+  // Compare the exact former fast SQL (without the pre-join filter), not the
+  // legacy scoring pipeline, whose eligibility rules are intentionally different.
+  for (const maxOdds of [0, 0.12, 0.3, 1]) {
+    for (const { limit, offset } of [
+      { limit: 2, offset: 0 },
+      { limit: 2, offset: 1 },
+      { limit: 2, offset: 100 },
+      { limit: 100, offset: 0 },
+    ]) {
+      const statement = await captureActivitySql((db) =>
+        fetchWalletActivitySignalRowsFast(db, activityFixtureWalletIds, {
+          windowHours: 24,
+          topChanges: 10,
+          limit,
+          offset,
+          signalConfig: {
+            maxOdds,
+            minStakeUsd: 10,
+            minPayoutUsd: 0,
+            minScore: 0,
+          },
+        }),
+      );
+      const oldSql = statement.sql.replace(
+        /    -- These checks[\s\S]*?\n      and \(ew\.last_price is null or ew\.last_price <= \$5::numeric\)\n/,
+        "",
+      );
+      assert.notEqual(statement.sql, oldSql);
+      const db = fixtureClient();
+      const before = await db.query(oldSql, statement.params);
+      const after = await db.query(statement.sql, statement.params);
+      assert.deepEqual(after.rows, before.rows);
+      if (maxOdds === 0.12 && limit === 100) {
+        const marketIds = after.rows.map((row) => row.market_id);
+        assert.ok(marketIds.includes("fallback-no"));
+        assert.ok(!marketIds.includes("price-over-threshold"));
+        assert.ok(!marketIds.includes("reduced"));
+      }
+      checks++;
+    }
+  }
   for (const windowHours of [24, 168]) {
     for (const walletIds of [
       activityFixtureWalletIds,

@@ -4296,7 +4296,28 @@ export async function fetchFeedMarketsBatched(
   eventIds: string[],
   options?: { useCachedChange24h?: boolean; compactResponseMetadata?: boolean },
 ): Promise<FeedMarketRow[]> {
-  const batchSize = 20;
+  // The standard trending event page pays planning overhead for each batch.
+  // Keep the existing size for search, probability and other hydration paths.
+  const batchSize =
+    inputs.view === "events" &&
+    inputs.sort === "trending_v2" &&
+    options?.compactResponseMetadata &&
+    !inputs.q &&
+    !inputs.filter &&
+    !inputs.eventScope &&
+    !inputs.category &&
+    !inputs.categories?.length &&
+    !inputs.marketIds?.length &&
+    !inputs.durationMinutes?.length &&
+    !inputs.endWithin &&
+    !inputs.ageSince &&
+    inputs.minLiquidity === 0 &&
+    inputs.minVol <= 1e-9 &&
+    inputs.minProb == null &&
+    inputs.maxProb == null &&
+    inputs.maxSpread == null
+      ? 50
+      : 20;
   if (
     eventIds.length <= batchSize ||
     new Set(eventIds).size !== eventIds.length

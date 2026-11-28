@@ -40,10 +40,13 @@ import type { PgParams } from "../server-types.js";
 import {
   compareWalletActivitySummaryStats,
   fetchWalletActivitySignalPageLabels,
+  fetchActiveWalletActivityIds,
+  fetchActiveWalletActivitySummaryPage,
   fetchWalletActivitySignalSummary,
   fetchWalletActivitySignalRowsFast,
   type WalletActivitySignalPageLabelFlags,
   type WalletActivitySignalSummary,
+  fetchWalletActivitySummaryPageDetails,
   fetchWalletActivitySummaryStats,
   fetchWalletActivityTopChanges,
   fetchWalletActivitySummaries,
@@ -5792,27 +5795,14 @@ async function loadActiveWalletIds(
     minActivityShares: number;
   },
 ): Promise<string[]> {
-  const minActivityUsd =
-    activityThresholds?.minActivityUsd ?? env.walletIntelMinActivityUsd;
-  const minActivityShares =
-    activityThresholds?.minActivityShares ?? env.walletIntelMinActivityShares;
-  const rows = await client.query<{ wallet_id: string }>(
-    `
-      select wah.wallet_id
-      from wallet_activity_hourly wah
-      where wah.activity_type in ('delta', 'trade')
-        and wah.hour_bucket >= now() - ($1::text || ' hours')::interval
-      group by wah.wallet_id
-      having (
-        $2::numeric <= 0
-        and $3::numeric <= 0
-      )
-      or coalesce(sum(abs(wah.signed_delta_usd)), 0) >= $2::numeric
-      or coalesce(sum(abs(wah.signed_delta_shares)), 0) >= $3::numeric
-    `,
-    [windowHours, minActivityUsd, minActivityShares],
+  return fetchActiveWalletActivityIds(
+    client,
+    windowHours,
+    activityThresholds ?? {
+      minActivityUsd: env.walletIntelMinActivityUsd,
+      minActivityShares: env.walletIntelMinActivityShares,
+    },
   );
-  return rows.rows.map((row) => row.wallet_id);
 }
 
 async function loadWhaleWalletIds(client: PoolClient): Promise<string[]> {
@@ -6463,7 +6453,7 @@ async function loadWalletActivitySummaryPageContext(inputs: {
   userId: string | null;
   pagedIds: string[];
   summaryOptions: WalletActivitySummaryOptions;
-  attributionSummaryOptions: WalletActivitySummaryOptions;
+  signalSummaryTopChanges: number;
   includeSparkline: boolean;
   sparklineMetric: WalletSparklineMetric;
   windowHours: number;
@@ -6480,18 +6470,34 @@ async function loadWalletActivitySummaryPageContext(inputs: {
     inputs.pagedIds,
     null,
   );
-  const activityMaps = {
-    pageTopChangesMap: await fetchWalletActivityTopChanges(
-      client,
-      inputs.pagedIds,
-      inputs.summaryOptions,
-    ),
-    pageSignalSummaryMap: await fetchWalletActivitySignalSummary(
-      client,
-      inputs.pagedIds,
-      inputs.attributionSummaryOptions,
-    ),
-  };
+  const historyDays = inputs.summaryOptions.signalConfig?.retentionDaysActivity;
+  // Longer windows or unlimited history retain separate statement budgets.
+  const activityMaps =
+    inputs.windowHours <= 24 &&
+    historyDays != null &&
+    historyDays > 0 &&
+    historyDays <= 30
+      ? await fetchWalletActivitySummaryPageDetails(
+          client,
+          inputs.pagedIds,
+          inputs.summaryOptions,
+          inputs.signalSummaryTopChanges,
+        )
+      : {
+          pageTopChangesMap: await fetchWalletActivityTopChanges(
+            client,
+            inputs.pagedIds,
+            inputs.summaryOptions,
+          ),
+          pageSignalSummaryMap: await fetchWalletActivitySignalSummary(
+            client,
+            inputs.pagedIds,
+            {
+              ...inputs.summaryOptions,
+              topChanges: inputs.signalSummaryTopChanges,
+            },
+          ),
+        };
   const displayMaps = {
     sparklineMap: inputs.includeSparkline
       ? await fetchWalletSparklineMap(client, inputs.pagedIds, {
@@ -10369,27 +10375,49 @@ export const walletIntelRoutes: FastifyPluginAsync = async (app) => {
               query.windowHours,
               signalConfig,
             );
-            const candidateWalletIds = await loadWalletIdsForSummaryScope(
-              client,
-              userId,
-              query.scope,
-              {
-                windowHours,
-                minActivityUsd: refreshPolicy.effective.minActivityUsd,
-                minActivityShares: refreshPolicy.effective.minActivityShares,
-              },
-            );
-            const filteredWalletIds = await filterWalletIdsByMetadata(
-              client,
-              candidateWalletIds,
-              {
-                categories: categoryFilter,
-                tags: tagsFilter,
-                tagMode: query.tagMode,
-              },
-            );
-            const searchedWalletIds =
-              await filterWalletIdsByActivitySummarySearch(
+            const thresholds = {
+              minActivityUsd: refreshPolicy.effective.minActivityUsd,
+              minActivityShares: refreshPolicy.effective.minActivityShares,
+            };
+            const lastActivityPage =
+              query.sort === "last_activity"
+                ? { limit: query.limit, offset: query.offset }
+                : undefined;
+            // Without a user or filters, scope=all is exactly the active set.
+            // Keep selection before pagination for followed/filtered scopes.
+            const activePage =
+              !userId &&
+              query.scope === "all" &&
+              // More selective policies can cheaply hydrate just a few
+              // wallets; do not accumulate full stats for the rejected set.
+              thresholds.minActivityUsd <= 0.1 &&
+              thresholds.minActivityShares <= 0.01 &&
+              categoryFilter.length === 0 &&
+              tagsFilter.length === 0 &&
+              !needsAttributionForFilters &&
+              !query.q &&
+              !query.marketId &&
+              !query.eventId
+                ? lastActivityPage
+                : undefined;
+            let workingWalletIds: string[] = [];
+            if (!activePage) {
+              const candidateWalletIds = await loadWalletIdsForSummaryScope(
+                client,
+                userId,
+                query.scope,
+                { windowHours, ...thresholds },
+              );
+              const filteredWalletIds = await filterWalletIdsByMetadata(
+                client,
+                candidateWalletIds,
+                {
+                  categories: categoryFilter,
+                  tags: tagsFilter,
+                  tagMode: query.tagMode,
+                },
+              );
+              workingWalletIds = await filterWalletIdsByActivitySummarySearch(
                 client,
                 userId,
                 filteredWalletIds,
@@ -10400,27 +10428,27 @@ export const walletIntelRoutes: FastifyPluginAsync = async (app) => {
                   windowHours,
                 },
               );
-            let workingWalletIds = searchedWalletIds;
-            if (
-              needsAttributionForFilters &&
-              !requiresSummaryForAttributionFilters &&
-              workingWalletIds.length > 0
-            ) {
-              workingWalletIds = await filterWalletIdsByAttribution(
-                client,
-                workingWalletIds,
-                attributionPolicy.effective,
-                {
-                  primary: primaryFilter,
-                  labels: labelsFilter,
-                  labelMode: query.labelMode,
-                  primaryTyped: primaryFilterTyped,
-                  labelsTyped: labelsFilterTyped,
-                },
-              );
-            }
-            if (workingWalletIds.length === 0) {
-              return { ok: true, items: [] };
+              if (
+                needsAttributionForFilters &&
+                !requiresSummaryForAttributionFilters &&
+                workingWalletIds.length > 0
+              ) {
+                workingWalletIds = await filterWalletIdsByAttribution(
+                  client,
+                  workingWalletIds,
+                  attributionPolicy.effective,
+                  {
+                    primary: primaryFilter,
+                    labels: labelsFilter,
+                    labelMode: query.labelMode,
+                    primaryTyped: primaryFilterTyped,
+                    labelsTyped: labelsFilterTyped,
+                  },
+                );
+              }
+              if (workingWalletIds.length === 0) {
+                return { ok: true, items: [] };
+              }
             }
 
             const summaryOptions = {
@@ -10457,16 +10485,19 @@ export const walletIntelRoutes: FastifyPluginAsync = async (app) => {
               !requiresSummaryForAttributionFilters
             ) {
               const sortMode = query.sort as WalletActivitySummarySortMode;
-              const lastActivityPage =
-                sortMode === "last_activity"
-                  ? { limit: query.limit, offset: query.offset }
-                  : undefined;
-              const summaryStatsMap = await fetchWalletActivitySummaryStats(
-                client,
-                workingWalletIds,
-                summaryOptions,
-                lastActivityPage,
-              );
+              const summaryStatsMap = activePage
+                ? await fetchActiveWalletActivitySummaryPage(
+                    client,
+                    summaryOptions,
+                    activePage,
+                    thresholds,
+                  )
+                : await fetchWalletActivitySummaryStats(
+                    client,
+                    workingWalletIds,
+                    summaryOptions,
+                    lastActivityPage,
+                  );
               const sortedStats = Array.from(summaryStatsMap.values())
                 .filter((row) => Boolean(row.lastActivityAt))
                 .sort((a, b) =>
@@ -10494,7 +10525,7 @@ export const walletIntelRoutes: FastifyPluginAsync = async (app) => {
                 userId,
                 pagedIds,
                 summaryOptions,
-                attributionSummaryOptions,
+                signalSummaryTopChanges: attributionSummaryOptions.topChanges,
                 includeSparkline: query.includeSparkline,
                 sparklineMetric: query.sparklineMetric,
                 windowHours,
@@ -10611,12 +10642,12 @@ export const walletIntelRoutes: FastifyPluginAsync = async (app) => {
             const candidates = await loadWalletRowsByIds(
               client,
               userId,
-              searchedWalletIds,
+              workingWalletIds,
               null,
             );
             const summaryStatsMap = await fetchWalletActivitySummaryStats(
               client,
-              searchedWalletIds,
+              workingWalletIds,
               summaryOptions,
             );
 

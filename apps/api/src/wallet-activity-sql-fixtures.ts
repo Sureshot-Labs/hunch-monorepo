@@ -76,6 +76,16 @@ export function walletActivityFixturePrefix(boundaryTies = false): string {
     activity(second, "ignored-holder", "1000000", undefined, {
       activity_type: "holder",
     }),
+    activity(second, "fallback-no", "6000", "2026-10-04T10:53:00Z", {
+      last_price: null,
+      outcome_side: "NO",
+    }),
+    activity(second, "price-over-threshold", "8000", "2026-10-04T10:52:00Z", {
+      last_price: "0.81",
+    }),
+    activity(second, "reduced", "9000", "2026-10-04T10:51:00Z", {
+      last_change_action: "REDUCED",
+    }),
     activity(seventh, "non-finite", "Infinity"),
     activity(eighth, "not-a-number", "NaN"),
     ...(boundaryTies
@@ -104,7 +114,7 @@ export function walletActivityFixturePrefix(boundaryTies = false): string {
           outcomes: '["Yes","No"]',
           best_bid: "0.04",
           best_ask: "0.06",
-          last_price: "0.05",
+          last_price: row.market_id === "fallback-no" ? "0.95" : "0.05",
           metadata: {},
         }))
         .map((row) => [row.id, row]),
