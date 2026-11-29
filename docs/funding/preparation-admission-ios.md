@@ -175,13 +175,38 @@ provider acceptance can enrich a timeout with no reference, including after a
 client disconnect/restart. Never clear an unknown attempt merely to obtain a
 new grant.
 
+### Expired Limitless SELL operator approval
+
+An eligible embedded run can return
+`recovery: { code: "approval_reference_missing", automaticPolling: false,
+replacementRequiresConfirmation: true }`. This does not mean the old approval
+failed and does not authorize a wallet call. Reinspect the original controller,
+position and market. If setup is now ready, return to a fresh SELL Review.
+Otherwise present an explicit confirmation for a new wallet approval. Only
+after confirmation, send `replaceApprovalRunId: "<old runId>"` to the normal
+`POST /funding/preparation/prepare` together with the fresh inspection revision,
+exact controller and admission v1.
+
+The server only replaces a single expired, unknown Base `setApprovalForAll(true)`
+when the fresh plan needs the same approval. It keeps the old run and any late
+reference, stops further execution with the old key and returns a new run
+without an execution grant. An already-ready result needs no grant. On HTTP 409
+or `evidence_stale`, reinspect; don't try the old call. Admit a new action only
+with the existing one-time protocol. Then open a fresh SELL review; never
+submit a sale from this recovery flow.
+
+Keep the user's exact confirmed replacement request until its response is
+saved. If that response is lost, retry the same `replaceApprovalRunId` request
+to recover the existing successor; do not wait for the historical run to
+offer replacement again.
+
 For multi-action setup, a canonical receipt may finish one approval while
 other actions remain. If admission returns `evidence_stale`, refresh inspect and
 call normal prepare again with the fresh revision. The server can create a
 successor containing only currently required actions after confirming that all
 earlier actions are either canonically completed or never executable. Preserve
 the original run for status/history; never resend its completed action. A changed
-revision cannot bypass a still-unknown blockchain action. Provider transaction
+revision alone cannot bypass a still-unknown blockchain action. Provider transaction
 IDs and user-operation IDs are reported as `ambiguous`; a chain transaction hash
 is `submitted`. Neither is final receipt confirmation by itself.
 For a connect signature, signing/reporting alone is not completion. Fresh

@@ -37,6 +37,8 @@ import { TradingServiceError } from "../../../services/trading-errors.js";
 import { buildFundingExecutionPreflight } from "../../execution/operation-execution-preflight.js";
 import { canonicalJsonHash } from "../../persistence/canonical.js";
 import { SafeFundingSubmissionUnknownError } from "../../execution/safe-funding-submission.js";
+import type { FundingPreparationRun } from "../../persistence/funding-preparation-run-repository.js";
+import { resolveLimitlessPositionContract } from "../../../services/limitless-protocol-config.js";
 
 const USER_ID = "10000000-0000-4000-8000-000000000001";
 const NOW = new Date("2026-07-24T12:00:00.000Z");
@@ -2155,9 +2157,15 @@ await test("expired Limitless SELL recovery hides the executable approval on bot
       },
     ],
   };
+  let servedRun: FundingPreparationRun = run;
+  let replacementRequest: string | undefined;
   const app = await buildApp({
-    preparationRun: async () => run,
-    reconcilePreparationRun: async () => run,
+    preparationRun: async () => servedRun,
+    reconcilePreparationRun: async () => servedRun,
+    prepare: async (_owner, request) => {
+      replacementRequest = request.replaceApprovalRunId;
+      return servedRun;
+    },
   });
   try {
     const url = `/funding/preparation/runs/${run.runId}`;
@@ -2178,6 +2186,74 @@ await test("expired Limitless SELL recovery hides the executable approval on bot
         true,
       );
     }
+    servedRun = {
+      ...run,
+      request: {
+        ...run.request,
+        marketContextId: "limitless:37249",
+        executionJournal: {
+          version: 1,
+          admissions: {
+            [approval.actionId]: {
+              id: "00000000-0000-4000-8000-000000000003",
+              keyHash: "never_exposed",
+              delivery: "embedded",
+              signer: "0x1111111111111111111111111111111111111111",
+              phase: "reported",
+              createdAt: NOW.toISOString(),
+            },
+          },
+        },
+      },
+      actions: run.actions.map((entry) => ({
+        ...entry,
+        action: {
+          ...entry.action,
+          senderWalletId: run.controllerWalletRef!,
+          to: resolveLimitlessPositionContract(),
+        },
+      })),
+    };
+    const candidate = await app.inject({ method: "GET", url });
+    assert.equal(candidate.statusCode, 200);
+    assert.deepEqual(candidate.json().recovery, {
+      code: "approval_reference_missing",
+      automaticPolling: false,
+      replacementRequiresConfirmation: true,
+    });
+    assert.deepEqual(candidate.json().actions, []);
+    assert.doesNotMatch(candidate.body, /never_exposed|"signer":/);
+    const payload = {
+      venueBindingOptionId: servedRun.request.venueBindingOptionId,
+      purpose: "sell",
+      marketContextId: servedRun.request.marketContextId,
+      marketClass: servedRun.request.marketClass,
+      controllerWalletRef: servedRun.controllerWalletRef,
+      expectedInspectionRevision: servedRun.inspectionRevision,
+      admissionProtocolVersion: 1,
+      replaceApprovalRunId: run.runId,
+    };
+    const path = "/funding/preparation/prepare";
+    for (const invalid of [
+      { purpose: "buy" },
+      { admissionProtocolVersion: undefined },
+      { controllerWalletRef: null },
+    ])
+      assert.equal(
+        (
+          await app.inject({
+            method: "POST",
+            url: path,
+            payload: { ...payload, ...invalid },
+          })
+        ).statusCode,
+        400,
+      );
+    assert.equal(
+      (await app.inject({ method: "POST", url: path, payload })).statusCode,
+      200,
+    );
+    assert.equal(replacementRequest, run.runId);
   } finally {
     await app.close();
   }
