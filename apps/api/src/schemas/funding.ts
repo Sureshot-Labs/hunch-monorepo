@@ -13,6 +13,7 @@ import {
   fundingCommitRequestSchema,
   fundingDiscoveryRequestSchema,
   fundingQuoteRequestSchema,
+  limitlessPreparationBuyRawSchema,
   marketReferenceSchema,
   moneySchema,
   normalizedActionSchema,
@@ -83,11 +84,7 @@ const preparationRequestBaseSchema = z
     controllerWalletRef: z.string().uuid().nullable().optional(),
     // Narrow opt-in for a market BUY. The amount caps the new approval;
     // the collateral token and spender are resolved by the server.
-    limitlessMarketBuyRaw: z
-      .string()
-      .regex(/^[1-9][0-9]{0,15}$/)
-      .refine((value) => Number.isSafeInteger(Number(value)))
-      .optional(),
+    limitlessMarketBuyRaw: limitlessPreparationBuyRawSchema.optional(),
   })
   .strict();
 
@@ -887,6 +884,17 @@ export const fundingWithdrawalDestinationRevokeResponseSchema = z
 
 export const intentLiquidityProjectionSchema = z
   .object({
+    limitlessBuyPreparation: z
+      .object({
+        purpose: z.literal("buy"),
+        marketContextId: marketReferenceSchema,
+        marketClass: z.null(),
+        controllerWalletRef: z.string().uuid(),
+        venueBindingOptionId: opaqueIdSchema,
+        limitlessMarketBuyRaw: limitlessPreparationBuyRawSchema,
+      })
+      .strict()
+      .optional(),
     marketBuySuggestionUnavailable: z.boolean().optional(),
     suggestedMarketBuy: z
       .object({
@@ -1034,6 +1042,7 @@ export const fundingCapabilitiesResponseSchema = z
     fundingApiVersion: z.literal(1),
     preparationAdmissionVersion: z.literal(1).optional(),
     limitlessGtcFundingOrderBinding: z.literal(true).optional(),
+    limitlessCollateralBuyPreparationVersion: z.literal(1).optional(),
     receiveSessionsVersion: z.literal(1),
     creationMode: z.enum(["off", "on"]),
     destinationVenues: z.array(canonicalIdSchema).max(64),
@@ -1331,6 +1340,7 @@ export const fundingApiErrorResponseSchema = z
   .object({
     error: z.string(),
     code: z.string().optional(),
+    recoveryAction: z.literal("prepare_limitless_buy").optional(),
   })
   .strict();
 

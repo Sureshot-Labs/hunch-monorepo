@@ -189,6 +189,15 @@ export class FundingQuoteService {
         "funding discovery projection is absent or expired",
       );
     }
+    if (
+      planning.request.limitlessCollateralBuyPreparationVersion === 1 &&
+      input.request.limitlessOrderType === "GTC"
+    ) {
+      throw new FundingPersistenceError(
+        "quote_mismatch",
+        "A Limitless market Buy preparation cannot be reused for a limit order",
+      );
+    }
     const withdrawalIntent = isWithdrawalPurpose(planning.request.purpose);
     if (
       !withdrawalIntent &&
