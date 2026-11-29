@@ -150,8 +150,14 @@ export const fundingTradeConsumerIntentInputSchema = z
     }
   });
 
+export const limitlessPreparationBuyRawSchema = z
+  .string()
+  .regex(/^[1-9][0-9]{0,15}$/)
+  .refine((value) => Number.isSafeInteger(Number(value)));
+
 export const fundingDiscoveryRequestSchema = z
   .object({
+    limitlessCollateralBuyPreparationVersion: z.literal(1).optional(),
     marketBuySlippageBps: z.number().int().min(0).max(10_000).optional(),
     marketBuyAmountUsdCents: z
       .number()
@@ -176,6 +182,23 @@ export const fundingDiscoveryRequestSchema = z
   })
   .strict()
   .superRefine((request, context) => {
+    if (
+      request.limitlessCollateralBuyPreparationVersion === 1 &&
+      (request.purpose !== "trade_shortfall" ||
+        request.consumerIntent?.venueId !== "limitless" ||
+        !request.venueBindingOptionId ||
+        !request.controllerWalletRef ||
+        !limitlessPreparationBuyRawSchema.safeParse(
+          request.consumerIntent?.spend.raw,
+        ).success)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["limitlessCollateralBuyPreparationVersion"],
+        message:
+          "Limitless market BUY preparation requires the exact controller, venue binding and trade principal",
+      });
+    }
     const withdrawal = request.purpose === "withdrawal";
     if (!withdrawal && request.withdrawalSourceComponentId != null) {
       context.addIssue({

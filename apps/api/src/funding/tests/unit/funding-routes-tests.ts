@@ -39,6 +39,7 @@ import { canonicalJsonHash } from "../../persistence/canonical.js";
 import { SafeFundingSubmissionUnknownError } from "../../execution/safe-funding-submission.js";
 import type { FundingPreparationRun } from "../../persistence/funding-preparation-run-repository.js";
 import { resolveLimitlessPositionContract } from "../../../services/limitless-protocol-config.js";
+import { LimitlessClobFeeError } from "../../../services/limitless-clob-fees.js";
 
 const USER_ID = "10000000-0000-4000-8000-000000000001";
 const NOW = new Date("2026-07-24T12:00:00.000Z");
@@ -725,6 +726,7 @@ await test("funding capabilities publish the rollout contract", async () => {
       ok: true,
       fundingApiVersion: 1,
       limitlessGtcFundingOrderBinding: true,
+      limitlessCollateralBuyPreparationVersion: 1,
       receiveSessionsVersion: 1,
       creationMode: "on",
       destinationVenues: ["limitless", "polymarket"],
@@ -1255,6 +1257,64 @@ await test("funding capacity conflicts keep the legacy code and give safe recove
       assert.match(response.json().error, /Refresh your funding options/i);
       assert.doesNotMatch(response.body, /internal capacity detail/);
     }
+  } finally {
+    await app.close();
+  }
+});
+
+await test("a Limitless allowance conflict is a pre-quote preparation instruction, not an order outcome", async () => {
+  let failure = new LimitlessClobFeeError(
+    "limitless_trade_validation_rejected",
+    "Trading wallet approval is below the Buy amount.",
+    409,
+    undefined,
+    {
+      exchangeAddress: "unused_private_fixture",
+      requiredRaw: "2000000",
+      availableRaw: "1000000",
+    },
+  );
+  const app = await buildApp({
+    quote: async () => {
+      throw failure;
+    },
+  });
+  try {
+    const request = {
+      method: "POST" as const,
+      url: "/funding/quotes",
+      payload: {
+        liquidityProjectionId: liquidity().liquidityProjectionId,
+        selectedSourceOptionId: "source_fixture_12345678",
+        confirmedSourceAmount: null,
+        requestedDestinationAmount: { asset: ASSET, raw: "2000000" },
+      },
+    };
+    const exchange = await app.inject(request);
+    assert.equal(exchange.statusCode, 409);
+    assert.deepEqual(exchange.json(), {
+      error: failure.message,
+      code: "limitless_trade_validation_rejected",
+      recoveryAction: "prepare_limitless_buy",
+    });
+    assert.doesNotMatch(exchange.body, /unused_private_fixture/);
+    failure = new LimitlessClobFeeError(
+      "limitless_fee_module_approval_required",
+      "Fee approval missing.",
+      409,
+    );
+    assert.equal(
+      (await app.inject(request)).json().recoveryAction,
+      "prepare_limitless_buy",
+    );
+    failure = new LimitlessClobFeeError(
+      "limitless_collateral_check_unavailable",
+      "RPC unavailable.",
+      503,
+    );
+    const unavailable = await app.inject(request);
+    assert.equal(unavailable.statusCode, 503);
+    assert.equal(unavailable.json().recoveryAction, undefined);
   } finally {
     await app.close();
   }

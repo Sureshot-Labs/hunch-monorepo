@@ -27,6 +27,30 @@ unsubmitted versioned run may receive a new generation; the historical run and
 its action/report records remain available by their original IDs. Timestamped
 signature payloads are rematerialized rather than required to equal stale ones.
 
+## Limitless collateral market Buy before funding quote
+
+For a non-post-only market Buy whose Limitless fee policy is `collateral`, send
+`limitlessCollateralBuyPreparationVersion: 1` on `POST /funding/liquidity`
+once capabilities advertises that version. Send the exact selected controller,
+venue binding and `consumerIntent`. Legacy, GTC and AMM callers do not opt in.
+
+If the response includes `liquidity.limitlessBuyPreparation`, send that object
+unchanged to `POST /funding/preparation/inspect` **before** `POST /funding/quotes`.
+It uses the full consumer principal, not the cross-chain shortfall or the fee
+reserve. If not ready, run only the required non-value-moving embedded actions
+with `prepare` → `admit` → execute; wait for exact current readiness, then fetch
+fresh liquidity and freeze the funding quote. This is ordinary Trading Wallet
+setup, not a separate order confirmation. Do not execute on a changed market,
+wallet or amount. External wallets keep their normal wallet authorization.
+
+A funding quote can still return `409` with `recoveryAction: "prepare_limitless_buy"`
+if an allowance was used or revoked in the meantime. No order was submitted.
+Re-inspect the current intent and continue only if it is still current; do not
+report a fill failure, bypass the guard, or start a second order. A missing
+preparation object is not evidence that funds or allowances are ready. The
+server still verifies exchange allowance and the separate fee-module allowance
+before creating a quote and again before moving funds.
+
 ## Client journal and exclusive ownership
 
 Serialize setup work in one actor per account/controller/market/purpose. Persist

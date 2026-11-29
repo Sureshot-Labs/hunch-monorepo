@@ -38,6 +38,7 @@ import {
 } from "../../services/limitless-clob-fee-runtime.js";
 import { extractLimitlessMarketExchangeAddress } from "../../services/limitless-market-contracts.js";
 import { assertLimitlessTradeFundingFeeAllowance } from "./limitless-fee-preflight.js";
+import { limitlessBuyPreparationRequest } from "./limitless-buy-preparation-request.js";
 import {
   canonicalJsonHash,
   fundingSubjectLookupHmac,
@@ -1018,7 +1019,7 @@ export class FundingPlanningRuntime {
         (await sourcePlannerPromise).listBlockingReasonCodes(sourceInput),
       store: preview?.store ?? capture ?? this.planningStore,
     });
-    const projection = await planner.discover({
+    const discovered = await planner.discover({
       accountId: userId,
       request,
       policy: resolvedPolicy.runtime,
@@ -1027,6 +1028,14 @@ export class FundingPlanningRuntime {
         (account) => account.ownershipEvidenceRevision,
       ),
     });
+    const preparation = await limitlessBuyPreparationRequest(
+      request,
+      discovered,
+      resolvedMarketForPreparation,
+    );
+    const projection = preparation
+      ? { ...discovered, limitlessBuyPreparation: preparation }
+      : discovered;
     if (capture?.latest) {
       try {
         const suggestedMarketBuy = await suggestSmallerMarketBuy(

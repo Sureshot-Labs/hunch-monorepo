@@ -710,6 +710,16 @@ async function handleFundingRequest<T>(
             ? error.message
             : input.publicError,
       code: errorCode(error),
+      // Preserve the old code, but distinguish a preparation prerequisite
+      // from a rejected order. No transfer or order was submitted at this step.
+      ...(input.endpoint === "quote" &&
+      error instanceof LimitlessClobFeeError &&
+      error.responseStatus === 409 &&
+      (error.code === "limitless_fee_module_approval_required" ||
+        (error.code === "limitless_trade_validation_rejected" &&
+          error.exchangeAllowance?.availableRaw != null))
+        ? { recoveryAction: "prepare_limitless_buy" as const }
+        : {}),
       ...(error instanceof FundingReceiveSessionSelectionConflictError
         ? { activeReceiveSessionId: error.activeReceiveSessionId }
         : {}),
@@ -802,6 +812,7 @@ export function registerFundingRoutes(
               ok: true,
               ...capabilities,
               limitlessGtcFundingOrderBinding: true,
+              limitlessCollateralBuyPreparationVersion: 1,
             }),
           );
         },

@@ -327,6 +327,8 @@ export type FundingTradeConsumerIntentInput = Readonly<{
 }>;
 
 export type FundingIntent = Readonly<{
+  /** Opt in to the pre-quote wallet plan for a Limitless collateral market BUY. */
+  limitlessCollateralBuyPreparationVersion?: 1;
   /** Presentation hint only; never authorizes funding or changes its amount. */
   marketBuyAmountUsdCents?: number;
   marketBuySlippageBps?: number;
@@ -474,6 +476,8 @@ export type FundingDestinationOption = Readonly<{
 }>;
 
 export type IntentLiquidityProjection = Readonly<{
+  /** Non-executable input to /funding/preparation/inspect, scoped to this BUY. */
+  limitlessBuyPreparation?: LimitlessBuyPreparationRequest;
   /** Optional advice failed, not evidence that depositing is required. */
   marketBuySuggestionUnavailable?: boolean;
   /** Nominal Buy suggestion, not an executable quote. Uses this projection's expiry. */
@@ -509,6 +513,16 @@ export type IntentLiquidityProjection = Readonly<{
   errors: readonly ObservationError[];
   reasonCodes: readonly FundingReasonCode[];
   destinationOptions: readonly FundingDestinationOption[];
+}>;
+
+export type LimitlessBuyPreparationRequest = Readonly<{
+  purpose: "buy";
+  marketContextId: string;
+  marketClass: null;
+  venueBindingOptionId: string;
+  controllerWalletRef: string;
+  /** Trade principal, not the Relay shortfall or the fee reserve. */
+  limitlessMarketBuyRaw: RawAmount;
 }>;
 
 export type FundingDiscoveryRequest = FundingIntent;
