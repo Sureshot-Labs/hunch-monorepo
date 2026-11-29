@@ -45,6 +45,7 @@ type PositionActionRequest = Readonly<{
   ownerBindingId: string;
   positionRef: string;
   venueId: string;
+  externalRedemptionApprovalVersion?: 1;
 }>;
 
 export type PositionActionRouteDependencies = Readonly<{
@@ -95,6 +96,8 @@ function publicOperation(operation: StoredPositionAction) {
     status: operation.status,
     submissionFingerprint: operation.submissionFingerprint,
     broadcastMayHaveOccurred: operation.broadcastMayHaveOccurred,
+    externalRedemptionBatchNotDispatched:
+      operation.externalRedemptionBatchNotDispatched,
     receiptStatus: operation.receiptStatus,
     postconditionStatus: operation.postconditionStatus,
     lastErrorCode: operation.lastErrorCode,
@@ -119,7 +122,12 @@ function statusForError(error: unknown): number {
   }
   if (error instanceof PositionActionRuntimeError) {
     if (error.code === "position_not_found") return 404;
-    if (error.code === "market_not_found") return 409;
+    if (
+      error.code === "market_not_found" ||
+      error.code === "redemption_operator_approval_required" ||
+      error.code === "redemption_review_required"
+    )
+      return 409;
     return 400;
   }
   if (error instanceof PositionActionPersistenceError) {

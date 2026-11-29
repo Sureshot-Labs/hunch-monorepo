@@ -67,6 +67,7 @@ import {
 import { parsePolymarketRelayerTransactionReference } from "../execution/polymarket-deposit-wallet-handoff.js";
 import {
   buildRedemptionPositionFacts,
+  externalRedemptionApproval,
   REDEMPTION_POSITION_REQUIRED_CHECKS,
   type RedemptionRuntimeEvidence,
 } from "./redemption-runtime-facts.js";
@@ -113,6 +114,8 @@ export class PositionActionRuntimeError extends Error {
       | "invalid_submission"
       | "market_not_found"
       | "position_not_found"
+      | "redemption_operator_approval_required"
+      | "redemption_review_required"
       | "unsupported_position_action",
     message: string,
   ) {
@@ -449,9 +452,21 @@ export class PositionActionRuntimeService {
       );
     }
     const driver = this.venueDriver(input.venueId);
-    return this.executor(driver.adapterId, () =>
-      this.collectEvidence(userId, input.positionRef),
+    const collected = await this.collectEvidence(userId, input.positionRef);
+    const readiness = await this.executor(
+      driver.adapterId,
+      async () => collected,
     ).inspect({ ...input, accountId: userId });
+    const externalApproval =
+      input.externalRedemptionApprovalVersion === 1 &&
+      collected.executionMode === "web_client"
+        ? externalRedemptionApproval({
+            readiness,
+            evidence: collected.evidence,
+            controllerWalletRef: collected.controllerWalletRef,
+          })
+        : undefined;
+    return externalApproval ? { ...readiness, externalApproval } : readiness;
   }
 
   async prepare(
@@ -477,7 +492,23 @@ export class PositionActionRuntimeService {
       inspectionRevision: input.expectedInspectionRevision,
       idempotencyKey: input.idempotencyKey,
     });
-    if (replay) return preparedPositionActionFromStoredOperation(replay);
+    if (replay) {
+      if (
+        input.externalRedemptionApprovalVersion === 1 &&
+        replay.executionMode === "web_client" &&
+        replay.status === "awaiting_user" &&
+        replay.normalizedActions.some(
+          (action) =>
+            isRecord(action) && action.kind === "evm_transaction_batch",
+        )
+      ) {
+        throw new PositionActionRuntimeError(
+          "redemption_review_required",
+          "Refresh the redemption review before continuing with this wallet",
+        );
+      }
+      return preparedPositionActionFromStoredOperation(replay);
+    }
 
     let captured: CollectedRedemptionEvidence | null = null;
     const driver = this.venueDriver(input.venueId);
@@ -506,6 +537,20 @@ export class PositionActionRuntimeService {
       throw new PreparationContractError(
         "evidence_invalid",
         "position action evidence was not captured during preparation",
+      );
+    }
+    const externalApprovalFlow =
+      input.externalRedemptionApprovalVersion === 1 &&
+      collected.executionMode === "web_client" &&
+      !collected.evidence.walletInternal &&
+      !collected.evidence.externalHandoff;
+    if (
+      externalApprovalFlow &&
+      actions.some((action) => action.kind === "evm_transaction_batch")
+    ) {
+      throw new PositionActionRuntimeError(
+        "redemption_operator_approval_required",
+        "Confirm the redemption operator approval before preparing redemption",
       );
     }
     const facts = buildRedemptionPositionFacts(collected.evidence);
@@ -549,6 +594,8 @@ export class PositionActionRuntimeService {
       }),
       normalizedActions: jsonValues(actions),
       postconditions: postconditionsFromChecks(facts.checks),
+      replaceUndispatchedExternalRedemptionBatch:
+        externalApprovalFlow && collected.evidence.operatorApproved === true,
     });
     return created.replayed
       ? preparedPositionActionFromStoredOperation(created.operation)

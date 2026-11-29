@@ -445,6 +445,7 @@ export class FundingPlanningRuntime {
       positionActionRef?: string | null;
       controllerWalletRef?: string | null;
       limitlessMarketBuyRaw?: string;
+      limitlessTakerSellFeePreparationVersion?: 1;
     }>,
     options: Readonly<{ forceFresh?: boolean }> = {},
   ): Promise<PreparationResult> {
@@ -459,6 +460,8 @@ export class FundingPlanningRuntime {
         compatibleVenueBindingOptionIds: [request.venueBindingOptionId],
         controllerWalletRef: request.controllerWalletRef ?? null,
         limitlessMarketBuyRaw: request.limitlessMarketBuyRaw,
+        limitlessTakerSellFeePreparationVersion:
+          request.limitlessTakerSellFeePreparationVersion,
       },
       options,
     );
@@ -478,6 +481,7 @@ export class FundingPlanningRuntime {
       admissionProtocolVersion?: 1;
       replaceApprovalRunId?: string;
       limitlessMarketBuyRaw?: string;
+      limitlessTakerSellFeePreparationVersion?: 1;
     }>,
   ): Promise<FundingPreparationRun> {
     const resolvedMarket = request.marketContextId
@@ -494,6 +498,9 @@ export class FundingPlanningRuntime {
       ...(request.limitlessMarketBuyRaw === undefined
         ? {}
         : { limitlessMarketBuyRaw: request.limitlessMarketBuyRaw }),
+      ...(request.limitlessTakerSellFeePreparationVersion === 1
+        ? { limitlessTakerSellFeePreparationVersion: 1 }
+        : {}),
     };
     const run = await createOrReplayFundingPreparationRun(this.db, {
       userId,
@@ -501,6 +508,19 @@ export class FundingPlanningRuntime {
       expiresAt: new Date(Date.now() + PREPARATION_RUN_TTL_MS),
       admissionProtocolVersion: request.admissionProtocolVersion,
       replaceApprovalRunId: request.replaceApprovalRunId,
+      verifyCurrentLimitlessSellOperatorApproval: async (run) => {
+        const targets = pendingLimitlessSellApprovalTargets(run);
+        if (!targets) return false;
+        try {
+          const operatorOnly = await this.refreshPreparationInspection(run, {
+            operatorOnly: true,
+          });
+          return matchesCurrentLimitlessSellApproval(targets, operatorOnly);
+        } catch (error) {
+          if (error instanceof PreparationContractError) return false;
+          throw error;
+        }
+      },
       materialize: (runId, renewal) =>
         this.preparationRuntime.prepareBindingOption(
           {
@@ -516,6 +536,8 @@ export class FundingPlanningRuntime {
             operationId: runId,
             expectedInspectionRevision: snapshot.expectedInspectionRevision,
             limitlessMarketBuyRaw: snapshot.limitlessMarketBuyRaw,
+            limitlessTakerSellFeePreparationVersion:
+              snapshot.limitlessTakerSellFeePreparationVersion,
           },
           renewal,
         ),
@@ -694,8 +716,10 @@ export class FundingPlanningRuntime {
       : null;
     if (approvalTargets) {
       try {
-        preparation = await this.refreshPreparationInspection(run);
-        if (matchesCurrentLimitlessSellApproval(approvalTargets, preparation))
+        const operatorOnly = await this.refreshPreparationInspection(run, {
+          operatorOnly: true,
+        });
+        if (matchesCurrentLimitlessSellApproval(approvalTargets, operatorOnly))
           return { ...run, readinessSource: "limitless_operator_approval" };
       } catch {
         // Unavailable evidence cannot clear a hold or authorize a new action.
@@ -791,11 +815,17 @@ export class FundingPlanningRuntime {
     return run;
   }
 
-  private refreshPreparationInspection(run: FundingPreparationRun) {
+  private refreshPreparationInspection(
+    run: FundingPreparationRun,
+    options: Readonly<{ operatorOnly?: boolean }> = {},
+  ) {
     return this.inspectPreparation(
       run.userId,
       {
         ...run.request,
+        ...(options.operatorOnly
+          ? { limitlessTakerSellFeePreparationVersion: undefined }
+          : {}),
         // Materialization resolves and persists the exact controller even when
         // the original client request omitted the optional controller hint.
         // Reconciliation must not broaden that durable selection to every

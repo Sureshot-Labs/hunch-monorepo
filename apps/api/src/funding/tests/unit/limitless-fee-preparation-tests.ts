@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 
 import { fundingSidecarRuntimeConfig } from "../../runtime/sidecar-runtime-config.js";
-import { inspectLimitlessFeeApproval } from "../../preparation/limitless-fee-approval.js";
+import {
+  inspectLimitlessFeeApproval,
+  limitlessFeePreparationAmount,
+} from "../../preparation/limitless-fee-approval.js";
 import {
   fundingPreparationInspectRequestSchema,
   fundingPreparationPrepareRequestSchema,
@@ -93,6 +96,39 @@ assert.deepEqual(
 );
 assert.equal(mismatchedReads, 0);
 
+for (const marketClass of ["clob", "clob_neg_risk"]) {
+  const sell = { purpose: "sell" as const, marketClass };
+  assert.equal(limitlessFeePreparationAmount(sell), undefined);
+  const amount = limitlessFeePreparationAmount({
+    ...sell,
+    limitlessTakerSellFeePreparationVersion: 1,
+  });
+  assert.equal(amount, "5000000");
+  assert.deepEqual(
+    await inspectLimitlessFeeApproval(
+      { ...request, principalRaw: amount! },
+      { loadMarket: async () => market, loadAllowance: async () => 0n },
+    ),
+    {
+      state: "required",
+      approval: {
+        marketSlug,
+        token: collateralToken,
+        spender,
+        amountRaw: "5000000",
+      },
+    },
+  );
+}
+assert.equal(
+  limitlessFeePreparationAmount({
+    purpose: "sell",
+    marketClass: "amm",
+    limitlessTakerSellFeePreparationVersion: 1,
+  }),
+  undefined,
+);
+
 const wire = {
   venueBindingOptionId: "binding_test",
   purpose: "buy",
@@ -114,6 +150,24 @@ for (const raw of ["0", "-1", "1.5", "9007199254740992"]) {
   );
 }
 const prepare = { ...wire, expectedInspectionRevision: "inspection_test" };
+const sellPrepare = {
+  ...prepare,
+  purpose: "sell",
+  limitlessMarketBuyRaw: undefined,
+  limitlessTakerSellFeePreparationVersion: 1,
+  positionActionRef: "20000000-0000-4000-8000-000000000002",
+};
+assert.equal(
+  fundingPreparationPrepareRequestSchema.safeParse(sellPrepare).success,
+  false,
+);
+assert.equal(
+  fundingPreparationPrepareRequestSchema.safeParse({
+    ...sellPrepare,
+    admissionProtocolVersion: 1,
+  }).success,
+  true,
+);
 assert.equal(
   fundingPreparationPrepareRequestSchema.safeParse(prepare).success,
   false,

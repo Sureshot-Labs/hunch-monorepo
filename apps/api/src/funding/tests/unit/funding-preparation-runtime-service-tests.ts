@@ -673,6 +673,22 @@ await test("Limitless readiness selects the explicit market exchange over the le
   assert.notEqual(legacy.clobAddress, marketExchange);
 });
 
+await test("Limitless SELL matches both stored token formats without accepting foreign or partial IDs", () => {
+  const matches =
+    walletPreparationRuntimeTestHooks.matchesExactLimitlessPositionToken;
+  assert.equal(matches("limitless:12345", ["12345", null]), true);
+  assert.equal(matches("12345", [null, "limitless:12345"]), true);
+  for (const token of [
+    "12346",
+    "polymarket:12345",
+    "12345:yes",
+    "12345suffix",
+  ]) {
+    assert.equal(matches(token, ["limitless:12345", null]), false);
+    assert.equal(matches("limitless:12345", [token, null]), false);
+  }
+});
+
 await test("Limitless SELL resolves the indexed market adapter without changing market class", () => {
   const adapter = "0x6151EF8368b6316c1aa3C68453EF083ad31E712D";
   for (const metadata of [

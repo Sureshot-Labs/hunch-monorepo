@@ -6,6 +6,7 @@ import { Interface } from "ethers";
 import type { VenueAccountBinding } from "../../domain/types.js";
 import {
   buildRedemptionPositionFacts,
+  externalRedemptionApproval,
   REDEMPTION_POSITION_REQUIRED_CHECKS,
   type RedemptionRuntimeEvidence,
 } from "../../position-actions/redemption-runtime-facts.js";
@@ -222,6 +223,79 @@ await test("internal Polymarket signer batches approval and redemption once", as
     "0x0000000000000000000000000000000000000066",
   );
   assert.notEqual(action.calls[0]?.actionId, action.calls[1]?.actionId);
+});
+
+await test("external approval is a single owner-bound call, separate from redeem", async () => {
+  for (const venue of ["limitless", "polymarket"] as const) {
+    const runtime = evidence(venue, {
+      operatorApproved: false,
+      plan: { ...evidence(venue).plan, operatorApprovalAddress: TARGET },
+    });
+    const legacy = await prepare(runtime);
+    assert.equal(legacy.actions[0]?.kind, "evm_transaction_batch");
+    const approval = externalRedemptionApproval({
+      readiness: legacy.inspected,
+      evidence: runtime,
+      controllerWalletRef: USER_ID,
+    });
+    assert.ok(approval);
+    assert.equal(approval.action.to, CTF);
+    assert.equal(
+      approval.action.senderWalletId,
+      runtime.ownerBinding.executionWalletId,
+    );
+    assert.equal(approval.action.valueRaw, "0");
+    assert.equal(approval.controllerWalletRef, USER_ID);
+    const approvalAbi = new Interface([
+      "function setApprovalForAll(address,bool)",
+    ]);
+    assert.deepEqual(
+      Array.from(
+        approvalAbi.decodeFunctionData(
+          "setApprovalForAll",
+          approval.action.data,
+        ),
+      ),
+      [TARGET, true],
+    );
+    const ready = await prepare({ ...runtime, operatorApproved: true });
+    assert.equal(ready.actions[0]?.kind, "evm_transaction");
+    assert.equal(
+      externalRedemptionApproval({
+        readiness: ready.inspected,
+        evidence: { ...runtime, operatorApproved: true },
+        controllerWalletRef: USER_ID,
+      }),
+      undefined,
+    );
+    for (const disallowed of [
+      { ...runtime, walletInternal: true },
+      {
+        ...runtime,
+        externalHandoff: { handoffKind: "provider_handoff", payload: {} },
+      },
+    ]) {
+      assert.equal(
+        externalRedemptionApproval({
+          readiness: legacy.inspected,
+          evidence: disallowed,
+          controllerWalletRef: USER_ID,
+        }),
+        undefined,
+      );
+    }
+    assert.equal(
+      externalRedemptionApproval({
+        readiness: {
+          ...legacy.inspected,
+          reasonCodes: ["preparation_evidence_stale"],
+        },
+        evidence: runtime,
+        controllerWalletRef: USER_ID,
+      }),
+      undefined,
+    );
+  }
 });
 
 await test("unsupported topology and RPC uncertainty are fail-closed", async () => {

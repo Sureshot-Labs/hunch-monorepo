@@ -113,6 +113,7 @@ export type DestinationOptionsInput = Readonly<{
   compatibleVenueBindingOptionIds: readonly string[] | null;
   controllerWalletRef?: string | null;
   limitlessMarketBuyRaw?: string;
+  limitlessTakerSellFeePreparationVersion?: 1;
 }>;
 
 export type DestinationInput = Readonly<{
@@ -144,6 +145,7 @@ export type PreparationInspectionInput = Readonly<{
   marketClass: string | null;
   marketContextId: string | null;
   limitlessMarketBuyRaw?: string;
+  limitlessTakerSellFeePreparationVersion?: 1;
 }>;
 
 export type PreparationPostcondition = Readonly<{
@@ -249,6 +251,7 @@ export type PositionActionInspectionInput = Readonly<{
   venueId: VenueId;
   positionRef: string;
   ownerBindingId: VenueBindingId;
+  externalRedemptionApprovalVersion?: 1;
 }>;
 
 export type PositionActionReadiness = Readonly<{
@@ -264,6 +267,10 @@ export type PositionActionReadiness = Readonly<{
   postconditions: readonly PreparationPostcondition[];
   reasonCodes: readonly FundingReasonCode[];
   evidence: PreparationInspectionEvidence;
+  externalApproval?: Readonly<{
+    action: Extract<NormalizedAction, { kind: "evm_transaction" }>;
+    controllerWalletRef: string;
+  }>;
 }>;
 
 export type PositionActionInput = PositionActionInspectionInput &

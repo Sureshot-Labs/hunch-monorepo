@@ -1,4 +1,5 @@
 import { extractLimitlessMarketExchangeAddress } from "../../services/limitless-market-contracts.js";
+import type { PreparationInspectionInput } from "../domain/contracts.js";
 import { assertLimitlessMarketPayloadSlug } from "../../services/limitless-clob-fees.js";
 import {
   fetchLimitlessClobMarket,
@@ -16,6 +17,32 @@ export type LimitlessFeeApproval = Readonly<{
 export type LimitlessFeeApprovalEvidence =
   | { state: "not_required" | "ready" | "unavailable" }
   | { state: "required"; approval: LimitlessFeeApproval };
+
+// SELL's exact collateral fee is only known after matching. Same bounded
+// bootstrap as the existing client flow; leave existing approvals untouched.
+const LIMITLESS_SELL_FEE_APPROVAL_RAW = "5000000";
+
+export function limitlessFeePreparationAmount(
+  input: Pick<
+    PreparationInspectionInput,
+    | "purpose"
+    | "marketClass"
+    | "limitlessMarketBuyRaw"
+    | "limitlessTakerSellFeePreparationVersion"
+  >,
+): string | undefined {
+  if (input.marketClass !== "clob" && input.marketClass !== "clob_neg_risk") {
+    return undefined;
+  }
+  if (input.purpose === "buy") return input.limitlessMarketBuyRaw;
+  if (
+    input.purpose === "sell" &&
+    input.limitlessTakerSellFeePreparationVersion === 1
+  ) {
+    return LIMITLESS_SELL_FEE_APPROVAL_RAW;
+  }
+  return undefined;
+}
 
 export async function inspectLimitlessFeeApproval(
   input: Readonly<{

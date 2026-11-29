@@ -85,6 +85,7 @@ const preparationRequestBaseSchema = z
     // Narrow opt-in for a market BUY. The amount caps the new approval;
     // the collateral token and spender are resolved by the server.
     limitlessMarketBuyRaw: limitlessPreparationBuyRawSchema.optional(),
+    limitlessTakerSellFeePreparationVersion: z.literal(1).optional(),
   })
   .strict();
 
@@ -105,7 +106,8 @@ export const fundingPreparationPrepareRequestSchema =
     .strict()
     .refine(
       (request) =>
-        request.limitlessMarketBuyRaw === undefined ||
+        (request.limitlessMarketBuyRaw === undefined &&
+          request.limitlessTakerSellFeePreparationVersion === undefined) ||
         request.admissionProtocolVersion === 1,
       {
         message: "Limitless fee approval requires preparation admission",
@@ -1043,6 +1045,8 @@ export const fundingCapabilitiesResponseSchema = z
     preparationAdmissionVersion: z.literal(1).optional(),
     limitlessGtcFundingOrderBinding: z.literal(true).optional(),
     limitlessCollateralBuyPreparationVersion: z.literal(1).optional(),
+    limitlessTakerSellFeePreparationVersion: z.literal(1).optional(),
+    externalRedemptionApprovalVersion: z.literal(1).optional(),
     receiveSessionsVersion: z.literal(1),
     creationMode: z.enum(["off", "on"]),
     destinationVenues: z.array(canonicalIdSchema).max(64),

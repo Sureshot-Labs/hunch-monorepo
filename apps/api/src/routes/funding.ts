@@ -206,6 +206,7 @@ export type FundingRouteDependencies = Readonly<{
       positionActionRef?: string | null;
       controllerWalletRef?: string | null;
       limitlessMarketBuyRaw?: string;
+      limitlessTakerSellFeePreparationVersion?: 1;
     }>,
   ): Promise<PreparationResult>;
   prepare(
@@ -222,6 +223,7 @@ export type FundingRouteDependencies = Readonly<{
       admissionProtocolVersion?: 1;
       replaceApprovalRunId?: string;
       limitlessMarketBuyRaw?: string;
+      limitlessTakerSellFeePreparationVersion?: 1;
     }>,
   ): Promise<FundingPreparationRun>;
   admitPreparationAction(
@@ -501,9 +503,10 @@ function publicPreparationRun(run: FundingPreparationRun) {
           },
         }
       : {}),
-    ...(run.request.limitlessMarketBuyRaw === undefined
-      ? {}
-      : { limitlessFeePreparation: true as const }),
+    ...(run.request.limitlessMarketBuyRaw !== undefined ||
+    run.request.limitlessTakerSellFeePreparationVersion === 1
+      ? { limitlessFeePreparation: true as const }
+      : {}),
     admissionProtocolVersion: requiresAdmission ? (1 as const) : null,
   };
 }
@@ -813,6 +816,8 @@ export function registerFundingRoutes(
               ...capabilities,
               limitlessGtcFundingOrderBinding: true,
               limitlessCollateralBuyPreparationVersion: 1,
+              limitlessTakerSellFeePreparationVersion: 1,
+              externalRedemptionApprovalVersion: 1,
             }),
           );
         },

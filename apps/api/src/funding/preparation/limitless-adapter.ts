@@ -5,6 +5,7 @@ import {
   type PreparationRequirementResolver,
   type VenuePreparationFactsInspector,
 } from "./core-adapter.js";
+import { limitlessFeePreparationAmount } from "./limitless-fee-approval.js";
 
 const COMMON = ["wallet_provisioned", "binding_owned", "rpc_fresh"] as const;
 const FUNDING_TARGET = ["wallet_provisioned", "binding_owned"] as const;
@@ -176,11 +177,7 @@ const resolveLimitlessRequirements: PreparationRequirementResolver = (
   if (!isLimitlessMarketClass(input.marketClass)) return null;
   const checks =
     LIMITLESS_PREPARATION_REQUIREMENTS[input.purpose][input.marketClass];
-  if (
-    input.limitlessMarketBuyRaw !== undefined &&
-    input.purpose === "buy" &&
-    (input.marketClass === "clob" || input.marketClass === "clob_neg_risk")
-  ) {
+  if (limitlessFeePreparationAmount(input) !== undefined) {
     return [...checks, "limitless_fee_module_allowance"];
   }
   return checks;

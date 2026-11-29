@@ -108,6 +108,50 @@ const otherUserId = await insertUser("other");
 const operationIds: string[] = [];
 
 try {
+  for (const claimed of [false, true]) {
+    const input = createInput(userId, `external-batch-${claimed}`);
+    const old = await createOrReplayPositionAction(pool, {
+      ...input,
+      normalizedActions: [
+        { kind: "evm_transaction_batch", actionId: "historical_batch" },
+      ],
+    });
+    operationIds.push(old.operation.id);
+    if (claimed) {
+      await claimPositionActionSubmission(pool, {
+        userId,
+        operationId: old.operation.id,
+        canonicalActionFingerprint: old.operation.actionDigest,
+        executorId: "wallet_client",
+      });
+    }
+    const historical = await fetchPositionActionForUser(
+      pool,
+      { userId, operationId: old.operation.id },
+      true,
+    );
+    assert.equal(
+      historical?.externalRedemptionBatchNotDispatched,
+      claimed ? undefined : true,
+    );
+    const fresh = await createOrReplayPositionAction(pool, {
+      ...freshAttempt(input, `external-approved-${claimed}`),
+      replaceUndispatchedExternalRedemptionBatch: true,
+    });
+    if (claimed) {
+      assert.equal(fresh.operation.id, old.operation.id);
+      assert.equal(fresh.operation.status, "submitting");
+    } else {
+      operationIds.push(fresh.operation.id);
+      assert.notEqual(fresh.operation.id, old.operation.id);
+      const retired = await fetchPositionActionForUser(pool, {
+        userId,
+        operationId: old.operation.id,
+      });
+      assert.equal(retired?.status, "cancelled");
+      assert.equal(retired?.broadcastMayHaveOccurred, false);
+    }
+  }
   const futureVenueInput = {
     ...createInput(userId, "future-venue"),
     venueId: "future_venue",

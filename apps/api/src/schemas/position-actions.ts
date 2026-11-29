@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import {
   canonicalIdSchema,
+  evmTransactionActionSchema,
   opaqueIdSchema,
 } from "../funding/domain/schemas.js";
 import { normalizedActionSchema } from "../funding/domain/schemas.js";
@@ -27,6 +28,7 @@ const positionActionRequestBaseSchema = z
     venueId: positionActionVenueSchema,
     positionRef: z.string().uuid(),
     ownerBindingId: opaqueIdSchema,
+    externalRedemptionApprovalVersion: z.literal(1).optional(),
   })
   .strict();
 
@@ -111,6 +113,13 @@ export const positionActionReadinessSchema = z
         checks: z.array(preparationCheckEvidenceSchema).max(32),
       })
       .strict(),
+    externalApproval: z
+      .object({
+        action: evmTransactionActionSchema,
+        controllerWalletRef: z.string().uuid(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -130,6 +139,7 @@ export const positionActionPublicSchema = z
     status: positionActionStatusSchema,
     submissionFingerprint: z.string().nullable(),
     broadcastMayHaveOccurred: z.boolean(),
+    externalRedemptionBatchNotDispatched: z.literal(true).optional(),
     receiptStatus: z.enum([
       "unobserved",
       "pending",
