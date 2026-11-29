@@ -754,6 +754,130 @@ await test("expired evidence is unavailable and cannot be prepared", async () =>
   );
 });
 
+await test("all six trading inspections use one freshness decision and prepare rechecks the deadline", async () => {
+  const deadline = Date.parse(EXPIRES);
+  for (const venue of ["limitless", "polymarket"] as const) {
+    const exactBinding = binding(venue);
+    const [Adapter, checkIds, marketClass] =
+      venue === "limitless"
+        ? ([
+            LimitlessWalletPreparationAdapter,
+            limitlessCheckIds,
+            "clob_neg_risk",
+          ] as const)
+        : ([
+            PolymarketWalletPreparationAdapter,
+            polymarketCheckIds,
+            "protocol_v2",
+          ] as const);
+    for (const purpose of ["buy", "sell", "redeem"] as const) {
+      let now = deadline - 1;
+      const adapter = new Adapter(
+        async () =>
+          facts({
+            exactBinding,
+            purpose,
+            marketClass,
+            topology: "signer_eoa",
+            checkIds,
+          }),
+        () => new Date(now++),
+      );
+      const input = preparationInput(exactBinding, purpose, marketClass);
+      const fresh = await adapter.inspect(input);
+      assert.equal(fresh.status, "ready");
+      assert.deepEqual(fresh.reasonCodes, []);
+      const expired = await adapter.inspect(input);
+      assert.equal(expired.status, "unavailable");
+      assert.deepEqual(expired.reasonCodes, ["preparation_evidence_stale"]);
+      assert.equal(expired.inspectionRevision, fresh.inspectionRevision);
+
+      now = deadline - 1;
+      await assert.rejects(
+        () =>
+          adapter.prepare({
+            ...input,
+            operationId: "operation_deadline_12345678",
+            expectedInspectionRevision: fresh.inspectionRevision,
+          }),
+        (error: unknown) =>
+          error instanceof PreparationContractError &&
+          error.code === "evidence_expired",
+      );
+    }
+  }
+});
+
+await test("Limitless SELL inspects and materializes the same ordered action plan and still rejects duplicate keys", async () => {
+  const exactBinding = binding("limitless");
+  const input = preparationInput(exactBinding, "sell", "clob_neg_risk");
+  const operator = action(exactBinding, "approve-exchange");
+  const marketAdapter = {
+    ...action(exactBinding, "approve-adapter"),
+    summary: { ...actionSummary, safeLabel: "Approve exact adapter" },
+  };
+  let duplicate = false;
+  let materializations = 0;
+  const adapter = new LimitlessWalletPreparationAdapter(
+    async () =>
+      facts({
+        exactBinding,
+        purpose: "sell",
+        marketClass: "clob_neg_risk",
+        topology: "external_eoa",
+        checkIds: limitlessCheckIds,
+        overrides: {
+          clob_neg_risk_operator_approval: {
+            status: "action_required",
+            actions: [{ ...operator, action: null }],
+          },
+          market_adapter_approval: {
+            status: "action_required",
+            actions: [
+              {
+                ...marketAdapter,
+                action: null,
+                actionKey: duplicate
+                  ? operator.actionKey
+                  : marketAdapter.actionKey,
+              },
+            ],
+          },
+        },
+      }),
+    () => NOW,
+    async ({ requiredActions }) => {
+      materializations++;
+      assert.deepEqual(
+        requiredActions.map((entry) => entry.actionKey),
+        [operator.actionKey, marketAdapter.actionKey],
+      );
+      return [operator, marketAdapter];
+    },
+  );
+  const review = await adapter.inspect(input);
+  assert.deepEqual(review.requiredActions, [
+    operator.summary,
+    marketAdapter.summary,
+  ]);
+  assert.equal(materializations, 0);
+  const request = {
+    ...input,
+    operationId: "operation_two_approvals_12345678",
+    expectedInspectionRevision: review.inspectionRevision,
+  };
+  const first = await adapter.prepare(request);
+  assert.equal(first.length, 2);
+  assert.notEqual(first[0]?.actionId, first[1]?.actionId);
+  assert.deepEqual(await adapter.prepare(request), first);
+  duplicate = true;
+  await assert.rejects(
+    () => adapter.prepare(request),
+    /action keys must be non-empty and unique/,
+  );
+  assert.equal(materializations, 2);
+});
+
 await test("position actions stay bound to the stored owner and revalidate before prepare", async () => {
   const ownerBinding = binding("polymarket");
   const inspectionInput = {

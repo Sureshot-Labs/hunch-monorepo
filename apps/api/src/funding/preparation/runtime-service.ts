@@ -1911,7 +1911,7 @@ export class WalletPreparationRuntimeService {
     };
     const adapter = new PolymarketWalletPreparationAdapter(
       async (requested) => buildPolymarketRuntimeFacts(requested, evidence),
-      () => now,
+      this.clock,
       createPolymarketRuntimeActionMaterializer({
         wallet: input.wallet,
         topology: topology.topology,
@@ -2144,7 +2144,7 @@ export class WalletPreparationRuntimeService {
     };
     const adapter = new LimitlessWalletPreparationAdapter(
       async (requested) => buildLimitlessRuntimeFacts(requested, evidence),
-      () => now,
+      this.clock,
       createLimitlessRuntimeActionMaterializer({
         wallet: input.wallet,
         adapterAddress: marketContext.adapterAddress,
@@ -2458,15 +2458,15 @@ export class WalletPreparationRuntimeService {
     );
   }
 
-  async inspectBindingOption(
+  private async resolveBindingOption(
     input: DestinationOptionsInput & Readonly<{ venueBindingOptionId: string }>,
-    options: Readonly<{ forceFresh?: boolean }> = {},
-  ): Promise<PreparationResult> {
+    forceFresh: boolean,
+  ) {
     const candidates = await this.preparedDestinations(
       input,
       null,
       false,
-      options.forceFresh === true,
+      forceFresh,
     );
     const candidate = candidates.find(
       (entry) =>
@@ -2479,6 +2479,17 @@ export class WalletPreparationRuntimeService {
         "venue binding option is not owned or no longer available",
       );
     }
+    return candidate;
+  }
+
+  async inspectBindingOption(
+    input: DestinationOptionsInput & Readonly<{ venueBindingOptionId: string }>,
+    options: Readonly<{ forceFresh?: boolean }> = {},
+  ): Promise<PreparationResult> {
+    const candidate = await this.resolveBindingOption(
+      input,
+      options.forceFresh === true,
+    );
     return candidate.frozen.preparation;
   }
 
@@ -2496,23 +2507,10 @@ export class WalletPreparationRuntimeService {
       controllerWalletRef: string;
     }>
   > {
-    const candidates = await this.preparedDestinations(
+    const candidate = await this.resolveBindingOption(
       input,
-      null,
-      false,
       options.forceFresh === true,
     );
-    const candidate = candidates.find(
-      (entry) =>
-        entry.frozen.bindingOption.venueBindingOptionId ===
-        input.venueBindingOptionId,
-    );
-    if (!candidate) {
-      throw new PreparationContractError(
-        "binding_mismatch",
-        "venue binding option is not owned or no longer available",
-      );
-    }
     const actions = await candidate.adapter.prepare({
       ...candidate.inspectionInput,
       operationId: input.operationId,

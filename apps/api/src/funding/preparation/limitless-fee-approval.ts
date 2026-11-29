@@ -1,6 +1,9 @@
 import { extractLimitlessMarketExchangeAddress } from "../../services/limitless-market-contracts.js";
 import type { PreparationInspectionInput } from "../domain/contracts.js";
-import { assertLimitlessMarketPayloadSlug } from "../../services/limitless-clob-fees.js";
+import {
+  assertLimitlessMarketPayloadSlug,
+  observeLimitlessFeeModuleAllowance,
+} from "../../services/limitless-clob-fees.js";
 import {
   fetchLimitlessClobMarket,
   marketLimitlessFeePolicy,
@@ -79,14 +82,13 @@ export async function inspectLimitlessFeeApproval(
     ) {
       return { state: "unavailable" };
     }
-    const allowance = await dependencies.loadAllowance({
-      tokenAddress: policy.collateralToken,
+    const allowance = await observeLimitlessFeeModuleAllowance({
+      policy,
       owner,
-      spender: policy.feeModule,
+      readAllowance: dependencies.loadAllowance,
     });
-    // The exact fee/individual fee cap is not available before matching.
-    // Don't overwrite a positive allowance based on a fee estimate.
-    if (allowance > 0n) return { state: "ready" };
+    if (allowance === "unavailable") return { state: "unavailable" };
+    if (allowance === "present") return { state: "ready" };
     return {
       state: "required",
       approval: {

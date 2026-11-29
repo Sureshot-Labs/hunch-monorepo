@@ -210,11 +210,12 @@ function actionSignerWalletId(
   return action.signerWalletId;
 }
 
-function assertActionTemplates(
+function validatedActionTemplates(
   facts: VenuePreparationFacts,
   checks: readonly PreparationFactCheck[],
-): void {
+): PreparationActionTemplate[] {
   const actionKeys = new Set<string>();
+  const templates: PreparationActionTemplate[] = [];
   for (const check of checks) {
     for (const template of check.actions) {
       if (!template.actionKey.trim() || actionKeys.has(template.actionKey)) {
@@ -224,6 +225,7 @@ function assertActionTemplates(
         );
       }
       actionKeys.add(template.actionKey);
+      templates.push(template);
       if (!template.action) continue;
       if (
         actionSignerWalletId(template.action) !==
@@ -261,6 +263,7 @@ function assertActionTemplates(
       );
     }
   }
+  return templates;
 }
 
 function inspectionRevision(input: {
@@ -347,6 +350,7 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
   private async resolve(input: PreparationInspectionInput): Promise<{
     facts: VenuePreparationFacts;
     requiredChecks: readonly PreparationFactCheck[];
+    requiredActions: readonly PreparationActionTemplate[];
     result: PreparationResult;
   }> {
     const requiredCheckIds = this.resolveRequirements(input);
@@ -406,16 +410,12 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
       }
       return check;
     });
-    assertActionTemplates(facts, requiredChecks);
+    const requiredActions = validatedActionTemplates(facts, requiredChecks);
     const revision = inspectionRevision({
       adapterId: this.adapterId,
       facts,
       requiredChecks,
     });
-    const actionTemplates = uniquePreparationValuesBy(
-      requiredChecks.flatMap((check) => check.actions),
-      (action) => action.actionKey,
-    );
     const reasonCodes = uniquePreparationValuesBy(
       requiredChecks.flatMap((check) =>
         check.status === "satisfied" || !check.reasonCode
@@ -430,11 +430,9 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
       ),
       (postcondition) => `${postcondition.kind}:${postcondition.safeLabel}`,
     );
+    const expired = expiresAt <= this.clock().getTime();
     const result: PreparationResult = {
-      status:
-        expiresAt <= this.clock().getTime()
-          ? "unavailable"
-          : statusFor(facts, requiredChecks),
+      status: expired ? "unavailable" : statusFor(facts, requiredChecks),
       binding: facts.binding,
       safeLabel: facts.safeLabel,
       purpose: facts.purpose,
@@ -445,15 +443,14 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
       inspectionRevision: revision,
       inspectedAt: facts.observedAt,
       expiresAt: facts.expiresAt,
-      requiredActions: actionTemplates.map((action) => action.summary),
+      requiredActions: requiredActions.map((action) => action.summary),
       postconditions,
-      reasonCodes:
-        expiresAt <= this.clock().getTime()
-          ? uniquePreparationValuesBy(
-              [...reasonCodes, "preparation_evidence_stale" as const],
-              (reason) => reason,
-            )
-          : reasonCodes,
+      reasonCodes: expired
+        ? uniquePreparationValuesBy(
+            [...reasonCodes, "preparation_evidence_stale" as const],
+            (reason) => reason,
+          )
+        : reasonCodes,
       evidence: {
         facts: facts.evidence,
         checks: requiredChecks.map(
@@ -466,7 +463,7 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
         ),
       },
     };
-    return { facts, requiredChecks, result };
+    return { facts, requiredChecks, requiredActions, result };
   }
 
   async inspect(input: PreparationInspectionInput): Promise<PreparationResult> {
@@ -496,13 +493,10 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
       );
     }
     if (resolved.result.status === "ready") return [];
-    const requiredActions = uniquePreparationValuesBy(
-      resolved.requiredChecks.flatMap((check) => check.actions),
-      (action) => action.actionKey,
-    );
+    const { requiredActions } = resolved;
     const templates = requiredActions.every((template) => template.action)
       ? requiredActions
-      : await this.materializeActions(input, resolved, requiredActions);
+      : await this.materializeActions(input, resolved);
     return templates.map((template) =>
       materializePreparationAction(template, {
         adapterId: this.adapterId,
@@ -517,8 +511,8 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
     resolved: Awaited<
       ReturnType<PurposeAwareWalletPreparationAdapter["resolve"]>
     >,
-    requiredActions: readonly PreparationActionTemplate[],
   ): Promise<readonly PreparationActionTemplate[]> {
+    const { requiredActions } = resolved;
     if (!this.materializeRequiredActions) {
       throw new PreparationContractError(
         "evidence_invalid",
@@ -532,7 +526,7 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
       requiredChecks: resolved.requiredChecks,
       requiredActions,
     });
-    assertActionTemplates(resolved.facts, [
+    const templates = validatedActionTemplates(resolved.facts, [
       {
         checkId: "materialized_actions",
         status: "action_required",
@@ -546,8 +540,8 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
       requiredActions.map((template) => [template.actionKey, template.summary]),
     );
     if (
-      materialized.length !== expected.size ||
-      materialized.some((template) => {
+      templates.length !== expected.size ||
+      templates.some((template) => {
         const summary = expected.get(template.actionKey);
         return (
           !template.action ||
@@ -561,6 +555,6 @@ export class PurposeAwareWalletPreparationAdapter implements WalletPreparationAd
         "materialized preparation actions do not match the inspected requirements",
       );
     }
-    return materialized;
+    return templates;
   }
 }
