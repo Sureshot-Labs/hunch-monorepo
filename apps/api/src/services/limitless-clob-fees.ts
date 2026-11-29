@@ -149,26 +149,44 @@ export function assertLimitlessSigningFee(
   }
 }
 
-export async function assertLimitlessFeeModuleAllowance(input: {
-  policy: LimitlessClobFeePolicy;
+type AllowanceReader = (input: {
+  tokenAddress: string;
   owner: string;
-  postOnly?: boolean;
-  readAllowance: (input: {
-    tokenAddress: string;
-    owner: string;
-    spender: string;
-  }) => Promise<bigint>;
-}): Promise<void> {
+  spender: string;
+}) => Promise<bigint>;
+
+export async function observeLimitlessFeeModuleAllowance(input: {
+  policy: Extract<LimitlessClobFeePolicy, { mode: "collateral" }>;
+  owner: string;
+  readAllowance: AllowanceReader;
+}): Promise<"present" | "missing" | "unavailable"> {
   const { policy } = input;
-  if (policy.mode !== "collateral" || input.postOnly) return;
-  let allowance: bigint;
   try {
-    allowance = await input.readAllowance({
+    const allowance = await input.readAllowance({
       tokenAddress: policy.collateralToken,
       owner: input.owner,
       spender: policy.feeModule,
     });
+    // This check detects missing permission, not the amount due after matching.
+    return allowance > 0n ? "present" : "missing";
   } catch {
+    return "unavailable";
+  }
+}
+
+export async function assertLimitlessFeeModuleAllowance(input: {
+  policy: LimitlessClobFeePolicy;
+  owner: string;
+  postOnly?: boolean;
+  readAllowance: AllowanceReader;
+}): Promise<void> {
+  const { policy } = input;
+  if (policy.mode !== "collateral" || input.postOnly) return;
+  const observation = await observeLimitlessFeeModuleAllowance({
+    ...input,
+    policy,
+  });
+  if (observation === "unavailable") {
     throw new LimitlessClobFeeError(
       "limitless_fee_module_allowance_unavailable",
       "Could not verify Limitless fee allowance. Try again.",
@@ -176,9 +194,7 @@ export async function assertLimitlessFeeModuleAllowance(input: {
       policy,
     );
   }
-  // The market API does not quote the amount of the USDC fee. Catch a
-  // definitively missing approval here; matching still enforces the amount.
-  if (allowance <= 0n) {
+  if (observation === "missing") {
     throw new LimitlessClobFeeError(
       "limitless_fee_module_approval_required",
       "Approve Base USDC for this Limitless market's fee module before continuing.",
@@ -194,11 +210,7 @@ export async function assertLimitlessExchangeAllowance(input: {
   owner: string;
   exchangeAddress: string;
   principal: bigint;
-  readAllowance: (input: {
-    tokenAddress: string;
-    owner: string;
-    spender: string;
-  }) => Promise<bigint>;
+  readAllowance: AllowanceReader;
 }): Promise<void> {
   const { policy, owner, exchangeAddress, principal } = input;
   if (policy.mode !== "collateral" || principal <= 0n) return;

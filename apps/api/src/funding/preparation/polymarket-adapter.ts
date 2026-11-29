@@ -52,6 +52,12 @@ const REDEEM_COMMON = [
   "canonical_redemption_plan",
   "redemption_operator_approval",
 ] as const;
+const WITHDRAW = [
+  ...COMMON,
+  "withdrawal_asset_supported",
+  "withdrawal_recipient_valid",
+  "withdrawal_call_validated",
+] as const;
 
 export const POLYMARKET_PREPARATION_REQUIREMENTS = {
   fund: {
@@ -83,24 +89,9 @@ export const POLYMARKET_PREPARATION_REQUIREMENTS = {
     protocol_v2: REDEEM_COMMON,
   },
   withdraw: {
-    standard: [
-      ...COMMON,
-      "withdrawal_asset_supported",
-      "withdrawal_recipient_valid",
-      "withdrawal_call_validated",
-    ],
-    neg_risk: [
-      ...COMMON,
-      "withdrawal_asset_supported",
-      "withdrawal_recipient_valid",
-      "withdrawal_call_validated",
-    ],
-    protocol_v2: [
-      ...COMMON,
-      "withdrawal_asset_supported",
-      "withdrawal_recipient_valid",
-      "withdrawal_call_validated",
-    ],
+    standard: WITHDRAW,
+    neg_risk: WITHDRAW,
+    protocol_v2: WITHDRAW,
   },
 } as const;
 

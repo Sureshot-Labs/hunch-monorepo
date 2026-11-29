@@ -15,6 +15,43 @@ const MARKET = [
   "market_context_resolved",
   "market_adapter_resolved",
 ] as const;
+const AMM_BUY = [
+  ...MARKET,
+  "amm_market_resolved",
+  "cash_spendable",
+  "amm_usdc_allowance",
+  "amm_quote_guard",
+] as const;
+const AMM_SELL = [
+  ...MARKET,
+  "position_owner",
+  "amm_market_resolved",
+  "shares_spendable",
+  "amm_operator_approval",
+  "market_adapter_approval",
+  "amm_quote_guard",
+] as const;
+const REDEEM = [
+  ...COMMON,
+  "position_owner",
+  "condition_resolved",
+  "redeemable_balance",
+] as const;
+const STANDARD_REDEEM = [
+  ...REDEEM,
+  "canonical_standard_redemption_plan",
+] as const;
+const NEG_RISK_REDEEM = [
+  ...REDEEM,
+  "canonical_neg_risk_redemption_plan",
+  "redemption_operator_approval",
+] as const;
+const WITHDRAW = [
+  ...COMMON,
+  "withdrawal_asset_supported",
+  "withdrawal_recipient_valid",
+  "withdrawal_call_validated",
+] as const;
 
 export const LIMITLESS_PREPARATION_REQUIREMENTS = {
   fund: {
@@ -38,20 +75,8 @@ export const LIMITLESS_PREPARATION_REQUIREMENTS = {
       "clob_neg_risk_usdc_allowance",
       "clob_quote_guard",
     ],
-    amm: [
-      ...MARKET,
-      "amm_market_resolved",
-      "cash_spendable",
-      "amm_usdc_allowance",
-      "amm_quote_guard",
-    ],
-    amm_neg_risk: [
-      ...MARKET,
-      "amm_market_resolved",
-      "cash_spendable",
-      "amm_usdc_allowance",
-      "amm_quote_guard",
-    ],
+    amm: AMM_BUY,
+    amm_neg_risk: AMM_BUY,
   },
   sell: {
     clob: [
@@ -72,82 +97,20 @@ export const LIMITLESS_PREPARATION_REQUIREMENTS = {
       "market_adapter_approval",
       "clob_quote_guard",
     ],
-    amm: [
-      ...MARKET,
-      "position_owner",
-      "amm_market_resolved",
-      "shares_spendable",
-      "amm_operator_approval",
-      "market_adapter_approval",
-      "amm_quote_guard",
-    ],
-    amm_neg_risk: [
-      ...MARKET,
-      "position_owner",
-      "amm_market_resolved",
-      "shares_spendable",
-      "amm_operator_approval",
-      "market_adapter_approval",
-      "amm_quote_guard",
-    ],
+    amm: AMM_SELL,
+    amm_neg_risk: AMM_SELL,
   },
   redeem: {
-    clob: [
-      ...COMMON,
-      "position_owner",
-      "condition_resolved",
-      "redeemable_balance",
-      "canonical_standard_redemption_plan",
-    ],
-    clob_neg_risk: [
-      ...COMMON,
-      "position_owner",
-      "condition_resolved",
-      "redeemable_balance",
-      "canonical_neg_risk_redemption_plan",
-      "redemption_operator_approval",
-    ],
-    amm: [
-      ...COMMON,
-      "position_owner",
-      "condition_resolved",
-      "redeemable_balance",
-      "canonical_standard_redemption_plan",
-    ],
-    amm_neg_risk: [
-      ...COMMON,
-      "position_owner",
-      "condition_resolved",
-      "redeemable_balance",
-      "canonical_neg_risk_redemption_plan",
-      "redemption_operator_approval",
-    ],
+    clob: STANDARD_REDEEM,
+    clob_neg_risk: NEG_RISK_REDEEM,
+    amm: STANDARD_REDEEM,
+    amm_neg_risk: NEG_RISK_REDEEM,
   },
   withdraw: {
-    clob: [
-      ...COMMON,
-      "withdrawal_asset_supported",
-      "withdrawal_recipient_valid",
-      "withdrawal_call_validated",
-    ],
-    clob_neg_risk: [
-      ...COMMON,
-      "withdrawal_asset_supported",
-      "withdrawal_recipient_valid",
-      "withdrawal_call_validated",
-    ],
-    amm: [
-      ...COMMON,
-      "withdrawal_asset_supported",
-      "withdrawal_recipient_valid",
-      "withdrawal_call_validated",
-    ],
-    amm_neg_risk: [
-      ...COMMON,
-      "withdrawal_asset_supported",
-      "withdrawal_recipient_valid",
-      "withdrawal_call_validated",
-    ],
+    clob: WITHDRAW,
+    clob_neg_risk: WITHDRAW,
+    amm: WITHDRAW,
+    amm_neg_risk: WITHDRAW,
   },
 } as const;
 

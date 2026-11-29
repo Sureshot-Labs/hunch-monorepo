@@ -17,6 +17,7 @@ import { fundingSidecarRuntimeConfig } from "../runtime/sidecar-runtime-config.j
 import type {
   PreparationActionMaterializer,
   PreparationActionTemplate,
+  VenuePreparationFacts,
 } from "./core-adapter.js";
 import type { LimitlessFeeApproval } from "./limitless-fee-approval.js";
 
@@ -174,6 +175,22 @@ function approvalCalldata(input: {
     : ERC1155.encodeFunctionData("setApprovalForAll", [input.spender, true]);
 }
 
+function evmApprovalRequirement(
+  source: PreparationActionTemplate,
+  binding: VenuePreparationFacts["binding"],
+  approval: { token: string; spender: string; kind: "erc20" | "erc1155" },
+): PreparationActionTemplate {
+  return requirement(source, {
+    kind: "evm_transaction",
+    networkId: binding.settlementLocation.asset.networkId,
+    senderWalletId: binding.executionWalletId,
+    to: approval.token,
+    data: approvalCalldata(approval),
+    valueRaw: "0",
+    gasLimitRaw: null,
+  });
+}
+
 function polymarketFundingRouterApproval(actionKey: string): {
   token: string;
   spender: string;
@@ -268,18 +285,9 @@ export function createPolymarketRuntimeActionMaterializer(input: {
         source.actionKey,
       );
       if (fundingRouterApproval) {
-        const data = approvalCalldata({
+        return evmApprovalRequirement(source, facts.binding, {
+          ...fundingRouterApproval,
           kind: "erc20",
-          spender: fundingRouterApproval.spender,
-        });
-        return requirement(source, {
-          kind: "evm_transaction",
-          networkId: facts.binding.settlementLocation.asset.networkId,
-          senderWalletId: facts.binding.executionWalletId,
-          to: fundingRouterApproval.token,
-          data,
-          valueRaw: "0",
-          gasLimitRaw: null,
         });
       }
       const checkId = source.actionKey.replace(/^approve-/, "");
@@ -293,17 +301,8 @@ export function createPolymarketRuntimeActionMaterializer(input: {
           `Polymarket action ${source.actionKey} has no exact allowlisted target`,
         );
       }
-      const data = approvalCalldata(approval);
       if (input.topology === "signer") {
-        return requirement(source, {
-          kind: "evm_transaction",
-          networkId: facts.binding.settlementLocation.asset.networkId,
-          senderWalletId: facts.binding.executionWalletId,
-          to: approval.token,
-          data,
-          valueRaw: "0",
-          gasLimitRaw: null,
-        });
+        return evmApprovalRequirement(source, facts.binding, approval);
       }
       if (
         input.topology !== "deposit_wallet" &&
@@ -325,7 +324,13 @@ export function createPolymarketRuntimeActionMaterializer(input: {
         payload: {
           topology: input.topology,
           funder: input.funder,
-          calls: [{ target: approval.token, data, value: "0" }],
+          calls: [
+            {
+              target: approval.token,
+              data: approvalCalldata(approval),
+              value: "0",
+            },
+          ],
         },
       });
     });
@@ -487,15 +492,7 @@ export function createLimitlessRuntimeActionMaterializer(input: {
           `Limitless action ${source.actionKey} has no exact allowlisted target`,
         );
       }
-      return requirement(source, {
-        kind: "evm_transaction",
-        networkId: facts.binding.settlementLocation.asset.networkId,
-        senderWalletId: facts.binding.executionWalletId,
-        to: approval.token,
-        data: approvalCalldata(approval),
-        valueRaw: "0",
-        gasLimitRaw: null,
-      });
+      return evmApprovalRequirement(source, facts.binding, approval);
     });
   };
 }
