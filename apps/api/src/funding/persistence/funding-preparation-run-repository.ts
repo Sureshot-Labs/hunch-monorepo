@@ -16,6 +16,7 @@ import {
 } from "../preparation/admission-contract.js";
 import {
   replaceableLimitlessSellApproval,
+  pendingLimitlessSellApprovalTargets,
   sameLimitlessSellApproval,
 } from "../preparation/limitless-sell-approval-replacement.js";
 
@@ -38,6 +39,7 @@ export type FundingPreparationRunRequest = Readonly<{
   controllerWalletRef: string | null;
   expectedInspectionRevision: string;
   limitlessMarketBuyRaw?: string;
+  limitlessTakerSellFeePreparationVersion?: 1;
   executionJournal?: PreparationExecutionJournal;
   /** Server-owned lineage; public input is never stored in the old journal. */
   replacesApprovalRunId?: string;
@@ -215,6 +217,9 @@ export function fundingPreparationRequestFingerprint(
     ...(request.limitlessMarketBuyRaw === undefined
       ? {}
       : { limitlessMarketBuyRaw: request.limitlessMarketBuyRaw }),
+    ...(request.limitlessTakerSellFeePreparationVersion === 1
+      ? { limitlessTakerSellFeePreparationVersion: 1 }
+      : {}),
   })}`;
 }
 
@@ -238,6 +243,9 @@ export async function createOrReplayFundingPreparationRun(
     expiresAt: Date;
     admissionProtocolVersion?: 1;
     replaceApprovalRunId?: string;
+    verifyCurrentLimitlessSellOperatorApproval?: (
+      run: FundingPreparationRun,
+    ) => Promise<boolean>;
     materialize: (
       runId: string,
       renewal?: Readonly<{
@@ -321,6 +329,7 @@ export async function createOrReplayFundingPreparationRun(
       | undefined;
     let originalApproval: ReturnType<typeof replaceableLimitlessSellApproval> =
       null;
+    let continueWithSellFeeOnly = false;
     if (existing.rows[0]) {
       const existingRun = await expireUnsubmittedRunIfNeeded(
         client,
@@ -407,11 +416,27 @@ export async function createOrReplayFundingPreparationRun(
           (["cancelled", "failed"].includes(mapped.status) &&
             explicitlyNotStarted) ||
           (mapped.status === "succeeded" && evidenceChanged));
-      if (!canRetire && !originalApproval) return mapped;
+      if (
+        !canRetire &&
+        !originalApproval &&
+        input.admissionProtocolVersion === 1 &&
+        input.request.limitlessTakerSellFeePreparationVersion === 1 &&
+        input.request.purpose === "sell" &&
+        mapped.controllerWalletRef &&
+        (!input.request.controllerWalletRef ||
+          input.request.controllerWalletRef === mapped.controllerWalletRef) &&
+        pendingLimitlessSellApprovalTargets(mapped) &&
+        input.verifyCurrentLimitlessSellOperatorApproval
+      ) {
+        continueWithSellFeeOnly =
+          await input.verifyCurrentLimitlessSellOperatorApproval(mapped);
+      }
+      if (!canRetire && !originalApproval && !continueWithSellFeeOnly)
+        return mapped;
       // Keep every historical run/action/report. Only the live lookup slot is
       // retired. Stale grants still resolve to the closed original run.
       const retiredFingerprint = `${mapped.requestFingerprint}:retired:${mapped.runId}`;
-      if (originalApproval) {
+      if (originalApproval || continueWithSellFeeOnly) {
         // Retire dispatch but keep the unresolved state: account deletion
         // still has to respect a broadcast that may actually have happened.
         // A late reference can still resolve its receipt without reopening it.
@@ -465,6 +490,22 @@ export async function createOrReplayFundingPreparationRun(
     const row = runResult.rows[0];
     if (!row) throw new Error("funding preparation run insert returned no row");
     const materialized = await input.materialize(row.id, renewal);
+    if (
+      continueWithSellFeeOnly &&
+      (materialized.actions.length > 1 ||
+        materialized.actions.some(
+          (action) =>
+            action.kind !== "evm_transaction" ||
+            action.networkId !== "evm:8453" ||
+            action.valueRaw !== "0" ||
+            !action.limitlessFeeMarketSlug,
+        ))
+    ) {
+      throw new FundingPersistenceError(
+        "invalid_state_transition",
+        "Wallet permissions changed; review the Limitless sell again",
+      );
+    }
     if (
       originalApproval &&
       materialized.actions.length > 0 &&

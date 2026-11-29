@@ -30,7 +30,10 @@ import {
   resolveLimitlessMarketAdapter,
 } from "../../services/limitless-market-contracts.js";
 import { fetchLimitlessOnchainSnapshot } from "../../services/limitless-onchain.js";
-import { inspectLimitlessFeeApproval } from "./limitless-fee-approval.js";
+import {
+  inspectLimitlessFeeApproval,
+  limitlessFeePreparationAmount,
+} from "./limitless-fee-approval.js";
 import {
   fetchOpenOrderCollateralLocks,
   fetchPolymarketOpenOrderPositionLocks,
@@ -187,6 +190,7 @@ export type RuntimeVenueInspectionInput = Readonly<{
   requiredOwnerAccountRef?: string;
   resolvedMarketContext?: RuntimeMarketContext;
   limitlessMarketBuyRaw?: string;
+  limitlessTakerSellFeePreparationVersion?: 1;
 }>;
 
 export interface WalletPreparationRuntimeDriver {
@@ -276,21 +280,39 @@ async function withinDestinationInspectionDeadline<T>(
   }
 }
 
+function matchesExactLimitlessPositionToken(
+  positionToken: string,
+  marketTokens: readonly (string | null)[],
+): boolean {
+  // Avoid the feed's permissive token normalizer at this authorization boundary.
+  const exact = /^(?:limitless:)?(\d+)$/;
+  const token = exact.exec(positionToken)?.[1];
+  return (
+    token !== undefined &&
+    marketTokens.some(
+      (marketToken) =>
+        marketToken !== null && exact.exec(marketToken)?.[1] === token,
+    )
+  );
+}
+
 async function loadRuntimePositionEvidence(input: {
   db: Pool;
   accountId: string;
   venueId: VenueId;
   positionActionRef: string | null;
   binding: VenueAccountBinding;
+  requiredTokenIds?: readonly (string | null)[];
 }): Promise<RuntimePositionEvidence | null> {
   if (!input.positionActionRef) return null;
   const { rows } = await input.db.query<{
     size_raw: string;
     venue: string;
     wallet_address: string | null;
+    token_id: string;
   }>(
     `
-      select size::text as size_raw, venue, wallet_address
+      select size::text as size_raw, venue, wallet_address, token_id
       from positions
       where user_id = $1
         and id = $2
@@ -304,7 +326,12 @@ async function loadRuntimePositionEvidence(input: {
   if (
     !position ||
     position.venue !== input.venueId ||
-    !position.wallet_address
+    !position.wallet_address ||
+    (input.requiredTokenIds &&
+      !matchesExactLimitlessPositionToken(
+        position.token_id,
+        input.requiredTokenIds,
+      ))
   ) {
     return null;
   }
@@ -1357,6 +1384,8 @@ export class WalletPreparationRuntimeService {
       marketClass: input.request.marketClass,
       positionActionRef: input.request.positionActionRef ?? null,
       limitlessMarketBuyRaw: input.request.limitlessMarketBuyRaw ?? null,
+      limitlessTakerSellFeePreparationVersion:
+        input.request.limitlessTakerSellFeePreparationVersion ?? null,
       assetContext: input.resolvedMarketContext?.assetContext ?? null,
       requiredOwnerAccountRef: input.requiredOwnerAccountRef ?? null,
     });
@@ -1395,6 +1424,8 @@ export class WalletPreparationRuntimeService {
         requiredOwnerAccountRef: input.requiredOwnerAccountRef,
         forceFresh: input.forceFresh,
         limitlessMarketBuyRaw: input.request.limitlessMarketBuyRaw,
+        limitlessTakerSellFeePreparationVersion:
+          input.request.limitlessTakerSellFeePreparationVersion,
       })
       .then((value) => {
         const completedAt = this.clock().getTime();
@@ -1934,16 +1965,15 @@ export class WalletPreparationRuntimeService {
       marketClass: effectiveMarketClass,
       marketExchangeAddress: marketContext.exchangeAddress,
     });
-    const scopedMarketBuy =
-      input.limitlessMarketBuyRaw !== undefined &&
-      input.purpose === "buy" &&
-      (effectiveMarketClass === "clob" ||
-        effectiveMarketClass === "clob_neg_risk");
+    const feeApprovalAmount = limitlessFeePreparationAmount({
+      ...input,
+      marketClass: effectiveMarketClass,
+    });
     const feeModuleAllowancePromise =
-      scopedMarketBuy && input.limitlessMarketBuyRaw !== undefined
+      feeApprovalAmount !== undefined
         ? inspectLimitlessFeeApproval({
             owner: input.wallet.walletAddress,
-            principalRaw: input.limitlessMarketBuyRaw,
+            principalRaw: feeApprovalAmount,
             marketSlug: marketContext.market?.slug ?? null,
             exchangeAddress:
               effectiveMarketClass === "clob_neg_risk"
@@ -1961,7 +1991,7 @@ export class WalletPreparationRuntimeService {
       ammAddress: marketContext.ammAddress,
       conditionalTokensAddress:
         fundingSidecarRuntimeConfig.limitlessConditionalTokensAddress,
-      forceFresh: input.forceFresh === true || scopedMarketBuy,
+      forceFresh: input.forceFresh === true || feeApprovalAmount !== undefined,
     }).catch(() => null);
     const venueLockedCollateralPromise = effectiveMarketClass?.startsWith(
       "clob",
@@ -2017,6 +2047,14 @@ export class WalletPreparationRuntimeService {
       venueId: "limitless",
       positionActionRef: input.positionActionRef,
       binding,
+      ...(input.limitlessTakerSellFeePreparationVersion === 1
+        ? {
+            requiredTokenIds: [
+              marketContext.market?.token_yes ?? null,
+              marketContext.market?.token_no ?? null,
+            ],
+          }
+        : {}),
     });
     const credentials: RuntimeCredentialEvidence = storedCredentialEvidence({
       present: Boolean(
@@ -2101,6 +2139,8 @@ export class WalletPreparationRuntimeService {
       marketClass: effectiveMarketClass,
       marketContextId: input.marketContextId,
       limitlessMarketBuyRaw: input.limitlessMarketBuyRaw,
+      limitlessTakerSellFeePreparationVersion:
+        input.limitlessTakerSellFeePreparationVersion,
     };
     const adapter = new LimitlessWalletPreparationAdapter(
       async (requested) => buildLimitlessRuntimeFacts(requested, evidence),
@@ -2216,6 +2256,19 @@ export class WalletPreparationRuntimeService {
       throw new PreparationContractError(
         "unsupported_market_class",
         "Limitless fee preparation requires an exact CLOB market buy",
+      );
+    }
+    if (
+      input.limitlessTakerSellFeePreparationVersion === 1 &&
+      (input.purpose !== "sell" ||
+        !input.positionActionRef ||
+        targetRuntimeVenue !== "limitless" ||
+        !targetMarket ||
+        !classForMarket("limitless", targetMarket).startsWith("clob"))
+    ) {
+      throw new PreparationContractError(
+        "unsupported_market_class",
+        "Limitless taker sell fee preparation requires an exact CLOB position",
       );
     }
     // SELL preparation follows the authenticated holding, not the replaceable
@@ -2541,6 +2594,7 @@ export class WalletPreparationRuntimeService {
 }
 
 export const walletPreparationRuntimeTestHooks = {
+  matchesExactLimitlessPositionToken,
   availableRaw,
   inspectPolymarketSellApprovals,
   limitlessPreparationContracts,

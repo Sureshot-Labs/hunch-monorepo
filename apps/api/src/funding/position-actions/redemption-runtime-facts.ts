@@ -10,6 +10,8 @@ import type {
   PreparationActionTemplate,
   PreparationFactCheck,
 } from "../preparation/core-adapter.js";
+import { materializePreparationAction } from "../preparation/core-adapter.js";
+import type { PositionActionReadiness } from "../domain/contracts.js";
 import type { PositionActionFacts } from "../preparation/position-action-executor.js";
 import { canonicalJsonHash } from "../persistence/canonical.js";
 import { parsePositiveRawAmount } from "../domain/raw-amount.js";
@@ -213,6 +215,59 @@ function positivePlanBalance(plan: RedemptionPlan): boolean {
   return values.some((value) => parsePositiveRawAmount(value) != null);
 }
 
+function redemptionApprovalCall(
+  evidence: RedemptionRuntimeEvidence,
+): RedemptionExecutionCall | null {
+  const operator = evidence.plan.operatorApprovalAddress;
+  if (!operator || evidence.operatorApproved !== false) return null;
+  return {
+    data: ERC1155.encodeFunctionData("setApprovalForAll", [operator, true]),
+    target: evidence.conditionalTokensAddress,
+    valueMoving: false,
+  };
+}
+
+export function externalRedemptionApproval(input: {
+  readiness: PositionActionReadiness;
+  evidence: RedemptionRuntimeEvidence;
+  controllerWalletRef: string;
+}): PositionActionReadiness["externalApproval"] {
+  const { readiness, evidence, controllerWalletRef } = input;
+  if (
+    evidence.walletInternal ||
+    evidence.externalHandoff ||
+    readiness.reasonCodes.some(
+      (code) =>
+        code !== "operator_approval_required" &&
+        code !== "position_action_required",
+    ) ||
+    !readiness.evidence.checks.every((check) =>
+      check.checkId === "redemption_operator_approval"
+        ? check.status === "user_action_required"
+        : check.checkId === "canonical_redemption_plan"
+          ? check.status === "user_action_required"
+          : check.status === "satisfied",
+    )
+  )
+    return undefined;
+  const call = redemptionApprovalCall(evidence);
+  if (!call) return undefined;
+  const action = materializePreparationAction(
+    directEvmAction({
+      actionKey: "approve-redemption-operator",
+      calls: [call],
+      evidence,
+      safeLabel: "Approve the redemption operator",
+    }),
+    {
+      ownerBindingId: readiness.ownerBindingId,
+    },
+  );
+  return action.kind === "evm_transaction"
+    ? { action, controllerWalletRef }
+    : undefined;
+}
+
 function redemptionExecutionAction(
   evidence: RedemptionRuntimeEvidence,
 ): PreparationActionTemplate | null {
@@ -225,14 +280,8 @@ function redemptionExecutionAction(
     return null;
   }
   const calls: RedemptionExecutionCall[] = [];
-  const operator = evidence.plan.operatorApprovalAddress ?? null;
-  if (operator && evidence.operatorApproved === false) {
-    calls.push({
-      data: ERC1155.encodeFunctionData("setApprovalForAll", [operator, true]),
-      target: evidence.conditionalTokensAddress,
-      valueMoving: false,
-    });
-  }
+  const approval = redemptionApprovalCall(evidence);
+  if (approval) calls.push(approval);
   calls.push({
     data: evidence.plan.data,
     target: evidence.plan.targetAddress,

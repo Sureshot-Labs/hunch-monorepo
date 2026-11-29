@@ -109,7 +109,10 @@ export type PreparationActionMaterializer = (
 export type PreparationRequirementResolver = (
   input: Pick<
     PreparationInspectionInput,
-    "purpose" | "marketClass" | "limitlessMarketBuyRaw"
+    | "purpose"
+    | "marketClass"
+    | "limitlessMarketBuyRaw"
+    | "limitlessTakerSellFeePreparationVersion"
   >,
 ) => readonly string[] | null;
 

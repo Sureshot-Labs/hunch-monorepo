@@ -13,6 +13,7 @@ import {
   needsManualSellApprovalRecovery,
   type PreparationReceiptReader,
 } from "../../preparation/approval-receipt.js";
+import type { NormalizedAction } from "../../domain/types.js";
 import {
   admitFundingPreparationAction,
   beginEmbeddedPreparationDispatch,
@@ -622,41 +623,47 @@ try {
     expiresAt: new Date(Date.now() + 60_000),
     materialize,
   };
-  const old = await createOrReplayFundingPreparationRun(db, start);
-  const action = actionAt(old);
-  await admitFundingPreparationAction(db, {
-    userId,
-    runId: old.runId,
-    actionId: action.actionId,
-    requestKey,
-    inspectionRevision: old.inspectionRevision,
-    controllerWalletRef: controllerId,
-    executionMode: "privy_authorization",
-    signer: owner,
-  });
-  const reserved = await read(old);
-  const grant = reserved.request.executionJournal?.admissions[action.actionId];
-  assert.ok(grant);
-  await beginEmbeddedPreparationDispatch(db, {
-    userId,
-    runId: old.runId,
-    actionId: action.actionId,
-    admissionId: grant.id,
-    validate: () => {},
-  });
-  const describeReport = (reference: string | null) =>
-    reportFundingPreparationAction(db, {
+  const seedAmbiguousOperator = async (input: typeof start) => {
+    const old = await createOrReplayFundingPreparationRun(db, input);
+    const action = actionAt(old);
+    await admitFundingPreparationAction(db, {
       userId,
       runId: old.runId,
       actionId: action.actionId,
-      report: {
-        outcome: reference ? "submitted" : "ambiguous",
-        transactionReference: reference,
-        networkFeeRaw: null,
-        admissionKey: requestKey,
-      },
+      requestKey,
+      inspectionRevision: old.inspectionRevision,
+      controllerWalletRef: controllerId,
+      executionMode: "privy_authorization",
+      signer: owner,
     });
-  await describeReport(null);
+    const reserved = await read(old);
+    const grant =
+      reserved.request.executionJournal?.admissions[action.actionId];
+    assert.ok(grant);
+    await beginEmbeddedPreparationDispatch(db, {
+      userId,
+      runId: old.runId,
+      actionId: action.actionId,
+      admissionId: grant.id,
+      validate: () => {},
+    });
+    const describeReport = (reference: string | null) =>
+      reportFundingPreparationAction(db, {
+        userId,
+        runId: old.runId,
+        actionId: action.actionId,
+        report: {
+          outcome: reference ? "submitted" : "ambiguous",
+          transactionReference: reference,
+          networkFeeRaw: null,
+          admissionKey: requestKey,
+        },
+      });
+    await describeReport(null);
+    return { old, action, grant, describeReport };
+  };
+  const { old, action, grant, describeReport } =
+    await seedAmbiguousOperator(start);
   observedOperator = spender;
   assert.equal(
     (await read(old)).readinessSource,
@@ -739,6 +746,69 @@ try {
     (await createOrReplayFundingPreparationRun(db, start)).runId,
     old.runId,
   );
+  const sellFeeAction = (runId: string): NormalizedAction => ({
+    kind: "evm_transaction",
+    actionId: `sell_fee_${runId}`,
+    networkId: "evm:8453",
+    senderWalletId: controllerId,
+    valueRaw: "0",
+    gasLimitRaw: null,
+    to: token,
+    data: iface.encodeFunctionData("approve", [spender, 5_000_000n]),
+    limitlessFeeMarketSlug: "exact-fee-market",
+  });
+  const feeStart = {
+    ...start,
+    request: { ...start.request, positionActionRef: randomUUID() },
+  };
+  const { old: originalOperatorRun } = await seedAmbiguousOperator(feeStart);
+  const feeSetup = {
+    ...feeStart,
+    request: {
+      ...feeStart.request,
+      expectedInspectionRevision: "inspection_sell_fee_missing",
+      limitlessTakerSellFeePreparationVersion: 1 as const,
+    },
+    materialize: async (runId: string) => ({
+      controllerWalletRef: controllerId,
+      actions: [sellFeeAction(runId)],
+    }),
+  };
+  assert.equal(
+    (
+      await createOrReplayFundingPreparationRun(db, {
+        ...feeSetup,
+        verifyCurrentLimitlessSellOperatorApproval: async () => false,
+      })
+    ).runId,
+    originalOperatorRun.runId,
+  );
+  await assert.rejects(
+    createOrReplayFundingPreparationRun(db, {
+      ...feeSetup,
+      materialize: start.materialize,
+      verifyCurrentLimitlessSellOperatorApproval: async () => true,
+    }),
+    /permissions changed/,
+  );
+  const feeRun = await createOrReplayFundingPreparationRun(db, {
+    ...feeSetup,
+    verifyCurrentLimitlessSellOperatorApproval: async (run) => {
+      assert.equal(run.runId, originalOperatorRun.runId);
+      return true;
+    },
+  });
+  assert.notEqual(feeRun.runId, originalOperatorRun.runId);
+  assert.deepEqual(
+    feeRun.actions.map((attempt) => attempt.action),
+    [sellFeeAction(feeRun.runId)],
+  );
+  const retainedOld = await fetchFundingPreparationRun(db, {
+    userId,
+    runId: originalOperatorRun.runId,
+  });
+  assert.equal(retainedOld?.status, "ambiguous");
+  assert.equal(retainedOld?.request.retiredForApprovalReplacement, true);
 
   const retryStart = {
     ...start,

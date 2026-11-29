@@ -727,6 +727,8 @@ await test("funding capabilities publish the rollout contract", async () => {
       fundingApiVersion: 1,
       limitlessGtcFundingOrderBinding: true,
       limitlessCollateralBuyPreparationVersion: 1,
+      limitlessTakerSellFeePreparationVersion: 1,
+      externalRedemptionApprovalVersion: 1,
       receiveSessionsVersion: 1,
       creationMode: "on",
       destinationVenues: ["limitless", "polymarket"],

@@ -43,6 +43,7 @@ export type StoredPositionAction = Readonly<{
   postconditions: readonly JsonValue[];
   submissionFingerprint: string | null;
   broadcastMayHaveOccurred: boolean;
+  externalRedemptionBatchNotDispatched?: true;
   receiptStatus: "unobserved" | "pending" | "success" | "reverted" | "unknown";
   receiptObservedAt: Date | null;
   confirmationStage?:
@@ -59,6 +60,7 @@ export type StoredPositionAction = Readonly<{
 
 type PositionActionRow = Readonly<{
   payout_stage?: StoredPositionAction["confirmationStage"];
+  has_no_attempt?: boolean;
   id: string;
   user_id: string;
   market_id: string | null;
@@ -99,6 +101,22 @@ const COLUMNS = `
   receipt_observed_at, postcondition_status, last_error_code, submitted_at,
   completed_at, created_at, updated_at
 `;
+
+function isUnsubmittedExternalRedemptionBatch(
+  operation: StoredPositionAction,
+): boolean {
+  return (
+    operation.action === "redeem" &&
+    operation.executionMode === "web_client" &&
+    operation.status === "awaiting_user" &&
+    !operation.broadcastMayHaveOccurred &&
+    operation.submissionFingerprint === null &&
+    operation.submittedAt === null &&
+    operation.normalizedActions.some(
+      (action) => isRecord(action) && action.kind === "evm_transaction_batch",
+    )
+  );
+}
 
 function mapRow(row: PositionActionRow): StoredPositionAction {
   return {
@@ -152,6 +170,7 @@ export type PositionActionCreateInput = Readonly<{
   actionDigest: string;
   idempotencyKey: string;
   status: "prepared" | "awaiting_user";
+  replaceUndispatchedExternalRedemptionBatch?: boolean;
   planSnapshot: JsonObject;
   evidenceSnapshot: JsonObject;
   normalizedActions: readonly JsonValue[];
@@ -314,7 +333,30 @@ export async function createOrReplayPositionAction(
           "position already has a different active action",
         );
       }
-      return { operation: existing, replayed: true };
+      // The active row is locked against a competing submission claim.
+      // Only an external batch that could never have dispatched is replaceable.
+      if (
+        !input.replaceUndispatchedExternalRedemptionBatch ||
+        existing.ownerBindingId !== input.ownerBindingId ||
+        !isUnsubmittedExternalRedemptionBatch(existing)
+      ) {
+        return { operation: existing, replayed: true };
+      }
+      const retired = await client.query(
+        `
+          update position_action_operations
+          set status = 'cancelled', completed_at = clock_timestamp(),
+              last_error_code = 'redemption_plan_replaced_before_dispatch'
+          where id = $1 and not exists (
+            select 1 from position_action_attempts
+            where action_operation_id = $1
+          )
+        `,
+        [existing.id],
+      );
+      if (retired.rowCount !== 1) {
+        return { operation: existing, replayed: true };
+      }
     }
 
     const { rows } = await client.query<PositionActionRow>(
@@ -1445,7 +1487,14 @@ export async function fetchPositionActionForUser(
             order by attempt_row.attempt_number desc
             limit 1
           )
-        end as payout_stage`
+        end as payout_stage,
+        case when operation_row.status = 'awaiting_user'
+            and operation_row.execution_mode = 'web_client'
+          then not exists (
+            select 1 from position_action_attempts attempt_row
+            where attempt_row.action_operation_id = operation_row.id
+          )
+        end as has_no_attempt`
           : ""
       }
       from position_action_operations operation_row
@@ -1453,7 +1502,12 @@ export async function fetchPositionActionForUser(
     `,
     [input.userId, input.operationId],
   );
-  return rows[0] ? mapRow(rows[0]) : null;
+  if (!rows[0]) return null;
+  const operation = mapRow(rows[0]);
+  return rows[0].has_no_attempt &&
+    isUnsubmittedExternalRedemptionBatch(operation)
+    ? { ...operation, externalRedemptionBatchNotDispatched: true }
+    : operation;
 }
 
 // Provisional UI evidence only. Never change the operation, receipt ledger,
