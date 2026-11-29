@@ -6,6 +6,7 @@ import { ethers } from "ethers";
 import { AuthService, type UserWallet } from "../../../auth.js";
 import { stableWalletOpaqueId } from "../../../account-value/canonical.js";
 import { createIntegrationTestPool } from "../../../test-database-target.js";
+import { resolveLimitlessPositionContract } from "../../../services/limitless-protocol-config.js";
 import { FundingPlanningRuntime } from "../../planner/runtime-service.js";
 import type { PreparationResult } from "../../domain/contracts.js";
 import {
@@ -14,6 +15,7 @@ import {
 } from "../../preparation/approval-receipt.js";
 import {
   admitFundingPreparationAction,
+  beginEmbeddedPreparationDispatch,
   createOrReplayFundingPreparationRun,
   fetchFundingPreparationRun,
   reportFundingPreparationAction,
@@ -23,7 +25,7 @@ import {
 
 const schema = `preparation_test_${randomUUID().replaceAll("-", "")}`;
 const db = await createIntegrationTestPool({
-  max: 1,
+  max: 2,
   options: `-c search_path=${schema},public`,
 });
 const originalWalletLoader = AuthService.getUserWallets;
@@ -538,6 +540,221 @@ try {
     /does not match/,
   );
   assert.equal((await read(unknown)).status, "submitted");
+  const replacementRequest = {
+    venueBindingOptionId: `binding_${randomUUID()}`,
+    purpose: "sell" as const,
+    marketContextId: "limitless:37249",
+    marketClass: "clob",
+    positionActionRef: randomUUID(),
+    controllerWalletRef: controllerId,
+    expectedInspectionRevision: randomUUID(),
+  };
+  const replacementAction = (runId: string, operator = spender) => ({
+    actionId: `operator_${runId}`,
+    kind: "evm_transaction" as const,
+    networkId: "evm:8453",
+    senderWalletId: stableWalletOpaqueId({
+      walletType: "ethereum",
+      networkId: "evm:8453",
+      address: owner,
+    }),
+    to: resolveLimitlessPositionContract(),
+    data: iface.encodeFunctionData("setApprovalForAll", [operator, true]),
+    valueRaw: "0",
+    gasLimitRaw: null,
+  });
+  const materialize = async (runId: string) => ({
+    controllerWalletRef: controllerId,
+    actions: [replacementAction(runId)],
+  });
+  const start = {
+    userId,
+    request: replacementRequest,
+    admissionProtocolVersion: 1 as const,
+    expiresAt: new Date(Date.now() + 60_000),
+    materialize,
+  };
+  const old = await createOrReplayFundingPreparationRun(db, start);
+  const action = actionAt(old);
+  await admitFundingPreparationAction(db, {
+    userId,
+    runId: old.runId,
+    actionId: action.actionId,
+    requestKey,
+    inspectionRevision: old.inspectionRevision,
+    controllerWalletRef: controllerId,
+    executionMode: "privy_authorization",
+    signer: owner,
+  });
+  const reserved = await read(old);
+  const grant = reserved.request.executionJournal?.admissions[action.actionId];
+  assert.ok(grant);
+  await beginEmbeddedPreparationDispatch(db, {
+    userId,
+    runId: old.runId,
+    actionId: action.actionId,
+    admissionId: grant.id,
+    validate: () => {},
+  });
+  const describeReport = (reference: string | null) =>
+    reportFundingPreparationAction(db, {
+      userId,
+      runId: old.runId,
+      actionId: action.actionId,
+      report: {
+        outcome: reference ? "submitted" : "ambiguous",
+        transactionReference: reference,
+        networkFeeRaw: null,
+        admissionKey: requestKey,
+      },
+    });
+  await describeReport(null);
+  const replace = { ...start, replaceApprovalRunId: old.runId };
+  await assert.rejects(
+    createOrReplayFundingPreparationRun(db, replace),
+    /cannot be replaced/,
+  );
+  await db.query(
+    "update funding_preparation_runs set expires_at=now()-interval '1 minute' where id=$1",
+    [old.runId],
+  );
+  assert.equal(
+    (await createOrReplayFundingPreparationRun(db, start)).runId,
+    old.runId,
+  );
+  await assert.rejects(
+    createOrReplayFundingPreparationRun(db, {
+      ...replace,
+      request: { ...replacementRequest, controllerWalletRef: randomUUID() },
+    }),
+    /cannot be replaced/,
+  );
+  await assert.rejects(
+    createOrReplayFundingPreparationRun(db, {
+      ...replace,
+      request: { ...replacementRequest, marketContextId: "limitless:474186" },
+    }),
+    /cannot be replaced/,
+  );
+  await assert.rejects(
+    createOrReplayFundingPreparationRun(db, {
+      ...replace,
+      materialize: async (runId) => ({
+        controllerWalletRef: controllerId,
+        actions: [replacementAction(runId, token)],
+      }),
+    }),
+    /cannot be replaced/,
+  );
+  assert.equal(
+    (await read(old)).status,
+    "ambiguous",
+    "changed operator rolls back both changes",
+  );
+  let materializations = 0;
+  const confirmed = {
+    ...replace,
+    materialize: async (
+      runId: string,
+      renewal?: { forceFresh: true; controllerWalletRef: string | null },
+    ) => {
+      materializations++;
+      assert.deepEqual(renewal, {
+        forceFresh: true,
+        controllerWalletRef: controllerId,
+      });
+      return materialize(runId);
+    },
+  };
+  const [replacement, sameReplacement] = await Promise.all([
+    createOrReplayFundingPreparationRun(db, confirmed),
+    createOrReplayFundingPreparationRun(db, confirmed),
+  ]);
+  assert.equal(materializations, 1);
+  assert.equal(sameReplacement.runId, replacement.runId);
+  assert.notEqual(replacement.runId, old.runId);
+  assert.equal(replacement.request.replacesApprovalRunId, old.runId);
+  assert.equal(replacement.status, "action_required");
+  assert.equal(actionAt(replacement).broadcastMayHaveOccurred, false);
+  const retired = await read(old);
+  assert.equal(retired.request.retiredForApprovalReplacement, true);
+  assert.equal(
+    retired.status,
+    "ambiguous",
+    "replacement is not proof of non-broadcast",
+  );
+  assert.equal(
+    retired.resolvedAt,
+    null,
+    "account deletion still sees the uncertain broadcast",
+  );
+  assert.equal(
+    (await createOrReplayFundingPreparationRun(db, replace)).runId,
+    replacement.runId,
+  );
+  const late = await describeReport(hash);
+  assert.equal(late.status, "submitted");
+  const storedLate = await fetchFundingPreparationRun(db, {
+    userId,
+    runId: old.runId,
+  });
+  assert.ok(storedLate);
+  assert.equal(actionAt(storedLate).transactionReference, hash);
+  await assert.rejects(
+    beginEmbeddedPreparationDispatch(db, {
+      userId,
+      runId: old.runId,
+      actionId: action.actionId,
+      admissionId: grant.id,
+      validate: () => {},
+    }),
+    /not another send/,
+  );
+  const actionPlan = replacementAction(old.runId);
+  const approvalLog = iface.encodeEventLog("ApprovalForAll", [
+    owner,
+    spender,
+    true,
+  ]);
+  const retiredReceiptRuntime = new FundingPlanningRuntime(db, {
+    preparationReceiptReader: async (network, reference) => {
+      assert.equal(network, "evm:8453");
+      assert.equal(reference, hash);
+      return {
+        transaction: {
+          ...transaction,
+          to: actionPlan.to,
+          data: actionPlan.data,
+        },
+        receipt: {
+          ...receipt,
+          logs: [{ address: actionPlan.to, ...approvalLog }],
+        },
+      };
+    },
+  });
+  Object.defineProperty(retiredReceiptRuntime, "preparationRuntime", {
+    value: {
+      inspectBindingOption: async () => ({
+        status: "ready",
+        requiredActions: [],
+      }),
+    },
+  });
+  const finalOld = await retiredReceiptRuntime.reconcilePreparationRun(
+    userId,
+    old.runId,
+  );
+  assert.equal(
+    finalOld?.status,
+    "succeeded",
+    "the old receipt is still attributable",
+  );
+  assert.equal(
+    (await read(replacement)).status,
+    "action_required",
+    "old evidence does not dispatch or alter the successor",
+  );
   console.log(
     "[preparation-approval-recovery] PostgreSQL 16 migration, cached readiness, failure/unknown, sibling, replay and ownership checks passed",
   );

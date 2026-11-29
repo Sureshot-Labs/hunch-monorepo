@@ -102,6 +102,8 @@ export const fundingPreparationPrepareRequestSchema =
       operationId: opaqueIdSchema.optional(),
       expectedInspectionRevision: opaqueIdSchema,
       admissionProtocolVersion: z.literal(1).optional(),
+      // Only send after the user explicitly confirms a replacement approval.
+      replaceApprovalRunId: z.string().uuid().optional(),
     })
     .strict()
     .refine(
@@ -111,6 +113,18 @@ export const fundingPreparationPrepareRequestSchema =
       {
         message: "Limitless fee approval requires preparation admission",
         path: ["admissionProtocolVersion"],
+      },
+    )
+    .refine(
+      (request) =>
+        request.replaceApprovalRunId === undefined ||
+        (request.admissionProtocolVersion === 1 &&
+          request.purpose === "sell" &&
+          Boolean(request.controllerWalletRef)),
+      {
+        message:
+          "Approval replacement requires versioned SELL and its exact controller",
+        path: ["replaceApprovalRunId"],
       },
     );
 
@@ -735,6 +749,7 @@ const fundingPreparationRunResponseFields = {
     .object({
       code: z.literal("approval_reference_missing"),
       automaticPolling: z.literal(false),
+      replacementRequiresConfirmation: z.literal(true).optional(),
     })
     .strict()
     .optional(),

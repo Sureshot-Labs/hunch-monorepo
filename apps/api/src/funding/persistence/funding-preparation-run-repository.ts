@@ -14,6 +14,10 @@ import {
   type PreparationAdmission,
   type PreparationExecutionJournal,
 } from "../preparation/admission-contract.js";
+import {
+  replaceableLimitlessSellApproval,
+  sameLimitlessSellApproval,
+} from "../preparation/limitless-sell-approval-replacement.js";
 
 type JsonRecord = Readonly<Record<string, JsonValue>>;
 
@@ -35,6 +39,9 @@ export type FundingPreparationRunRequest = Readonly<{
   expectedInspectionRevision: string;
   limitlessMarketBuyRaw?: string;
   executionJournal?: PreparationExecutionJournal;
+  /** Server-owned lineage; public input is never stored in the old journal. */
+  replacesApprovalRunId?: string;
+  retiredForApprovalReplacement?: true;
 }>;
 
 export type FundingPreparationActionState =
@@ -228,6 +235,7 @@ export async function createOrReplayFundingPreparationRun(
     request: FundingPreparationRunRequest;
     expiresAt: Date;
     admissionProtocolVersion?: 1;
+    replaceApprovalRunId?: string;
     materialize: (
       runId: string,
       renewal?: Readonly<{
@@ -262,6 +270,18 @@ export async function createOrReplayFundingPreparationRun(
       `,
       [input.userId, [scopeFingerprint, legacyFingerprint], scopeFingerprint],
     );
+    const replacementId = input.replaceApprovalRunId;
+    const replacementUnavailable = () =>
+      new FundingPersistenceError(
+        "invalid_state_transition",
+        "This Limitless wallet approval cannot be replaced; refresh its exact status",
+      );
+    if (
+      replacementId &&
+      (input.admissionProtocolVersion !== 1 ||
+        existing.rows[0]?.request_fingerprint !== scopeFingerprint)
+    )
+      throw replacementUnavailable();
     if (
       !existing.rows[0] ||
       (input.admissionProtocolVersion === 1 &&
@@ -297,12 +317,28 @@ export async function createOrReplayFundingPreparationRun(
     let renewal:
       | Readonly<{ forceFresh: true; controllerWalletRef: string | null }>
       | undefined;
+    let originalApproval: ReturnType<typeof replaceableLimitlessSellApproval> =
+      null;
     if (existing.rows[0]) {
       const existingRun = await expireUnsubmittedRunIfNeeded(
         client,
         existing.rows[0],
       );
       const mapped = await mapRun(client, existingRun, true, true);
+      if (replacementId) {
+        if (
+          !input.request.controllerWalletRef ||
+          input.request.controllerWalletRef !== mapped.controllerWalletRef
+        )
+          throw replacementUnavailable();
+        if (mapped.request.replacesApprovalRunId === replacementId)
+          return mapped;
+        originalApproval =
+          mapped.runId === replacementId
+            ? replaceableLimitlessSellApproval(mapped)
+            : null;
+        if (!originalApproval) throw replacementUnavailable();
+      }
       const journal = mapped.request.executionJournal;
       if (journal && input.admissionProtocolVersion !== 1) return mapped;
       const untouched =
@@ -369,13 +405,26 @@ export async function createOrReplayFundingPreparationRun(
           (["cancelled", "failed"].includes(mapped.status) &&
             explicitlyNotStarted) ||
           (mapped.status === "succeeded" && evidenceChanged));
-      if (!canRetire) return mapped;
+      if (!canRetire && !originalApproval) return mapped;
       // Keep every historical run/action/report. Only the live lookup slot is
       // retired. Stale grants still resolve to the closed original run.
-      await client.query(
-        "update funding_preparation_runs set request_fingerprint=$2, status=case when status='action_required' then 'expired' else status end, resolved_at=case when status='action_required' then now() else resolved_at end where id=$1",
-        [mapped.runId, `${mapped.requestFingerprint}:retired:${mapped.runId}`],
-      );
+      const retiredFingerprint = `${mapped.requestFingerprint}:retired:${mapped.runId}`;
+      if (originalApproval) {
+        // Retire dispatch but keep the unresolved state: account deletion
+        // still has to respect a broadcast that may actually have happened.
+        // A late reference can still resolve its receipt without reopening it.
+        await client.query(
+          `update funding_preparation_runs set request_fingerprint=$2,
+           request_snapshot=request_snapshot || '{"retiredForApprovalReplacement":true}'::jsonb
+           where id=$1`,
+          [mapped.runId, retiredFingerprint],
+        );
+      } else {
+        await client.query(
+          "update funding_preparation_runs set request_fingerprint=$2, status=case when status='action_required' then 'expired' else status end, resolved_at=case when status='action_required' then now() else resolved_at end where id=$1",
+          [mapped.runId, retiredFingerprint],
+        );
+      }
       renewal = {
         forceFresh: true,
         controllerWalletRef: mapped.controllerWalletRef,
@@ -401,6 +450,9 @@ export async function createOrReplayFundingPreparationRun(
           ? {
               ...input.request,
               executionJournal: { version: 1, admissions: {} },
+              ...(originalApproval
+                ? { replacesApprovalRunId: replacementId }
+                : {}),
             }
           : input.request,
         input.request.expectedInspectionRevision,
@@ -411,6 +463,13 @@ export async function createOrReplayFundingPreparationRun(
     const row = runResult.rows[0];
     if (!row) throw new Error("funding preparation run insert returned no row");
     const materialized = await input.materialize(row.id, renewal);
+    if (
+      originalApproval &&
+      materialized.actions.length > 0 &&
+      (materialized.actions.length !== 1 ||
+        !sameLimitlessSellApproval(originalApproval, materialized.actions[0]))
+    )
+      throw replacementUnavailable();
     if (
       renewal?.controllerWalletRef &&
       materialized.controllerWalletRef !== renewal.controllerWalletRef
@@ -593,6 +652,7 @@ export async function admitFundingPreparationAction(
     const now = new Date();
     if (
       !["action_required", "submitted", "ambiguous"].includes(row.status) ||
+      row.request_snapshot.retiredForApprovalReplacement === true ||
       row.expires_at <= now ||
       action.state !== "action_required" ||
       action.broadcastMayHaveOccurred ||
@@ -682,6 +742,7 @@ export async function beginEmbeddedPreparationDispatch(
       action.state !== "action_required" ||
       action.broadcastMayHaveOccurred ||
       !["action_required", "submitted", "ambiguous"].includes(row.status) ||
+      row.request_snapshot.retiredForApprovalReplacement === true ||
       row.expires_at <= new Date()
     )
       throw new FundingPersistenceError(

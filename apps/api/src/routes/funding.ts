@@ -26,6 +26,7 @@ import type {
 } from "../funding/domain/types.js";
 import { parseMoneyJson } from "../funding/domain/money-json.js";
 import { needsManualSellApprovalRecovery } from "../funding/preparation/approval-receipt.js";
+import { replaceableLimitlessSellApproval } from "../funding/preparation/limitless-sell-approval-replacement.js";
 import type { PreparationResult } from "../funding/domain/contracts.js";
 import { FundingPlannerError } from "../funding/planner/money.js";
 import {
@@ -219,6 +220,7 @@ export type FundingRouteDependencies = Readonly<{
       operationId?: string;
       expectedInspectionRevision: string;
       admissionProtocolVersion?: 1;
+      replaceApprovalRunId?: string;
       limitlessMarketBuyRaw?: string;
     }>,
   ): Promise<FundingPreparationRun>;
@@ -472,6 +474,9 @@ function publicPreparationRun(run: FundingPreparationRun) {
           recovery: {
             code: "approval_reference_missing" as const,
             automaticPolling: false as const,
+            ...(replaceableLimitlessSellApproval(run)
+              ? { replacementRequiresConfirmation: true as const }
+              : {}),
           },
         }
       : {}),

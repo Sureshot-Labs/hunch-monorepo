@@ -471,6 +471,7 @@ export class FundingPlanningRuntime {
       operationId?: string;
       expectedInspectionRevision: string;
       admissionProtocolVersion?: 1;
+      replaceApprovalRunId?: string;
       limitlessMarketBuyRaw?: string;
     }>,
   ): Promise<FundingPreparationRun> {
@@ -494,6 +495,7 @@ export class FundingPlanningRuntime {
       request: snapshot,
       expiresAt: new Date(Date.now() + PREPARATION_RUN_TTL_MS),
       admissionProtocolVersion: request.admissionProtocolVersion,
+      replaceApprovalRunId: request.replaceApprovalRunId,
       materialize: (runId, renewal) =>
         this.preparationRuntime.prepareBindingOption(
           {
