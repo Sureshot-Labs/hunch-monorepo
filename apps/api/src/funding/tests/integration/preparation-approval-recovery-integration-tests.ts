@@ -57,6 +57,9 @@ let unknownReference: string | null = null;
 let inspectionFails = false;
 let inspectionStatus: PreparationResult["status"] = "ready";
 let inspections = 0;
+let observedOperator: string | null = null;
+let observedOwner = owner;
+let observedContract = resolveLimitlessPositionContract().toLowerCase();
 const reader: PreparationReceiptReader = async (_, reference) => {
   if (outcome === "unknown" || reference === unknownReference)
     throw new Error("RPC timeout");
@@ -75,14 +78,58 @@ const runtime = new FundingPlanningRuntime(db, {
 Object.defineProperty(runtime, "preparationRuntime", {
   value: {
     inspectBindingOption: async (
-      input: { controllerWalletRef: string },
+      input: {
+        controllerWalletRef: string;
+        purpose: PreparationResult["purpose"];
+      },
       options: { forceFresh: boolean },
-    ) => {
+    ): Promise<PreparationResult> => {
       inspections++;
       assert.equal(input.controllerWalletRef, controllerId);
       assert.equal(options.forceFresh, true);
       if (inspectionFails) throw new Error("current readiness unavailable");
-      return { status: inspectionStatus } as PreparationResult;
+      const walletId = stableWalletOpaqueId({
+        walletType: "ethereum",
+        networkId: "evm:8453",
+        address: observedOwner,
+      });
+      return {
+        status: inspectionStatus,
+        purpose: input.purpose,
+        executionMode: "privy_authorization",
+        binding: {
+          bindingId: "binding_limitless_recovery_fixture",
+          venueId: "limitless",
+          accountRef: observedOwner,
+          controllerWalletId: walletId,
+          executionWalletId: walletId,
+          signingMode: "privy_authorization",
+          settlementLocation: {
+            kind: "venue_account",
+            locationId: "location_limitless_recovery_fixture",
+            accountId: userId,
+            asset: { networkId: "evm:8453", assetId: token, decimals: 6 },
+            details: {},
+          },
+        },
+        safeLabel: "Limitless fixture",
+        marketClass: "clob",
+        readinessClass: "internal_managed",
+        topology: "internal_eoa",
+        inspectionRevision: "inspection_limitless_recovery_fixture",
+        inspectedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        requiredActions: [],
+        postconditions: [],
+        reasonCodes: [],
+        evidence: {
+          checks: [],
+          facts: {
+            operatorApprovalContract: observedContract,
+            approvedOperators: observedOperator ? [observedOperator] : [],
+          },
+        },
+      };
     },
   },
 });
@@ -91,6 +138,7 @@ AuthService.getUserWallets = async () => [
     id: controllerId,
     walletType: "ethereum",
     isVerified: true,
+    isInternalWallet: true,
     walletAddress: owner,
   } as UserWallet,
 ];
@@ -609,6 +657,13 @@ try {
       },
     });
   await describeReport(null);
+  observedOperator = spender;
+  assert.equal(
+    (await read(old)).readinessSource,
+    "limitless_operator_approval",
+    "current approval unlocks before expiry",
+  );
+  observedOperator = null;
   const replace = { ...start, replaceApprovalRunId: old.runId };
   await assert.rejects(
     createOrReplayFundingPreparationRun(db, replace),
@@ -618,9 +673,120 @@ try {
     "update funding_preparation_runs set expires_at=now()-interval '1 minute' where id=$1",
     [old.runId],
   );
+  assert.equal((await read(old)).readinessSource, undefined);
+  inspectionFails = true;
+  assert.equal((await read(old)).readinessSource, undefined);
+  inspectionFails = false;
+  observedOperator = token;
+  assert.equal(
+    (await read(old)).readinessSource,
+    undefined,
+    "different operator does not unlock",
+  );
+  observedOperator = spender;
+  observedOwner = token;
+  assert.equal(
+    (await read(old)).readinessSource,
+    undefined,
+    "different owner does not unlock",
+  );
+  observedOwner = owner;
+  observedContract = token;
+  assert.equal(
+    (await read(old)).readinessSource,
+    undefined,
+    "different contract does not unlock",
+  );
+  observedContract = resolveLimitlessPositionContract().toLowerCase();
+  inspectionStatus = "setup_required";
+  assert.equal((await read(old)).readinessSource, undefined);
+  inspectionStatus = "ready";
+  assert.equal(
+    (await read(old)).readinessSource,
+    "limitless_operator_approval",
+  );
+  assert.equal(
+    (
+      await runtime.reconcilePreparationRun(userId, old.runId, {
+        observeCurrentApproval: true,
+      })
+    )?.readinessSource,
+    "limitless_operator_approval",
+  );
+  const beforeReceiptOnly = inspections;
+  assert.equal(
+    (await runtime.reconcilePreparationRun(userId, old.runId))?.status,
+    "ambiguous",
+  );
+  assert.equal(
+    inspections,
+    beforeReceiptOnly,
+    "the finance worker does not refresh ephemeral UI readiness",
+  );
+  const historicalApproval = await fetchFundingPreparationRun(db, {
+    userId,
+    runId: old.runId,
+  });
+  assert.equal(historicalApproval?.status, "ambiguous");
+  assert.equal(historicalApproval?.actions[0]?.transactionReference, null);
+  observedOperator = null;
+  assert.equal(
+    (await read(old)).readinessSource,
+    undefined,
+    "a revoked approval no longer unlocks",
+  );
   assert.equal(
     (await createOrReplayFundingPreparationRun(db, start)).runId,
     old.runId,
+  );
+
+  const retryStart = {
+    ...start,
+    request: { ...replacementRequest, positionActionRef: randomUUID() },
+  };
+  const neverDispatched = await createOrReplayFundingPreparationRun(
+    db,
+    retryStart,
+  );
+  const retryAction = actionAt(neverDispatched);
+  const retryAdmission = {
+    userId,
+    runId: neverDispatched.runId,
+    actionId: retryAction.actionId,
+    requestKey,
+    inspectionRevision: neverDispatched.inspectionRevision,
+    controllerWalletRef: controllerId,
+    executionMode: "privy_authorization" as const,
+    signer: owner,
+  };
+  assert.equal(
+    (await admitFundingPreparationAction(db, retryAdmission)).admitted,
+    true,
+  );
+  const closed = await reportFundingPreparationAction(db, {
+    userId,
+    runId: neverDispatched.runId,
+    actionId: retryAction.actionId,
+    report: {
+      outcome: "ambiguous",
+      transactionReference: null,
+      networkFeeRaw: null,
+      admissionKey: requestKey,
+    },
+  });
+  assert.equal(closed.status, "cancelled");
+  assert.equal(closed.actions[0]?.broadcastMayHaveOccurred, false);
+  assert.equal(closed.actions[0]?.report?.serverDispatchNotStarted, true);
+  const renewed = await createOrReplayFundingPreparationRun(db, retryStart);
+  assert.notEqual(renewed.runId, neverDispatched.runId);
+  assert.equal(renewed.status, "action_required");
+  assert.equal(
+    (await admitFundingPreparationAction(db, retryAdmission)).admitted,
+    false,
+  );
+  assert.equal(
+    (await createOrReplayFundingPreparationRun(db, retryStart)).runId,
+    renewed.runId,
   );
   await assert.rejects(
     createOrReplayFundingPreparationRun(db, {

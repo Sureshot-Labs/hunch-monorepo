@@ -2223,6 +2223,95 @@ await test("expired Limitless SELL recovery hides the executable approval on bot
     });
     assert.deepEqual(candidate.json().actions, []);
     assert.doesNotMatch(candidate.body, /never_exposed|"signer":/);
+    const historicalRun = servedRun;
+    servedRun = {
+      ...servedRun,
+      readinessSource: "limitless_operator_approval",
+    };
+    for (const response of [
+      await app.inject({ method: "GET", url }),
+      await app.inject({ method: "POST", url: `${url}/reconcile` }),
+    ]) {
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.json().status, "succeeded");
+      assert.equal(
+        response.json().readinessSource,
+        "limitless_operator_approval",
+      );
+      assert.equal(response.json().recovery, undefined);
+      assert.equal(response.json().journalStatus, "ambiguous");
+      assert.deepEqual(response.json().actions, []);
+      assert.equal(response.json().actionAttempts[0].state, "ambiguous");
+      assert.equal(
+        response.json().actionAttempts[0].transactionReference,
+        null,
+      );
+      assert.equal(
+        response.json().actionAttempts[0].nonDispatchProven,
+        undefined,
+      );
+    }
+    servedRun = {
+      ...historicalRun,
+      status: "cancelled",
+      request: {
+        ...historicalRun.request,
+        executionJournal: {
+          version: 1,
+          admissions: {
+            [approval.actionId]: {
+              ...historicalRun.request.executionJournal!.admissions[
+                approval.actionId
+              ]!,
+              phase: "not_started",
+            },
+          },
+        },
+      },
+      actions: historicalRun.actions.map((entry) => ({
+        ...entry,
+        state: "cancelled" as const,
+        broadcastMayHaveOccurred: false,
+        report: { serverDispatchNotStarted: true },
+      })),
+    };
+    const unstarted = await app.inject({ method: "GET", url });
+    assert.equal(unstarted.statusCode, 200);
+    assert.equal(unstarted.json().status, "cancelled");
+    assert.equal(unstarted.json().actionAttempts[0].nonDispatchProven, true);
+    assert.deepEqual(unstarted.json().actions, []);
+    servedRun = {
+      ...servedRun,
+      status: "expired",
+      request: {
+        ...servedRun.request,
+        executionJournal: {
+          version: 1,
+          admissions: {
+            [approval.actionId]: {
+              ...historicalRun.request.executionJournal!.admissions[
+                approval.actionId
+              ]!,
+              phase: "reserved",
+            },
+          },
+        },
+      },
+      actions: historicalRun.actions.map((entry) => ({
+        ...entry,
+        state: "action_required" as const,
+        broadcastMayHaveOccurred: false,
+      })),
+    };
+    const expiredGrant = await app.inject({ method: "GET", url });
+    assert.equal(expiredGrant.json().actionAttempts[0].nonDispatchProven, true);
+    servedRun = { ...servedRun, status: "action_required" };
+    const activeGrant = await app.inject({ method: "GET", url });
+    assert.equal(
+      activeGrant.json().actionAttempts[0].nonDispatchProven,
+      undefined,
+    );
+    servedRun = historicalRun;
     const payload = {
       venueBindingOptionId: servedRun.request.venueBindingOptionId,
       purpose: "sell",

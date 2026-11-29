@@ -735,6 +735,7 @@ const fundingPreparationRunResponseFields = {
           transactionReference: z.string().trim().min(8).max(512).nullable(),
           reportedAt: z.string().datetime().nullable(),
           resolvedAt: z.string().datetime().nullable(),
+          nonDispatchProven: z.literal(true).optional(),
         })
         .strict(),
     )
@@ -745,6 +746,8 @@ const fundingPreparationRunResponseFields = {
   replayed: z.boolean(),
   limitlessFeePreparation: z.literal(true).optional(),
   admissionProtocolVersion: z.literal(1).nullable().optional(),
+  readinessSource: z.literal("limitless_operator_approval").optional(),
+  journalStatus: fundingPreparationRunStatusSchema.optional(),
   recovery: z
     .object({
       code: z.literal("approval_reference_missing"),

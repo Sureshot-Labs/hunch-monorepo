@@ -11,6 +11,10 @@ import {
   verifyPreparationApprovalReceipts,
   type PreparationReceiptReader,
 } from "../preparation/approval-receipt.js";
+import {
+  matchesCurrentLimitlessSellApproval,
+  pendingLimitlessSellApprovalTargets,
+} from "../preparation/limitless-sell-approval-replacement.js";
 
 import {
   buildAccountValueReadModel,
@@ -515,12 +519,12 @@ export class FundingPlanningRuntime {
           renewal,
         ),
     });
-    return run.replayed ? this.reconcilePendingPreparationRun(run) : run;
+    return run.replayed ? this.reconcilePendingPreparationRun(run, true) : run;
   }
 
   async preparationRun(userId: string, runId: string) {
     const run = await fetchFundingPreparationRun(this.db, { userId, runId });
-    return run ? this.reconcilePendingPreparationRun(run) : null;
+    return run ? this.reconcilePendingPreparationRun(run, true) : null;
   }
 
   async admitPreparationAction(
@@ -626,19 +630,22 @@ export class FundingPlanningRuntime {
   async reconcilePreparationRun(
     userId: string,
     runId: string,
+    options: Readonly<{ observeCurrentApproval?: boolean }> = {},
   ): Promise<FundingPreparationRun | null> {
     const run = await fetchFundingPreparationRun(this.db, { userId, runId });
     if (!run || (run.resolvedAt != null && run.status !== "succeeded")) {
       return run;
     }
-    return this.reconcilePreparationRunSnapshot(run);
+    return this.reconcilePreparationRunSnapshot(
+      run,
+      options.observeCurrentApproval === true,
+    );
   }
 
   private async reconcilePendingPreparationRun(
     run: FundingPreparationRun,
+    observeCurrentApproval = false,
   ): Promise<FundingPreparationRun> {
-    // Nothing to look up. Late provider-reference reporting remains available.
-    if (needsManualSellApprovalRecovery(run)) return run;
     if (
       run.status !== "submitted" &&
       run.status !== "ambiguous" &&
@@ -655,7 +662,7 @@ export class FundingPlanningRuntime {
         );
       });
       return await Promise.race([
-        this.reconcilePreparationRunSnapshot(run),
+        this.reconcilePreparationRunSnapshot(run, observeCurrentApproval),
         durableFallback,
       ]);
     } catch (error) {
@@ -675,9 +682,25 @@ export class FundingPlanningRuntime {
 
   private async reconcilePreparationRunSnapshot(
     run: FundingPreparationRun,
+    observeCurrentApproval: boolean,
   ): Promise<FundingPreparationRun> {
-    // An expired, reference-less SELL approval already asks the client to
-    // stop polling. Explicit reconcile must honor the same read-only response.
+    // Check current permission even before expiry. This neither closes the old
+    // dispatch nor relaxes the conditions for user-confirmed replacement.
+    let preparation: PreparationResult | undefined;
+    // The finance worker reconciles receipts, not transient UI readiness.
+    const approvalTargets = observeCurrentApproval
+      ? pendingLimitlessSellApprovalTargets(run)
+      : null;
+    if (approvalTargets) {
+      try {
+        preparation = await this.refreshPreparationInspection(run);
+        if (matchesCurrentLimitlessSellApproval(approvalTargets, preparation))
+          return { ...run, readinessSource: "limitless_operator_approval" };
+      } catch {
+        // Unavailable evidence cannot clear a hold or authorize a new action.
+        return run;
+      }
+    }
     if (needsManualSellApprovalRecovery(run)) return run;
     // Another process may have resolved this run while this API instance
     // still holds pre-approval readiness. Refresh locally without re-reading
@@ -711,7 +734,7 @@ export class FundingPlanningRuntime {
     // an approval can confirm while the pre-submit inspection remains cached.
     // Re-read the authoritative venue/RPC state and resolve the existing run;
     // never materialize or submit a replacement action from this path.
-    const preparation = await this.refreshPreparationInspection(run);
+    preparation ??= await this.refreshPreparationInspection(run);
     if (
       run.request.executionJournal?.version === 1 &&
       preparation.status !== "unavailable" &&
