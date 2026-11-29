@@ -445,26 +445,47 @@ function publicPreparationRun(run: FundingPreparationRun) {
     );
   }
   const requiresAdmission = run.request.executionJournal?.version === 1;
-  const manualRecovery = needsManualSellApprovalRecovery(run);
+  const manualRecovery =
+    !run.readinessSource && needsManualSellApprovalRecovery(run);
   return {
     runId: run.runId,
-    status: run.status,
+    status: run.readinessSource ? ("succeeded" as const) : run.status,
+    ...(run.readinessSource
+      ? { readinessSource: run.readinessSource, journalStatus: run.status }
+      : {}),
     inspectionRevision: run.inspectionRevision,
     actions:
       requiresAdmission || manualRecovery
         ? []
         : run.actions.map((attempt) => attempt.action),
-    actionAttempts: run.actions.map((attempt) => ({
-      actionId: attempt.actionId,
-      ordinal: attempt.ordinal,
-      actionFingerprint: attempt.actionFingerprint,
-      action: requiresAdmission || manualRecovery ? null : attempt.action,
-      state: attempt.state,
-      broadcastMayHaveOccurred: attempt.broadcastMayHaveOccurred,
-      transactionReference: attempt.transactionReference,
-      reportedAt: attempt.reportedAt?.toISOString() ?? null,
-      resolvedAt: attempt.resolvedAt?.toISOString() ?? null,
-    })),
+    actionAttempts: run.actions.map((attempt) => {
+      const grant = run.request.executionJournal?.admissions[attempt.actionId];
+      const nonDispatchProven =
+        requiresAdmission &&
+        run.request.purpose === "sell" &&
+        /^limitless:\d+$/.test(run.request.marketContextId ?? "") &&
+        grant?.delivery === "embedded" &&
+        !attempt.broadcastMayHaveOccurred &&
+        !attempt.transactionReference &&
+        ((attempt.state === "cancelled" &&
+          grant.phase === "not_started" &&
+          attempt.report?.serverDispatchNotStarted === true) ||
+          (run.status === "expired" &&
+            attempt.state === "action_required" &&
+            grant.phase === "reserved"));
+      return {
+        actionId: attempt.actionId,
+        ordinal: attempt.ordinal,
+        actionFingerprint: attempt.actionFingerprint,
+        action: requiresAdmission || manualRecovery ? null : attempt.action,
+        state: attempt.state,
+        broadcastMayHaveOccurred: attempt.broadcastMayHaveOccurred,
+        transactionReference: attempt.transactionReference,
+        reportedAt: attempt.reportedAt?.toISOString() ?? null,
+        resolvedAt: attempt.resolvedAt?.toISOString() ?? null,
+        ...(nonDispatchProven ? { nonDispatchProven: true as const } : {}),
+      };
+    }),
     controllerWalletRef: run.controllerWalletRef,
     expiresAt: run.expiresAt.toISOString(),
     resolvedAt: run.resolvedAt?.toISOString() ?? null,
@@ -1826,7 +1847,9 @@ export const fundingRoutes: FastifyPluginAsync = async (app) => {
     reportPreparationAction: (userId, input) =>
       runtime.reportPreparationAction(userId, input),
     reconcilePreparationRun: (userId, runId) =>
-      runtime.reconcilePreparationRun(userId, runId),
+      runtime.reconcilePreparationRun(userId, runId, {
+        observeCurrentApproval: true,
+      }),
     liquidity: (userId, request) => runtime.liquidity(userId, request),
     tradeShortfallPreflight: async (userId, request) =>
       preflightTrustedTradeShortfall({

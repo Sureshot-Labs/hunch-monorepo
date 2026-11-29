@@ -81,6 +81,8 @@ export type FundingPreparationRun = Readonly<{
   resolvedAt: Date | null;
   actions: readonly FundingPreparationActionAttempt[];
   replayed: boolean;
+  /** Ephemeral API observation, not proof of the historical transaction. */
+  readinessSource?: "limitless_operator_approval";
 }>;
 
 type RunRow = {

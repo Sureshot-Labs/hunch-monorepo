@@ -1,18 +1,21 @@
 import { Interface, isAddress, ZeroAddress } from "ethers";
 import { stableWalletOpaqueId } from "../../account-value/canonical.js";
 import { resolveLimitlessPositionContract } from "../../services/limitless-protocol-config.js";
+import type { PreparationResult } from "../domain/contracts.js";
 import type { NormalizedAction } from "../domain/types.js";
-import type { FundingPreparationRun } from "../persistence/funding-preparation-run-repository.js";
+import type {
+  FundingPreparationActionAttempt,
+  FundingPreparationRun,
+} from "../persistence/funding-preparation-run-repository.js";
 
 const approval = new Interface([
   "function setApprovalForAll(address operator,bool approved)",
 ]);
 
-/** This is a new, user-confirmed permission, not a verdict about the original
- * dispatch. Repeating this exact true-setting action cannot transfer shares. */
-export function replaceableLimitlessSellApproval(
+/** Identify the exact previously admitted permission, not a new action. */
+export function unresolvedLimitlessSellApproval(
   run: FundingPreparationRun,
-  now = new Date(),
+  attempt: FundingPreparationActionAttempt,
 ) {
   const journal = run.request.executionJournal;
   if (
@@ -20,15 +23,10 @@ export function replaceableLimitlessSellApproval(
     !/^limitless:\d+$/.test(run.request.marketContextId ?? "") ||
     !run.controllerWalletRef ||
     journal?.version !== 1 ||
-    run.request.retiredForApprovalReplacement === true ||
     !["ambiguous", "submitted"].includes(run.status) ||
-    run.resolvedAt ||
-    run.expiresAt > now
+    run.resolvedAt
   )
     return null;
-  const pending = run.actions.filter((action) => action.state !== "succeeded");
-  if (pending.length !== 1) return null;
-  const [attempt] = pending;
   const grant = journal.admissions[attempt.actionId];
   const action = attempt.action;
   if (
@@ -66,10 +64,77 @@ export function replaceableLimitlessSellApproval(
         .toLowerCase() !== action.data.toLowerCase()
     )
       return null;
-    return action;
+    return { action, operator: operator as string, signer: grant.signer };
   } catch {
     return null;
   }
+}
+
+/** This is a new, user-confirmed permission, not a verdict about the original
+ * dispatch. Repeating this exact true-setting action cannot transfer shares. */
+export function replaceableLimitlessSellApproval(
+  run: FundingPreparationRun,
+  now = new Date(),
+) {
+  if (run.expiresAt > now || run.request.retiredForApprovalReplacement)
+    return null;
+  const pending = run.actions.filter((action) => action.state !== "succeeded");
+  if (pending.length !== 1) return null;
+  return unresolvedLimitlessSellApproval(run, pending[0])?.action ?? null;
+}
+
+export function pendingLimitlessSellApprovalTargets(
+  run: FundingPreparationRun,
+) {
+  const pending = run.actions.filter((attempt) => {
+    if (attempt.state === "succeeded") return false;
+    const grant = run.request.executionJournal?.admissions[attempt.actionId];
+    if (attempt.broadcastMayHaveOccurred || attempt.transactionReference)
+      return true;
+    if (attempt.state === "action_required" && !grant) return false;
+    return !(attempt.state === "cancelled" && grant?.phase === "not_started");
+  });
+  const targets = pending.map((attempt) =>
+    unresolvedLimitlessSellApproval(run, attempt),
+  );
+  return targets.length > 0 && targets.every((target) => target !== null)
+    ? targets
+    : null;
+}
+
+/** The current permission can satisfy setup without proving which transaction
+ * granted it. The original journal stays available for late receipts. */
+export function matchesCurrentLimitlessSellApproval(
+  targets: NonNullable<ReturnType<typeof pendingLimitlessSellApprovalTargets>>,
+  preparation: PreparationResult,
+) {
+  if (
+    preparation.status !== "ready" ||
+    preparation.purpose !== "sell" ||
+    preparation.binding?.venueId !== "limitless" ||
+    preparation.executionMode !== "privy_authorization"
+  )
+    return false;
+  const facts = preparation.evidence.facts;
+  const { operatorApprovalContract, approvedOperators } = facts;
+  if (
+    typeof operatorApprovalContract !== "string" ||
+    !Array.isArray(approvedOperators)
+  )
+    return false;
+  return targets.every(
+    (target) =>
+      target.signer.toLowerCase() ===
+        preparation.binding.accountRef.toLowerCase() &&
+      preparation.binding.controllerWalletId ===
+        stableWalletOpaqueId({
+          walletType: "ethereum",
+          networkId: target.action.networkId,
+          address: target.signer,
+        }) &&
+      target.action.to.toLowerCase() === operatorApprovalContract &&
+      approvedOperators.includes(target.operator.toLowerCase()),
+  );
 }
 
 /** The fresh server plan must still require the exact contract, operator,

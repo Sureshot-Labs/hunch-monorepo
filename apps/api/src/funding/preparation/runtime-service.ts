@@ -82,6 +82,7 @@ import type {
   AssetRef,
   FundingDestinationOption,
   FundingTarget,
+  JsonObject,
   Money,
   NormalizedAction,
   PreparationExecutionMode,
@@ -2117,10 +2118,33 @@ export class WalletPreparationRuntimeService {
       }),
     );
     const preparation = await adapter.inspect(inspectionInput);
+    // Observation metadata isn't part of action identity or its revision.
+    const sellOperatorEvidence: JsonObject =
+      input.purpose === "sell" && snapshot
+        ? {
+            operatorApprovalContract: normalizeAddress(
+              fundingSidecarRuntimeConfig.limitlessConditionalTokensAddress,
+            ),
+            approvedOperators: [
+              snapshot.approvedClob ? contracts.clobAddress : null,
+              snapshot.approvedNegRisk ? contracts.negRiskAddress : null,
+              snapshot.approvedAdapter ? marketContext.adapterAddress : null,
+              snapshot.approvedAmm ? marketContext.ammAddress : null,
+            ].flatMap((address) =>
+              address ? [normalizeAddress(address)] : [],
+            ),
+          }
+        : {};
     return {
       adapter,
       frozen: frozenDestination({
-        preparation,
+        preparation: {
+          ...preparation,
+          evidence: {
+            ...preparation.evidence,
+            facts: { ...preparation.evidence.facts, ...sellOperatorEvidence },
+          },
+        },
         observedRaw,
         lockedRaw: cashLockedRaw,
         reservedRaw,
