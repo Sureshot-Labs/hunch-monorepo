@@ -29,9 +29,11 @@ import { findMaxPolymarketMarketBuyUsdForFunds } from "./polymarket-trading-serv
 import {
   loadPolymarketQuoteContext,
   findMaxPolymarketLimitBuyShares,
+  quoteContextIsFresh,
 } from "./polymarket-quote.js";
 
 const POLYMARKET_PUSD_DECIMALS = 6;
+const MARKET_BUY_MIN_NOMINAL_RAW = 1_000_000n;
 
 export type PolymarketAccountMaxSpendFunds = Readonly<{
   funderPusdRaw: bigint;
@@ -111,6 +113,7 @@ function polymarketPusdMoney(raw: bigint): Money {
 function buildAccountFundingRequest(input: {
   connectedExternalWalletRefs?: string[];
   capacityQuote: boolean;
+  exactShortfallOverride?: boolean;
   controllerWalletRef: string;
   directAvailableRaw: bigint;
   marketId: string;
@@ -139,7 +142,11 @@ function buildAccountFundingRequest(input: {
     venueBindingOptionId: null,
     controllerWalletRef: input.controllerWalletRef,
     connectedExternalWalletRefs: input.connectedExternalWalletRefs ?? [],
-    serverAdditionalDestinationAmount: polymarketPusdMoney(additionalRaw),
+    ...(input.capacityQuote || input.exactShortfallOverride
+      ? {
+          serverAdditionalDestinationAmount: polymarketPusdMoney(additionalRaw),
+        }
+      : {}),
     ...(input.capacityQuote
       ? { serverQuoteAvailableSourceCapacity: true }
       : {}),
@@ -238,6 +245,29 @@ function completeFreshProjection(
   );
 }
 
+function verifiedMarketDestinationExpiresAt(
+  preview: Awaited<ReturnType<FundingPlanningRuntime["previewLiquidity"]>>,
+): number {
+  const {
+    projection,
+    plannerSnapshot: { destination },
+  } = preview;
+  if (
+    projection.venueId !== "polymarket" ||
+    !projection.destinationOptionId ||
+    !destination?.option.selectable ||
+    destination.option.destinationOptionId !== projection.destinationOptionId ||
+    destination.completeness !== "complete" ||
+    destination.freshness !== "fresh" ||
+    projection.reasonCodes.includes("cash_availability_unknown")
+  )
+    return 0;
+  return Math.min(
+    Date.parse(projection.expiresAt),
+    Date.parse(destination.spendability.expiresAt),
+  );
+}
+
 function maximumPreviewInternalFundingRaw(input: {
   excludedSourceLocationIds: readonly string[];
   maximumFeeBps: number;
@@ -288,9 +318,19 @@ export async function computePolymarketAccountMaxSpend(input: {
       ...defaultAccountMaxSpendDependencies,
       ...input.dependencies,
     };
-    // Fetch the current book/fees alongside balances, not after route discovery.
-    // This is request-local reuse; no stale cross-request MAX cache is introduced.
-    const [account, marketInfo, quoteContext] = await Promise.all([
+    const verifyMarketFunding = !input.orderType && !input.amountEstimateOnly;
+    const readQuoteContext = () =>
+      dependencies.loadPolymarketQuoteContext(input.pool, {
+        tokenId: input.tokenId,
+        ...(verifyMarketFunding ? { freshBook: true } : {}),
+        logWarn: ({ error, tokenId, conditionId }) =>
+          input.log?.warn?.(
+            { error, tokenId, conditionId },
+            "Failed to fetch Polymarket CLOB fee curve for account-wide max",
+          ),
+      });
+    // Start in parallel, but renew an expired book at the two decision points.
+    const [account, marketInfo, initialQuoteContext] = await Promise.all([
       dependencies.buildAccountValueReadModel({
         pool: input.pool,
         userId: input.userId,
@@ -303,30 +343,41 @@ export async function computePolymarketAccountMaxSpend(input: {
       dependencies.fetchPolymarketMarketInfo(input.pool, {
         tokenId: input.tokenId,
       }),
-      dependencies.loadPolymarketQuoteContext(input.pool, {
-        tokenId: input.tokenId,
-        logWarn: ({ error, tokenId, conditionId }) =>
-          input.log?.warn?.(
-            { error, tokenId, conditionId },
-            "Failed to fetch Polymarket CLOB fee curve for account-wide max",
-          ),
-      }),
+      readQuoteContext(),
     ]);
-    const findMaxForBudget = (executableFundsRaw: bigint) =>
-      input.orderType
-        ? findMaxPolymarketLimitBuyShares({
-            context: quoteContext,
-            tokenId: input.tokenId,
-            executableFundsRaw,
-            limitPrice: input.limitPrice ?? NaN,
-            orderType: input.orderType,
-          })
-        : dependencies.findMaxPolymarketMarketBuyUsdForFunds(input.pool, {
-            tokenId: input.tokenId,
-            executableFundsRaw,
-            context: quoteContext,
-            slippageBps: input.slippageBps ?? undefined,
-          });
+    let quoteContext = initialQuoteContext;
+    const findMaxForBudget = async (executableFundsRaw: bigint) => {
+      if (input.orderType)
+        return findMaxPolymarketLimitBuyShares({
+          context: quoteContext,
+          tokenId: input.tokenId,
+          executableFundsRaw,
+          limitPrice: input.limitPrice ?? NaN,
+          orderType: input.orderType,
+        });
+      const result = await dependencies.findMaxPolymarketMarketBuyUsdForFunds(
+        input.pool,
+        {
+          tokenId: input.tokenId,
+          executableFundsRaw,
+          context: quoteContext,
+          slippageBps: input.slippageBps ?? undefined,
+          // Match the normal BUY quote's tick rounding, while still requiring
+          // full FOK depth for the signed collateral amount.
+          ...(verifyMarketFunding ? { strictSlippage: false } : {}),
+        },
+      );
+      // Existing clients require a $1 nominal Market Buy even when the
+      // quote math can size a smaller FOK. Leave legacy callers unchanged.
+      if (
+        verifyMarketFunding &&
+        result.ok &&
+        BigInt(result.maxAmountUsdRaw) < MARKET_BUY_MIN_NOMINAL_RAW
+      ) {
+        return { ok: false, reason: "below_min_order" } as const;
+      }
+      return result;
+    };
     const controllerWalletRef = accountControllerWalletRef(
       account,
       input.signer,
@@ -448,7 +499,17 @@ export async function computePolymarketAccountMaxSpend(input: {
         tokenId: input.tokenId,
       }),
     );
-    if (!completeFreshProjection(capacityPreview.projection)) {
+    let destinationExpiresAtMs = verifyMarketFunding
+      ? verifiedMarketDestinationExpiresAt(capacityPreview)
+      : Infinity;
+    const capacityVerified = completeFreshProjection(
+      capacityPreview.projection,
+    );
+    if (
+      verifyMarketFunding
+        ? !(destinationExpiresAtMs > Date.now())
+        : !capacityVerified
+    ) {
       return unavailable(
         "balance_unavailable",
         "Account-wide funding balances could not be verified.",
@@ -478,15 +539,17 @@ export async function computePolymarketAccountMaxSpend(input: {
         input.connectedExternalWalletRefs,
       ),
     ];
-    const additionalCapacityRaw = maximumPreviewInternalFundingRaw({
-      excludedSourceLocationIds,
-      maximumFeeUsd: economics.maximumFeeUsd,
-      maximumFeeBps: economics.maximumFeeBps,
-      maximumSlippageBps: economics.maximumSlippageBps,
-      minimumDestinationUsd: economics.minimumDestinationUsd,
-      preview: capacityPreview,
-    });
-    if (additionalCapacityRaw == null) {
+    const additionalCapacityRaw = capacityVerified
+      ? maximumPreviewInternalFundingRaw({
+          excludedSourceLocationIds,
+          maximumFeeUsd: economics.maximumFeeUsd,
+          maximumFeeBps: economics.maximumFeeBps,
+          maximumSlippageBps: economics.maximumSlippageBps,
+          minimumDestinationUsd: economics.minimumDestinationUsd,
+          preview: capacityPreview,
+        })
+      : 0n;
+    if (additionalCapacityRaw == null && !verifyMarketFunding) {
       input.log?.warn?.(
         {
           reason: "capacity_candidate_overflow",
@@ -510,7 +573,9 @@ export async function computePolymarketAccountMaxSpend(input: {
         "Account-wide funding capacity is too complex to verify safely.",
       );
     }
-    const executableFundsRaw = directAvailableRaw + additionalCapacityRaw;
+    const executableFundsRaw =
+      directAvailableRaw + (additionalCapacityRaw ?? 0n);
+    const capacityUnknown = !capacityVerified || additionalCapacityRaw == null;
     if (executableFundsRaw <= 0n) {
       input.log?.warn?.(
         {
@@ -524,7 +589,7 @@ export async function computePolymarketAccountMaxSpend(input: {
           destinationReservedRaw: directFunder.reservedRaw.toString(),
           destinationSubmittedDebitRaw:
             directFunder.submittedDebitRaw.toString(),
-          additionalCapacityRaw: additionalCapacityRaw.toString(),
+          additionalCapacityRaw: additionalCapacityRaw?.toString(),
           excludedSourceLocationIds,
           funderLockedRaw: input.funds.funderLockedRaw.toString(),
           signerLockedRaw: input.funds.signerLockedRaw.toString(),
@@ -532,12 +597,17 @@ export async function computePolymarketAccountMaxSpend(input: {
         "Polymarket account-wide max has no executable funds",
       );
       return unavailable(
-        "no_executable_funds",
-        "No account-wide Polymarket funding route is available.",
+        capacityUnknown ? "balance_unavailable" : "no_executable_funds",
+        capacityUnknown
+          ? "Account-wide funding balances could not be verified."
+          : "No account-wide Polymarket funding route is available.",
       );
     }
 
-    const maxSpend = await findMaxForBudget(executableFundsRaw);
+    if (verifyMarketFunding && !quoteContextIsFresh(quoteContext)) {
+      quoteContext = await readQuoteContext();
+    }
+    let maxSpend = await findMaxForBudget(executableFundsRaw);
     if (!maxSpend.ok) {
       input.log?.warn?.(
         {
@@ -552,7 +622,7 @@ export async function computePolymarketAccountMaxSpend(input: {
           destinationReservedRaw: directFunder.reservedRaw.toString(),
           destinationSubmittedDebitRaw:
             directFunder.submittedDebitRaw.toString(),
-          additionalCapacityRaw: additionalCapacityRaw.toString(),
+          additionalCapacityRaw: additionalCapacityRaw?.toString(),
           marketOrderMinSize: marketInfo?.order_min_size ?? null,
           excludedSourceLocationIds,
           funderLockedRaw: input.funds.funderLockedRaw.toString(),
@@ -561,10 +631,14 @@ export async function computePolymarketAccountMaxSpend(input: {
         "Polymarket account-wide max is not executable",
       );
       return unavailable(
-        maxSpend.reason,
-        maxSpend.reason === "no_liquidity"
-          ? "No executable Polymarket liquidity is available for account-wide max spend."
-          : "Account-wide funds are below the minimum Polymarket order amount.",
+        capacityUnknown && maxSpend.reason === "below_min_order"
+          ? "balance_unavailable"
+          : maxSpend.reason,
+        capacityUnknown && maxSpend.reason === "below_min_order"
+          ? "Account-wide funding balances could not be verified."
+          : maxSpend.reason === "no_liquidity"
+            ? "No executable Polymarket liquidity is available for account-wide max spend."
+            : "Account-wide funds are below the minimum Polymarket order amount.",
       );
     }
 
@@ -573,10 +647,19 @@ export async function computePolymarketAccountMaxSpend(input: {
       totalRequiredRaw > directAvailableRaw
         ? totalRequiredRaw - directAvailableRaw
         : 0n;
+    let verifiedFundsRaw =
+      verifyMarketFunding && additionalRequiredRaw === 0n
+        ? directAvailableRaw
+        : executableFundsRaw;
+    let verifiedDirectRaw = directAvailableRaw;
+    let routeProof: { requiredRaw: bigint; expiresAtMs: number } | null = null;
     if (additionalRequiredRaw > 0n) {
       const exactPreview = await previewLiquidity(
         buildAccountFundingRequest({
           capacityQuote: false,
+          // Use ordinary BUY placement (including its minimum refill rules)
+          // for market Max. Leave the explicitly verified limit path intact.
+          exactShortfallOverride: !verifyMarketFunding,
           connectedExternalWalletRefs: input.connectedExternalWalletRefs ?? [],
           controllerWalletRef,
           directAvailableRaw,
@@ -586,37 +669,78 @@ export async function computePolymarketAccountMaxSpend(input: {
           tokenId: input.tokenId,
         }),
       );
-      const exactCapacityRaw = maximumPreviewInternalFundingRaw({
-        excludedSourceLocationIds,
-        maximumFeeUsd: economics.maximumFeeUsd,
-        maximumFeeBps: economics.maximumFeeBps,
-        maximumSlippageBps: economics.maximumSlippageBps,
-        minimumDestinationUsd: economics.minimumDestinationUsd,
-        preview: exactPreview,
-      });
-      const hasExactInternalRoute = exactPreview.projection.sourceOptions.some(
-        (option) => {
-          const source = exactPreview.plannerSnapshot.sources.find(
-            (candidate) =>
-              candidate.option.sourceOptionId === option.sourceOptionId,
-          );
-          return (
-            option.selectable &&
-            option.minimumDestination != null &&
-            BigInt(option.minimumDestination.raw) >= additionalRequiredRaw &&
-            source != null &&
-            !fundingEconomicSourceReservations(
-              source.commitPlan.reservations,
-            ).some(({ reservation }) =>
-              excludedSourceLocationIds.includes(reservation.locationId),
-            )
-          );
-        },
+      const exactFunder = verifyMarketFunding
+        ? directFunderAvailableRaw({
+            funder: input.funder,
+            funds: input.funds,
+            preview: exactPreview,
+          })
+        : directFunder;
+      const exactProjectionVerified = completeFreshProjection(
+        exactPreview.projection,
       );
+      if (verifyMarketFunding)
+        destinationExpiresAtMs =
+          verifiedMarketDestinationExpiresAt(exactPreview);
+      const exactDestinationVerified =
+        exactFunder?.locationId === directFunder.locationId &&
+        (verifyMarketFunding
+          ? destinationExpiresAtMs > Date.now()
+          : exactProjectionVerified);
+      const exactDirectRaw = exactFunder?.availableRaw ?? 0n;
+      const exactAdditionalRaw =
+        totalRequiredRaw > exactDirectRaw
+          ? totalRequiredRaw - exactDirectRaw
+          : 0n;
+      // The market plan has already validated the specific route against the
+      // full BUY's fee budget. Rechecking a capacity estimate would apply the
+      // fee ratio to the refill alone and reject otherwise executable routes.
+      const exactCapacityRaw = verifyMarketFunding
+        ? null
+        : maximumPreviewInternalFundingRaw({
+            excludedSourceLocationIds,
+            maximumFeeUsd: economics.maximumFeeUsd,
+            maximumFeeBps: economics.maximumFeeBps,
+            maximumSlippageBps: economics.maximumSlippageBps,
+            minimumDestinationUsd: economics.minimumDestinationUsd,
+            preview: exactPreview,
+          });
+      const routeExpiryMs = exactProjectionVerified
+        ? exactPreview.projection.sourceOptions.reduce(
+            (latestExpiry, option) => {
+              const source = exactPreview.plannerSnapshot.sources.find(
+                (candidate) =>
+                  candidate.option.sourceOptionId === option.sourceOptionId,
+              );
+              if (
+                option.selectable &&
+                (!verifyMarketFunding ||
+                  Date.parse(option.expiresAt) > Date.now()) &&
+                option.minimumDestination != null &&
+                BigInt(option.minimumDestination.raw) >= exactAdditionalRaw &&
+                source != null &&
+                !fundingEconomicSourceReservations(
+                  source.commitPlan.reservations,
+                ).some(({ reservation }) =>
+                  excludedSourceLocationIds.includes(reservation.locationId),
+                )
+              ) {
+                return Math.max(
+                  latestExpiry,
+                  verifyMarketFunding ? Date.parse(option.expiresAt) : Infinity,
+                );
+              }
+              return latestExpiry;
+            },
+            0,
+          )
+        : 0;
       if (
-        !completeFreshProjection(exactPreview.projection) ||
-        !hasExactInternalRoute ||
-        (exactCapacityRaw ?? -1n) < additionalRequiredRaw
+        !exactDestinationVerified ||
+        (exactAdditionalRaw > 0n &&
+          (routeExpiryMs <= Date.now() ||
+            (!verifyMarketFunding &&
+              (exactCapacityRaw ?? -1n) < exactAdditionalRaw)))
       ) {
         input.log?.warn?.(
           {
@@ -631,8 +755,8 @@ export async function computePolymarketAccountMaxSpend(input: {
             destinationReservedRaw: directFunder.reservedRaw.toString(),
             destinationSubmittedDebitRaw:
               directFunder.submittedDebitRaw.toString(),
-            additionalCapacityRaw: additionalCapacityRaw.toString(),
-            additionalRequiredRaw: additionalRequiredRaw.toString(),
+            additionalCapacityRaw: additionalCapacityRaw?.toString(),
+            additionalRequiredRaw: exactAdditionalRaw.toString(),
             exactCapacityRaw: exactCapacityRaw?.toString() ?? null,
             exactCompleteness: exactPreview.projection.completeness,
             exactFreshness: exactPreview.projection.freshness,
@@ -643,15 +767,88 @@ export async function computePolymarketAccountMaxSpend(input: {
           },
           "Polymarket account-wide max exact route verification failed",
         );
-        return unavailable(
-          "balance_unavailable",
-          "The exact account-wide funding route could not be verified.",
-        );
+        // A declined top-up must not hide a smaller valid Buy funded entirely
+        // by the current destination balance. Never reuse an older balance.
+        if (
+          verifyMarketFunding &&
+          exactDestinationVerified &&
+          !quoteContextIsFresh(quoteContext)
+        ) {
+          quoteContext = await readQuoteContext();
+        }
+        const directOnly =
+          verifyMarketFunding && exactDestinationVerified
+            ? await findMaxForBudget(exactDirectRaw)
+            : null;
+        if (!directOnly?.ok) {
+          return unavailable(
+            "balance_unavailable",
+            "The exact account-wide funding route could not be verified.",
+          );
+        }
+        maxSpend = directOnly;
+        verifiedFundsRaw = exactDirectRaw;
+      } else if (verifyMarketFunding) {
+        verifiedFundsRaw =
+          exactAdditionalRaw > 0n ? totalRequiredRaw : exactDirectRaw;
+        if (exactAdditionalRaw > 0n) {
+          routeProof = {
+            requiredRaw: totalRequiredRaw,
+            expiresAtMs: routeExpiryMs,
+          };
+        }
       }
+      verifiedDirectRaw = exactDirectRaw;
+    }
+
+    if (
+      verifyMarketFunding &&
+      (!quoteContextIsFresh(quoteContext) ||
+        (routeProof && routeProof.expiresAtMs <= Date.now()))
+    ) {
+      if (!quoteContextIsFresh(quoteContext))
+        quoteContext = await readQuoteContext();
+      const refreshed = await findMaxForBudget(verifiedFundsRaw);
+      // A refreshed book can change the required debit. Never attach a
+      // previously verified provider route to a different trade amount.
+      if (
+        refreshed.ok &&
+        refreshed.quote.totalRequiredUsdcRaw &&
+        (BigInt(refreshed.quote.totalRequiredUsdcRaw) <= verifiedDirectRaw ||
+          (routeProof &&
+            routeProof.expiresAtMs > Date.now() &&
+            BigInt(refreshed.quote.totalRequiredUsdcRaw) ===
+              routeProof.requiredRaw))
+      ) {
+        maxSpend = refreshed;
+      } else {
+        const directOnly = await findMaxForBudget(verifiedDirectRaw);
+        if (!directOnly.ok) {
+          return unavailable(
+            "balance_unavailable",
+            "The exact account-wide funding route could not be verified.",
+          );
+        }
+        maxSpend = directOnly;
+        verifiedFundsRaw = verifiedDirectRaw;
+      }
+    }
+    if (
+      verifyMarketFunding &&
+      (destinationExpiresAtMs <= Date.now() ||
+        !quoteContextIsFresh(quoteContext))
+    ) {
+      return unavailable(
+        "balance_unavailable",
+        "Account-wide funding balances could not be verified.",
+      );
     }
 
     const quote = maxSpend.quote;
     return {
+      // Account market Max has always returned quote metadata (including
+      // the resolved asset context). Keep the existing wire shape.
+      ...(verifyMarketFunding ? quote : {}),
       ok: true,
       reason: "ok",
       fundingScope: "account",
@@ -674,9 +871,9 @@ export async function computePolymarketAccountMaxSpend(input: {
       bestBid: quote.bestBid,
       bestAsk: quote.bestAsk,
       slippageBps: quote.slippageBps,
-      executableFundsRaw: executableFundsRaw.toString(),
+      executableFundsRaw: verifiedFundsRaw.toString(),
       funderPusdRaw: input.funds.funderPusdRaw.toString(),
-      funderPusdAvailableRaw: directAvailableRaw.toString(),
+      funderPusdAvailableRaw: verifiedDirectRaw.toString(),
       funderLockedRaw: input.funds.funderLockedRaw.toString(),
       signerLockedRaw: input.funds.signerLockedRaw.toString(),
       signerPusdTopUpRaw: input.funds.signerPusdTopUpRaw.toString(),

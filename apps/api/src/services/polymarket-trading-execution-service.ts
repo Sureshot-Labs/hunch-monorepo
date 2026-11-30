@@ -4396,7 +4396,9 @@ export async function computePolymarketMaxSpendRoute(input: {
     return {
       ok: true,
       payload: await computePolymarketAccountMaxSpend({
-        amountEstimateOnly: !(supportedLimit && body.verifyFunding === true),
+        // Market Max must pass the same funding check as a subsequent Buy.
+        // Keep the existing fast estimate for iterative limit-price editing.
+        amountEstimateOnly: supportedLimit && body.verifyFunding !== true,
         ...(supportedLimit
           ? { orderType: limitOrderType, limitPrice: body.limitPrice }
           : {}),
