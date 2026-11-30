@@ -67,6 +67,7 @@ export async function findMaxPolymarketMarketBuyUsdForFunds(
     assetContext?: PolymarketAssetContext;
     context?: PolymarketQuoteContext;
     slippageBps?: number | null;
+    strictSlippage?: boolean;
     logWarn?: PolymarketQuoteWarnLogger;
   },
 ) {
@@ -84,6 +85,7 @@ export async function findMaxPolymarketMarketBuyUsdForFunds(
     executableFundsRaw: input.executableFundsRaw,
     slippageBps: input.slippageBps,
     requireOrderbookDepth: true,
-    strictSlippage: true,
+    requireSignedSpendDepth: true,
+    strictSlippage: input.strictSlippage ?? true,
   });
 }

@@ -30,6 +30,7 @@ import {
   PolymarketFundingPlanError,
 } from "./services/polymarket-funding-router.js";
 import { polymarketMaxSpendBodySchema } from "./schemas/polymarket-private.js";
+import { findMaxPolymarketMarketBuyUsdForFunds } from "./services/polymarket-trading-service.js";
 import {
   buildAccountValueObservation,
   type buildAccountValueReadModel,
@@ -222,7 +223,7 @@ function accountMaxRelaySource(input: {
         sponsorship: "requested",
       },
     ],
-    expiresAt: "2026-09-01T12:00:00.000Z",
+    expiresAt: new Date(Date.now() + 120_000).toISOString(),
     recommended: false,
     selectable: true,
     reasonCodes: [],
@@ -631,10 +632,18 @@ const tests: TestCase[] = [
           destinationOptionId: "destination_polymarket_after_trade_12345678",
           venueId: "polymarket",
           reasonCodes: [],
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
           sourceOptions: [routeSource.option],
         },
         plannerSnapshot: {
           destination: {
+            completeness: "complete",
+            freshness: "fresh",
+            option: {
+              destinationOptionId:
+                "destination_polymarket_after_trade_12345678",
+              selectable: true,
+            },
             target: {
               kind: "owned_location",
               location: destinationLocation,
@@ -643,6 +652,7 @@ const tests: TestCase[] = [
               accountRef: DEPOSIT,
             },
             spendability: {
+              expiresAt: new Date(Date.now() + 120_000).toISOString(),
               observedAmount: { asset: destinationAsset, raw: "430000" },
               lockedRaw: "0",
               reservedRaw: "0",
@@ -1569,7 +1579,18 @@ const tests: TestCase[] = [
       assert.equal(missingSolPrice.ok, true);
       assert.equal(missingSolPrice.executableFundsRaw, "5780000");
       assert.equal(result.fundingScope, "account");
-      assert.equal(result.executableFundsRaw, "4860000");
+      for (const field of [
+        "exchangeAddress",
+        "negRisk",
+        "feeRoleAssumption",
+        "estimatedPayout",
+      ]) {
+        assert.ok(
+          Object.hasOwn(result, field),
+          `verified Market Max retains ${field}`,
+        );
+      }
+      assert.equal(result.executableFundsRaw, result.totalRequiredUsdcRaw);
       assert.equal(previewRequests.length, 2);
       for (const request of previewRequests) {
         assert.equal(
@@ -1585,9 +1606,286 @@ const tests: TestCase[] = [
       }
       assert.equal(
         previewRequests[1]?.serverAdditionalDestinationAmount?.raw,
-        (BigInt(String(result.totalRequiredUsdcRaw)) - 430_000n).toString(),
+        undefined,
+        "market Max must prove the ordinary Buy route, including its placement limits",
+      );
+      assert.equal(
+        previewRequests[1]?.requestedDestinationAmount?.raw,
+        result.totalRequiredUsdcRaw,
+        "prove the full debit including fees, not the displayed nominal",
       );
       assert.ok(BigInt(String(result.maxAmountUsdRaw)) >= 2_500_000n);
+      const previewWithDirect = (raw: string): FundingLiquidityPreview => {
+        const destination = preview.plannerSnapshot.destination;
+        assert.ok(destination);
+        return {
+          ...preview,
+          plannerSnapshot: {
+            ...preview.plannerSnapshot,
+            destination: {
+              ...destination,
+              spendability: {
+                ...destination.spendability,
+                observedAmount: { asset: destinationAsset, raw },
+                availableAmount: { asset: destinationAsset, raw },
+              },
+            },
+          },
+        };
+      };
+      let mar31Calls = 0;
+      const mar31 = await computePolymarketAccountMaxSpend({
+        ...requestInput,
+        funds: {
+          ...requestInput.funds,
+          funderPusdRaw: 4_306n,
+          funderPusdAvailableRaw: 4_306n,
+        },
+        dependencies: {
+          ...requestInput.dependencies,
+          buildAccountValueReadModel: async () => ({
+            ...estimateAccount,
+            cashAvailability: {
+              ...estimateAccount.cashAvailability,
+              cashAvailableEstimatedUsd: "2.54",
+            },
+          }),
+          createFundingRuntime: () => ({
+            previewLiquidity: async () => {
+              mar31Calls++;
+              const dust = previewWithDirect("4306");
+              return {
+                projection: {
+                  ...dust.projection,
+                  mode: "unavailable",
+                  reasonCodes: [
+                    "provider_quote_rejected",
+                    "insufficient_liquidity",
+                  ],
+                  sourceOptions: [],
+                },
+                plannerSnapshot: { ...dust.plannerSnapshot, sources: [] },
+              };
+            },
+          }),
+        },
+      });
+      assert.equal(
+        mar31.ok,
+        false,
+        "MAR31: visible SOL/USDC did not have a route",
+      );
+      assert.equal(mar31.reason, "below_min_order");
+      assert.equal(mar31.maxAmountUsd, undefined);
+      assert.equal(mar31Calls, 1, "definitive route rejection is not retried");
+
+      const feeSensitiveContext = quoteContext({
+        orderbook: {
+          ...quoteContext().orderbook,
+          asks: [{ price: 0.1, size: 10_000 }],
+        },
+        platformFeeCurve: takerOnlyPlatformFeeCurve(0.25, 2),
+      });
+      const ordinaryQuote = calculatePolymarketQuote({
+        context: feeSensitiveContext,
+        tokenId: requestInput.tokenId,
+        side: "BUY",
+        orderType: "FOK",
+        amountType: "usd",
+        amountUsdRawInput: 1_000_000n,
+        slippageBps: 30,
+      });
+      const strictOnlyBudget = 1_020_252n;
+      const legacyMax = await findMaxPolymarketMarketBuyUsdForFunds(
+        requestInput.pool,
+        {
+          context: feeSensitiveContext,
+          tokenId: requestInput.tokenId,
+          executableFundsRaw: strictOnlyBudget,
+          slippageBps: 30,
+        },
+      );
+      assert.ok(legacyMax.ok && legacyMax.maxAmountUsdRaw === "1000000");
+      assert.ok(BigInt(ordinaryQuote.totalRequiredUsdcRaw!) > strictOnlyBudget);
+      const feeSensitiveMax = await computePolymarketAccountMaxSpend({
+        ...requestInput,
+        slippageBps: 30,
+        funds: {
+          ...requestInput.funds,
+          funderPusdRaw: strictOnlyBudget,
+          funderPusdAvailableRaw: strictOnlyBudget,
+        },
+        dependencies: {
+          ...requestInput.dependencies,
+          loadPolymarketQuoteContext: async () => feeSensitiveContext,
+          findMaxPolymarketMarketBuyUsdForFunds,
+          createFundingRuntime: () => ({
+            previewLiquidity: async () => {
+              const sized = previewWithDirect(strictOnlyBudget.toString());
+              return {
+                ...sized,
+                projection: { ...sized.projection, sourceOptions: [] },
+                plannerSnapshot: { ...sized.plannerSnapshot, sources: [] },
+              };
+            },
+          }),
+        },
+      });
+      assert.equal(
+        feeSensitiveMax.reason,
+        "below_min_order",
+        "normal BUY rounding can increase the fee above the strict Max budget",
+      );
+
+      let lowerBalanceCalls = 0;
+      const lowerBalance = await computePolymarketAccountMaxSpend({
+        ...requestInput,
+        dependencies: {
+          ...requestInput.dependencies,
+          createFundingRuntime: () => ({
+            previewLiquidity: async () =>
+              ++lowerBalanceCalls === 1 ? preview : previewWithDirect("4306"),
+          }),
+        },
+      });
+      assert.equal(
+        lowerBalance.ok,
+        false,
+        "do not add old cash to an exact route for the smaller current balance",
+      );
+      const directFallback = await computePolymarketAccountMaxSpend({
+        ...requestInput,
+        funds: {
+          ...requestInput.funds,
+          funderPusdRaw: 2_000_000n,
+          funderPusdAvailableRaw: 2_000_000n,
+        },
+        dependencies: {
+          ...requestInput.dependencies,
+          createFundingRuntime: () => ({
+            previewLiquidity: async (_userId, request) => {
+              const sized = previewWithDirect(
+                request.serverQuoteAvailableSourceCapacity
+                  ? "2000000"
+                  : "1540000",
+              );
+              return request.serverQuoteAvailableSourceCapacity
+                ? sized
+                : {
+                    ...sized,
+                    projection: { ...sized.projection, sourceOptions: [] },
+                    plannerSnapshot: { ...sized.plannerSnapshot, sources: [] },
+                  };
+            },
+          }),
+        },
+      });
+      assert.equal(
+        directFallback.ok,
+        true,
+        "a refused top-up must not hide an executable direct Buy",
+      );
+      assert.equal(directFallback.executableFundsRaw, "1540000");
+      assert.ok(
+        BigInt(String(directFallback.totalRequiredUsdcRaw)) <= 1_540_000n,
+      );
+      for (const reason of ["rpc_unavailable", "creation_mode_off"] as const) {
+        const directWithNoRoute = await computePolymarketAccountMaxSpend({
+          ...requestInput,
+          funds: {
+            ...requestInput.funds,
+            funderPusdRaw: 2_000_000n,
+            funderPusdAvailableRaw: 2_000_000n,
+          },
+          dependencies: {
+            ...requestInput.dependencies,
+            createFundingRuntime: () => ({
+              previewLiquidity: async () => {
+                const sized = previewWithDirect("2000000");
+                return {
+                  ...sized,
+                  projection: {
+                    ...sized.projection,
+                    mode: "unavailable",
+                    ...(reason === "rpc_unavailable"
+                      ? { completeness: "partial", freshness: "stale" }
+                      : {}),
+                    reasonCodes: [reason],
+                    sourceOptions: [],
+                  },
+                  plannerSnapshot: { ...sized.plannerSnapshot, sources: [] },
+                };
+              },
+            }),
+          },
+        });
+        assert.equal(
+          directWithNoRoute.ok,
+          true,
+          `direct BUY must not depend on funding routes: ${reason}`,
+        );
+        assert.equal(directWithNoRoute.executableFundsRaw, "2000000");
+        assert.ok(
+          BigInt(String(directWithNoRoute.totalRequiredUsdcRaw)) <= 2_000_000n,
+        );
+      }
+      for (const [expireAt, changeBook] of [
+        [1, false],
+        [2, false],
+        [2, true],
+      ] as const) {
+        let calls = 0;
+        let bookReads = 0;
+        const expires = new Date(Date.now() + 120_000).toISOString();
+        const originalBook = {
+          payload: {},
+          observedAt: new Date().toISOString(),
+          sourceAsOf: null,
+          expiresAt: expires,
+        };
+        const refreshedBook = await computePolymarketAccountMaxSpend({
+          ...requestInput,
+          dependencies: {
+            ...requestInput.dependencies,
+            loadPolymarketQuoteContext: async (_pool, options) => {
+              assert.equal(options.freshBook, true);
+              if (++bookReads === 1)
+                return quoteContext({ bookSnapshot: originalBook });
+              return quoteContext({
+                bookSnapshot: { ...originalBook, expiresAt: expires },
+                ...(changeBook
+                  ? {
+                      orderbook: {
+                        ...quoteContext().orderbook,
+                        asks: [{ price: 0.5, size: 4 }],
+                      },
+                    }
+                  : {}),
+              });
+            },
+            createFundingRuntime: () => ({
+              previewLiquidity: async () => {
+                if (++calls === expireAt)
+                  originalBook.expiresAt = new Date(0).toISOString();
+                return preview;
+              },
+            }),
+          },
+        });
+        assert.equal(
+          bookReads,
+          2,
+          "refresh an expired book during either funding phase",
+        );
+        assert.equal(calls, 2);
+        if (changeBook) {
+          assert.ok(
+            !refreshedBook.ok ||
+              BigInt(String(refreshedBook.totalRequiredUsdcRaw)) <= 430_000n,
+            "do not use an old route for a new debit",
+          );
+        } else assert.equal(refreshedBook.ok, true);
+      }
       for (const failureAt of [1, 2]) {
         let calls = 0;
         const recovered = await computePolymarketAccountMaxSpend({
@@ -1641,6 +1939,7 @@ const tests: TestCase[] = [
         },
       });
       assert.equal(persistentFailure.ok, false);
+      assert.equal(persistentFailure.reason, "balance_unavailable");
       assert.equal(
         persistentCalls,
         2,
@@ -1670,7 +1969,7 @@ const tests: TestCase[] = [
       assert.equal(
         unavailableRoute.ok,
         false,
-        "aggregate capacity cannot certify an unavailable ordinary Buy route",
+        "do not return a sub-$1 nominal Max if the top-up was declined",
       );
       const verifiedLimit = await computePolymarketAccountMaxSpend({
         ...requestInput,
@@ -1683,6 +1982,10 @@ const tests: TestCase[] = [
         BigInt(String(verifiedLimit.totalRequiredUsdcRaw)) <= 4_860_000n,
       );
       assert.ok(BigInt(String(verifiedLimit.maxSharesRaw)) > 0n);
+      assert.ok(
+        previewRequests.at(-1)?.serverAdditionalDestinationAmount,
+        "verified limit orders retain the existing exact-shortfall path",
+      );
     },
   },
   {

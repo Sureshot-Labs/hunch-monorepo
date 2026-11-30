@@ -54,7 +54,7 @@ export type PolymarketQuoteContext = {
   assetContext?: PolymarketAssetContext | null;
 };
 
-function quoteContextIsFresh(context: PolymarketQuoteContext): boolean {
+export function quoteContextIsFresh(context: PolymarketQuoteContext): boolean {
   if (!context.bookSnapshot) return true; // caller-built legacy/test contexts
   const expiry = Date.parse(context.bookSnapshot.expiresAt);
   return Number.isFinite(expiry) && expiry > Date.now();
@@ -1439,6 +1439,7 @@ function searchMaxPolymarketMarketBuyUsd(inputs: {
   slippageBps?: number | null;
   strictSlippage?: boolean;
   requireOrderbookDepth?: boolean;
+  requireSignedSpendDepth?: boolean;
 }): PolymarketMaxSpendDetailedResult {
   const bestAsk = findBestAsk(inputs.context.orderbook.asks);
   const amountStep =
@@ -1496,7 +1497,7 @@ function searchMaxPolymarketMarketBuyUsd(inputs: {
       !hasAvailableAskDepthForBuy(
         inputs.context.orderbook,
         quote,
-        inputs.strictSlippage,
+        inputs.requireSignedSpendDepth || inputs.strictSlippage,
       )
     ) {
       sawDepthLimitedQuote = true;
@@ -1538,6 +1539,7 @@ export function findMaxPolymarketMarketBuyUsdDetailed(inputs: {
   slippageBps?: number | null;
   strictSlippage?: boolean;
   requireOrderbookDepth?: boolean;
+  requireSignedSpendDepth?: boolean;
 }): PolymarketMaxSpendDetailedResult {
   return searchMaxPolymarketMarketBuyUsd(inputs);
 }
