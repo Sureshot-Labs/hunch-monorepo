@@ -101,6 +101,40 @@ export async function readCuratedMarket(db: DbQuery, id: string) {
   return { ...describeMarket(rows[0].market), side: null };
 }
 
+export async function listCuratedPolymarketEventMarkets(
+  db: DbQuery,
+  input: { eventSlug: string; marketSlug?: string; q?: string },
+) {
+  const { rows: events } = await db.query<{ id: string; title: string }>(
+    `select id,title from unified_events where slug=$1 and venue='polymarket' limit 2`,
+    [input.eventSlug],
+  );
+  const [event] = events;
+  if (!event) throw new SocialError("curated_event_not_found", 404);
+  if (events.length > 1) throw new SocialError("curated_event_ambiguous", 409);
+
+  const limit = 30;
+  const { rows } = await db.query<{ market: LiveMarket }>(
+    `select ${marketProjection} as market from (
+      select candidate.* from unified_markets candidate
+      where candidate.event_id=$1 and candidate.venue='polymarket'
+        and ($2::text is null or candidate.slug=$2)
+        and ($3::text is null or strpos(lower(candidate.title),lower($3))>0
+          or strpos(lower(candidate.slug),lower($3))>0)
+      order by candidate.id limit $4
+    ) market_row ${marketJoins} order by market_row.id`,
+    [event.id, input.marketSlug ?? null, input.q ?? null, limit + 1],
+  );
+  return {
+    eventTitle: event.title,
+    items: rows.slice(0, limit).map(({ market }) => ({
+      ...describeMarket(market),
+      side: null,
+    })),
+    hasMore: rows.length > limit,
+  };
+}
+
 function mapProfile(row: ProfileRow) {
   return {
     id: row.id,

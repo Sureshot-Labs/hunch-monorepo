@@ -77,6 +77,17 @@ export const curatedPublishBody = curatedRevisionBody.extend({
   expectedProfileRevision: revision,
 });
 export const curatedMarketQuery = z.object({ marketId });
+const polymarketSlug = z
+  .string()
+  .max(240)
+  .regex(/^[a-z0-9][a-z0-9-]*$/);
+export const curatedPolymarketEventQuery = z
+  .object({
+    eventSlug: polymarketSlug,
+    marketSlug: polymarketSlug.optional(),
+    q: z.string().trim().min(1).max(80).optional(),
+  })
+  .strict();
 export const curatedListQuery = z.object({
   cursor: z.string().max(600).optional(),
   limit: z.coerce.number().int().min(1).max(50).default(30),
@@ -89,6 +100,11 @@ export const curatedMarketSchema = z.object({
   image: z.string().nullable(),
   availability: z.enum(["open", "closed", "unavailable"]),
   side: side.nullable(),
+});
+export const curatedPolymarketEventSchema = z.object({
+  eventTitle: z.string(),
+  items: z.array(curatedMarketSchema),
+  hasMore: z.boolean(),
 });
 export const curatedAuthorSchema = z.object({
   id: uuid,

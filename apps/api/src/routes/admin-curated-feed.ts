@@ -14,6 +14,8 @@ import {
   curatedListQuery,
   curatedMarketQuery,
   curatedMarketSchema,
+  curatedPolymarketEventQuery,
+  curatedPolymarketEventSchema,
   curatedPostCreate,
   curatedPostPatch,
   curatedProfileCreate,
@@ -27,6 +29,7 @@ import {
   getCuratedPost,
   getCuratedProfile,
   listCurated,
+  listCuratedPolymarketEventMarkets,
   readCuratedMarket,
   saveCuratedProfile,
 } from "../services/curated-feed.js";
@@ -133,6 +136,20 @@ export function registerAdminCuratedFeedRoutes(
     },
     (request, reply) =>
       send(request, reply, () => readCuratedMarket(db, request.query.marketId)),
+  );
+  z.get(
+    `${prefix}/polymarket-event`,
+    {
+      preHandler: read,
+      schema: {
+        querystring: curatedPolymarketEventQuery,
+        response: { 200: curatedPolymarketEventSchema },
+      },
+    },
+    (request, reply) =>
+      send(request, reply, () =>
+        listCuratedPolymarketEventMarkets(db, request.query),
+      ),
   );
   z.get(
     `${prefix}/profiles/:id`,

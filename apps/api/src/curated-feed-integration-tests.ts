@@ -33,6 +33,10 @@ const personal = randomUUID();
 const owner = randomUUID();
 const eventId = `limitless:${randomUUID()}`;
 const marketId = `limitless:${randomUUID()}`;
+const polymarketEventId = `polymarket:${randomUUID()}`;
+const duplicateEventId = `polymarket:${randomUUID()}`;
+const eventSlug = `fixture-election-${randomUUID()}`;
+const candidateSlug = "will-alexandria-win";
 const hunchId = randomUUID();
 const postIds: string[] = [randomUUID(), randomUUID(), randomUUID()];
 const handle = `fixture_${actor.slice(0, 7)}`;
@@ -126,6 +130,82 @@ try {
      values($1,'limitless',$1,$2,'A fixture market','ACTIVE','binary','["YES","NO"]')`,
     [marketId, eventId],
   );
+  await db.query(
+    `insert into unified_events(id,venue,venue_event_id,title,status,slug)
+      values($1,'polymarket',$1,'Fixture election','ACTIVE',$2)`,
+    [polymarketEventId, eventSlug],
+  );
+  await db.query(
+    `insert into unified_markets(id,venue,venue_market_id,event_id,title,status,market_type,slug)
+      select $1||':'||lpad(candidate_no::text,2,'0'),'polymarket',$1||':'||candidate_no,$1,
+        case when candidate_no=32 then 'Alexandria Ocasio-Cortez' else 'Other candidate '||candidate_no end,
+        'ACTIVE','binary',case when candidate_no=32 then $2 else 'other-'||candidate_no end
+      from generate_series(1,32) fixture(candidate_no)`,
+    [polymarketEventId, candidateSlug],
+  );
+  const eventRoute = `/polymarket-event?eventSlug=${eventSlug}`;
+  const allEventMarkets = await call("GET", eventRoute);
+  assert.equal(allEventMarkets.statusCode, 200, allEventMarkets.body);
+  assert.equal(allEventMarkets.json().items.length, 30);
+  assert.equal(allEventMarkets.json().hasMore, true);
+  assert.equal(
+    allEventMarkets
+      .json()
+      .items.some((item: { title: string }) =>
+        item.title.includes("Alexandria"),
+      ),
+    false,
+  );
+  for (const selector of [
+    `q=${encodeURIComponent("OCASIO")}`,
+    `marketSlug=${candidateSlug}`,
+  ]) {
+    const result = await call("GET", `${eventRoute}&${selector}`);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.equal(result.json().eventTitle, "Fixture election");
+    assert.deepEqual(
+      result
+        .json()
+        .items.map((item: { marketId: string; side: unknown }) => [
+          item.marketId,
+          item.side,
+        ]),
+      [[`${polymarketEventId}:32`, null]],
+    );
+    assert.equal(result.json().hasMore, false);
+  }
+  assert.equal(
+    (await call("GET", `${eventRoute}&q=%25`)).json().items.length,
+    0,
+  );
+  assert.equal(
+    (await call("GET", "/polymarket-event?eventSlug=missing-fixture")).json()
+      .error,
+    "curated_event_not_found",
+  );
+  assert.equal(
+    (
+      await call(
+        "GET",
+        "/polymarket-event?eventSlug=https%3A%2F%2Fpolymarket.com",
+      )
+    ).statusCode,
+    400,
+  );
+  assert.equal(
+    (await call("GET", eventRoute, undefined, "legacy")).statusCode,
+    403,
+  );
+  await db.query(
+    `insert into unified_events(id,venue,venue_event_id,title,status,slug)
+      values($1,'polymarket',$1,'Duplicate fixture','ACTIVE',$2)`,
+    [duplicateEventId, eventSlug],
+  );
+  assert.equal(
+    (await call("GET", eventRoute)).json().error,
+    "curated_event_ambiguous",
+  );
+  await db.query("delete from unified_events where id=$1", [duplicateEventId]);
   assert.equal(
     (await call("GET", "/posts", undefined, "legacy")).statusCode,
     403,
@@ -531,6 +611,12 @@ try {
     ]);
     await db.query("delete from unified_markets where id=$1", [marketId]);
     await db.query("delete from unified_events where id=$1", [eventId]);
+    await db.query("delete from unified_markets where event_id=$1", [
+      polymarketEventId,
+    ]);
+    await db.query("delete from unified_events where id=any($1::text[])", [
+      [polymarketEventId, duplicateEventId],
+    ]);
     await db.query("delete from users where id=$1", [owner]);
   } finally {
     await db.end();
