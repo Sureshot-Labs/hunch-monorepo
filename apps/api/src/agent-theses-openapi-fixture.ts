@@ -17,10 +17,19 @@ Object.assign(process.env, {
   PRIVY_APP_ID: "agent-openapi-test",
   PRIVY_APP_SECRET: "agent-openapi-test",
 });
+const feedSelections: string[] = [];
 mock.module(new URL("./db.ts", import.meta.url).href, {
   namedExports: {
     pool: {
-      query: () => {
+      query: (sql: string) => {
+        if (sql.includes("select payload,effective_at from runtime_policies"))
+          return { rows: [] };
+        if (sql === "select pg_current_snapshot()::text as snapshot")
+          return { rows: [{ snapshot: "100:100:" }] };
+        if (sql.startsWith("with chosen as (")) {
+          feedSelections.push(sql);
+          return { rows: [] };
+        }
         throw new Error("Unexpected database access");
       },
     },
@@ -59,8 +68,29 @@ try {
   assert.ok(post.includes("purchaseRef"));
   assert.ok(!post.includes("purchaseMode"));
   assert.ok(JSON.stringify(spec).includes("paperPerformance"));
+  const home = JSON.stringify(spec.paths?.["/social/feed"]?.get);
+  assert.ok(home.includes("includeCurated") && home.includes('"curated"'));
+  for (const scoped of ["/users/{id}/theses", "/markets/{marketId}/theses"])
+    assert.ok(!JSON.stringify(spec.paths?.[scoped]?.get).includes('"curated"'));
+  for (const [url, selectsCurated] of [
+    ["/social/feed", false],
+    ["/social/feed?includeCurated=1", true],
+    ["/social/feed?includeCurated=1&marketId=limitless%3Atest", false],
+  ] as const) {
+    const response = await app.inject({ method: "GET", url });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.deepEqual(response.json(), { items: [], nextCursor: null });
+    assert.equal(
+      feedSelections.at(-1)?.includes("from curated_feed_posts"),
+      selectsCurated,
+    );
+  }
+  assert.equal(
+    (await app.inject("/social/feed?includeCurated=true")).statusCode,
+    400,
+  );
   console.log(
-    "agent-theses OpenAPI: additive profile/thesis fields; POST remains real-only",
+    "Social OpenAPI and HTTP: paper fields additive, Publish remains real-only, curated is opt-in Home only",
   );
 } finally {
   await app.close();

@@ -46,9 +46,14 @@ Before issuing the first key, the operator must verify that:
    pepper invalidates all existing keys.
 4. `ADMIN_SERVICE_CREDENTIAL_MAX_TTL_DAYS` defines the maximum key TTL; the
    default is 90 days.
-5. Publishing additionally requires `CONTENT_PUBLISHING_ENABLED=true`. When
+5. Publishing CMS articles additionally requires `CONTENT_PUBLISHING_ENABLED=true`. When
    `CONTENT_REQUIRE_APPROVAL=true`, content must be approved before it can be
    published.
+
+Manual Curated Posts are a separate Home-feed workflow for signed-in human
+editors. Their admin routes also require `CONTENT_ENABLED=true`. They use
+the Content permissions, not article publishing, approvals or scheduling.
+Already published cards are available to opted-in Home-feed clients.
 
 Do not use an API key as the pepper, and do not store the pepper in the
 repository.

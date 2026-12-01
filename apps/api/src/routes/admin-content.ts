@@ -55,6 +55,8 @@ import {
   recordContentRevisionConflict,
 } from "../services/content-observability.js";
 import { sendContentError as sendSharedContentError } from "./content-error.js";
+import { registerAdminCuratedFeedRoutes } from "./admin-curated-feed.js";
+import { adminHasPermission } from "../services/admin-auth.js";
 
 const CONTENT_BODY_LIMIT = 1_500_000;
 
@@ -94,6 +96,19 @@ export const adminContentRoutes: FastifyPluginAsync = async (app) => {
   const canPublish = createAdminMiddleware({
     requiredAdminPermission: "content:publish",
     allowLegacyFallback: false,
+  });
+  registerAdminCuratedFeedRoutes(app, {
+    db: contentPool,
+    authorize: (permission) =>
+      permission === "content:read"
+        ? canRead
+        : permission === "content:write"
+          ? canWrite
+          : canPublish,
+    canPublish: (request) => {
+      const role = request.adminActor?.role;
+      return role !== undefined && adminHasPermission(role, "content:publish");
+    },
   });
 
   z.get(

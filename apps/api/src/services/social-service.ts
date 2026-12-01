@@ -6,6 +6,7 @@ import { tx, type Pool } from "@hunch/infra";
 import type { DbQuery } from "../db.js";
 import { readDflowNativeAcceptingOrders } from "../lib/market-availability.js";
 import { publicHunchAcceptingOrders } from "./hunch-market-availability.js";
+import { loadCuratedFeedItems } from "./curated-feed.js";
 import {
   DEFAULT_SOCIAL_POLICY,
   resolveSocialPolicy,
@@ -94,6 +95,7 @@ export type SocialFeedInput = Page & {
   authorId?: string;
   marketId?: string;
   eventId?: string;
+  includeCurated?: boolean;
 };
 
 const profileColumns = `u.id, u.is_agent, u.handle, u.display_name, u.bio, coalesce(a.public_url,u.avatar_url) as avatar_url,
@@ -1091,11 +1093,41 @@ export class SocialService {
     });
   }
 
+  feed(
+    viewerId: string | null,
+    input: SocialFeedInput & { includeCurated?: false },
+  ): Promise<{
+    items: Array<
+      | Awaited<ReturnType<SocialService["loadTheses"]>>[number]
+      | Awaited<ReturnType<SocialService["loadHunches"]>>[number]
+    >;
+    nextCursor: string | null;
+  }>;
+  feed(
+    viewerId: string | null,
+    input: SocialFeedInput,
+  ): Promise<{
+    items: Array<
+      | Awaited<ReturnType<SocialService["loadTheses"]>>[number]
+      | Awaited<ReturnType<SocialService["loadHunches"]>>[number]
+      | Awaited<ReturnType<typeof loadCuratedFeedItems>>[number]
+    >;
+    nextCursor: string | null;
+  }>;
   async feed(viewerId: string | null, input: SocialFeedInput) {
     if (input.mode === "following" && !viewerId)
       throw new SocialError("unauthorized", 401);
     const policy = await readPagePolicy(this.db);
     const limit = limitFor(input.limit, policy);
+    const collapseRevisions =
+      input.mode === "all" &&
+      !input.authorId &&
+      !input.marketId &&
+      !input.eventId;
+    const includeCurated =
+      input.includeCurated === true &&
+      input.source === "all" &&
+      collapseRevisions;
     const scope = socialFingerprint([
       "feed",
       viewerId,
@@ -1104,12 +1136,8 @@ export class SocialService {
       input.authorId ?? null,
       input.marketId ?? null,
       input.eventId ?? null,
+      ...(includeCurated ? ["curated"] : []),
     ]);
-    const collapseRevisions =
-      input.mode === "all" &&
-      !input.authorId &&
-      !input.marketId &&
-      !input.eventId;
     const cursorSecret = collapseRevisions
       ? (this.options.feedCursorSecret ?? process.env.JWT_SECRET)
       : undefined;
@@ -1233,6 +1261,13 @@ export class SocialService {
       !input.authorId
     )
       branches.push(`(${hunchBranch})`);
+    if (includeCurated)
+      branches.push(`(select curated.id,curated.published_at as sort_at,'curated'::text as item_kind
+        from curated_feed_posts curated where curated.status='published' and curated.published_at<=$9::timestamptz
+        and (pg_visible_in_snapshot(curated.published_xid,$10::pg_snapshot)
+          or curated.published_xid=pg_current_xact_id_if_assigned())
+        ${cursor ? "and curated.published_at<=$5::timestamptz and (curated.published_at,'curated'::text,curated.id)<($5::timestamptz,$6::text,$7::uuid)" : ""}
+        order by curated.published_at desc,curated.id desc limit $8)`);
     if (!branches.length) return { items: [], nextCursor: null };
     const { rows } = await this.db.query(
       `with chosen as (${branches.join(" union all ")}) select id,item_kind,$1::uuid as viewer_id,$2::text as market_filter,$3::text as event_filter,$4::uuid as author_filter,$5::timestamptz as cursor_at,$6::text as cursor_kind,$7::uuid as cursor_id,sort_at::text as sort_at from chosen order by chosen.sort_at desc,item_kind desc,id desc limit $8`,
@@ -1247,8 +1282,17 @@ export class SocialService {
       viewerId,
       selected.filter((row) => row.item_kind === "hunch").map((row) => row.id),
     );
+    const curated = await loadCuratedFeedItems(
+      this.db,
+      selected
+        .filter((row) => row.item_kind === "curated")
+        .map((row) => row.id),
+    );
     const byId = new Map(
-      [...theses, ...hunches].map((item) => [`${item.kind}:${item.id}`, item]),
+      [...theses, ...hunches, ...curated].map((item) => [
+        `${item.kind}:${item.id}`,
+        item,
+      ]),
     );
     const last = selected.at(-1);
     return {

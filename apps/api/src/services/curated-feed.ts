@@ -1,0 +1,487 @@
+import { tx, type Pool } from "@hunch/infra";
+import type { DbQuery } from "../db.js";
+import { readDflowNativeAcceptingOrders } from "../lib/market-availability.js";
+import { EDITORIAL_CONTENT_ASSET_SQL } from "./content-assets.js";
+import type {
+  CuratedMarket,
+  CuratedPostInput,
+  CuratedProfileInput,
+} from "../schemas/curated-feed.js";
+import { publicHunchAcceptingOrders } from "./hunch-market-availability.js";
+import { requireAllowedSocialText } from "./social-content-filter.js";
+import {
+  decodeSocialCursor,
+  encodeSocialCursor,
+  SocialError,
+  socialFingerprint,
+  socialText,
+} from "./social-primitives.js";
+
+export const CURATED_AVATAR_MAX_BYTES = 5_000_000;
+
+type MarketDescriptor = Pick<
+  CuratedMarket,
+  "marketId" | "eventId" | "title" | "image"
+>;
+type ProfileRow = {
+  id: string;
+  display_name: string;
+  x_handle: string;
+  avatar_asset_id: string | null;
+  avatar_url: string | null;
+  revision: number;
+};
+type State = "draft" | "published" | "removed";
+type PostRow = {
+  id: string;
+  profile_id: string;
+  revision: number;
+  status: State;
+  body: string;
+  source_url: string | null;
+  market_id: string;
+  outcome_side: CuratedMarket["side"];
+  market_snapshot: MarketDescriptor | null;
+  author_display_name: string | null;
+  author_x_handle: string | null;
+  author_avatar_asset_id: string | null;
+  published_at: string | null;
+  updated_at: string;
+  display_name: string;
+  x_handle: string;
+  avatar_url: string | null;
+  profile_revision: number;
+  live_market: LiveMarket | null;
+};
+
+type LiveMarket = MarketDescriptor &
+  Parameters<typeof publicHunchAcceptingOrders>[0] & {
+    dflowAcceptingOrders: unknown;
+    resolvedOutcomePct: number | null;
+  };
+
+const marketProjection = `jsonb_build_object(
+  'marketId',market_row.id,'eventId',market_row.event_id,
+  'title',market_row.title,'image',coalesce(market_row.image,market_row.icon),
+  'venue',market_row.venue,'status',market_row.status,
+  'closeTime',market_row.close_time,'expirationTime',market_row.expiration_time,
+  'eventStatus',event_row.status,'eventEndTime',event_row.end_date,
+  'resolvedOutcome',market_row.resolved_outcome,'resolvedOutcomePct',market_row.resolved_outcome_pct,
+  'pmAcceptingOrders',polymarket_row.accepting_orders,
+  'dflowAcceptingOrders',case when market_row.venue='kalshi' then market_row.metadata->'dflowNativeAcceptingOrders' end)`;
+
+const marketJoins = `left join unified_events event_row on event_row.id=market_row.event_id
+  left join polymarket_markets polymarket_row on market_row.venue='polymarket' and polymarket_row.id=market_row.venue_market_id`;
+
+function describeMarket(row: LiveMarket): Omit<CuratedMarket, "side"> {
+  const { marketId, eventId, title, image } = row;
+  const open =
+    row.resolvedOutcomePct == null &&
+    publicHunchAcceptingOrders({
+      ...row,
+      dflowNativeAcceptingOrders: readDflowNativeAcceptingOrders({
+        dflowNativeAcceptingOrders: row.dflowAcceptingOrders,
+      }),
+    });
+  return {
+    marketId,
+    eventId,
+    title,
+    image,
+    availability: open ? "open" : "closed",
+  };
+}
+
+export async function readCuratedMarket(db: DbQuery, id: string) {
+  const { rows } = await db.query<{ market: LiveMarket }>(
+    `select ${marketProjection} as market from unified_markets market_row ${marketJoins} where market_row.id=$1`,
+    [id],
+  );
+  if (!rows[0]) throw new SocialError("curated_market_not_found", 404);
+  return { ...describeMarket(rows[0].market), side: null };
+}
+
+function mapProfile(row: ProfileRow) {
+  return {
+    id: row.id,
+    displayName: row.display_name,
+    xHandle: row.x_handle,
+    avatarAssetId: row.avatar_asset_id,
+    avatarUrl: row.avatar_url,
+    revision: row.revision,
+  };
+}
+
+async function loadProfiles(db: DbQuery, ids: string[]) {
+  if (!ids.length) return [];
+  const { rows } = await db.query<ProfileRow>(
+    `select profile.*,asset.public_url as avatar_url
+      from curated_feed_profiles profile left join content_assets asset
+        on asset.id=profile.avatar_asset_id and asset.status='ready'
+      where profile.id=any($1::uuid[])`,
+    [ids],
+  );
+  return rows.map(mapProfile);
+}
+
+function mapPost(row: PostRow) {
+  const market = row.live_market
+    ? describeMarket(row.live_market)
+    : {
+        marketId: row.market_id,
+        eventId: row.market_snapshot?.eventId ?? null,
+        title: row.market_snapshot?.title ?? "Market unavailable",
+        image: row.market_snapshot?.image ?? null,
+        availability: "unavailable" as const,
+      };
+  return {
+    id: row.id,
+    profileId: row.profile_id,
+    profileRevision: row.profile_revision,
+    revision: row.revision,
+    status: row.status,
+    body: row.body,
+    sourceUrl: row.source_url,
+    publishedAt: row.published_at,
+    updatedAt: row.updated_at,
+    author: {
+      id: row.profile_id,
+      displayName: row.author_display_name ?? row.display_name,
+      xHandle: row.author_x_handle ?? row.x_handle,
+      avatarUrl: row.avatar_url,
+    },
+    market: { ...market, side: row.outcome_side },
+  };
+}
+
+async function loadPosts(db: DbQuery, ids: string[], publicOnly: boolean) {
+  if (!ids.length) return [];
+  const { rows } = await db.query<PostRow>(
+    `select post.*,post.published_at::text as published_at,post.updated_at::text as updated_at,
+       profile.display_name,profile.x_handle,profile.revision as profile_revision,asset.public_url as avatar_url,
+       case when market_row.id is not null then ${marketProjection} end as live_market
+     from curated_feed_posts post join curated_feed_profiles profile on profile.id=post.profile_id
+     left join content_assets asset on asset.status='ready' and asset.id=
+       case when post.published_at is not null then post.author_avatar_asset_id else profile.avatar_asset_id end
+     left join unified_markets market_row on market_row.id=post.market_id
+     ${marketJoins}
+     where post.id=any($1::uuid[]) ${publicOnly ? "and post.status='published'" : ""}`,
+    [ids],
+  );
+  return rows.map(mapPost);
+}
+
+export async function loadCuratedFeedItems(db: DbQuery, ids: string[]) {
+  const posts = await loadPosts(db, ids, true);
+  return posts.flatMap(
+    ({ id, author, body, sourceUrl, market, publishedAt, updatedAt }) =>
+      publishedAt
+        ? [
+            {
+              kind: "curated" as const,
+              publisher: "hunch" as const,
+              id,
+              author,
+              body,
+              sourceUrl,
+              market,
+              publishedAt,
+              updatedAt,
+            },
+          ]
+        : [],
+  );
+}
+
+export async function getCuratedProfile(db: DbQuery, id: string) {
+  const [profile] = await loadProfiles(db, [id]);
+  if (!profile) throw new SocialError("curated_profile_not_found", 404);
+  return profile;
+}
+
+export async function getCuratedPost(db: DbQuery, id: string) {
+  const [post] = await loadPosts(db, [id], false);
+  if (!post) throw new SocialError("curated_post_not_found", 404);
+  return post;
+}
+
+export async function listCurated<T extends "profiles" | "posts">(
+  db: DbQuery,
+  target: T,
+  input: { cursor?: string; limit: number },
+) {
+  const scope = socialFingerprint(["curated-admin", target]);
+  const cursor = decodeSocialCursor(input.cursor, scope);
+  const { rows } = await db.query<{ id: string; created_at: string }>(
+    `select item.id,item.created_at::text as created_at
+      from ${target === "profiles" ? "curated_feed_profiles" : "curated_feed_posts"} item
+      ${cursor ? "where (item.created_at,item.id)<($2::timestamptz,$3::uuid)" : ""}
+      order by item.created_at desc,item.id desc limit $1`,
+    [input.limit + 1, ...(cursor ? [cursor.timestamp, cursor.id] : [])],
+  );
+  const page = rows.slice(0, input.limit);
+  const last = page.at(-1);
+  const ids = page.map((row) => row.id);
+  const items = await (target === "profiles"
+    ? loadProfiles(db, ids)
+    : loadPosts(db, ids, false));
+  const byId = new Map(items.map((item) => [item.id, item]));
+  return {
+    items: ids.flatMap((id) => byId.get(id) ?? []),
+    nextCursor:
+      last && rows.length > input.limit
+        ? encodeSocialCursor({
+            scope,
+            timestamp: last.created_at,
+            kind: "curated",
+            id: last.id,
+          })
+        : null,
+  };
+}
+
+async function audit(
+  db: DbQuery,
+  actorId: string,
+  action: string,
+  entityId: string,
+  revision: number,
+) {
+  await db.query(
+    `insert into content_audit_events(action,actor_kind,actor_admin_id,actor_label,metadata)
+     values($1,'admin',$2,'admin:'||$2::uuid::text,jsonb_build_object('id',$3::uuid,'revision',$4::int))`,
+    [action, actorId, entityId, revision],
+  );
+}
+
+export async function saveCuratedProfile(
+  pool: Pool,
+  actor: string,
+  id: string,
+  input: CuratedProfileInput,
+  expected?: number,
+) {
+  const name = requireAllowedSocialText(socialText(input.displayName, 100));
+  return tx(pool, async (db) => {
+    if (expected !== undefined) {
+      // Publication also locks profile before its avatar FK check.
+      const { rowCount } = await db.query(
+        "select id from curated_feed_profiles where id=$1 and revision=$2 for update",
+        [id, expected],
+      );
+      if (!rowCount) throw new SocialError("curated_revision_conflict", 409);
+    }
+    if (input.avatarAssetId) {
+      const { rowCount } = await db.query(
+        `select id from content_assets where id=$1 and kind='image' and status='ready'
+         and ${EDITORIAL_CONTENT_ASSET_SQL} and public_url is not null and byte_size>0 and byte_size<=$2 for update`,
+        [input.avatarAssetId, CURATED_AVATAR_MAX_BYTES],
+      );
+      if (!rowCount) throw new SocialError("curated_avatar_unavailable", 409);
+    }
+    const {
+      rows: [changed],
+    } = await db.query<{ revision: number }>(
+      expected === undefined
+        ? `insert into curated_feed_profiles(id,display_name,x_handle,avatar_asset_id)
+           values($1,$2,$3,$4) returning revision`
+        : `update curated_feed_profiles set display_name=$2,x_handle=$3,avatar_asset_id=$4,
+           revision=revision+1,updated_at=clock_timestamp() where id=$1 and revision=$5 returning revision`,
+      [
+        id,
+        name,
+        input.xHandle,
+        input.avatarAssetId,
+        ...(expected === undefined ? [] : [expected]),
+      ],
+    );
+    if (!changed) throw new SocialError("curated_revision_conflict", 409);
+    await audit(
+      db,
+      actor,
+      expected === undefined
+        ? "curated_profile_created"
+        : "curated_profile_edited",
+      id,
+      changed.revision,
+    );
+    return (await loadProfiles(db, [id]))[0];
+  });
+}
+
+async function lockProfile(db: DbQuery, id: string) {
+  const { rows } = await db.query<ProfileRow>(
+    "select id, display_name, x_handle, avatar_asset_id, revision from curated_feed_profiles where id=$1 for share",
+    [id],
+  );
+  if (!rows[0]) throw new SocialError("curated_profile_not_found", 404);
+  return rows[0];
+}
+
+function checkAttribution(sourceUrl: string | null, xHandle: string) {
+  if (
+    sourceUrl &&
+    new URL(sourceUrl).pathname.split("/")[1].toLowerCase() !==
+      xHandle.toLowerCase()
+  )
+    throw new SocialError("curated_source_handle_mismatch", 409);
+}
+
+function cleanBody(value: string) {
+  return requireAllowedSocialText(socialText(value, 4000));
+}
+
+function snapshot({
+  marketId,
+  eventId,
+  title,
+  image,
+}: CuratedMarket): MarketDescriptor {
+  return { marketId, eventId, title, image };
+}
+
+export async function createCuratedPost(
+  pool: Pool,
+  actor: string,
+  id: string,
+  input: CuratedPostInput,
+) {
+  const body = cleanBody(input.body);
+  return tx(pool, async (db) => {
+    const profile = await lockProfile(db, input.profileId);
+    if (profile.revision !== input.expectedProfileRevision)
+      throw new SocialError("curated_profile_revision_conflict", 409);
+    checkAttribution(input.sourceUrl, profile.x_handle);
+    const market = snapshot(await readCuratedMarket(db, input.marketId));
+    await db.query(
+      `insert into curated_feed_posts(id,profile_id,body,source_url,market_id,outcome_side,market_snapshot)
+       values($1,$2,$3,$4,$5,$6,$7)`,
+      [
+        id,
+        input.profileId,
+        body,
+        input.sourceUrl,
+        input.marketId,
+        input.side,
+        market,
+      ],
+    );
+    await audit(db, actor, "curated_post_created", id, 1);
+    return (await loadPosts(db, [id], false))[0];
+  });
+}
+
+type PostChange =
+  | { kind: "edit"; input: CuratedPostInput; canPublish: boolean }
+  | { kind: "publish"; expectedProfileRevision: number }
+  | { kind: "remove" };
+
+export async function changeCuratedPost(
+  pool: Pool,
+  actor: string,
+  id: string,
+  expected: number,
+  change: PostChange,
+) {
+  return tx(pool, async (db) => {
+    const {
+      rows: [current],
+    } = await db.query<PostRow>(
+      "select * from curated_feed_posts where id=$1 for update",
+      [id],
+    );
+    if (!current) throw new SocialError("curated_post_not_found", 404);
+    if (current.revision !== expected)
+      throw new SocialError("curated_revision_conflict", 409);
+    if (
+      current.status === "removed" ||
+      (change.kind === "publish" && current.status !== "draft")
+    )
+      throw new SocialError("curated_invalid_transition", 409);
+    if (
+      change.kind === "edit" &&
+      current.status === "published" &&
+      !change.canPublish
+    )
+      throw new SocialError("curated_publish_permission_required", 403);
+    const input =
+      change.kind === "edit"
+        ? change.input
+        : {
+            profileId: current.profile_id,
+            body: current.body,
+            sourceUrl: current.source_url,
+            marketId: current.market_id,
+            side: current.outcome_side,
+          };
+    const status =
+      change.kind === "publish"
+        ? "published"
+        : change.kind === "remove"
+          ? "removed"
+          : current.status;
+    let author = {
+      name: current.author_display_name,
+      handle: current.author_x_handle,
+      avatar: current.author_avatar_asset_id,
+    };
+    let market = current.market_snapshot;
+    if (change.kind !== "remove") {
+      const profile = await lockProfile(db, input.profileId);
+      const expectedProfileRevision =
+        change.kind === "publish"
+          ? change.expectedProfileRevision
+          : change.kind === "edit" &&
+              (status === "draft" || input.profileId !== current.profile_id)
+            ? change.input.expectedProfileRevision
+            : null;
+      if (
+        expectedProfileRevision !== null &&
+        profile.revision !== expectedProfileRevision
+      )
+        throw new SocialError("curated_profile_revision_conflict", 409);
+      if (
+        change.kind === "publish" ||
+        (status === "published" && input.profileId !== current.profile_id)
+      )
+        author = {
+          name: profile.display_name,
+          handle: profile.x_handle,
+          avatar: profile.avatar_asset_id,
+        };
+      checkAttribution(input.sourceUrl, author.handle ?? profile.x_handle);
+      if (change.kind === "publish" || input.marketId !== current.market_id)
+        market = snapshot(await readCuratedMarket(db, input.marketId));
+      input.body = cleanBody(input.body);
+    }
+    await db.query(
+      `update curated_feed_posts set profile_id=$2,body=$3,source_url=$4,market_id=$5,
+       outcome_side=$6,market_snapshot=$7,author_display_name=$8,author_x_handle=$9,
+       author_avatar_asset_id=$10,status=$11,revision=revision+1,updated_at=clock_timestamp(),
+       published_at=case when $11='published' then coalesce(published_at,clock_timestamp()) else published_at end,
+       published_xid=case when $11='published' then coalesce(published_xid,pg_current_xact_id()) else published_xid end
+       where id=$1`,
+      [
+        id,
+        input.profileId,
+        input.body,
+        input.sourceUrl,
+        input.marketId,
+        input.side,
+        market,
+        author.name,
+        author.handle,
+        author.avatar,
+        status,
+      ],
+    );
+    await audit(
+      db,
+      actor,
+      `curated_post_${change.kind === "edit" ? "edited" : change.kind === "publish" ? "published" : "removed"}`,
+      id,
+      expected + 1,
+    );
+    return (await loadPosts(db, [id], false))[0];
+  });
+}
