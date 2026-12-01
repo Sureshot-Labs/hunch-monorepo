@@ -113,6 +113,11 @@ const ASSET_COLUMNS = `
   created_by_admin_id, owner_user_id, created_at, updated_at, ready_at, deleted_at
 `;
 
+// Account erasure can clear owner_user_id without removing an image retained
+// by the CMS. The original social-upload markers survive that FK update.
+export const EDITORIAL_CONTENT_ASSET_SQL = `owner_user_id is null
+  and not (metadata ? 'socialUploadPolicy' or metadata ? 'avatarModerationConsentVersion')`;
+
 const ALLOWED_MIME_BY_KIND: Record<ContentAsset["kind"], Set<string>> = {
   image: new Set([
     "image/jpeg",
@@ -1165,10 +1170,13 @@ export async function listContentAssets(
     cursor?: string;
     kind?: ContentAsset["kind"];
     status?: ContentAsset["status"];
+    editorialOnly?: boolean;
   },
 ): Promise<{ items: ContentAsset[]; nextCursor: string | null }> {
   const values: unknown[] = [];
-  const where: string[] = [];
+  const where: string[] = inputs.editorialOnly
+    ? [EDITORIAL_CONTENT_ASSET_SQL]
+    : [];
   if (inputs.kind) {
     values.push(inputs.kind);
     where.push(`kind = $${values.length}`);
@@ -1237,13 +1245,15 @@ export async function deleteContentAsset(
     }
     const { rows: usageRows } = await db.query<{ count: string }>(
       `select ((select count(*) from content_asset_usages where asset_id = $1)
-        + (select count(*) from users where avatar_asset_id = $1))::text as count`,
+        + (select count(*) from users where avatar_asset_id = $1)
+        + (select count(*) from curated_feed_profiles where avatar_asset_id = $1)
+        + (select count(*) from curated_feed_posts where status='published' and author_avatar_asset_id=$1))::text as count`,
       [assetId],
     );
     if (Number(usageRows[0]?.count ?? 0) > 0) {
       throw new ContentError(
         "content_asset_in_use",
-        "Content asset is referenced by an article or profile",
+        "Content asset is referenced by an article, profile, or published post",
         409,
       );
     }

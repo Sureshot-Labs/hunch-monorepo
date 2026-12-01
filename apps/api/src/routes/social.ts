@@ -352,7 +352,7 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
       schema: {
         params: schema.socialIdParams,
         querystring: schema.socialPageQuery,
-        response: { 200: schema.socialFeedResponse, ...errors },
+        response: { 200: schema.socialScopedFeedResponse, ...errors },
       },
     },
     async (request) =>
@@ -370,7 +370,7 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
       schema: {
         params: z.object({ marketId: z.string() }),
         querystring: schema.socialPageQuery,
-        response: { 200: schema.socialFeedResponse, ...errors },
+        response: { 200: schema.socialScopedFeedResponse, ...errors },
       },
     },
     async (request) =>

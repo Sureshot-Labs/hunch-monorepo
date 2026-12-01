@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { socialSourceRefSchema, thesisSourceSchema } from "./social-trade.js";
 import { intelTagFields } from "./intel-tags.js";
+import { curatedFeedItemSchema } from "./curated-feed.js";
 
 const uuid = z.string().uuid();
 const decimal = z.string().regex(/^-?\d+(?:\.\d+)?$/);
@@ -23,6 +24,10 @@ export const socialFeedQuery = socialPageQuery.extend({
   authorId: uuid.optional(),
   marketId: z.string().optional(),
   eventId: z.string().optional(),
+  includeCurated: z
+    .literal("1")
+    .optional()
+    .transform((value) => value === "1"),
 });
 export const socialProfilePatch = z
   .object({
@@ -200,11 +205,20 @@ export const socialHunchSchema = z.object({
   copyCount: z.number().int(),
   canCopy: z.boolean(),
 });
-export const socialFeedResponse = z.object({
+export const socialScopedFeedResponse = z.object({
   items: z.array(
     z.discriminatedUnion("kind", [socialThesisSchema, socialHunchSchema]),
   ),
   nextCursor: z.string().nullable(),
+});
+export const socialFeedResponse = socialScopedFeedResponse.extend({
+  items: z.array(
+    z.discriminatedUnion("kind", [
+      socialThesisSchema,
+      socialHunchSchema,
+      curatedFeedItemSchema,
+    ]),
+  ),
 });
 export const socialCommentTarget = z.object({
   kind: z.enum(["thesis", "hunch"]),

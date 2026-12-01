@@ -6,7 +6,7 @@ import { createIntegrationTestPool } from "./test-database-target.js";
 import { SocialService } from "./services/social-service.js";
 import {
   socialCommentsResponse,
-  socialFeedResponse,
+  socialScopedFeedResponse,
   socialThesisSchema,
 } from "./schemas/social.js";
 
@@ -233,7 +233,7 @@ try {
     false,
   );
   for (const filters of [{}, { authorId: author }, { marketId }, { eventId }]) {
-    const page = socialFeedResponse.parse(
+    const page = socialScopedFeedResponse.parse(
       await service.feed(reader, { mode: "all", source: "thesis", ...filters }),
     );
     assertMapper(page.items.find((item) => item.id === thesis.id));
@@ -244,7 +244,7 @@ try {
       await service.feed(reader, { mode: "following", source: "thesis" })
     ).items.find((item) => item.id === thesis.id),
   );
-  const ai = socialFeedResponse.parse(
+  const ai = socialScopedFeedResponse.parse(
     await service.feed(reader, { mode: "all", source: "hunch", marketId }),
   );
   assertMapper(ai.items.find((item) => item.id === updateId));

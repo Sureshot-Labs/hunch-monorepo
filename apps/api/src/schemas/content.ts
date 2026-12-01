@@ -367,6 +367,10 @@ export const adminContentAssetsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(30),
   kind: contentAssetKindSchema.optional(),
   status: contentAssetStatusSchema.optional(),
+  editorialOnly: z
+    .literal("1")
+    .optional()
+    .transform((value) => value === "1"),
 });
 
 export type ContentArticleCreateBody = z.infer<

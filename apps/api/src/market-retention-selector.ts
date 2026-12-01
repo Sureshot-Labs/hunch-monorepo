@@ -175,6 +175,8 @@ export function protectedRefsSql(
 ): string {
   // Likes deliberately do not protect markets: they are removable derived edges.
   // Their thesis/comment parents remain protected by the history references below.
+  // Curated posts are non-pinning editorial references: the captured market
+  // descriptor survives cleanup and the card reports unavailable.
   const fundingOperationsRef = options.includeFundingOperations
     ? `
     union
@@ -766,6 +768,10 @@ export async function queryBatchSummary(
   args: Args,
 ): Promise<BatchSummaryRow[]> {
   const options = await protectedRefOptions(client);
+  const includeCuratedPosts = await relationExists(
+    client,
+    "public.curated_feed_posts",
+  );
   const telegramTradeIntentsEphemeralDerived =
     options.includeTelegramTradeIntents
       ? telegramTradeIntentEphemeralDerivedSql("candidate_pool")
@@ -932,6 +938,19 @@ export async function queryBatchSummary(
         null::timestamptz as oldest_terminal_at,
         null::timestamptz as newest_terminal_at
       from derived_refs
+      ${
+        includeCuratedPosts
+          ? `union all
+      select
+        'preserved_by_table', null::text, null::text, 'curated_feed_posts',
+        count(distinct curated.market_id)::text, count(*)::text,
+        null::timestamptz, null::timestamptz
+      from curated_feed_posts curated
+      join candidate_pool candidate_row on candidate_row.market_id=curated.market_id
+      left join protected_market_ids protected_row on protected_row.market_id=curated.market_id
+      where protected_row.market_id is null`
+          : ""
+      }
       order by section, venue nulls first, status nulls first, label
     `,
     queryParams(args),
@@ -1350,6 +1369,7 @@ async function runMarketDeletes(client: PoolClient): Promise<DeleteCountRow[]> {
       ),
     );
   }
+  // Keep curated posts intact, including their stripped-down market snapshot.
   counts.push(
     await deleteAndCount(
       client,
