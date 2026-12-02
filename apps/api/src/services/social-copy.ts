@@ -10,8 +10,6 @@ import {
 import { readVisibleSocialSource } from "./social-visibility.js";
 import { resolveSocialPolicy } from "./social-policy.js";
 import { SocialError } from "./social-primitives.js";
-import { copySettlementPreview } from "../schemas/social.js";
-import type { z } from "zod";
 import type { PersistedTrade, PreparedTrade } from "./trading-types.js";
 import { isRecord } from "../lib/type-guards.js";
 import {
@@ -200,8 +198,6 @@ export type CopyAttributionStatus = {
   state: "pending" | "confirmed" | "revoked" | "failed";
   sourceRef: SocialSourceRef;
   purchaseRef: { kind: "order" | "execution"; id: string } | null;
-  settlementPreview?: z.infer<typeof copySettlementPreview>;
-  venueAcceptedAt?: string;
   executionStatus?:
     | "pending"
     | "filled"
@@ -236,8 +232,7 @@ export async function getCopyAttributionStatus(
     wallet_address: string | null;
     execution_outcome: string | null;
     execution_facts: unknown;
-    settlement_preview: unknown;
-    accepted_at: string | null;
+    safe_full_fill: boolean | null;
     requires_verified_fill: boolean;
     instrument: unknown;
     canonical_purchase_key: string | null;
@@ -251,9 +246,9 @@ export async function getCopyAttributionStatus(
       source_snapshot #>> '{submission,limitlessClob,order,tokenId}' as token_id,
       source_snapshot #>> '{submission,limitlessClob,order,maker}' as wallet_address,
       source_snapshot #>> '{submission,limitlessExecutionOutcome}' as execution_outcome,
+      (source_snapshot #>> '{submission,limitlessSafeFill,orderHash}') =
+        (source_snapshot #>> '{submission,limitlessClob,context,orderHash}') as safe_full_fill,
       case when state='confirmed' then execution_facts end as execution_facts,
-      source_snapshot #> '{submission,settlementPreview}' as settlement_preview,
-      source_snapshot #>> '{submission,limitlessAcceptedAt}' as accepted_at,
       coalesce(source_snapshot #>> '{submission,copyExecutionResponseVersion}'='1',false) as requires_verified_fill,
       instrument,canonical_purchase_key,
       source_snapshot #>> '{submission,limitlessClob,context,orderHash}' as frozen_order_hash
@@ -367,25 +362,20 @@ export async function getCopyAttributionStatus(
     }
     if (executionStatus === "pending" && row.state === "revoked")
       executionStatus = undefined;
+    if (
+      executionStatus === "pending" &&
+      row.state === "pending" &&
+      row.submission_started_at &&
+      row.safe_full_fill &&
+      !row.order_id &&
+      !row.execution_id
+    )
+      executionStatus = "filled";
   }
-  const preview =
-    executionStatus === "pending" &&
-    row.state === "pending" &&
-    !row.order_id &&
-    !row.execution_id &&
-    copySettlementPreview.safeParse(row.settlement_preview);
   return {
     id: row.id,
     state: row.state,
     sourceRef,
-    ...(executionStatus === "pending" && row.accepted_at
-      ? { venueAcceptedAt: row.accepted_at }
-      : {}),
-    ...(preview &&
-    preview.success &&
-    Date.parse(preview.data.expiresAt) > Date.now()
-      ? { settlementPreview: preview.data }
-      : {}),
     ...(executionStatus ? { executionStatus } : {}),
     purchaseRef: row.order_id
       ? { kind: "order", id: row.order_id }

@@ -128,6 +128,7 @@ export async function suggestSmallerMarketBuy(
   // those consumers, but never delay the funding response for optional advice.
   let timer: ReturnType<typeof setTimeout> | undefined;
   let directHint: IntentLiquidityProjection["suggestedMarketBuy"];
+  let directRequiredRaw = 0n;
   const freshDirect = () =>
     directHint && Date.parse(directHint.expiresAt) > Date.now()
       ? directHint
@@ -192,11 +193,7 @@ export async function suggestSmallerMarketBuy(
               )
                 return null;
               const exactDirect = BigInt(exact.availableNowRaw);
-              if (
-                directHint?.requiredCollateralRaw &&
-                BigInt(directHint.requiredCollateralRaw) > exactDirect
-              )
-                directHint = undefined;
+              if (directRequiredRaw > exactDirect) directHint = undefined;
               const missing = checked.requiredRaw - exactDirect;
               expiry = Math.min(expiry, Date.parse(exact.expiresAt));
               if (missing > 0n || exact.mode === "unavailable") {
@@ -248,10 +245,10 @@ export async function suggestSmallerMarketBuy(
               Date.now() >= deadlineMs
             )
               return null;
+            if (directOnly) directRequiredRaw = checked.requiredRaw;
             return {
               originalAmountUsdCents: original,
               amountUsdCents: Number(checked.amountRaw / 10_000n),
-              requiredCollateralRaw: checked.requiredRaw.toString(),
               expiresAt: new Date(expiry).toISOString(),
             };
           };
@@ -272,8 +269,7 @@ export async function suggestSmallerMarketBuy(
             smallerRoutedBudget !== null &&
             smallerRoutedBudget > 0n &&
             smallerRoutedBudget < budget &&
-            (!directHint?.requiredCollateralRaw ||
-              smallerRoutedBudget > BigInt(directHint.requiredCollateralRaw))
+            (!directHint || smallerRoutedBudget > directRequiredRaw)
           )
             withRoute = await hintFor(smallerRoutedBudget, false);
           return (

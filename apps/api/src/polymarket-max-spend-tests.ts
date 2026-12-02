@@ -932,7 +932,11 @@ const tests: TestCase[] = [
       );
       assert.equal(mar32RouteReads, 0);
       assert.equal(directMax?.amountUsdCents, 221);
-      assert.equal(directMax?.requiredCollateralRaw, "2320500");
+      assert.deepEqual(Object.keys(directMax ?? {}).sort(), [
+        "amountUsdCents",
+        "expiresAt",
+        "originalAmountUsdCents",
+      ]);
       for (const availableRaw of ["0", "2323130"]) {
         const routedSnapshot = {
           ...limitlessSuggestionSnapshot,

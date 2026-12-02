@@ -233,22 +233,24 @@ response. `limitless_prior_submission_reconciling` with
 was sent; do not poll it as a live order or retry automatically.
 
 On the GET, optional `executionStatus` is separate from the existing Copy
-attribution `state`. While `executionStatus: "pending"`, `venueAcceptedAt`
-means the venue acknowledged this attempt. A fresh optional `settlementPreview`
-means its exact net share credit is visible on the current Base chain. Render
-a non-actionable portfolio/activity item for the original Copy key:
-`netSharesRaw / 1_000_000` shares, market and token as returned, awaiting
-finality. Remove the preview on omission, expiry, changed identity or terminal
-status. Never add it to cash, sellable shares, rewards, or an already-updated
-position. It is not a purchase reference. Closing/reopening only reads status.
+attribution `state`. While pending, keep the same attempt. To refresh holdings
+before attribution is final, use the existing wallet-scoped `POST /positions/sync`
+(`venue=limitless`, `wallets=<owner>`), then read `GET /positions`. Coalesce
+refreshes; do not force-sync on each status poll. Holdings come from the actual
+wallet balance, not the requested order size. A balance is not a purchase receipt.
+For a full collateral FOK Copy, the existing `executionStatus: "filled"` can
+precede `purchaseRef` and attribution finality when the exact signed order's
+full spend and share credit are proven on the Base safe chain. Neither an
+acceptance nor a missing order in venue history is sufficient.
 
 For BUY Max use the account-bound `POST /funding/liquidity` with nominal
 `marketBuyAmountUsdCents`, the original token, destination, binding, wallet
 and slippage. A fresh `suggestedMarketBuy` can accompany **unavailable mode
 for the original amount**: process the validated hint before showing a
-generic funding error. `amountUsdCents` is the proposed principal;
-`requiredCollateralRaw` includes the reserve (6 decimals), not an amount to
-charge on top. Re-quote that principal and use its new projection for Review.
+generic funding error or disabling Review. Check `originalAmountUsdCents` and
+`expiresAt` against the current request. `amountUsdCents` is the proposed
+principal after allowing for the reserve and route. Re-quote that principal
+and use its new projection for Review.
 Do not silently edit manually entered amounts. A missing or expired hint is
 not proof that a deposit is needed; do not substitute aggregate wallet value.
 

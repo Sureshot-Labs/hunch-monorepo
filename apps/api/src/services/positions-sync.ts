@@ -1605,7 +1605,7 @@ async function fetchPolymarketCandidateTokenIds(
     .filter((tokenId): tokenId is string => Boolean(tokenId));
 }
 
-async function fetchLimitlessCandidateTokenIds(
+export async function fetchLimitlessCandidateTokenIds(
   pool: Pool,
   inputs: { userId: string; walletAddresses: string[]; limit: number },
 ): Promise<string[]> {
@@ -1649,17 +1649,32 @@ async function fetchLimitlessCandidateTokenIds(
           and lower(wallet_address) = any($2::text[])
           and venue = 'limitless'
       )
-      select distinct regexp_replace(token_id, '^limitless:', '') as token_id
-      from (
-        select token_id from watchlist_tokens
+      , pending_copy_tokens as (
+        -- Lookup hints only: custody is always read from the Base position contract.
+        select source_snapshot #>> '{submission,limitlessClob,order,tokenId}' as token_id
+        from copy_attributions
+        where copier_user_id=$1 and state='pending' and submission_started_at is not null
+          and order_id is null and execution_id is null
+          and provider_reference like 'limitless:clob:8453:%'
+          and source_snapshot #>> '{submission,orderType}'='FOK'
+          and source_snapshot #>> '{submission,limitlessClob,order,side}'='0'
+          and lower(source_snapshot #>> '{submission,limitlessClob,order,maker}')=any($2::text[])
+          and instrument->>'venue'='limitless'
+          and instrument->>'tokenId'='limitless:' || (source_snapshot #>> '{submission,limitlessClob,order,tokenId}')
+        order by submission_started_at desc,id
+        limit least($3,16)
+      )
+      select token_id from (
+        select token_id,0 as priority from pending_copy_tokens
         union all
-        select token_id from order_tokens
+        select regexp_replace(token_id,'^limitless:',''),1 from watchlist_tokens
         union all
-        select token_id from position_tokens
-      ) t
-      where token_id is not null
-        and token_id <> ''
-        and regexp_replace(token_id, '^limitless:', '') ~ '^[0-9]+$'
+        select regexp_replace(token_id,'^limitless:',''),1 from order_tokens
+        union all
+        select regexp_replace(token_id,'^limitless:',''),1 from position_tokens
+      ) candidates
+      where token_id ~ '^[0-9]+$'
+      group by token_id order by min(priority),token_id
       limit $3
     `,
     [inputs.userId, normalizedWallets, inputs.limit],

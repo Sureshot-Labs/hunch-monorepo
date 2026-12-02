@@ -13,7 +13,7 @@ import { fetchSolanaParsedTransaction } from "./solana-rpc.js";
 import { fetchLimitlessVerifiedBuyOrderStatus } from "./limitless-order-status.js";
 import {
   readCanonicalFinalizedBuyReceipt,
-  readCanonicalRecentBuyReceipt,
+  readCopyExecutionReceipt,
   readAnchoredFinalizedBuyReceipt,
 } from "./verified-buy-evm-receipt.js";
 import {
@@ -73,7 +73,7 @@ export async function runVerifiedBuyRepairJob(pool: Pool) {
     },
     limitlessPositionContract: env.limitlessConditionalTokensAddress,
     readRecentCopyReceipt: (hash) =>
-      readCanonicalRecentBuyReceipt(providerFor(8453), hash, consume),
+      readCopyExecutionReceipt(providerFor(8453), hash, consume),
     limitlessExchangeAddress: env.limitlessClobAddress,
     solanaCollateralMint: env.solanaUsdcMint,
     readLimitlessReceipt: (hash, anchor, anchorOnly) =>
