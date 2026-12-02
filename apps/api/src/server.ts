@@ -3,6 +3,7 @@ import { pool, waitForDatabaseReady } from "./db.js";
 import { env } from "./env.js";
 import { getRedis } from "./redis.js";
 import { discoveryService } from "./services/discovery-runtime.js";
+import { startMoonshots, stopMoonshots } from "./services/moonshots-runtime.js";
 import {
   startTraderCollections,
   stopTraderCollections,
@@ -18,9 +19,11 @@ export async function start() {
   const app = await buildApp();
   app.addHook("onClose", async () => discoveryService.stop());
   app.addHook("onClose", stopTraderCollections);
+  app.addHook("onClose", async () => stopMoonshots());
   const addr = await app.listen({ port: env.port, host: env.host });
   discoveryService.start();
   startTraderCollections();
+  startMoonshots();
   app.log.info(`api listening on ${addr}`);
   return app;
 }

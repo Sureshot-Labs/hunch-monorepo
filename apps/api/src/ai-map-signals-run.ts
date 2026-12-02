@@ -30,6 +30,7 @@ import {
   type OpenRouterReasoningEffort,
 } from "./lib/openrouter-reasoning.js";
 import { buildMapOpenRouterOptions } from "./services/map-openrouter-request.js";
+import { postOpenRouterChat } from "./lib/openrouter-chat.js";
 import {
   extractProviderCostUsd,
   resolveAiCost,
@@ -1025,32 +1026,25 @@ async function callOpenRouter(
       args.timeoutSec * 1000,
     );
     try {
-      const response = await fetch(
-        "https://openrouter.ai/api/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${env.openRouterKey}`,
-            "Content-Type": "application/json",
-            "X-Title": "Hunch AI Map Signals",
-          },
-          body: JSON.stringify({
+      const response = await postOpenRouterChat({
+        key: env.openRouterKey,
+        title: "Hunch AI Map Signals",
+        body: {
+          model: args.model,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          ...buildMapOpenRouterOptions({
             model: args.model,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-            ...buildMapOpenRouterOptions({
-              model: args.model,
-              reasoningEffort: args.reasoningEffort,
-              temperature: args.temperature,
-              stage: "signals",
-            }),
-            max_tokens: args.maxOutputTokens,
+            reasoningEffort: args.reasoningEffort,
+            temperature: args.temperature,
+            stage: "signals",
           }),
-          signal: controller.signal,
+          max_tokens: args.maxOutputTokens,
         },
-      );
+        signal: controller.signal,
+      });
 
       if (!response.ok) {
         const text = await response.text();

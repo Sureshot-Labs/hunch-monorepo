@@ -83,7 +83,14 @@ export type {
   SignalBotTradingVenue,
 } from "./signal-bot-trading-policy.js";
 
+import {
+  DEFAULT_MOONSHOTS_POLICY,
+  moonshotsPolicySchema,
+  type MoonshotsPolicy,
+} from "./moonshots-policy.js";
+
 export const INTEL_POLICY_KEYS = [
+  "moonshots",
   "auth_access",
   "wallet_intel_signals",
   "wallet_intel_refresh",
@@ -109,6 +116,7 @@ export const INTEL_POLICY_KEYS = [
 export type IntelPolicyKey = (typeof INTEL_POLICY_KEYS)[number];
 
 type PolicySource<K extends IntelPolicyKey> = K extends
+  | "moonshots"
   | "signal_post_copy"
   | "social"
   | "agent_theses"
@@ -683,6 +691,7 @@ export type WalletIntelAttributionPolicy = {
 };
 
 type IntelPolicyMap = {
+  moonshots: MoonshotsPolicy;
   auth_access: AuthAccessPolicy;
   wallet_intel_signals: WalletIntelSignalsPolicy;
   wallet_intel_refresh: WalletIntelRefreshPolicy;
@@ -1458,6 +1467,7 @@ const authAccessSchema = z
   .partial();
 
 const policySchemas = {
+  moonshots: moonshotsPolicySchema.partial(),
   auth_access: authAccessSchema,
   wallet_intel_signals: walletIntelSignalsSchema,
   wallet_intel_refresh: walletIntelRefreshSchema,
@@ -1810,6 +1820,7 @@ function getDefaults(): IntelPolicyMap {
       projectionSeed: env.aiMarketMapProjectionSeed,
       projectionBudgetMs: env.aiMarketMapProjectionBudgetMs,
     },
+    moonshots: { ...DEFAULT_MOONSHOTS_POLICY },
     map_search: {
       enabled: env.aiMapSearchEnabled,
       jevFocusEnabled: true,
@@ -3371,6 +3382,8 @@ function normalizeMerged<K extends IntelPolicyKey>(
       return normalizeMarketMapPolicy(
         merged as MarketMapPolicy,
       ) as IntelPolicyMap[K];
+    case "moonshots":
+      return moonshotsPolicySchema.parse(merged) as IntelPolicyMap[K];
     case "map_search":
       return normalizeMapSearchPolicy(
         merged as MapSearchPolicy,
@@ -3528,7 +3541,8 @@ function resolveFromRow<K extends IntelPolicyKey>(
   if (!row) {
     return {
       key,
-      source: (key === "ai_embeddings" ||
+      source: (key === "moonshots" ||
+      key === "ai_embeddings" ||
       key === "market_matching" ||
       key === "venue_lifecycle" ||
       key === "telegram_notifications" ||
@@ -3557,13 +3571,16 @@ function resolveFromRow<K extends IntelPolicyKey>(
       console.warn(
         key === "ai_embeddings"
           ? "[runtime-policies] Invalid embedding policy; generation transitions are blocked"
-          : "[runtime-policies] Invalid policy override payload; falling back to defaults",
+          : key === "moonshots"
+            ? "[runtime-policies] Invalid Moonshots policy; new paid evaluations are blocked"
+            : "[runtime-policies] Invalid policy override payload; falling back to defaults",
         { policyKey: key, effectiveAt: effectiveAt?.toISOString() ?? null },
       );
     }
     return {
       key,
-      source: (key === "ai_embeddings" ||
+      source: (key === "moonshots" ||
+      key === "ai_embeddings" ||
       key === "market_matching" ||
       key === "venue_lifecycle" ||
       key === "telegram_notifications" ||
@@ -3667,6 +3684,7 @@ export async function resolveAllIntelPolicies(
       byKey.get("ai_embeddings") ?? null,
     ),
     market_map: resolveFromRow("market_map", byKey.get("market_map") ?? null),
+    moonshots: resolveFromRow("moonshots", byKey.get("moonshots") ?? null),
     map_search: resolveFromRow("map_search", byKey.get("map_search") ?? null),
     map_signals: resolveFromRow(
       "map_signals",

@@ -137,7 +137,7 @@ function sortAnchors(stats: Map<string, TokenStats>): string[] {
     .map(([token]) => token);
 }
 
-function extractEvidenceAnchors(value: string): string[] {
+export function extractEvidenceAnchors(value: string): string[] {
   const stats = collectTokenStats(value);
   const anchors = new Map<string, TokenStats>();
   for (const [token, tokenStats] of stats.entries()) {
@@ -153,7 +153,7 @@ function extractEvidenceAnchors(value: string): string[] {
   return sortAnchors(anchors).slice(0, 8);
 }
 
-function extractTargetAnchors(value: string): string[] {
+export function extractTargetAnchors(value: string): string[] {
   const stats = collectTokenStats(value);
   const anchors = new Map<string, TokenStats>();
   for (const [token, tokenStats] of stats.entries()) {
