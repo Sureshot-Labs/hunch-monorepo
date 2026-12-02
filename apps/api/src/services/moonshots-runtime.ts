@@ -7,15 +7,16 @@ import {
   resolveIntelPolicy,
   resolveVenueLifecyclePolicy,
 } from "./runtime-policies.js";
+import { modelOrder } from "./moonshots-catalyst.js";
 import { moonBudget } from "./moonshots-policy.js";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   screenLocal,
   readDepth,
+  runEditorialPass,
   compatible,
   nextRepair,
   sumCounts,
-  modelOrder,
   type Coverage,
 } from "./moonshots-screen.js";
 import {
@@ -232,108 +233,94 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
   } while (remaining.length && errors < 2 && Date.now() - now < 55_000);
   if (!ideas.length) return;
   const existing = await s.mGet(ideas.map((i) => PREFIX + "d:" + i.digest));
-  const unknown = ideas.filter(
-    (idea, i) => !idea.acceptanceUnknown && !existing[i],
+  const unknown = modelOrder(
+    ideas.filter((idea, i) => !idea.acceptanceUnknown && !existing[i]),
   );
   if (!unknown.length) return;
   if (!env.openRouterKey) throw Error("model_key_unavailable");
   // A screening proof can outlive a news sweep; a paid decision cannot use it
   // as a live book. Ask the normal consumer and briefly await actual new proof.
-  let live = await readDepth(s, unknown, Date.now());
-  const wanted = unknown
-    .filter((i) => !live.has(i.card.selection.instrument?.tokenId ?? ""))
-    .flatMap((i) => i.card.selection.instrument?.tokenId ?? []);
-  if (wanted.length && env.priceRefreshQueueEnabled) {
-    await warm(s, wanted);
-    const deadline = Date.now() + 12_000;
-    while (
-      !signal.aborted &&
-      Date.now() < deadline &&
-      !unknown.some((i) => {
-        const e = live.get(i.card.selection.instrument?.tokenId ?? "");
-        return e && compatible(e, i.quote) && "liquidity" in e.result;
-      })
-    ) {
-      await delay(1000, undefined, { signal });
-      live = await readDepth(s, unknown, Date.now());
-    }
-  }
+  const initialPolicy = await resolveIntelPolicy(pool, "moonshots");
+  if (
+    initialPolicy.invalidOverride ||
+    !moonBudget(initialPolicy.effective).maxReservations
+  )
+    return;
   let attempts = 0;
-  for (const i of modelOrder(unknown)) {
-    if (signal.aborted) break;
-    const token = i.card.selection.instrument?.tokenId;
-    if (!token) continue;
-    const proof = live.get(token);
-    if (
-      !proof ||
-      Date.now() - proof.at >= BOOK_MS ||
-      !compatible(proof, i.quote) ||
-      !("liquidity" in proof.result)
-    )
-      continue;
-    const date = Date.now(),
-      day = new Date(date).toISOString().slice(0, 10),
-      marker = JSON.stringify({ pending: randomUUID() });
-    if (!modelInput(i, date)) {
-      await s.put(
-        owner,
-        "d:" + i.digest,
-        JSON.stringify({ error: "input_unavailable" }),
-        14 * DAY,
-      );
-      continue;
-    }
-    // Read the active operator policy before each paid admission. An invalid override never spends.
-    const policy = await resolveIntelPolicy(pool, "moonshots");
-    const budget = moonBudget(policy.effective);
-    if (
-      policy.invalidOverride ||
-      !budget.maxReservations ||
-      attempts >= policy.effective.maxCallsPerPass
-    )
-      break;
-    if (!(await s.admit(owner, day, i.digest, marker, budget.micros))) continue;
-    if (
-      !(await durableAdmit(
+  await runEditorialPass(unknown, {
+    read: () => readDepth(s, unknown, Date.now()),
+    request: env.priceRefreshQueueEnabled ? (ids) => warm(s, ids) : null,
+    now: Date.now,
+    aborted: () => signal.aborted,
+    pause: () => delay(1000, undefined, { signal }),
+    attempt: async (i, proofAt) => {
+      const date = Date.now(),
+        day = new Date(date).toISOString().slice(0, 10),
+        marker = JSON.stringify({ pending: randomUUID() });
+      if (!modelInput(i, date)) {
+        await s.put(
+          owner,
+          "d:" + i.digest,
+          JSON.stringify({ error: "input_unavailable" }),
+          14 * DAY,
+        );
+        return "skip";
+      }
+      // Read the active operator policy before each paid admission. An invalid override never spends.
+      const policy = await resolveIntelPolicy(pool, "moonshots");
+      const budget = moonBudget(policy.effective);
+      if (
+        policy.invalidOverride ||
+        !budget.maxReservations ||
+        attempts >= policy.effective.maxCallsPerPass
+      )
+        return "stop";
+      if (Date.now() - proofAt >= BOOK_MS) return "skip";
+      if (!(await s.admit(owner, day, i.digest, marker, budget.micros)))
+        return "skip";
+      const admission = await durableAdmit(
         pool,
         date,
         i.digest,
         budget.maxReservations,
         now,
         policy.effective.maxCallsPerPass,
-      ))
-    ) {
+      );
+      if (admission !== "admitted") {
+        await s.settle(
+          owner,
+          day,
+          i.digest,
+          marker,
+          0,
+          JSON.stringify({ error: "admission_deferred" }),
+          900,
+        );
+        return admission === "duplicate" ? "skip" : "stop";
+      }
+      if (signal.aborted) return "stop";
+      attempts++;
+      const result = await evaluateMoonshot(
+        i,
+        date,
+        env.openRouterKey,
+        signal,
+        policy.effective.model,
+      );
       await s.settle(
         owner,
         day,
         i.digest,
         marker,
-        0,
-        JSON.stringify({ error: "admission_deferred" }),
-        900,
+        result.costMicros,
+        JSON.stringify(result.decision ?? { error: result.error }),
+        result.decision ? 14 * 86400 : 900,
       );
-      break;
-    }
-    if (signal.aborted) return;
-    attempts++;
-    const result = await evaluateMoonshot(
-      i,
-      date,
-      env.openRouterKey,
-      signal,
-      policy.effective.model,
-    );
-    await s.settle(
-      owner,
-      day,
-      i.digest,
-      marker,
-      result.costMicros,
-      JSON.stringify(result.decision ?? { error: result.error }),
-      result.decision ? 14 * 86400 : 900,
-    );
-    if (result.error) break;
-  }
+      return result.error || attempts >= policy.effective.maxCallsPerPass
+        ? "stop"
+        : "spent";
+    },
+  });
 }
 async function fast(s: Store, owner: string, signal: AbortSignal) {
   if (!(await enabled())) {

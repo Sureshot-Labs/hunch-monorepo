@@ -45,8 +45,13 @@ import {
   classifyMoonSides,
   screenLocal,
   nextRepair,
-  modelOrder,
+  runEditorialPass,
 } from "./services/moonshots-screen.js";
+import {
+  editorialPass,
+  modelOrder,
+  rankMoonFacts,
+} from "./services/moonshots-catalyst.js";
 import {
   moonDepthKey,
   moonTopRejection,
@@ -140,6 +145,133 @@ const facts = [
   },
 ];
 const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
+{
+  const news = (headline: string, slug: string, summary = "") => ({
+    ...facts[0],
+    headline,
+    url: "https://news.example.com/" + slug,
+    summary,
+  });
+  const sourceCard = (title: string, eventTitle: string) => ({
+    ...card,
+    market: {
+      ...card.market,
+      title,
+      eventTitle,
+      marketId: title,
+      eventId: eventTitle,
+    },
+  });
+  const exam = news("Trump completes physical exam", "exam");
+  const ipo = news("OpenAI plans to list in 2027", "ipo");
+  const named = news(
+    "Talks set for Thursday",
+    "summit",
+    "The delegations accepted an invitation to Istanbul.",
+  );
+  const make = (c: typeof card, fs: typeof facts) => {
+    const ranked = rankMoonFacts(c, fs);
+    return { ...idea, card: c, ...ranked, digest: ideaDigest(c, ranked.facts) };
+  };
+  const open = make(sourceCard("750B–1T", "OpenAI IPO Closing Market Cap"), [
+    exam,
+    ipo,
+  ]);
+  const istanbul = make(card, [exam, named]);
+  const weak = make(
+    sourceCard("François Hollande", "Next French Presidential Election"),
+    [exam],
+  );
+  const meeting = sourceCard(
+    "In Istanbul?",
+    "Where will Trump and Putin meet next?",
+  );
+  const marathon = news("Istanbul cancels city marathon", "marathon"),
+    summit = news("Trump and Putin will meet in Istanbul", "meeting");
+  assert.equal(make(meeting, [marathon, summit]).facts[0], summit);
+  const poll = news(
+    "2028 Democratic primary polls",
+    "poll",
+    "Harris leads the new primary poll; the first debate is scheduled.",
+  );
+  assert.ok(
+    make(sourceCard("Kamala Harris", "Democratic Presidential Nominee 2028"), [
+      poll,
+    ]).score >
+      make(sourceCard("Andy Beshear", "Democratic Presidential Nominee 2028"), [
+        poll,
+      ]).score,
+  );
+  assert.ok(
+    rankMoonFacts(
+      sourceCard("Kamala Harris", "Democratic Presidential Nominee 2028"),
+      [poll],
+      new Set(["harris"]),
+    ).score <
+      make(
+        sourceCard("Kamala Harris", "Democratic Presidential Nominee 2028"),
+        [poll],
+      ).score,
+  );
+  assert.equal(open.facts[0], ipo);
+  assert.equal(istanbul.facts[0], named);
+  assert.ok(open.score > weak.score && istanbul.score > weak.score);
+  assert.ok(
+    make(
+      sourceCard("Donald Trump Jr.", "Republican Presidential Nominee 2028"),
+      [exam],
+    ).score < istanbul.score,
+  );
+  const variant = {
+    ...weak,
+    facts: [
+      {
+        ...exam,
+        headline: "Updated medical report",
+        url: exam.url + "?utm_source=wire#story",
+      },
+    ],
+  };
+  const reprint = {
+    ...weak,
+    facts: [
+      {
+        ...exam,
+        headline: "Trump completes physical exam!",
+        url: "https://wire.example.com/republication",
+      },
+    ],
+  };
+  const fromPass = (rows: Idea[], unavailable?: Idea) => {
+    const picked: Idea[] = [];
+    const pass = editorialPass(rows);
+    for (const i of pass.candidates()) {
+      if (i === unavailable) continue;
+      picked.push(i);
+      pass.admitted(i);
+    }
+    return picked;
+  };
+  assert.deepEqual(
+    fromPass([weak, variant, reprint, open, istanbul]).map((i) => i.facts[0]),
+    [open.facts[0], istanbul.facts[0], exam],
+  );
+  assert.deepEqual(fromPass([weak, variant], weak), [variant]);
+  assert.equal(fromPass([weak, weak, weak]).length, 1);
+  assert.equal(fromPass([weak]).length, 1); // next pass can reconsider an unjudged sibling
+  const siblings = Array.from({ length: 110 }, (_, i) => ({
+    ...open,
+    digest: "sib" + i,
+    card: {
+      ...open.card,
+      market: { ...open.card.market, marketId: "sib" + i },
+    },
+  }));
+  const chosen = selectIdeas([...siblings, istanbul, weak], 0, new Set());
+  assert.ok(chosen.includes(weak) && chosen.includes(istanbul));
+  assert.equal(chosen.length, 48);
+  assert.ok(modelOrder([weak, open])[0] === open);
+}
 const nativeRow = {
   id: "polymarket:123",
   venue: "polymarket",
@@ -480,6 +612,86 @@ assert.ok(good);
 {
   const instrument = card.selection.instrument;
   assert.ok(instrument);
+  const other: Idea = {
+    ...idea,
+    digest: "alternate",
+    score: 0,
+    card: {
+      ...card,
+      selection: {
+        ...card.selection,
+        instrument: { ...instrument, tokenId: "456" },
+      },
+    },
+  };
+  let time = now;
+  let reads = 0;
+  const read = async () => {
+    reads++;
+    const m = new Map<string, MoonEvidence>([
+      ["123", { ...good, result: { rejected: "spread" } }],
+    ]);
+    if (time > now) m.set("456", { ...good, token: "456", at: time });
+    return m;
+  };
+  const picked: Idea[] = [];
+  const opts = {
+    read,
+    request: async (ids: string[]) => {
+      assert.deepEqual(ids, ["456"]);
+    },
+    pause: async () => {
+      time += 1000;
+    },
+    now: () => time,
+    aborted: () => false,
+    attempt: async (i: Idea) => {
+      picked.push(i);
+      return "stop" as const;
+    },
+  };
+  await runEditorialPass([idea, other], opts);
+  assert.equal(reads, 2);
+  assert.deepEqual(picked, [other]);
+  picked.length = 0;
+  time = now;
+  await runEditorialPass([idea, other], {
+    ...opts,
+    read: async () =>
+      new Map([["456", { ...good, token: "456", at: now - 55000 }]]),
+    request: async (ids) => assert.deepEqual(ids, ["123"]),
+    pause: async () => assert.fail("must not age out a ready fallback"),
+  });
+  assert.deepEqual(picked, [other]);
+  for (const later of [false, true]) {
+    picked.length = 0;
+    time = now;
+    let denied = false;
+    await runEditorialPass([idea, other], {
+      ...opts,
+      read: async () =>
+        new Map<string, MoonEvidence>([
+          ["123", good],
+          ...(denied && (!later || time > now)
+            ? [["456", { ...good, token: "456" }] as const]
+            : []),
+        ]),
+      attempt: async (i) => {
+        picked.push(i);
+        if (i === idea) {
+          denied = true;
+          return "skip";
+        }
+        return "stop";
+      },
+    });
+    assert.deepEqual(picked, [idea, other]);
+    assert.equal(time, now + (later ? 1000 : 0));
+  }
+}
+{
+  const instrument = card.selection.instrument;
+  assert.ok(instrument);
   const rows = Array.from({ length: 390 }, (_, n) => ({
     ...idea,
     digest: String(n),
@@ -530,14 +742,7 @@ assert.ok(good);
       .sort(),
     ["388", "389"],
   );
-  assert.equal(
-    new Set(
-      modelOrder(x.qualified)
-        .slice(0, 3)
-        .map((i) => i.card.market.eventId),
-    ).size,
-    3,
-  );
+  assert.equal(modelOrder(x.qualified).length, x.qualified.length); // retain alternatives when first proof is stale
   const stale = {
     ...rows[0],
     quote: { bid: "0.47", ask: "0.49", asOf: iso(now - 120000) },

@@ -4,7 +4,6 @@ import type { DiscoveryRepository } from "../repos/discovery.js";
 import { marketCard, type RawDiscoveryRow } from "./discovery-domain.js";
 import { marketMapRunNodeEventsKey } from "./market-map.js";
 import {
-  scoreSignalTargetAnchorAlignment,
   extractEvidenceAnchors,
   extractTargetAnchors,
 } from "./map-signal-market-match.js";
@@ -19,6 +18,13 @@ import {
   type Fact,
   type Idea,
 } from "./moonshots-domain.js";
+
+import {
+  modelOrder,
+  priority,
+  rankMoonFacts,
+  sharedSurnames,
+} from "./moonshots-catalyst.js";
 
 // Notes bootstrap 14 days of event anchors. The raw map-search path below is not
 // restricted to the single market picked by map-signals, or to published signals.
@@ -232,13 +238,6 @@ export async function trendSources(
     searchGaps,
   };
 }
-function overlap(f: Fact, title: string) {
-  return scoreSignalTargetAnchorAlignment({
-    evidenceText: f.headline,
-    eventTitle: title,
-    marketTitle: null,
-  }).score;
-}
 export async function listingEdges(
   repo: Pick<DiscoveryRepository, "query">,
   src: Sources,
@@ -308,7 +307,8 @@ export async function ideasForEvents(
   now: number,
   signal?: AbortSignal,
 ) {
-  const ideas: Idea[] = [];
+  const drafts: Pick<Idea, "card" | "acceptanceUnknown" | "quote">[] = [];
+  const cardsByEvent = new Map<string, Set<string>>();
   for (let i = 0; i < ids.length; i += 32) {
     signal?.throwIfAborted();
     const page = await repo.query(
@@ -328,53 +328,52 @@ export async function ideasForEvents(
         const candidate = moonCandidate(row, now),
           c = candidate?.card;
         if (!c || !eligibleCard(c, now)) continue;
-        const fs = cleanFacts(src.events.get(c.market.eventId) ?? [], now)
-          .map((f) => ({
-            f,
-            score: overlap(f, c.market.eventTitle + " " + c.market.title),
-          }))
-          .sort((a, b) => b.score - a.score);
-        if (!fs.length) continue;
-        // Include fresh developments (including reversals) beside the best lexical matches.
-        const newest = fs
-          .slice()
-          .sort((a, b) => b.f.publishedAt.localeCompare(a.f.publishedAt));
-        const facts = [
-            ...new Set(
-              [...fs.slice(0, 3), ...newest.slice(0, 2), ...fs].map((x) => x.f),
-            ),
-          ].slice(0, 5),
-          card = baseCard.parse(c);
-        ideas.push({
+        const names = cardsByEvent.get(c.market.eventId) ?? new Set<string>();
+        names.add(c.market.title);
+        cardsByEvent.set(c.market.eventId, names);
+        const card = baseCard.parse(c);
+        drafts.push({
           card,
           acceptanceUnknown: candidate?.acceptanceUnknown,
           quote: moonQuote(row, c.quote.asOf),
-          facts,
-          score: fs[0].score,
-          digest: ideaDigest(card, facts),
         });
       }
     }
   }
-  return ideas;
+  const contexts = new Map(
+    [...cardsByEvent].map(([id, titles]) => [
+      id,
+      {
+        ambiguous: sharedSurnames([...titles]),
+        facts: cleanFacts(src.events.get(id) ?? [], now),
+      },
+    ]),
+  );
+  return drafts.flatMap((i) => {
+    const context = contexts.get(i.card.market.eventId);
+    if (!context) throw Error("missing_event_news_context"); // retry the batch, never drop its progress
+    const ranked = rankMoonFacts(i.card, context.facts, context.ambiguous);
+    return ranked.facts.length
+      ? [{ ...i, ...ranked, digest: ideaDigest(i.card, ranked.facts) }]
+      : [];
+  });
 }
 export function selectIdeas(
   ideas: Idea[],
   rotation: number,
   pinned: Set<string>,
 ) {
-  ideas.sort(
-    (a, b) =>
-      Number(!!a.acceptanceUnknown) - Number(!!b.acceptanceUnknown) ||
-      b.score - a.score ||
-      b.facts[0].publishedAt.localeCompare(a.facts[0].publishedAt) ||
-      a.digest.localeCompare(b.digest),
-  );
-  const unique = [...new Map(ideas.map((i) => [identity(i.card), i])).values()];
+  const seen = new Set<string>();
+  const unique = [...ideas].sort(priority).filter((i) => {
+    const id = identity(i.card);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
   const head = [
     ...new Set([
       ...unique.filter((i) => pinned.has(identity(i.card))).slice(0, 12),
-      ...unique.slice(0, 24),
+      ...modelOrder(unique.filter((i) => !i.acceptanceUnknown)).slice(0, 24),
     ]),
   ];
   const ticket = (i: Idea) =>
