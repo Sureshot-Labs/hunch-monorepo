@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import {
   DURABLE_ADMIT_SQL,
   CAN_TRY_ALTERNATE_SQL,
+  CANCEL_UNSENT_SQL,
 } from "./services/moonshots-admission.js";
 import {
   DEFAULT_MOONSHOTS_POLICY,
@@ -10,15 +11,30 @@ import {
 } from "./services/moonshots-policy.js";
 const max = moonBudget(DEFAULT_MOONSHOTS_POLICY).maxReservations,
   today = "(statement_timestamp() AT TIME ZONE 'UTC')::date";
-const admit = (id: string, n: number, day = today, passCap = 100) =>
+const passTime = "(now()-interval '10 minutes')";
+const admit = (
+  id: string,
+  n: number,
+  day = today,
+  passCap = 100,
+  story = id,
+  selector = 0,
+  pass = passTime,
+) =>
   "EXECUTE admit('" +
   id +
   "'," +
   n +
   "," +
   day +
-  ",statement_timestamp()," +
+  "," +
+  pass +
+  "," +
   passCap +
+  ",'" +
+  story +
+  "'," +
+  selector +
   ");";
 import {
   EVENT_MARKETS_SQL,
@@ -47,8 +63,22 @@ console.log(
     "CREATE TEMP TABLE moonshot_test_scope (test_id int);",
     "SET LOCAL search_path=pg_temp,public;",
     migration,
+    readFileSync(
+      new URL(
+        "../../../packages/db/migrations/0307_moonshots_pass_stories.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
     check("to_regclass('pg_temp.moonshots_model_admission') IS NOT NULL"),
     "PREPARE admit AS " + DURABLE_ADMIT_SQL + ";",
+    "PREPARE cancel_unsent AS " + CANCEL_UNSENT_SQL + ";",
+    admit("no-send", max, today, 1, "story"),
+    "EXECUTE cancel_unsent('no-send'," + today + "," + passTime + ",'story');",
+    check(
+      "(SELECT cardinality(request_refs)=0 AND pass_calls=0 AND cardinality(pass_stories)=0 FROM pg_temp.moonshots_model_admission)",
+    ),
+    "TRUNCATE pg_temp.moonshots_model_admission;",
     admit("disabled", 0),
     admit("midnight", max, today + "-1"),
     check("NOT EXISTS(SELECT 1 FROM pg_temp.moonshots_model_admission)"),
@@ -63,8 +93,10 @@ console.log(
         "'" + ref + "'",
         String(dayCap),
         today,
-        "statement_timestamp()",
+        passTime,
         String(cap),
+        "'" + ref + "'",
+        "0",
       ];
       const query = CAN_TRY_ALTERNATE_SQL.replace(
         /\$(\d+)/g,
@@ -73,6 +105,17 @@ console.log(
       return check((expected ? "" : "NOT ") + "EXISTS(" + query + ")");
     }),
     admit("after-redis-loss", max, today, 1),
+    admit("different-article-same-story", max, today, 3, "first"),
+    admit("last-slot-not-for-jev", max, today, 2, "selector", 1),
+    admit(
+      "obsolete",
+      max,
+      today,
+      3,
+      "obsolete",
+      0,
+      "now()-interval '16 minutes'",
+    ),
     check(
       "(SELECT request_refs=ARRAY['first'] AND pass_calls=1 FROM pg_temp.moonshots_model_admission)",
     ),

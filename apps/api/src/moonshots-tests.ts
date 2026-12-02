@@ -43,15 +43,21 @@ import { createMoonshotsRoutes } from "./routes/moonshots.js";
 import {
   readDepth,
   classifyMoonSides,
+  minuteEvidence,
   screenLocal,
   nextRepair,
-  runEditorialPass,
 } from "./services/moonshots-screen.js";
 import {
   editorialPass,
   modelOrder,
   rankMoonFacts,
+  storiesFor,
 } from "./services/moonshots-catalyst.js";
+import {
+  scoreReadyBooks,
+  dispatchMoonEditorial,
+} from "./services/moonshots-editorial.js";
+import { selectMoonshot, selectionKey } from "./services/moonshots-selector.js";
 import {
   moonDepthKey,
   moonTopRejection,
@@ -610,83 +616,209 @@ const evidence = (id: string, value: unknown, at = now) =>
 const good = evidence("123", bk);
 assert.ok(good);
 {
-  const instrument = card.selection.instrument;
-  assert.ok(instrument);
-  const other: Idea = {
-    ...idea,
-    digest: "alternate",
-    score: 0,
-    card: {
-      ...card,
-      selection: {
-        ...card.selection,
-        instrument: { ...instrument, tokenId: "456" },
-      },
+  const cards = new Map([[identity(card), card]]),
+    books = new Map([["123", good]]);
+  const score = (
+    at: number,
+    dec: string | null = null,
+    u = new Set<string>(),
+  ) => scoreReadyBooks([idea], [dec], cards, u, new Map(), books, at);
+  assert.equal(score(now).length, 1);
+  assert.equal(score(now + 60000).length, 0);
+  let minuteAt = now + 52000;
+  const admitted: string[] = [];
+  await minuteEvidence(
+    async () => books,
+    (first) => {
+      admitted.push(
+        ...scoreReadyBooks(
+          [idea],
+          [null],
+          cards,
+          new Set(),
+          new Map(),
+          first,
+          minuteAt,
+        ).map((i) => i.digest),
+      );
     },
-  };
-  let time = now;
-  let reads = 0;
-  const read = async () => {
-    reads++;
-    const m = new Map<string, MoonEvidence>([
-      ["123", { ...good, result: { rejected: "spread" } }],
-    ]);
-    if (time > now) m.set("456", { ...good, token: "456", at: time });
-    return m;
-  };
-  const picked: Idea[] = [];
-  const opts = {
-    read,
-    request: async (ids: string[]) => {
-      assert.deepEqual(ids, ["456"]);
+    async (first) => {
+      minuteAt += 12000;
+      assert.equal(
+        scoreReadyBooks(
+          [idea],
+          [null],
+          cards,
+          new Set(),
+          new Map(),
+          first,
+          minuteAt,
+        ).length,
+        0,
+      );
+      return first;
     },
-    pause: async () => {
-      time += 1000;
-    },
-    now: () => time,
-    aborted: () => false,
-    attempt: async (i: Idea) => {
-      picked.push(i);
-      return "stop" as const;
-    },
-  };
-  await runEditorialPass([idea, other], opts);
-  assert.equal(reads, 2);
-  assert.deepEqual(picked, [other]);
-  picked.length = 0;
-  time = now;
-  await runEditorialPass([idea, other], {
-    ...opts,
-    read: async () =>
-      new Map([["456", { ...good, token: "456", at: now - 55000 }]]),
-    request: async (ids) => assert.deepEqual(ids, ["123"]),
-    pause: async () => assert.fail("must not age out a ready fallback"),
+  );
+  assert.deepEqual(admitted, [idea.digest]);
+  assert.equal(score(now, "{}").length, 0);
+  assert.equal(score(now, null, new Set([identity(card)])).length, 0);
+  cards.set(identity(card), {
+    ...card,
+    market: { ...card.market, resolutionCondition: "Changed contract" },
   });
-  assert.deepEqual(picked, [other]);
-  for (const later of [false, true]) {
-    picked.length = 0;
-    time = now;
-    let denied = false;
-    await runEditorialPass([idea, other], {
-      ...opts,
-      read: async () =>
-        new Map<string, MoonEvidence>([
-          ["123", good],
-          ...(denied && (!later || time > now)
-            ? [["456", { ...good, token: "456" }] as const]
-            : []),
-        ]),
-      attempt: async (i) => {
-        picked.push(i);
-        if (i === idea) {
-          denied = true;
-          return "skip";
-        }
-        return "stop";
+  assert.equal(score(now).length, 0);
+  const make = (digest: string, headline: string, summary: string) => ({
+    ...idea,
+    digest,
+    facts: [
+      { ...facts[0], url: "https://example.org/" + digest, headline, summary },
+    ],
+  });
+  const a = make(
+      "a",
+      "2028 primary polling averages",
+      "Dec 2 update: Vance leads GOP at 35.8%, Harris leads Dems at 20.9% in aggregate.",
+    ),
+    b = make(
+      "b",
+      "2028 Presidential Candidates: Who is running?",
+      "Updated Dec 2 poll: Harris leads Dems at 19%, Vance leads GOP, no declarations.",
+    ),
+    c = make(
+      "c",
+      "First presidential debate confirmed for June",
+      "Organizers announce venue, moderators and date.",
+    );
+  const groups = storiesFor([c, b, a]);
+  const poll1 = make(
+    "p1",
+    "Emerson releases new New Hampshire Republican primary poll: Vance leads",
+    "The survey of likely Republican primary voters puts Vance first at 31%.",
+  );
+  const poll2 = make(
+    "p2",
+    "YouGov releases new New Hampshire Republican primary poll: Rubio leads",
+    "The survey of likely Republican primary voters puts Rubio first at 28%.",
+  );
+  assert.equal(new Set(storiesFor([poll1, poll2]).values()).size, 2);
+  assert.equal(groups.get("a"), groups.get("b"));
+  assert.notEqual(groups.get("a"), groups.get("c"));
+  const alias = { ...b, facts: [{ ...b.facts[0], url: a.facts[0].url }] };
+  const wire = {
+    ...c,
+    facts: [{ ...c.facts[0], headline: alias.facts[0].headline }],
+  };
+  const chain = storiesFor([wire, a, alias]);
+  assert.equal(new Set(chain.values()).size, 1);
+  assert.notEqual(selectionKey([a, b], "old"), selectionKey([a, b], "new"));
+  const bad = await selectMoonshot(
+    [a, b],
+    now,
+    "QA",
+    new AbortController().signal,
+    async () =>
+      Response.json({
+        model: "unexpected",
+        answers: { focus: { choice: "A" } },
+      }),
+  );
+  assert.equal(bad.choice, null);
+  // An executable candidate becomes ready eleven minutes after a sweep. A
+  // failed advisory selector falls back to Sol; a replaced checkpoint cannot send.
+  for (const scenario of [
+    "current",
+    "obsolete",
+    "changed_after_admission",
+    "pending_alternate",
+  ] as const) {
+    const alternate = scenario === "pending_alternate",
+      obsolete = scenario === "obsolete",
+      changed = scenario === "changed_after_admission";
+    const t = Date.now(),
+      pass = { owner: "scan", started: t - 11 * 60000 };
+    let who = "",
+      sent = 0,
+      jev = 0,
+      settled = 0,
+      cancelled = 0,
+      admitted = 0;
+    const live = { ...good, at: t, result: bookCheck(bk, "123", t) };
+    const store = {
+      claim: async (o: string) => {
+        who = o;
+        return true;
       },
-    });
-    assert.deepEqual(picked, [idea, other]);
-    assert.equal(time, now + (later ? 1000 : 0));
+      get: async () => null,
+      release: async () => true,
+      mGet: async (keys: string[]) =>
+        keys.length === 3 && keys[0].endsWith("pool-id")
+          ? [
+              obsolete || (changed && admitted > 0) ? "other" : "pool",
+              "scan",
+              who,
+            ]
+          : keys.map(() => JSON.stringify(live)),
+      admit: async () => true,
+      settle: async () => {
+        settled++;
+        return true;
+      },
+      put: async () => true,
+    };
+    const deps = {
+      store: async () => store,
+      admit: async () => {
+        admitted++;
+        return "admitted";
+      },
+      cancel: async () => {
+        cancelled++;
+      },
+      select: async () => {
+        jev++;
+        return { choice: null, costMicros: 40000 };
+      },
+      judge: async (chosen: Idea) => {
+        if (alternate) assert.equal(chosen.digest, c.digest);
+        sent++;
+        return { decision: null, error: "test", costMicros: 0 };
+      },
+    };
+    await dispatchMoonEditorial(
+      {
+        poolId: "pool",
+        pass,
+        ideas: [a, b, c],
+        ready: alternate ? [a] : [a, b],
+        pending: alternate ? [c] : [],
+        signal: new AbortController().signal,
+        db: {
+          query: async () => ({
+            rows: alternate
+              ? [
+                  {
+                    pass_ms: String(pass.started),
+                    pass_calls: 1,
+                    pass_stories: [groups.get(a.digest)],
+                    day_calls: 1,
+                  },
+                ]
+              : [],
+          }),
+        } as never,
+        policy: async () => ({
+          effective: DEFAULT_MOONSHOTS_POLICY,
+          invalidOverride: false,
+        }),
+        enabled: async () => true,
+        key: "fixture",
+      },
+      deps as never,
+    );
+    assert.equal(sent, scenario === "current" || alternate ? 1 : 0);
+    assert.equal(jev, scenario === "current" ? 1 : 0);
+    assert.equal(settled, obsolete ? 0 : changed || alternate ? 1 : 2);
+    assert.equal(cancelled, changed ? 1 : 0);
   }
 }
 {

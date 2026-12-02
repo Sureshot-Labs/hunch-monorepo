@@ -7,12 +7,14 @@ import {
 } from "@hunch/infra";
 export const PREFIX = "discovery:moonshots:v1:";
 export const ADMIT = `if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('EXISTS',KEYS[3])==1 then return 0 end
+if redis.call('GET',KEYS[4])~=ARGV[5] or redis.call('GET',KEYS[5])~=ARGV[6] then return 0 end
 local spent=tonumber(redis.call('HGET',KEYS[2],'micros') or '0')
 if spent+tonumber(ARGV[3])>tonumber(ARGV[4]) then return 0 end
 redis.call('HINCRBY',KEYS[2],'micros',ARGV[3]); redis.call('HINCRBY',KEYS[2],'calls',1)
 redis.call('EXPIRE',KEYS[2],172800); redis.call('SET',KEYS[3],ARGV[2],'EX',900);return 1`;
 export const SETTLE = `if redis.call('GET',KEYS[3])~=ARGV[2] then return 0 end
 if redis.call('EXISTS',KEYS[2])==1 then redis.call('HINCRBY',KEYS[2],'micros',ARGV[3]) end
+if ARGV[5]=='0' then redis.call('DEL',KEYS[3]);return 1 end
 if redis.call('GET',KEYS[1])~=ARGV[1] then redis.call('SET',KEYS[3],'{"error":"lease_lost"}','EX',900);return 0 end
 redis.call('SET',KEYS[3],ARGV[4],'EX',ARGV[5]);return 1`;
 // A new owner (or process restart) may never publish an older snapshot or pool.
@@ -69,6 +71,12 @@ export async function moonStore(lane: string) {
         [PREFIX + lane + ":lock", PREFIX + lane + ":tick"],
         [token, String(ttl), String(period)],
       ),
+    release: (owner: string) =>
+      script(
+        "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end;return 0",
+        [PREFIX + lane + ":lock"],
+        [owner],
+      ),
     put: (token: string, key: string, value: string, ttl: number) =>
       script(
         PUT,
@@ -103,6 +111,8 @@ export async function moonStore(lane: string) {
       digest: string,
       marker: string,
       budgetMicros: number,
+      poolId: string,
+      sweepOwner: string,
     ) =>
       script(
         ADMIT,
@@ -110,8 +120,17 @@ export async function moonStore(lane: string) {
           PREFIX + lane + ":lock",
           PREFIX + "usd:" + day,
           PREFIX + "d:" + digest,
+          PREFIX + "pool-id",
+          PREFIX + "ideas:tick",
         ],
-        [token, marker, String(RESERVE_MICROS), String(budgetMicros)],
+        [
+          token,
+          marker,
+          String(RESERVE_MICROS),
+          String(budgetMicros),
+          poolId,
+          sweepOwner,
+        ],
       ),
     settle: (
       token: string,

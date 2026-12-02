@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Base, Fact, Idea } from "./moonshots-domain.js";
 
 // Scheduling heuristics, not publication rules. The model still judges the
@@ -144,6 +145,112 @@ export function leadKeys(idea: Idea) {
     "url:" + url.host + url.pathname.replace(/\/$/, "") + url.search,
     "headline:" + words(f.headline).join(" "),
   ];
+}
+
+const storyHash = (s: string) => createHash("sha256").update(s).digest("hex");
+// Public news carries no universal story ID. Only merge reports of the same
+// development; a shared politician, map node or market is not a story.
+function storyFeatures(i: Idea) {
+  const f = i.facts[0],
+    text = f.headline + " " + f.summary;
+  const terms = new Set(
+    words(text).filter((w) => !generic.has(w) && w.length > 2),
+  );
+  const numbers = new Set(text.match(/\b\d+(?:\.\d+)?%/g) ?? []);
+  const day = f.publishedAt.slice(0, 10);
+  const raceYear = text
+    .match(/\b20[2-9][0-9]\b/g)
+    ?.find((y) => f.headline.includes(y));
+  const roundup =
+    !!raceYear &&
+    /\b(primary|presidential|candidates)\b/i.test(text) &&
+    /\b(averages?|aggregates?|updated? .*poll)\b/i.test(text) &&
+    /\b(GOP|Dems|Democrat(?:ic|s)?|Republicans?)\b/i.test(text) &&
+    !/\b(endorse\w*|declar(?:es|ed)|launch(?:es|ed)|debate|Emerson|Quinnipiac|YouGov)\b/i.test(
+      f.headline,
+    );
+  const pollster =
+    /\b(?:Emerson|Quinnipiac|YouGov|Ipsos|Gallup|Marist|Siena)\b/i
+      .exec(text)?.[0]
+      .toLowerCase();
+  return {
+    keys: leadKeys(i),
+    day,
+    terms,
+    numbers,
+    roundup,
+    raceYear,
+    pollster,
+  };
+}
+export function storiesFor(input: Idea[]) {
+  const ideas = [...input].sort((a, b) => a.digest.localeCompare(b.digest));
+  const features = ideas.map(storyFeatures),
+    parents = ideas.map((_, n) => n);
+  const root = (n: number): number => {
+    while (parents[n] !== n) {
+      parents[n] = parents[parents[n]];
+      n = parents[n];
+    }
+    return n;
+  };
+  const match = (
+    f: ReturnType<typeof storyFeatures>,
+    p: ReturnType<typeof storyFeatures>,
+  ) => {
+    if (f.day !== p.day) return false;
+    if (f.pollster !== p.pollster) return false;
+    const overlap = [...f.terms].filter((w) => p.terms.has(w)).length;
+    if (f.roundup && p.roundup && f.raceYear === p.raceYear && overlap >= 6)
+      return true;
+    if (
+      f.numbers.size &&
+      p.numbers.size &&
+      ![...f.numbers].some((n) => p.numbers.has(n))
+    )
+      return false;
+    return (
+      overlap >= 6 &&
+      (overlap / (p.terms.size + f.terms.size - overlap) >= 0.55 ||
+        (overlap >= 8 &&
+          [...f.numbers].some((n) => p.numbers.has(n)) &&
+          overlap / Math.max(f.terms.size, p.terms.size) >= 0.57))
+    );
+  };
+  // Only called on the frozen <=48-side pool. Union all aliases, not just
+  // representatives: an update at one URL may be syndicated under its new title.
+  for (let a = 0; a < ideas.length; a++)
+    for (let b = 0; b < a; b++)
+      if (features[a].keys.some((k) => features[b].keys.includes(k)))
+        parents[root(a)] = root(b);
+  const exact = new Map<number, number[]>();
+  features.forEach((_, n) => {
+    const k = root(n);
+    const arr = exact.get(k) ?? [];
+    arr.push(n);
+    exact.set(k, arr);
+  });
+  const grouped: number[][] = [];
+  for (const aliasSet of exact.values()) {
+    // Prevent a vague third headline from bridging two different surveys.
+    const peers = grouped.find((g) =>
+      aliasSet.every((n) => g.every((m) => match(features[n], features[m]))),
+    );
+    if (peers) {
+      parents[root(aliasSet[0])] = root(peers[0]);
+      peers.push(...aliasSet);
+    } else grouped.push([...aliasSet]);
+  }
+  const keys = new Map<number, string>();
+  features.forEach((f, n) => {
+    const group = root(n),
+      key = storyHash(f.keys.join("|")),
+      old = keys.get(group);
+    if (!old || key < old) keys.set(group, key);
+  });
+  return new Map(
+    ideas.map((i, n) => [i.digest, keys.get(root(n)) ?? i.digest]),
+  );
 }
 
 export function priority(a: Idea, b: Idea) {
