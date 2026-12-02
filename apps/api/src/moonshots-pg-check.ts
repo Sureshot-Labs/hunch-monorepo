@@ -1,6 +1,9 @@
 /** Emit a transactional PG16 test for psql on a named disposable database only. */
 import { readFileSync } from "node:fs";
-import { DURABLE_ADMIT_SQL } from "./services/moonshots-admission.js";
+import {
+  DURABLE_ADMIT_SQL,
+  CAN_TRY_ALTERNATE_SQL,
+} from "./services/moonshots-admission.js";
 import {
   DEFAULT_MOONSHOTS_POLICY,
   moonBudget,
@@ -50,6 +53,25 @@ console.log(
     admit("midnight", max, today + "-1"),
     check("NOT EXISTS(SELECT 1 FROM pg_temp.moonshots_model_admission)"),
     admit("first", max, today, 1),
+    ...[
+      ["first", max, 2, true],
+      ["other", max, 2, false],
+      ["first", 1, 2, false],
+      ["first", max, 1, false],
+    ].map(([ref, dayCap, cap, expected]) => {
+      const bindings = [
+        "'" + ref + "'",
+        String(dayCap),
+        today,
+        "statement_timestamp()",
+        String(cap),
+      ];
+      const query = CAN_TRY_ALTERNATE_SQL.replace(
+        /\$(\d+)/g,
+        (_, n) => bindings[Number(n) - 1],
+      );
+      return check((expected ? "" : "NOT ") + "EXISTS(" + query + ")");
+    }),
     admit("after-redis-loss", max, today, 1),
     check(
       "(SELECT request_refs=ARRAY['first'] AND pass_calls=1 FROM pg_temp.moonshots_model_admission)",

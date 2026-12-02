@@ -1,0 +1,186 @@
+import type { Base, Fact, Idea } from "./moonshots-domain.js";
+
+// Scheduling heuristics, not publication rules. The model still judges the
+// direction, expiry and causal link against the full, unmodified evidence.
+const words = (s: string) =>
+  s
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .match(/[\p{L}\p{N}]+/gu) ?? [];
+const generic = new Set(
+  "a an and as at be before between by closing end for from how in is it market markets next no of on or the this to will with where what who which take place winner win yes above below than more less over under january february march april may june july august september october november december".split(
+    " ",
+  ),
+);
+const anchors = (s: string) =>
+  new Set(
+    words(s).filter(
+      (w) =>
+        !generic.has(w) && /\p{L}/u.test(w) && w.length >= 2 && !/^\d/.test(w),
+    ),
+  );
+const actions =
+  /\b(?:schedul\w*|announc\w*|negotiat\w*|meet(?:s|ing)?|talks|invit\w*|summit|rehears\w*|confirm\w*|postpon\w*|cancel\w*|resign\w*|endors\w*|fil(?:e[ds]?|ing)|launch\w*|unveil\w*|releas\w*|publish\w*|plans?|agrees?|agreed|acquir\w*|merger|approv\w*|reject\w*|rul(?:es|ed|ing)|list(?:ing|ed)|testif\w*|debates?|leads?|gain(?:s|ed)?)\b/i;
+const beats = [
+  /\b(?:election|nomine[es]|nomination|presidential|candidacy|polls?|polling|primar(?:y|ies)|debate)\b/i,
+  /\b(?:talks|summit|delegations?|negotiations?|diplomacy|meeting|meet|envoys?|ceasefire)\b/i,
+  /\b(?:IPO|initial public offering|to list|stock market listing)\b/i,
+  /\b(?:acqui(?:re[ds]?|sition)|takeover|merger|buyout)\b/i,
+];
+/** Only shorthand within election coverage. Never infer a junior/senior's
+ * identity from the family name. Suppress ambiguous surnames among siblings. */
+export function candidateSurname(title: string) {
+  const name = title.trim();
+  return /^(?:\p{Lu}[\p{L}.'’-]*\s+){1,2}\p{Lu}[\p{L}'’-]{2,}$/u.test(name) &&
+    !/\b(?:Jr|Sr|II|III)\.?$/i.test(name)
+    ? words(name).at(-1)
+    : undefined;
+}
+export function sharedSurnames(titles: string[]) {
+  const seen = new Set<string>(),
+    ambiguous = new Set<string>();
+  for (const name of new Set(titles)) {
+    const last = words(name.replace(/\s+(?:Jr|Sr|II|III)\.?$/i, "")).at(-1);
+    if (last && seen.has(last)) ambiguous.add(last);
+    if (last) seen.add(last);
+  }
+  return ambiguous;
+}
+const thematic = (s: string) =>
+  s.replace(
+    /\b(?:initial public offering|to list|stock market listing)\b/gi,
+    " IPO ",
+  );
+export function rankMoonFacts(
+  card: Pick<Base, "market" | "selection">,
+  facts: Fact[],
+  ambiguous: ReadonlySet<string> = new Set(),
+) {
+  const topic = anchors(thematic(card.market.eventTitle));
+  const topics = beats.filter((b) => b.test(card.market.eventTitle));
+  const nomination = /\b(?:nominee|nomination|primary)\b/i.test(
+    card.market.eventTitle,
+  );
+  const surname = topics.includes(beats[0])
+    ? candidateSurname(card.market.title)
+    : undefined;
+  const subject = [
+    ...anchors(card.market.title + " " + card.selection.outcomeLabel),
+  ].filter((w) => !topic.has(w));
+  const ranked = facts
+    .map((f) => {
+      let score = 0;
+      for (const [part, headline] of [
+        [f.headline, true],
+        ...f.summary.split(/[.!?;]\s+/u).map((s) => [s, false] as const),
+      ] as const) {
+        const terms = new Set(words(thematic(part)));
+        const n = [...topic].filter((w) => terms.has(w)).length;
+        const m = subject.filter((w) => terms.has(w)).length;
+        const exact = subject.length > 0 && m === subject.length;
+        const beat = topics.some((b) => b.test(part));
+        const short =
+          surname &&
+          !ambiguous.has(surname) &&
+          terms.has(surname) &&
+          beats[0].test(f.headline + " " + part);
+        const context = beat || n > 0 || short;
+        const linked = subject.length
+          ? (exact || short) && context
+          : n >= Math.min(2, Math.max(1, topic.size)) || (n > 0 && beat);
+        const tier =
+          linked && actions.test(part) ? 3 : linked ? 2 : m || n ? 1 : 0;
+        score = Math.max(
+          score,
+          tier * 20 +
+            Math.min(m + n, 6) +
+            (tier && headline ? 1 : 0) +
+            (linked &&
+            nomination &&
+            /\b(?:nominee|nomination|primary|primaries)\b/i.test(
+              f.headline + " " + part,
+            )
+              ? 3
+              : 0),
+        );
+      }
+      return { f, score };
+    })
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.f.publishedAt.localeCompare(a.f.publishedAt) ||
+        a.f.url.localeCompare(b.f.url),
+    );
+  // Keep the strongest lead first and retain fresh counterevidence for the model.
+  const newest = [...ranked].sort((a, b) =>
+    b.f.publishedAt.localeCompare(a.f.publishedAt),
+  );
+  return {
+    score: ranked[0]?.score ?? 0,
+    facts: [
+      ...new Set(
+        [...ranked.slice(0, 3), ...newest.slice(0, 2), ...ranked].map(
+          (x) => x.f,
+        ),
+      ),
+    ].slice(0, 5),
+  };
+}
+
+// URL aliases must not spend twice; keep query parameters that identify a
+// different article. Equal headlines also catch reprints on another domain.
+export function leadKeys(idea: Idea) {
+  const f = idea.facts[0];
+  if (!f) return [];
+  const url = new URL(f.url);
+  url.hash = "";
+  url.hostname = url.hostname.replace(/^www\./, "");
+  for (const key of [...url.searchParams.keys()])
+    if (/^(utm_|fbclid$|gclid$)/i.test(key)) url.searchParams.delete(key);
+  url.searchParams.sort();
+  return [
+    "url:" + url.host + url.pathname.replace(/\/$/, "") + url.search,
+    "headline:" + words(f.headline).join(" "),
+  ];
+}
+
+export function priority(a: Idea, b: Idea) {
+  return (
+    Number(!!a.acceptanceUnknown) - Number(!!b.acceptanceUnknown) ||
+    b.score - a.score ||
+    b.facts[0].publishedAt.localeCompare(a.facts[0].publishedAt) ||
+    a.digest.localeCompare(b.digest)
+  );
+}
+// Representatives first, alternates kept: a missing book/reservation for the
+// first side must not suppress a live sibling. Only an admitted call uses a lead.
+export function modelOrder(ideas: Idea[]) {
+  const seen = new Set<string>(),
+    first: Idea[] = [],
+    rest: Idea[] = [];
+  for (const idea of [...ideas].sort(priority)) {
+    const keys = leadKeys(idea);
+    if (keys.some((k) => seen.has(k))) rest.push(idea);
+    else {
+      first.push(idea);
+      for (const k of keys) seen.add(k);
+    }
+  }
+  return [...first, ...rest];
+}
+
+export function editorialPass(ideas: Idea[]) {
+  const sorted = [...ideas].sort(priority),
+    used = new Set<string>();
+  return {
+    *candidates() {
+      for (const i of sorted)
+        if (!leadKeys(i).some((k) => used.has(k))) yield i;
+    },
+    admitted(i: Idea) {
+      for (const key of leadKeys(i)) used.add(key);
+    },
+  };
+}

@@ -10,6 +10,7 @@ import {
   decisionSchema,
   type Idea,
 } from "./moonshots-domain.js";
+import { editorialPass } from "./moonshots-catalyst.js";
 export type Counts = Record<string, number>;
 export type Repair = { price: string[]; depth: string[] };
 export type Coverage = Repair & { counts: Counts };
@@ -48,6 +49,63 @@ export async function readDepth(
     });
   }
   return out;
+}
+export function editorialBook(
+  idea: Idea,
+  books: Map<string, MoonEvidence>,
+  now: number,
+) {
+  const e = books.get(idea.card.selection.instrument?.tokenId ?? "");
+  if (!e || now - e.at >= BOOK_MS || !compatible(e, idea.quote))
+    return "pending";
+  return "liquidity" in e.result ? "ready" : "rejected";
+}
+/** Rank executable candidates, not stale snapshots. Re-read after every
+ * admission outcome. Only wait if none can run, within ONE existing deadline. */
+export async function runEditorialPass(
+  ideas: Idea[],
+  opts: {
+    read: () => Promise<Map<string, MoonEvidence>>;
+    request: ((ids: string[]) => Promise<void>) | null;
+    attempt: (i: Idea, proofAt: number) => Promise<"spent" | "skip" | "stop">;
+    pause: () => Promise<void>;
+    now: () => number;
+    aborted: () => boolean;
+  },
+) {
+  const { now, aborted, read } = opts;
+  let live = await read();
+  const wanted = ideas
+    .filter((i) => editorialBook(i, live, now()) === "pending")
+    .flatMap((i) => i.card.selection.instrument?.tokenId ?? []);
+  if (wanted.length && opts.request) await opts.request(wanted);
+  const deadline = now() + 12000,
+    pass = editorialPass(ideas),
+    tried = new Set<string>();
+  while (!aborted()) {
+    let ready: Idea | undefined,
+      pending = false;
+    for (const i of pass.candidates()) {
+      if (tried.has(i.digest)) continue;
+      const state = editorialBook(i, live, now());
+      if (state === "ready") {
+        ready = i;
+        break;
+      }
+      if (state === "pending") pending = true;
+    }
+    if (ready) {
+      const proof = live.get(ready.card.selection.instrument?.tokenId ?? "");
+      if (!proof) break;
+      tried.add(ready.digest);
+      const result = await opts.attempt(ready, proof.at);
+      if (result === "stop") break;
+      if (result === "spent") pass.admitted(ready);
+    } else if (pending && wanted.length && opts.request && now() < deadline)
+      await opts.pause();
+    else break;
+    live = await read();
+  }
 }
 export function classifyMoonSides(
   ideas: Idea[],
@@ -195,15 +253,4 @@ export async function screenLocal(
     c.screen_sides = (c.screen_sides ?? 0) + n;
   }
   return x;
-}
-export function modelOrder(ideas: Idea[]) {
-  const seen = new Set<string>(),
-    first: Idea[] = [],
-    rest: Idea[] = [];
-  for (const i of ideas) {
-    const id = i.card.market.eventId;
-    (seen.has(id) ? rest : first).push(i);
-    seen.add(id);
-  }
-  return [...first, ...rest];
 }
