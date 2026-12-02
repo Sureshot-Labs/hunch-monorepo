@@ -73,5 +73,6 @@ export const logger = pino({
   timestamp: pino.stdTimeFunctions.isoTime,
 });
 
+export * from "./moon-depth.js";
 export * from "./market-matching-policy.js";
 export * from "./polymarket-gamma.js";

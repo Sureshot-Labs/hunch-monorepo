@@ -1,5 +1,10 @@
 import {
   chunkArray,
+  bookCheck,
+  moonDepthKey,
+  moonDemandKey,
+  WRITE_MOON_DEPTH,
+  MOON_DEPTH_TTL_SEC,
   readPolymarketIndexedAssets,
   type GammaVersion,
 } from "@hunch/shared";
@@ -757,6 +762,7 @@ export async function snapshotBooks(
   tokenIds: string[],
   options: {
     persistLatestBeforeReturn?: boolean;
+    depthDemand?: ReadonlySet<string>;
     fetchTimeoutMs?: number;
     priority?: PriceRefreshPriority;
   } = {},
@@ -783,6 +789,7 @@ export async function snapshotBooks(
       q.add(
         async () => {
           try {
+            const readAt = Date.now();
             const books = await timedPhase(
               timings,
               "snapshotBooks.fetchBooks",
@@ -829,6 +836,32 @@ export async function snapshotBooks(
 
                 await Promise.all(
                   bookTops.map(async (entry) => {
+                    const token = entry.book.asset_id;
+                    if (
+                      options.depthDemand?.has(token) &&
+                      group.includes(token) &&
+                      books.filter((b) => b.asset_id === token).length === 1
+                    ) {
+                      const result = bookCheck(entry.book, token, readAt);
+                      await redis
+                        .eval(WRITE_MOON_DEPTH, {
+                          keys: [moonDepthKey(token), moonDemandKey(token)],
+                          arguments: [
+                            String(readAt),
+                            JSON.stringify({
+                              token,
+                              at: readAt,
+                              bid: entry.bestBid,
+                              ask: entry.bestAsk,
+                              result,
+                            }),
+                            String(MOON_DEPTH_TTL_SEC),
+                          ],
+                        })
+                        .catch(() => {
+                          failedTokenIds.add(token);
+                        });
+                    }
                     const tickJson = JSON.stringify({
                       token_id: entry.book.asset_id,
                       best_bid: entry.bestBid,
@@ -1522,6 +1555,19 @@ export async function fetchTradableTokenIdsForSnapshot(
     );
 }
 
+export function planDepthRefresh(
+  freshTokenIds: string[],
+  staleTokenIds: string[],
+  demand: ReadonlySet<string>,
+  urgent: boolean,
+) {
+  const markedFresh = freshTokenIds.filter((id) => demand.has(id));
+  return {
+    snapshotScope: urgent ? staleTokenIds : [...staleTokenIds, ...markedFresh],
+    normalHandoff: urgent ? markedFresh : [],
+    freshSkipped: freshTokenIds.length - (urgent ? 0 : markedFresh.length),
+  };
+}
 export async function processPriceRefreshQueue(
   options: {
     side?: PriceRefreshQueueClaimSide;
@@ -1576,16 +1622,38 @@ export async function processPriceRefreshQueue(
   let refreshTimings: Record<string, number> = {};
   let bookTimings: Record<string, number> = {};
   let freshSkipped = 0;
-  let staleTokenIds = tokenIds;
+  let staleTokenIds = tokenIds,
+    retryScope = tokenIds;
   const timings = createTimings();
   try {
     const freshness = await filterStalePriceRefreshTokens(pool, tokenIds, {
       maxAgeMs: env.priceRefreshFreshTopMaxAgeMs,
       now: new Date(startedAt),
     });
-    freshSkipped = freshness.freshTokenIds.length;
+    // A fresh top is not proof of executable depth. Only explicitly marked
+    // tokens bypass the top-only freshness skip; the urgent lane is unchanged.
+    const wanted = await redis.mGet(tokenIds.map(moonDemandKey));
+    const demand = new Set(tokenIds.filter((_, i) => wanted[i] != null));
     staleTokenIds = freshness.staleTokenIds;
-    if (!staleTokenIds.length) {
+    const plan = planDepthRefresh(
+      freshness.freshTokenIds,
+      staleTokenIds,
+      demand,
+      options.priority === "high",
+    );
+    const { snapshotScope, normalHandoff } = plan;
+    // A high-priority claim removed the same member from the shared sorted set.
+    // Re-arm existing depth work at NORMAL priority without adding urgent HTTP.
+    if (normalHandoff.length)
+      await requeuePriceRefreshTokens(redisClient, {
+        venue: "polymarket",
+        tokenIds: normalHandoff,
+        delayMs: 0,
+        maxQueueSize: env.priceRefreshQueueMax,
+      });
+    retryScope = snapshotScope;
+    freshSkipped = plan.freshSkipped;
+    if (!snapshotScope.length) {
       const backlog = await getPriceRefreshQueueBacklog(
         redisClient,
         "polymarket",
@@ -1627,7 +1695,7 @@ export async function processPriceRefreshQueue(
       };
     }
 
-    if (!options.topOnly) {
+    if (!options.topOnly && staleTokenIds.length) {
       const refs = await timedPhase(
         timings,
         "priceRefresh.fetchMarketRefs",
@@ -1647,25 +1715,32 @@ export async function processPriceRefreshQueue(
       "priceRefresh.fetchTradableSnapshotTokens",
       () =>
         fetchTradableTokenIdsForSnapshot(
-          staleTokenIds,
+          snapshotScope,
           options.topOnly === true,
         ),
-      { tokens: staleTokenIds.length },
+      { tokens: snapshotScope.length },
     );
     snapshotTokens = snapshotTokenIds.length;
     skippedBookTokens = Math.max(
       0,
-      staleTokenIds.length - snapshotTokenIds.length,
+      snapshotScope.length - snapshotTokenIds.length,
     );
     if (snapshotTokenIds.length) {
       const result = await snapshotBooks(snapshotTokenIds, {
         persistLatestBeforeReturn: true,
+        depthDemand: demand,
         // Bound HTTP independently; DB/Redis persistence is not an HTTP deadline.
         fetchTimeoutMs: options.topOnly ? 10_000 : undefined,
         priority: options.topOnly ? "high" : undefined,
       });
       bookTimings = result.timings;
       bookRefreshed = result.requested - result.failedTokenIds.length;
+      // A configured snapshot batch cap is not a successful depth observation.
+      result.failedTokenIds.push(
+        ...snapshotTokenIds
+          .slice(result.requested)
+          .filter((id) => demand.has(id)),
+      );
       failed = result.failedTokenIds.length;
       if (result.failedTokenIds.length) {
         await requeuePriceRefreshTokens(redisClient, {
@@ -1689,10 +1764,10 @@ export async function processPriceRefreshQueue(
     }
     refreshed = marketRefreshed + bookRefreshed;
   } catch (error) {
-    failed = staleTokenIds.length;
+    failed = retryScope.length;
     await requeuePriceRefreshTokens(redisClient, {
       venue: "polymarket",
-      tokenIds: staleTokenIds,
+      tokenIds: retryScope,
       delayMs: env.priceRefreshRetryDelayMs,
       maxQueueSize: env.priceRefreshQueueMax,
     });

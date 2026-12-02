@@ -2,9 +2,23 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 process.env.DATABASE_URL ??= "postgres://test:test@localhost:5432/test";
 process.env.REDIS_URL ??= "redis://localhost:6379";
-const { fetchTradableTokenIdsForSnapshot, createBookSnapshotQueue } =
-  await import("./bootstrap.js");
+const {
+  planDepthRefresh,
+  fetchTradableTokenIdsForSnapshot,
+  createBookSnapshotQueue,
+} = await import("./bootstrap.js");
 const { postBooksOnce } = await import("./clobClient.js");
+const wants = new Set(["cold", "fresh"]);
+assert.deepEqual(planDepthRefresh(["fresh", "other"], ["cold"], wants, true), {
+  snapshotScope: ["cold"],
+  normalHandoff: ["fresh"],
+  freshSkipped: 2,
+});
+assert.deepEqual(planDepthRefresh(["fresh", "other"], ["cold"], wants, false), {
+  snapshotScope: ["cold", "fresh"],
+  normalHandoff: [],
+  freshSkipped: 1,
+});
 let queryCount = 0;
 const db = {
   query: async (sql: string, params: unknown[]) => {
@@ -38,7 +52,7 @@ assert.match(urgent, /limit: Math.min\(20, env.topBookSnapshot\)/);
 const bootstrap = readFileSync(new URL("bootstrap.ts", sourceRoot), "utf8");
 assert.match(
   bootstrap,
-  /if \(!options.topOnly\) \{[\s\S]*?await refreshMarketRefs/,
+  /if \(!options.topOnly && staleTokenIds.length\) \{[\s\S]*?await refreshMarketRefs/,
 );
 assert.match(bootstrap, /fetchTimeoutMs: options.topOnly \? 10_000/);
 assert.match(bootstrap, /Unknown\/closed\/obsolete mappings[\s\S]*?delayMs: 0/);

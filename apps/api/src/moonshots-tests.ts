@@ -35,10 +35,24 @@ import {
   listingEdges,
   trendSources,
   moonCandidate,
+  moonQuote,
   mapSearchGaps,
   type Sources,
 } from "./services/moonshots-source.js";
 import { createMoonshotsRoutes } from "./routes/moonshots.js";
+import {
+  readDepth,
+  classifyMoonSides,
+  screenLocal,
+  nextRepair,
+  modelOrder,
+} from "./services/moonshots-screen.js";
+import {
+  moonDepthKey,
+  moonTopRejection,
+  parseMoonEvidence,
+  type MoonEvidence,
+} from "@hunch/shared";
 import {
   getIntelPolicySchema,
   resolveIntelPolicy,
@@ -354,6 +368,203 @@ const raw = (bid: string, ask: string, sz = "50000") => ({
 });
 const check = (book: unknown) => bookCheck(book, "123", now);
 const res = check(bk);
+const evidence = (id: string, value: unknown, at = now) =>
+  parseMoonEvidence(
+    JSON.stringify({
+      token: id,
+      at,
+      bid: 0.028,
+      ask: 0.03,
+      result: bookCheck(value, id, at),
+    }),
+    id,
+    now,
+    60000,
+  );
+{
+  const observed = now - 20,
+    token = "123",
+    result = bookCheck({ ...bk, bids: [] }, token, observed);
+  const proof = parseMoonEvidence(
+    JSON.stringify({ token, at: observed, ask: 0.03, bid: null, result }),
+    token,
+    now,
+    60000,
+  );
+  assert.ok(proof);
+  const rows = [
+    {
+      ...idea,
+      quote: moonQuote({ best_bid: null, best_ask: "0.0300" }, iso(now - 10)),
+    },
+  ];
+  const stats = classifyMoonSides(rows, new Map([[token, proof]]), now).byEvent
+    .E;
+  assert.equal(stats.counts.screen_one_sided, 1);
+  assert.deepEqual(stats.depth, []);
+  rows[0].quote = moonQuote(
+    { best_bid: "0.028", best_ask: "0.030" },
+    iso(now - 5),
+  );
+  assert.equal(
+    classifyMoonSides(rows, new Map([[token, proof]]), now).byEvent.E.counts
+      .screen_depth_pending,
+    1,
+  );
+  let cursor: Parameters<typeof nextRepair>[1] = {};
+  const visited = new Set<string>();
+  for (let i = 0; i < 20; i++) {
+    const wave = nextRepair(
+      { price: ["p", "q"], depth: ["d", "e"] },
+      cursor,
+      1,
+      ["hot", "hot2"],
+    );
+    cursor = wave.cursor;
+    assert.equal(wave.tokens.length, 1);
+    visited.add(wave.tokens[0]);
+  }
+  assert.equal(visited.size, 6);
+}
+{
+  const rows = Array.from({ length: 49 }, (_, i) => ({
+    ...idea,
+    digest: String(i),
+  }));
+  for (const unknown of [false, true]) {
+    let depthReads = 0;
+    const x = await screenLocal(
+      {
+        mGet: async (keys) =>
+          keys.map((k) => {
+            if (k.startsWith("discovery:moon-depth")) {
+              depthReads++;
+              return null;
+            }
+            return unknown && k === "d:48"
+              ? JSON.stringify({ action: "skip" })
+              : JSON.stringify({ ...dec, action: "skip", driver: "none" });
+          }),
+      },
+      rows,
+      now,
+      "d:",
+    );
+    const stats = x.byEvent.E.counts;
+    assert.equal(stats.screen_editorial_skip, unknown ? 48 : 49);
+    assert.equal(stats.screen_sides, 49);
+    assert.equal(depthReads, unknown ? 1 : 0);
+    const snapshot = () =>
+      makeMoonSnapshot(
+        [],
+        new Map(),
+        new Map(),
+        [],
+        now,
+        now,
+        49,
+        0,
+        0,
+        0,
+        0,
+        false,
+        new Set(),
+        stats,
+      );
+    if (unknown) assert.throws(snapshot, /partial_unavailable/);
+    else assert.deepEqual(snapshot().items, []);
+  }
+}
+const good = evidence("123", bk);
+assert.ok(good);
+{
+  const instrument = card.selection.instrument;
+  assert.ok(instrument);
+  const rows = Array.from({ length: 390 }, (_, n) => ({
+    ...idea,
+    digest: String(n),
+    score: 400 - n,
+    card: {
+      ...card,
+      market: { ...card.market, marketId: "m" + n, eventId: "e" + (n % 3) },
+      selection: {
+        ...card.selection,
+        instrument: { ...instrument, tokenId: String(n) },
+      },
+    },
+    quote: {
+      bid: n < 200 ? "0.47" : "0.028",
+      ask: n < 200 ? "0.49" : "0.03",
+      asOf: iso(now),
+    },
+  }));
+  const sizes: number[] = [];
+  const reader = {
+    mGet: async (keys: string[]) => {
+      sizes.push(keys.length);
+      return keys.map((k) => {
+        const token = k.split(":").at(-1) ?? "";
+        return Number(token) >= 388
+          ? null
+          : JSON.stringify({
+              ...good,
+              at: now - 1,
+              token,
+              result: {
+                liquidity: {
+                  ...("liquidity" in good.result ? good.result.liquidity : {}),
+                  observedAt: iso(now - 1),
+                },
+              },
+            });
+      });
+    },
+  };
+  const proofs = await readDepth(reader, rows, now);
+  assert.deepEqual(sizes, [80, 80, 80, 80, 70]);
+  const x = classifyMoonSides(rows, proofs, now);
+  assert.equal(x.qualified.length, 188);
+  assert.deepEqual(
+    Object.values(x.byEvent)
+      .flatMap((r) => r.depth)
+      .sort(),
+    ["388", "389"],
+  );
+  assert.equal(
+    new Set(
+      modelOrder(x.qualified)
+        .slice(0, 3)
+        .map((i) => i.card.market.eventId),
+    ).size,
+    3,
+  );
+  const stale = {
+    ...rows[0],
+    quote: { bid: "0.47", ask: "0.49", asOf: iso(now - 120000) },
+  };
+  assert.deepEqual(
+    classifyMoonSides([stale], new Map(), now).byEvent.e0.price,
+    ["0"],
+  );
+  const different = {
+    ...rows[250],
+    quote: { bid: "0.02", ask: "0.021", asOf: iso(now) },
+  };
+  assert.equal(classifyMoonSides([different], proofs, now).qualified.length, 0);
+  const scope = { price: ["1", "2", "3"], depth: ["4", "5", "6"] },
+    p1 = nextRepair(scope, {}, 2),
+    p2 = nextRepair(scope, p1.cursor, 2),
+    p3 = nextRepair(scope, p2.cursor, 2);
+  assert.equal(new Set([...p1.tokens, ...p2.tokens, ...p3.tokens]).size, 6);
+  assert.equal(moonTopRejection("0.035", "0.045"), null);
+  assert.equal(moonTopRejection("0.01", "0.04"), "spread");
+  assert.equal(moonDepthKey("123"), "discovery:moon-depth:v1:123");
+  assert.equal(evidence("123", bk, now - 60000), null);
+  assert.equal(
+    parseMoonEvidence(JSON.stringify(good), "456", now, 60000),
+    null,
+  );
+}
 assert.ok("liquidity" in res);
 assert.equal(res.liquidity.immediateExitUsd, "91.00000000");
 assert.equal(res.liquidity.buy100Average, "0.03076923");
@@ -411,7 +622,7 @@ assert.deepEqual(
   facts,
 );
 const live = new Map([[identity(card), card]]),
-  books = new Map([["123", bk]]);
+  books = new Map<string, MoonEvidence>([["123", good]]);
 const snap = makeMoonSnapshot(
   [idea],
   books,

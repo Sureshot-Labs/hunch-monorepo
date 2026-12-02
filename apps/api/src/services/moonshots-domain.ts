@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 import { z } from "zod";
+import { liquiditySchema } from "@hunch/shared";
 import { discoveryItemSchema } from "../schemas/discovery.js";
 
 export const DAY = 86_400_000,
@@ -26,6 +27,7 @@ export type Idea = {
   score: number;
   digest: string;
   acceptanceUnknown?: boolean;
+  quote?: { bid: string | null; ask: string | null; asOf: string | null };
 };
 export const decisionSchema = z
   .object({
@@ -40,18 +42,7 @@ export const decisionSchema = z
   })
   .strict();
 export type Decision = z.infer<typeof decisionSchema>;
-const amount = z.string().regex(/^\d+(?:\.\d+)?$/);
-export const liquiditySchema = z.object({
-  bid: amount,
-  ask: amount,
-  midpoint: amount,
-  spreadPct: amount,
-  entryDepthUsd: amount,
-  exitDepthUsd: amount,
-  buy100Average: amount,
-  immediateExitUsd: amount,
-  observedAt: z.string().datetime(),
-});
+export { bookCheck, liquiditySchema } from "@hunch/shared";
 export const itemSchema = baseCard.extend({
   id: z.string(),
   reason: z.object({
@@ -169,88 +160,4 @@ export function publishable(d: Decision, f: Fact[], now: number) {
     Number.isFinite(Date.parse(d.reviewBy)) &&
     Date.parse(d.reviewBy) > now
   );
-}
-
-// Integer fixed point. Thresholds use the unrounded midpoint; no displayed rounding in gates.
-const U = 100_000_000n;
-function units(s: unknown) {
-  if (typeof s !== "string" || !/^\d{1,15}(?:\.\d{1,8})?$/.test(s))
-    throw Error("invalid_level");
-  const [a, b = ""] = s.split(".");
-  return BigInt(a) * U + BigInt(b.padEnd(8, "0"));
-}
-function fmt(x: bigint) {
-  return (x / U).toString() + "." + String(x % U).padStart(8, "0");
-}
-function levels(rows: unknown, asc: boolean) {
-  if (!Array.isArray(rows) || rows.length > 6000) throw Error("invalid_book");
-  const seen = new Set<bigint>();
-  return rows
-    .map((v) => {
-      const p = units(v.price),
-        s = units(v.size);
-      if (p <= 0n || p >= U || s <= 0n || seen.has(p))
-        throw Error("invalid_level");
-      seen.add(p);
-      return [p, s] as const;
-    })
-    .sort(([a], [b]) => (a === b ? 0 : a < b === asc ? -1 : 1));
-}
-export function bookCheck(
-  raw: unknown,
-  token: string,
-  now: number,
-): { rejected: string } | { liquidity: z.infer<typeof liquiditySchema> } {
-  try {
-    const b = raw as Record<string, unknown>;
-    if (!b || b.asset_id !== token) return { rejected: "book_unavailable" };
-    const bids = levels(b.bids, false),
-      asks = levels(b.asks, true);
-    if (!bids.length || !asks.length) return { rejected: "one_sided" };
-    const bid = bids[0][0],
-      ask = asks[0][0],
-      sum = bid + ask;
-    if (bid >= ask) return { rejected: "invalid_book" };
-    if (ask < U / 200n || ask > U / 20n) return { rejected: "price" };
-    if ((ask - bid) * 8n > sum) return { rejected: "spread" };
-    const A = asks.filter(([p]) => 5n * p <= 3n * sum),
-      B = bids.filter(([p]) => 5n * p >= 2n * sum);
-    const depth = (ls: typeof A) => ls.reduce((v, [p, s]) => v + p * s, 0n);
-    const buy = depth(A),
-      sell = depth(B),
-      cash = 100n * U * U;
-    if (buy < cash) return { rejected: "entry_depth" };
-    if (sell < cash) return { rejected: "exit_depth" };
-    let left = cash,
-      shares = 0n;
-    for (const [p, s] of A) {
-      const take = left < p * s ? left / p : s;
-      shares += take;
-      if (left <= p * s) break;
-      left -= p * s;
-    }
-    let remaining = shares,
-      proceeds = 0n;
-    for (const [p, s] of B) {
-      const take = s < remaining ? s : remaining;
-      proceeds += take * p;
-      remaining -= take;
-      if (!remaining) break;
-    }
-    return {
-      liquidity: {
-        ask: fmt(ask),
-        bid: fmt(bid),
-        midpoint: fmt(sum / 2n),
-        spreadPct: fmt(((ask - bid) * 200n * U) / sum),
-        entryDepthUsd: fmt(buy / U),
-        exitDepthUsd: fmt(sell / U),
-        buy100Average: fmt(cash / shares),
-        immediateExitUsd: fmt(proceeds / U),
-        observedAt: new Date(now).toISOString(),
-      },
-    };
-  } catch {
-    return { rejected: "invalid_book" };
-  }
 }

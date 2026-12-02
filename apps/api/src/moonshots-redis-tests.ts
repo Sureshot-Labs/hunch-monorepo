@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createClient } from "redis";
+import { WRITE_MOON_DEPTH } from "@hunch/shared";
 import {
   ACQUIRE,
   ADMIT,
@@ -25,6 +26,21 @@ const prefix = "test:moonshots:" + randomUUID() + ":",
   run = (s: string, keys: string[], args: string[]) =>
     r.eval(s, { keys: keys.map(k), arguments: args });
 try {
+  const write = (at: number) =>
+    run(
+      WRITE_MOON_DEPTH,
+      ["proof", "want"],
+      [String(at), JSON.stringify({ at }), "60"],
+    );
+  await r.set(k("want"), "103", { EX: 60 });
+  assert.equal(await write(101), 1);
+  assert.equal(await r.get(k("want")), "103");
+  assert.equal(await write(100), 0);
+  assert.equal(JSON.parse((await r.get(k("proof"))) ?? "null").at, 101);
+  assert.equal(await write(105), 1);
+  assert.equal(await r.get(k("want")), null);
+  assert.ok((await r.ttl(k("proof"))) > 0);
+
   assert.equal(
     await run(ACQUIRE, ["lock", "slot"], ["a", "30000", "30000"]),
     1,

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import type { MoonEvidence } from "@hunch/shared";
 import {
-  bookCheck,
+  BOOK_MS,
   DAY,
   decisionSchema,
   eligibleCard,
@@ -34,13 +35,16 @@ function requireCoverage(
       "search_gaps",
       "listing_backlog",
       "acceptance_unknown",
+      "outside_shortlist",
+      "screen_quote_pending",
+      "screen_depth_pending",
     ].some((k) => (diagnostics[k] ?? 0) > 0)
   )
     throw new PartialMoonSnapshot(diagnostics);
 }
 export function makeMoonSnapshot(
   ideas: Idea[],
-  found: Map<string, unknown>,
+  found: Map<string, MoonEvidence>,
   liveCards: Map<string, Idea["card"]>,
   decisions: (string | null)[],
   now: number,
@@ -52,11 +56,15 @@ export function makeMoonSnapshot(
   searchGaps = 0,
   listingBacklog = false,
   unknownAcceptance: ReadonlySet<string> = new Set(),
+  screen: Record<string, number> = {},
 ): Snapshot {
   const diagnostics: Record<string, number> = {
+    ...screen,
     matched: total,
     sampled: ideas.length,
   };
+  const unretained = (screen.screen_qualified ?? 0) - ideas.length;
+  if (unretained > 0) diagnostics.outside_shortlist = unretained;
   const count = (k: string) => {
     diagnostics[k] = (diagnostics[k] ?? 0) + 1;
   };
@@ -81,7 +89,14 @@ export function makeMoonSnapshot(
       return;
     }
     const token = c.selection.instrument.tokenId,
-      b = bookCheck(found.get(token), token, now);
+      proof = found.get(token),
+      b =
+        proof &&
+        proof.token === token &&
+        proof.at <= now &&
+        now - proof.at < BOOK_MS
+          ? proof.result
+          : { rejected: "book_unavailable" };
     if ("rejected" in b) {
       count(b.rejected);
       return;
@@ -162,7 +177,14 @@ export function readableSnapshot(raw: string | null, now: number) {
     age = now - Date.parse(s.generatedAt);
   if (age < -5000 || age >= SNAP_TTL || now - Date.parse(s.sourceAsOf) > DAY)
     throw Error("snapshot_stale");
-  s.items = s.items.filter(
+  const fresh = s.items.filter((i) => {
+    const at = Date.parse(i.liquidity.observedAt);
+    return at <= now && now - at < SNAP_TTL;
+  });
+  if (fresh.length < s.items.length)
+    s.diagnostics.book_unavailable =
+      (s.diagnostics.book_unavailable ?? 0) + s.items.length - fresh.length;
+  s.items = fresh.filter(
     (i) => Date.parse(i.reason.reviewBy) > now && eligibleCard(i, now),
   );
   requireCoverage(s.items, s.diagnostics);
