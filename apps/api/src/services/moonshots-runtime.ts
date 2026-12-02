@@ -7,14 +7,16 @@ import {
   resolveIntelPolicy,
   resolveVenueLifecyclePolicy,
 } from "./runtime-policies.js";
-import { modelOrder } from "./moonshots-catalyst.js";
-import { moonBudget } from "./moonshots-policy.js";
+import {
+  scoreReadyBooks,
+  dispatchMoonEditorial,
+} from "./moonshots-editorial.js";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   screenLocal,
   readDepth,
-  runEditorialPass,
   compatible,
+  minuteEvidence,
   nextRepair,
   sumCounts,
   type Coverage,
@@ -34,8 +36,6 @@ import {
   readableSnapshot,
   SNAP_TTL,
 } from "./moonshots-snapshot.js";
-import { evaluateMoonshot, modelInput } from "./moonshots-model.js";
-import { durableAdmit } from "./moonshots-admission.js";
 import {
   trendSources,
   moonCandidate,
@@ -54,6 +54,7 @@ type PoolState = {
   failed: string[];
   perEvent: Record<string, Coverage>;
   id: string;
+  pass?: { started: number; owner: string };
   written: number;
   sourceAt: number;
   rotation: number;
@@ -211,6 +212,10 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       perEvent,
       failed,
       id: randomUUID(),
+      pass:
+        !remaining.length || errors >= 2 || Date.now() - now >= 55_000
+          ? { started: now, owner }
+          : undefined,
       sourceAt: src.at,
       written: Date.now(),
       rotation,
@@ -230,97 +235,8 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       !(await s.pool(owner, state.id, JSON.stringify(state), 2 * DAY))
     )
       return;
-  } while (remaining.length && errors < 2 && Date.now() - now < 55_000);
-  if (!ideas.length) return;
-  const existing = await s.mGet(ideas.map((i) => PREFIX + "d:" + i.digest));
-  const unknown = modelOrder(
-    ideas.filter((idea, i) => !idea.acceptanceUnknown && !existing[i]),
-  );
-  if (!unknown.length) return;
-  if (!env.openRouterKey) throw Error("model_key_unavailable");
-  // A screening proof can outlive a news sweep; a paid decision cannot use it
-  // as a live book. Ask the normal consumer and briefly await actual new proof.
-  const initialPolicy = await resolveIntelPolicy(pool, "moonshots");
-  if (
-    initialPolicy.invalidOverride ||
-    !moonBudget(initialPolicy.effective).maxReservations
-  )
-    return;
-  let attempts = 0;
-  await runEditorialPass(unknown, {
-    read: () => readDepth(s, unknown, Date.now()),
-    request: env.priceRefreshQueueEnabled ? (ids) => warm(s, ids) : null,
-    now: Date.now,
-    aborted: () => signal.aborted,
-    pause: () => delay(1000, undefined, { signal }),
-    attempt: async (i, proofAt) => {
-      const date = Date.now(),
-        day = new Date(date).toISOString().slice(0, 10),
-        marker = JSON.stringify({ pending: randomUUID() });
-      if (!modelInput(i, date)) {
-        await s.put(
-          owner,
-          "d:" + i.digest,
-          JSON.stringify({ error: "input_unavailable" }),
-          14 * DAY,
-        );
-        return "skip";
-      }
-      // Read the active operator policy before each paid admission. An invalid override never spends.
-      const policy = await resolveIntelPolicy(pool, "moonshots");
-      const budget = moonBudget(policy.effective);
-      if (
-        policy.invalidOverride ||
-        !budget.maxReservations ||
-        attempts >= policy.effective.maxCallsPerPass
-      )
-        return "stop";
-      if (Date.now() - proofAt >= BOOK_MS) return "skip";
-      if (!(await s.admit(owner, day, i.digest, marker, budget.micros)))
-        return "skip";
-      const admission = await durableAdmit(
-        pool,
-        date,
-        i.digest,
-        budget.maxReservations,
-        now,
-        policy.effective.maxCallsPerPass,
-      );
-      if (admission !== "admitted") {
-        await s.settle(
-          owner,
-          day,
-          i.digest,
-          marker,
-          0,
-          JSON.stringify({ error: "admission_deferred" }),
-          900,
-        );
-        return admission === "duplicate" ? "skip" : "stop";
-      }
-      if (signal.aborted) return "stop";
-      attempts++;
-      const result = await evaluateMoonshot(
-        i,
-        date,
-        env.openRouterKey,
-        signal,
-        policy.effective.model,
-      );
-      await s.settle(
-        owner,
-        day,
-        i.digest,
-        marker,
-        result.costMicros,
-        JSON.stringify(result.decision ?? { error: result.error }),
-        result.decision ? 14 * 86400 : 900,
-      );
-      return result.error || attempts >= policy.effective.maxCallsPerPass
-        ? "stop"
-        : "spent";
-    },
-  });
+    if (state.pass) break;
+  } while (remaining.length);
 }
 async function fast(s: Store, owner: string, signal: AbortSignal) {
   if (!(await enabled())) {
@@ -365,30 +281,80 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
     quotes.set(key, moonQuote(r, candidate.card.quote.asOf));
     if (candidate.acceptanceUnknown) unknownAcceptance.add(key);
   }
-  let cached = await readDepth(s, p.ideas, Date.now());
-  // The previous minute's book may pass now but expire on GET before the next
-  // tick. For already publishable decisions, briefly await the queued update.
-  const publishing = p.ideas.filter(
-    (_, j) =>
-      decisions[j] && JSON.parse(decisions[j] as string).action === "publish",
-  );
-  const deadline = Date.now() + 12_000;
-  while (
-    env.priceRefreshQueueEnabled &&
-    !signal.aborted &&
-    Date.now() < deadline &&
-    publishing.some((i) => {
-      const e = cached.get(i.card.selection.instrument?.tokenId ?? "");
-      return (
-        !e ||
-        Date.now() - e.at >= SNAP_TTL - BOOK_MS ||
-        !compatible(e, quotes.get(identity(i.card)))
+  const cached = await minuteEvidence(
+    () => readDepth(s, p.ideas, Date.now()),
+    (cached) => {
+      if (p.pass && Date.now() - p.pass.started < IDEAS_MS && !signal.aborted) {
+        const ready = scoreReadyBooks(
+          p.ideas,
+          decisions,
+          current,
+          unknownAcceptance,
+          quotes,
+          cached,
+          Date.now(),
+        );
+        const pending = env.priceRefreshQueueEnabled
+          ? scoreReadyBooks(
+              p.ideas,
+              decisions,
+              current,
+              unknownAcceptance,
+              quotes,
+              cached,
+              Date.now(),
+              "pending",
+            )
+          : [];
+        if (ready.length || pending.length)
+          void dispatchMoonEditorial({
+            poolId: p.id,
+            pass: p.pass,
+            ideas: p.ideas,
+            ready,
+            pending,
+            signal,
+            db: pool,
+            policy: () => resolveIntelPolicy(pool, "moonshots"),
+            enabled,
+            key: env.openRouterKey,
+          }).catch(() =>
+            console.warn("[moonshots]", {
+              lane: "editorial",
+              reason: "unavailable",
+            }),
+          );
+      }
+    },
+    async (initial) => {
+      let cached = initial;
+      // The previous minute's book may pass now but expire on GET before the next
+      // tick. For already publishable decisions, briefly await the queued update.
+      const publishing = p.ideas.filter(
+        (_, j) =>
+          decisions[j] &&
+          JSON.parse(decisions[j] as string).action === "publish",
       );
-    })
-  ) {
-    await delay(1000, undefined, { signal });
-    cached = await readDepth(s, p.ideas, Date.now());
-  }
+      const deadline = Date.now() + 12_000;
+      while (
+        env.priceRefreshQueueEnabled &&
+        !signal.aborted &&
+        Date.now() < deadline &&
+        publishing.some((i) => {
+          const e = cached.get(i.card.selection.instrument?.tokenId ?? "");
+          return (
+            !e ||
+            Date.now() - e.at >= SNAP_TTL - BOOK_MS ||
+            !compatible(e, quotes.get(identity(i.card)))
+          );
+        })
+      ) {
+        await delay(1000, undefined, { signal });
+        cached = await readDepth(s, p.ideas, Date.now());
+      }
+      return cached;
+    },
+  );
   const found = new Map<string, MoonEvidence>();
   for (const i of p.ideas) {
     const token = i.card.selection.instrument?.tokenId,

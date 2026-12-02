@@ -24,8 +24,13 @@ await r.connect();
 const prefix = "test:moonshots:" + randomUUID() + ":",
   k = (a: string) => prefix + a,
   run = (s: string, keys: string[], args: string[]) =>
-    r.eval(s, { keys: keys.map(k), arguments: args });
+    r.eval(s, {
+      keys: (s === ADMIT ? [...keys, "pool-id", "ideas-tick"] : keys).map(k),
+      arguments: s === ADMIT ? [...args, "pass-1", "sweep-1"] : args,
+    });
 try {
+  await r.set(k("pool-id"), "pass-1", { EX: 60 });
+  await r.set(k("ideas-tick"), "sweep-1", { EX: 60 });
   const write = (at: number) =>
     run(
       WRITE_MOON_DEPTH,
@@ -73,6 +78,13 @@ try {
     0,
   );
   assert.equal(await r.hGet(k("day"), "micros"), "441000");
+  assert.equal(
+    await r.eval(ADMIT, {
+      keys: ["lock", "day", "new", "pool-id", "ideas-tick"].map(k),
+      arguments: ["a", "ticket", "40000", "1000000", "obsolete", "sweep-1"],
+    }),
+    0,
+  );
   assert.equal(
     await run(
       ADMIT,

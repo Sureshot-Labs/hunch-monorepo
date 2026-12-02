@@ -117,7 +117,7 @@ export type MapSearchFocusDecision = {
   votes: SingleDecision[];
 };
 
-function parseJevDecision(
+export function parseJevDecision(
   payload: unknown,
   choices: readonly string[],
 ): Pick<SingleDecision, "choice" | "confidence" | "probability"> | null {

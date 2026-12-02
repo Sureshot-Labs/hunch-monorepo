@@ -10,7 +10,6 @@ import {
   decisionSchema,
   type Idea,
 } from "./moonshots-domain.js";
-import { editorialPass } from "./moonshots-catalyst.js";
 export type Counts = Record<string, number>;
 export type Repair = { price: string[]; depth: string[] };
 export type Coverage = Repair & { counts: Counts };
@@ -21,6 +20,17 @@ export const sumCounts = (rows: Counts[]) => {
   return out;
 };
 type Reader = { mGet(keys: string[]): Promise<(string | null)[]> };
+// Give editorial the first executable book immediately, independently of
+// publication waiting for the refreshed books of OTHER, already-published cards.
+export async function minuteEvidence<T>(
+  read: () => Promise<T>,
+  dispatch: (first: T) => void,
+  publication: (first: T) => Promise<T>,
+) {
+  const first = await read();
+  dispatch(first);
+  return publication(first);
+}
 // Compare actual tops, not their displayed decimal formatting. A later one-sided
 // observation also invalidates a positive proof. Batch lookup never calls the venue.
 export function compatible(e: MoonEvidence, q: Idea["quote"]) {
@@ -59,53 +69,6 @@ export function editorialBook(
   if (!e || now - e.at >= BOOK_MS || !compatible(e, idea.quote))
     return "pending";
   return "liquidity" in e.result ? "ready" : "rejected";
-}
-/** Rank executable candidates, not stale snapshots. Re-read after every
- * admission outcome. Only wait if none can run, within ONE existing deadline. */
-export async function runEditorialPass(
-  ideas: Idea[],
-  opts: {
-    read: () => Promise<Map<string, MoonEvidence>>;
-    request: ((ids: string[]) => Promise<void>) | null;
-    attempt: (i: Idea, proofAt: number) => Promise<"spent" | "skip" | "stop">;
-    pause: () => Promise<void>;
-    now: () => number;
-    aborted: () => boolean;
-  },
-) {
-  const { now, aborted, read } = opts;
-  let live = await read();
-  const wanted = ideas
-    .filter((i) => editorialBook(i, live, now()) === "pending")
-    .flatMap((i) => i.card.selection.instrument?.tokenId ?? []);
-  if (wanted.length && opts.request) await opts.request(wanted);
-  const deadline = now() + 12000,
-    pass = editorialPass(ideas),
-    tried = new Set<string>();
-  while (!aborted()) {
-    let ready: Idea | undefined,
-      pending = false;
-    for (const i of pass.candidates()) {
-      if (tried.has(i.digest)) continue;
-      const state = editorialBook(i, live, now());
-      if (state === "ready") {
-        ready = i;
-        break;
-      }
-      if (state === "pending") pending = true;
-    }
-    if (ready) {
-      const proof = live.get(ready.card.selection.instrument?.tokenId ?? "");
-      if (!proof) break;
-      tried.add(ready.digest);
-      const result = await opts.attempt(ready, proof.at);
-      if (result === "stop") break;
-      if (result === "spent") pass.admitted(ready);
-    } else if (pending && wanted.length && opts.request && now() < deadline)
-      await opts.pause();
-    else break;
-    live = await read();
-  }
 }
 export function classifyMoonSides(
   ideas: Idea[],
