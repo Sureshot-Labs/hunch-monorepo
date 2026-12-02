@@ -10,6 +10,8 @@ import {
 import { readVisibleSocialSource } from "./social-visibility.js";
 import { resolveSocialPolicy } from "./social-policy.js";
 import { SocialError } from "./social-primitives.js";
+import { copySettlementPreview } from "../schemas/social.js";
+import type { z } from "zod";
 import type { PersistedTrade, PreparedTrade } from "./trading-types.js";
 import { isRecord } from "../lib/type-guards.js";
 import {
@@ -125,6 +127,7 @@ export async function retainClientCopyBeforeSubmission(
     limitlessClobSubmissionContext?: LimitlessClobSubmissionContext;
     limitlessProviderOwnerId?: number;
     limitlessProviderMarketSlug?: string;
+    copyExecutionResponseVersion?: 1;
     onRetained?: (attempt: RetainedCopyAttempt) => void;
   },
 ): Promise<string> {
@@ -175,7 +178,12 @@ export async function retainClientCopyBeforeSubmission(
     limitlessPositionContract: input.limitlessPositionContract,
   });
   try {
-    await markCopySubmissionStarted(pool, input.userId, attempt);
+    await markCopySubmissionStarted(
+      pool,
+      input.userId,
+      attempt,
+      input.copyExecutionResponseVersion,
+    );
   } catch (error) {
     if (error instanceof LimitlessCopyBlockedBeforeSubmissionError)
       await markCopyDefinitelyNotBroadcast(pool, input.userId, attempt);
@@ -192,6 +200,8 @@ export type CopyAttributionStatus = {
   state: "pending" | "confirmed" | "revoked" | "failed";
   sourceRef: SocialSourceRef;
   purchaseRef: { kind: "order" | "execution"; id: string } | null;
+  settlementPreview?: z.infer<typeof copySettlementPreview>;
+  venueAcceptedAt?: string;
   executionStatus?:
     | "pending"
     | "filled"
@@ -226,6 +236,9 @@ export async function getCopyAttributionStatus(
     wallet_address: string | null;
     execution_outcome: string | null;
     execution_facts: unknown;
+    settlement_preview: unknown;
+    accepted_at: string | null;
+    requires_verified_fill: boolean;
     instrument: unknown;
     canonical_purchase_key: string | null;
     frozen_order_hash: string | null;
@@ -238,7 +251,10 @@ export async function getCopyAttributionStatus(
       source_snapshot #>> '{submission,limitlessClob,order,tokenId}' as token_id,
       source_snapshot #>> '{submission,limitlessClob,order,maker}' as wallet_address,
       source_snapshot #>> '{submission,limitlessExecutionOutcome}' as execution_outcome,
-      case when state='confirmed' and order_id is null then execution_facts end as execution_facts,
+      case when state='confirmed' then execution_facts end as execution_facts,
+      source_snapshot #> '{submission,settlementPreview}' as settlement_preview,
+      source_snapshot #>> '{submission,limitlessAcceptedAt}' as accepted_at,
+      coalesce(source_snapshot #>> '{submission,copyExecutionResponseVersion}'='1',false) as requires_verified_fill,
       instrument,canonical_purchase_key,
       source_snapshot #>> '{submission,limitlessClob,context,orderHash}' as frozen_order_hash
     from copy_attributions where copier_user_id=$1 and idempotency_key=$2`,
@@ -305,7 +321,8 @@ export async function getCopyAttributionStatus(
       if (
         status === "filled" &&
         (order?.verified_buy_state === "verified" ||
-          (row.state !== "revoked" &&
+          (!row.requires_verified_fill &&
+            row.state !== "revoked" &&
             order?.verified_buy_state !== "revoked" &&
             !order?.has_prior_proof))
       ) {
@@ -317,9 +334,11 @@ export async function getCopyAttributionStatus(
         executionStatus = "no_fill";
       if (
         executionStatus === "pending" &&
-        rows.length === 0 &&
-        !row.order_id &&
-        row.state === "confirmed"
+        row.state === "confirmed" &&
+        ((rows.length === 0 && !row.order_id) ||
+          (row.requires_verified_fill &&
+            status === "filled" &&
+            order?.verified_buy_state !== "revoked"))
       ) {
         const facts = verifiedBuyFactsSchema.safeParse(row.execution_facts);
         if (
@@ -349,10 +368,24 @@ export async function getCopyAttributionStatus(
     if (executionStatus === "pending" && row.state === "revoked")
       executionStatus = undefined;
   }
+  const preview =
+    executionStatus === "pending" &&
+    row.state === "pending" &&
+    !row.order_id &&
+    !row.execution_id &&
+    copySettlementPreview.safeParse(row.settlement_preview);
   return {
     id: row.id,
     state: row.state,
     sourceRef,
+    ...(executionStatus === "pending" && row.accepted_at
+      ? { venueAcceptedAt: row.accepted_at }
+      : {}),
+    ...(preview &&
+    preview.success &&
+    Date.parse(preview.data.expiresAt) > Date.now()
+      ? { settlementPreview: preview.data }
+      : {}),
     ...(executionStatus ? { executionStatus } : {}),
     purchaseRef: row.order_id
       ? { kind: "order", id: row.order_id }
@@ -674,12 +707,21 @@ export async function markCopySubmissionStarted(
   pool: Pool,
   userId: string,
   attempt: RetainedCopyAttempt,
+  copyExecutionResponseVersion?: 1,
 ): Promise<void> {
   const mark = async (db: Db) => {
     const result = await db.query(
-      `update copy_attributions set submission_started_at=coalesce(submission_started_at,now()),updated_at=now()
+      `update copy_attributions set submission_started_at=coalesce(submission_started_at,now()),updated_at=now(),
+        source_snapshot=case when $4 then jsonb_set(source_snapshot,'{submission,copyExecutionResponseVersion}','1'::jsonb) else source_snapshot end
     where id=$1 and copier_user_id=$2 and submission_attempt_token=$3 returning id`,
-      [attempt.id, userId, attempt.attemptToken],
+      [
+        attempt.id,
+        userId,
+        attempt.attemptToken,
+        Boolean(
+          attempt.limitlessFokScope && copyExecutionResponseVersion === 1,
+        ),
+      ],
     );
     if (!result.rows.length)
       throw new SocialError("copy_attempt_superseded", 409);
@@ -733,14 +775,24 @@ export async function noteLimitlessCopyLocator(
   userId: string,
   attempt: RetainedCopyAttempt,
   locator: { providerOrderId: string | null; txHash: string | null },
+  acceptedDelayed = false,
 ): Promise<void> {
   await db.query(
-    `update copy_attributions set source_snapshot=jsonb_set(
-    source_snapshot,'{submission,limitlessLocator}', ${appendLimitlessObservedLocatorSql("source_snapshot #> '{submission,limitlessLocator}'", "($4::jsonb->>'providerOrderId')", "($4::jsonb->>'txHash')")})
+    `update copy_attributions set repair_due_at=case when $5 and not ((source_snapshot->'submission') ? 'limitlessAcceptedAt')
+      then least(repair_due_at,now()) else repair_due_at end,
+    source_snapshot=jsonb_set(source_snapshot,'{submission}', (source_snapshot->'submission')
+      || jsonb_build_object('limitlessLocator', ${appendLimitlessObservedLocatorSql("source_snapshot #> '{submission,limitlessLocator}'", "($4::jsonb->>'providerOrderId')", "($4::jsonb->>'txHash')")})
+      || case when $5 then jsonb_build_object('limitlessAcceptedAt',coalesce(source_snapshot #> '{submission,limitlessAcceptedAt}',to_jsonb(now()))) else '{}'::jsonb end)
     where id=$1 and copier_user_id=$2 and submission_attempt_token=$3
       and state='pending' and ($4::jsonb->>'providerOrderId' is null or
         coalesce(source_snapshot #>> '{submission,limitlessLocator,providerOrderId}',$4::jsonb->>'providerOrderId')=$4::jsonb->>'providerOrderId')`,
-    [attempt.id, userId, attempt.attemptToken, JSON.stringify(locator)],
+    [
+      attempt.id,
+      userId,
+      attempt.attemptToken,
+      JSON.stringify(locator),
+      acceptedDelayed,
+    ],
   );
 }
 

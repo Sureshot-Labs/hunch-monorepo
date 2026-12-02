@@ -841,7 +841,11 @@ const tests: TestCase[] = [
             spend: { asset: destinationAsset, raw: "9080000" },
           },
         },
-        projection: { ...suggestionSnapshot.projection, venueId: "limitless" },
+        projection: {
+          ...suggestionSnapshot.projection,
+          venueId: "limitless",
+          marketContextId: "token-yes",
+        },
       };
       let limitlessChecks = 0;
       const smallerLimitless = await suggestSmallerMarketBuy(
@@ -857,6 +861,7 @@ const tests: TestCase[] = [
         async (_pool, input) => {
           limitlessChecks++;
           assert.equal(input.marketId, "limitless:market-test");
+          if (input.budgetRaw === 430_000n) return undefined;
           assert.equal(input.budgetRaw, 4_860_000n);
           return {
             amountRaw: 4_620_000n,
@@ -864,11 +869,139 @@ const tests: TestCase[] = [
             expiresAtMs: Date.now() + 2_000,
           };
         },
+        async (request) => {
+          assert.equal(request.requestedDestinationAmount?.raw, "4851000");
+          assert.equal(request.consumerIntent?.spend.raw, "4620000");
+          return {
+            ...limitlessSuggestionSnapshot.projection,
+            mode: "inline_funding",
+            requestedCollateralRaw: "4851000",
+            sourceOptions: [{ ...routeSource.option, selectable: true }],
+          };
+        },
       );
-      assert.equal(limitlessChecks, 1);
+      assert.equal(limitlessChecks, 2);
       assert.equal(smallerLimitless?.amountUsdCents, 462);
       assert.ok(smallerLimitless);
       assert.ok(Date.parse(smallerLimitless.expiresAt) < Date.now() + 3_000);
+      const mar32Limitless = {
+        ...limitlessSuggestionSnapshot,
+        sources: [],
+        request: {
+          ...limitlessSuggestionSnapshot.request,
+          marketBuyAmountUsdCents: 254,
+          consumerIntent: {
+            ...limitlessSuggestionSnapshot.request.consumerIntent,
+            spend: { asset: destinationAsset, raw: "2540000" },
+          },
+        },
+        projection: {
+          ...limitlessSuggestionSnapshot.projection,
+          mode: "unavailable" as const,
+          availableNowRaw: "2323130",
+          requestedCollateralRaw: "2667000",
+          reasonCodes: [
+            "provider_quote_rejected",
+            "insufficient_liquidity",
+          ] as const,
+          sourceOptions: [],
+        },
+      };
+      const mar32Quote: NonNullable<
+        Parameters<typeof suggestSmallerMarketBuy>[5]
+      > = async (_db, { budgetRaw }) => {
+        const principal = ((budgetRaw * 100n) / 105n / 10000n) * 10000n;
+        return {
+          amountRaw: principal,
+          requiredRaw: (principal * 105n) / 100n,
+          expiresAtMs: Date.now() + 5000,
+        };
+      };
+      let mar32RouteReads = 0;
+      const directMax = await suggestSmallerMarketBuy(
+        {} as Pool,
+        mar32Limitless,
+        account,
+        DEFAULT_FUNDING_RUNTIME_POLICY,
+        undefined,
+        mar32Quote,
+        async () => {
+          mar32RouteReads++;
+          throw new Error("No route");
+        },
+      );
+      assert.equal(mar32RouteReads, 0);
+      assert.equal(directMax?.amountUsdCents, 221);
+      assert.equal(directMax?.requiredCollateralRaw, "2320500");
+      for (const availableRaw of ["0", "2323130"]) {
+        const routedSnapshot = {
+          ...limitlessSuggestionSnapshot,
+          projection: {
+            ...limitlessSuggestionSnapshot.projection,
+            availableNowRaw: availableRaw,
+          },
+        };
+        const quoteUnavailable = await suggestSmallerMarketBuy(
+          {} as Pool,
+          routedSnapshot,
+          account,
+          DEFAULT_FUNDING_RUNTIME_POLICY,
+          undefined,
+          mar32Quote,
+          async () => ({
+            ...routedSnapshot.projection,
+            completeness: "partial",
+          }),
+        );
+        if (availableRaw === "0") assert.equal(quoteUnavailable, null);
+        else assert.equal(quoteUnavailable?.amountUsdCents, 221);
+      }
+      const shortRoute = {
+        ...limitlessSuggestionSnapshot,
+        projection: {
+          ...limitlessSuggestionSnapshot.projection,
+          availableNowRaw: "0",
+        },
+      };
+      let exactCalls = 0;
+      const reducedRoute = await suggestSmallerMarketBuy(
+        {} as Pool,
+        shortRoute,
+        account,
+        DEFAULT_FUNDING_RUNTIME_POLICY,
+        undefined,
+        mar32Quote,
+        async (request) => {
+          exactCalls++;
+          const selectable = exactCalls === 2;
+          return {
+            ...shortRoute.projection,
+            mode: selectable ? "inline_funding" : "unavailable",
+            requestedCollateralRaw: request.requestedDestinationAmount!.raw,
+            sourceOptions: [
+              {
+                ...routeSource.option,
+                selectable,
+                reasonCodes: selectable ? [] : ["minimum_output_not_met"],
+                minimumDestination: { asset: destinationAsset, raw: "4400000" },
+              },
+            ],
+          };
+        },
+      );
+      assert.equal(exactCalls, 2);
+      assert.equal(reducedRoute?.amountUsdCents, 419);
+      assert.equal(
+        await suggestSmallerMarketBuy(
+          {} as Pool,
+          mar32Limitless,
+          account,
+          DEFAULT_FUNDING_RUNTIME_POLICY,
+          undefined,
+          async () => null,
+        ),
+        null,
+      );
       const mismatchedVenue = await suggestSmallerMarketBuy(
         {} as Pool,
         {

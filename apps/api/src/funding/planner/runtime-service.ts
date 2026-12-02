@@ -1073,6 +1073,11 @@ export class FundingPlanningRuntime {
           capture.latest.plannerSnapshot,
           await accountPromise,
           resolvedPolicy.runtime,
+          undefined,
+          undefined,
+          async (exact) =>
+            (await this.previewLiquidity(userId, exact, await accountPromise))
+              .projection,
         );
         if (suggestedMarketBuy) return { ...projection, suggestedMarketBuy };
         if (suggestedMarketBuy === null)

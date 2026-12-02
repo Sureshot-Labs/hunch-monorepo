@@ -23,7 +23,12 @@ import {
   inspectLimitlessFreshCollateralHistory,
   LIMITLESS_TRADE_ABSENCE_MIN_AGE_MS,
 } from "../funding/reconciliation/limitless-trade-attempt-reconciler.js";
-import { createLimitlessHistoryReceiptReader } from "./limitless-collateral-history-proof.js";
+import {
+  createLimitlessHistoryReceiptReader,
+  readExactLimitlessExchangeFill,
+} from "./limitless-collateral-history-proof.js";
+import { parseEvmClobBuyEvidence } from "./verified-buy-evidence.js";
+import type { CopyAttributionStatus } from "./social-copy.js";
 import {
   canonicalLimitlessTransactionHash,
   hasLimitlessSettlementSignals,
@@ -106,6 +111,7 @@ export async function repairUnrecordedCopies(
     retrySeconds: number;
     recheckSeconds: number;
   },
+  readHistoryReceipt = createLimitlessHistoryReceiptReader(),
 ): Promise<{
   checked: number;
   confirmed: number;
@@ -127,7 +133,7 @@ export async function repairUnrecordedCopies(
   };
   const seenIds: string[] = [];
   let historyRequestsLeft = 2;
-  const readHistoryReceipt = createLimitlessHistoryReceiptReader();
+  let recentReadsLeft = 4;
   while (counts.checked < policy.batchSize && counts.budgetExhausted === 0) {
     const rows = await pool.query<{
       id: string;
@@ -136,6 +142,7 @@ export async function repairUnrecordedCopies(
       instrument: unknown;
       source_snapshot: unknown;
       submission_started_at: Date | null;
+      created_at: Date;
       repair_lease_token: string;
     }>(
       `
@@ -147,7 +154,7 @@ export async function repairUnrecordedCopies(
     ) update copy_attributions copy_row set repair_lease_token=gen_random_uuid(),repair_lease_until=now()+$2*interval '1 second'
       from due_copy where copy_row.id=due_copy.id
       returning copy_row.id,copy_row.copier_user_id,copy_row.provider_reference,copy_row.instrument,copy_row.source_snapshot,
-        copy_row.submission_started_at,copy_row.repair_lease_token
+        copy_row.submission_started_at,copy_row.created_at,copy_row.repair_lease_token
   `,
       [
         Math.min(policy.batchSize - counts.checked, policy.concurrency),
@@ -168,6 +175,8 @@ export async function repairUnrecordedCopies(
         let provenAbsent = false;
         let provenNoFill = false;
         let historyCapacityDeferred = false;
+        let preview: CopyAttributionStatus["settlementPreview"];
+        let hadPreview = false;
         let priorLocator: Record<string, unknown> | null = null;
         const recoveryEvidence: {
           locator: {
@@ -186,6 +195,7 @@ export async function repairUnrecordedCopies(
           const submission = isRecord(snapshot.submission)
             ? snapshot.submission
             : {};
+          hadPreview = submission.settlementPreview != null;
           const locator = isRecord(submission.limitlessLocator)
             ? submission.limitlessLocator
             : null;
@@ -379,6 +389,80 @@ export async function repairUnrecordedCopies(
               const providerOrderId =
                 source.venue_order_id ?? observedProviderOrderId;
               const readHistoryPage = deps.readLimitlessHistoryPage;
+              const knownHashes = [
+                ...new Set(
+                  [...retainedLocator.hashes, observedHash].filter(
+                    (hash): hash is string => Boolean(hash),
+                  ),
+                ),
+              ];
+              const inspected = new Set<string>();
+              const inspectCredit = async (hash: string) => {
+                if (
+                  !deps.readRecentCopyReceipt ||
+                  !providerOrderId ||
+                  !limitlessClob?.context.collateralFeeModule ||
+                  limitlessClob.order.takerAmount !== "1" ||
+                  !postedAt ||
+                  submission.orderType !== "FOK" ||
+                  instrument.generation !==
+                    `8453:${deps.limitlessPositionContract.toLowerCase()}:${instrument.tokenId}` ||
+                  inspected.has(hash) ||
+                  recentReadsLeft <= 0 ||
+                  preview
+                )
+                  return;
+                inspected.add(hash);
+                recentReadsLeft--;
+                deps.assertEvidenceBudget?.(3);
+                const recent = await deps.readRecentCopyReceipt(hash);
+                if (
+                  !recent ||
+                  !(
+                    Date.parse(recent.timestamp) >=
+                    Math.floor(row.created_at.getTime() / 1000) * 1000
+                  ) ||
+                  !readExactLimitlessExchangeFill(
+                    recent.receipt.logs,
+                    limitlessClob,
+                    "BUY",
+                  )
+                )
+                  return;
+                const facts = parseEvmClobBuyEvidence({
+                  receipt: recent.receipt,
+                  txHash: hash,
+                  owner,
+                  orderHash: limitlessClob.context.orderHash,
+                  providerOrderId,
+                  exchangeAddress: limitlessClob.context.exchangeAddress,
+                  positionContract: deps.limitlessPositionContract,
+                  tokenId: limitlessClob.order.tokenId,
+                  chainId: 8453,
+                  instrument,
+                  purchasedAt: recent.timestamp,
+                });
+                if (!facts) return;
+                preview = {
+                  netSharesRaw: facts.netSharesRaw.toString(),
+                  marketId: instrument.marketId,
+                  tokenId: instrument.tokenId,
+                  observedAt: recent.timestamp,
+                  expiresAt: new Date(Date.now() + 90_000).toISOString(),
+                };
+                recoveryEvidence.locator = {
+                  ...recoveryEvidence.locator,
+                  providerOrderId,
+                  txHash: hash,
+                };
+              };
+              if (result.state === "pending") {
+                for (const hash of knownHashes) await inspectCredit(hash);
+              }
+              const absenceMature =
+                postedAt instanceof Date &&
+                Date.now() - postedAt.getTime() >=
+                  LIMITLESS_TRADE_ABSENCE_MIN_AGE_MS;
               const canReadFresh =
                 result.state === "pending" &&
                 limitlessClob?.context.collateralFeeModule &&
@@ -389,24 +473,21 @@ export async function repairUnrecordedCopies(
                 Number.isSafeInteger(ownerId) &&
                 ownerId > 0 &&
                 postedAt instanceof Date &&
-                Date.now() - postedAt.getTime() >=
-                  LIMITLESS_TRADE_ABSENCE_MIN_AGE_MS;
+                (absenceMature || Boolean(providerOrderId));
               historyCapacityDeferred =
                 Boolean(canReadFresh) && historyRequestsLeft <= 0;
               if (canReadFresh && !historyCapacityDeferred) {
-                const knownHashes = [
-                  ...new Set(
-                    [...retainedLocator.hashes, observedHash].filter(
-                      (hash): hash is string => Boolean(hash),
-                    ),
-                  ),
-                ];
                 historyRequestsLeft--;
                 deps.assertEvidenceBudget?.(1);
                 const observed = await inspectLimitlessFreshCollateralHistory({
                   proofInput: {
                     db: pool,
-                    readReceipt: readHistoryReceipt,
+                    readReceipt: async (hash) => {
+                      const finalized = await readHistoryReceipt(hash);
+                      if (!finalized) await inspectCredit(hash);
+                      // Final accounting and absence assessment must not see latest-head evidence.
+                      return finalized;
+                    },
                     userId: source.user_id,
                     clientOrderId,
                     tokenId: instrument.tokenId,
@@ -462,6 +543,8 @@ export async function repairUnrecordedCopies(
                     { verifyOnlyKnownLimitlessLocator: true },
                   );
                 } else if (
+                  absenceMature &&
+                  !preview &&
                   observed.absenceClear &&
                   !retainedLocator.overflow &&
                   exact &&
@@ -537,7 +620,7 @@ export async function repairUnrecordedCopies(
           db: Pick<Pool, "query">,
           recoveredOrderId: string | null = null,
         ) =>
-          db.query<{ state: string }>(
+          db.query<{ state: string; order_id: string | null }>(
             `update copy_attributions
       set state=case when $3='pending' then state
             when $3='confirmed' then case when ${timelyPurchase} then 'confirmed' else 'revoked' end else $3 end,
@@ -546,8 +629,9 @@ export async function repairUnrecordedCopies(
           execution_facts=case when $3='confirmed' then $6::jsonb else execution_facts end,
           confirmed_at=case when $3='confirmed' and ${timelyPurchase} then coalesce(confirmed_at,now()) else confirmed_at end,
           order_id=coalesce($9::uuid,order_id),
-          source_snapshot=case when $10::jsonb is not null or $13::boolean
-            then jsonb_set(source_snapshot,'{submission}', (source_snapshot->'submission')
+          source_snapshot=case when $10::jsonb is not null or $13::boolean or $14::jsonb is not null or $15::boolean
+            then jsonb_set(source_snapshot,'{submission}', ((source_snapshot->'submission') - 'settlementPreview')
+              || case when $14::jsonb is not null then jsonb_build_object('settlementPreview',$14::jsonb) else '{}'::jsonb end
               || case when $10::jsonb is not null then jsonb_build_object('limitlessLocator',
                 ${appendLimitlessObservedLocatorSql("source_snapshot #> '{submission,limitlessLocator}'", "($10::jsonb->>'providerOrderId')", "($10::jsonb->>'txHash')", "($10::jsonb->'history')")})
                 else '{}'::jsonb end
@@ -558,7 +642,7 @@ export async function repairUnrecordedCopies(
       where id=$1 and repair_lease_token=$2 and repair_lease_until>clock_timestamp()
         and copier_user_id=$8 and order_id is null and execution_id is null
         and ($3<>'failed' or (source_snapshot #> '{submission,limitlessLocator}') is not distinct from $11::jsonb)
-      returning state`,
+      returning state,order_id`,
             [
               row.id,
               row.repair_lease_token,
@@ -581,6 +665,8 @@ export async function repairUnrecordedCopies(
               priorLocator ? JSON.stringify(priorLocator) : null,
               historyCapacityDeferred,
               provenNoFill,
+              preview && state === "pending" ? JSON.stringify(preview) : null,
+              hadPreview,
             ],
           );
         const recovered = feeOrder;
@@ -616,6 +702,14 @@ export async function repairUnrecordedCopies(
               return saved;
             }).catch(() => save(pool))
           : await save(pool);
+        if (saved?.rows.length && ((!hadPreview && preview) || recovered))
+          console.info("[limitless-copy] settlement observation", {
+            copyId: row.id,
+            orderId: saved.rows[0]?.order_id,
+            stage: recovered ? "finalized" : "credited",
+            observedAt:
+              preview?.observedAt ?? recovered?.filledAt?.toISOString(),
+          });
         if (saved?.rows.length)
           counts[
             state === "failed" ||

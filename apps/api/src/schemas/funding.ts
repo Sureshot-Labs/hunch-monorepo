@@ -905,7 +905,12 @@ export const intentLiquidityProjectionSchema = z
           .int()
           .positive()
           .max(Number.MAX_SAFE_INTEGER),
-        amountUsdCents: z.number().int().min(100).max(Number.MAX_SAFE_INTEGER),
+        amountUsdCents: z
+          .number()
+          .int()
+          .positive()
+          .max(Number.MAX_SAFE_INTEGER),
+        requiredCollateralRaw: rawAmountSchema.optional(),
         expiresAt: z.string().datetime(),
       })
       .strict()

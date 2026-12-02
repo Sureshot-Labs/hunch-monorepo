@@ -553,8 +553,12 @@ export async function runLimitlessPositionProjectionBatch(
           wakeGeneration: row.wake_generation,
         },
       ).catch((): ProjectionResult => ({ status: "retry" }));
-      if (result.status === "applied") stats.applied++;
-      else if (result.status === "retry" || result.status === "skipped") {
+      if (result.status === "applied") {
+        stats.applied++;
+        console.info("[limitless-position] projected", {
+          orderId: row.order_id,
+        });
+      } else if (result.status === "retry" || result.status === "skipped") {
         if (result.status === "skipped") stats.skipped++;
         else stats.retried++;
         await pool.query(

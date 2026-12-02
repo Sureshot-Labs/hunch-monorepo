@@ -233,6 +233,26 @@ response. `limitless_prior_submission_reconciling` with
 was sent; do not poll it as a live order or retry automatically.
 
 On the GET, optional `executionStatus` is separate from the existing Copy
+attribution `state`. While `executionStatus: "pending"`, `venueAcceptedAt`
+means the venue acknowledged this attempt. A fresh optional `settlementPreview`
+means its exact net share credit is visible on the current Base chain. Render
+a non-actionable portfolio/activity item for the original Copy key:
+`netSharesRaw / 1_000_000` shares, market and token as returned, awaiting
+finality. Remove the preview on omission, expiry, changed identity or terminal
+status. Never add it to cash, sellable shares, rewards, or an already-updated
+position. It is not a purchase reference. Closing/reopening only reads status.
+
+For BUY Max use the account-bound `POST /funding/liquidity` with nominal
+`marketBuyAmountUsdCents`, the original token, destination, binding, wallet
+and slippage. A fresh `suggestedMarketBuy` can accompany **unavailable mode
+for the original amount**: process the validated hint before showing a
+generic funding error. `amountUsdCents` is the proposed principal;
+`requiredCollateralRaw` includes the reserve (6 decimals), not an amount to
+charge on top. Re-quote that principal and use its new projection for Review.
+Do not silently edit manually entered amounts. A missing or expired hint is
+not proof that a deposit is needed; do not substitute aggregate wallet value.
+
+The final execution result is independent of the existing Copy
 attribution `state`. `filled` means the exact order already filled; the
 attribution can still be `pending`. `pending` means keep following the
 original attempt; `no_fill`, `failed` and `not_submitted` stop the order
