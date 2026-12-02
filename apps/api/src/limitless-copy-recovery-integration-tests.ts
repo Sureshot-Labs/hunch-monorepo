@@ -16,6 +16,7 @@ import {
 import type { PreparedTrade } from "./services/trading-types.js";
 import type { VerifiedBuyObserverDependencies } from "./services/verified-buy-observer.js";
 import { repairUnrecordedCopies } from "./services/verified-copy-repair.js";
+import { fetchLimitlessCandidateTokenIds } from "./services/positions-sync.js";
 import { createIntegrationTestPool } from "./test-database-target.js";
 import { parseLimitlessDirectHistoryPage } from "./funding/reconciliation/limitless-trade-attempt-reconciler.js";
 
@@ -267,6 +268,7 @@ async function fixture(
     logHash: string;
     logToken: string;
     logOwner: string;
+    spentRaw: number;
   } = {
     providerClientId: clientOrderId,
     providerOrder: input.legacy ? order : {},
@@ -274,6 +276,7 @@ async function fixture(
     logHash: context.orderHash,
     logToken: tokenRaw,
     logOwner: owner,
+    spentRaw: 10_000_000,
   };
   const deps: VerifiedBuyObserverDependencies = {
     maxEvidenceItems: 10,
@@ -314,7 +317,7 @@ async function fixture(
                 evidence.logExchange,
                 0,
                 evidence.logToken,
-                10000000,
+                evidence.spentRaw,
                 20000000,
                 100000,
               ]),
@@ -753,7 +756,7 @@ try {
     }
   }
   await client.query("deallocate limitless_copy_market");
-  await test("MAR33: a young accepted Copy exposes only exact canonical credit, survives not_found, then finalizes once", async () => {
+  await test("MAR33: wallet sync discovers the pending token, Copy retains exact evidence and finalizes once", async () => {
     const f = await fixture({
       path: "client",
       collateralFee: true,
@@ -767,16 +770,36 @@ try {
       )
     ).rows[0].retained as Date;
     let receiptTime = retainedTime;
+    const candidates = (userId: string, wallet: string) =>
+      fetchLimitlessCandidateTokenIds(db, {
+        userId,
+        walletAddresses: [wallet],
+        limit: 1,
+      });
+    assert.deepEqual(await candidates(copier, owner), [f.order.tokenId]);
+    assert.deepEqual(await candidates(copier, otherOwner), []);
+    assert.deepEqual(await candidates(randomUUID(), owner), []);
+    await client.query(
+      "update copy_attributions set submission_started_at=null where id=$1",
+      [f.attempt.id],
+    );
+    assert.ok(!(await candidates(copier, owner)).includes(f.order.tokenId));
+    await client.query(
+      "update copy_attributions set submission_started_at=now() where id=$1",
+      [f.attempt.id],
+    );
+    const submissionValue = async (path: string[]) =>
+      (
+        await client.query(
+          "select source_snapshot->'submission' #>> $2::text[] as v from copy_attributions where id=$1",
+          [f.attempt.id, path],
+        )
+      ).rows[0].v;
     const locator = { providerOrderId: f.providerOrderId, txHash: null };
     await noteLimitlessCopyLocator(db, copier, f.attempt, locator);
-    assert.equal(
-      (await getCopyAttributionStatus(db, copier, f.key))?.venueAcceptedAt,
-      undefined,
-    );
+    assert.equal(await submissionValue(["limitlessAcceptedAt"]), null);
     await noteLimitlessCopyLocator(db, copier, f.attempt, locator, true);
-    assert.ok(
-      (await getCopyAttributionStatus(db, copier, f.key))?.venueAcceptedAt,
-    );
+    assert.ok(await submissionValue(["limitlessAcceptedAt"]));
     const receipt = async () => {
       const observed = await f.deps.readEvmReceipt(8453, txHash);
       assert.ok(observed);
@@ -784,7 +807,7 @@ try {
       return {
         timestamp: receiptTime.toISOString(),
         canonicalBlock: block,
-        head: { ...block, timestamp: 1 },
+        safe: safeHead,
         receipt: observed.receipt as {
           hash: string;
           status: number;
@@ -798,6 +821,7 @@ try {
       };
     };
     let stage: "recent" | "orphaned" | "final" = "recent";
+    let safeHead = false;
     let historyReads = 0;
     let historyAvailable = true;
     const run = async () => {
@@ -830,6 +854,10 @@ try {
           readEvmReceipt: async () => (stage === "final" ? receipt() : null),
           readRecentCopyReceipt: async () =>
             stage === "recent" ? receipt() : null,
+          readLimitlessReceipt: async () =>
+            stage === "final"
+              ? { state: "finalized", ...(await receipt()) }
+              : { state: stage === "orphaned" ? "orphaned" : "pending" },
         },
         policy,
         async () => (stage === "final" ? receipt() : null),
@@ -837,18 +865,44 @@ try {
       return getCopyAttributionStatus(db, copier, f.key);
     };
     f.evidence.logOwner = otherOwner;
-    assert.equal((await run())?.settlementPreview, undefined);
+    await run();
+    assert.equal(await submissionValue(["limitlessLocator", "txHash"]), null);
     assert.ok(historyReads > 0, "positive search must not wait five minutes");
     f.evidence.logOwner = owner;
     receiptTime = new Date(retainedTime.getTime() - 1000);
-    assert.equal((await run())?.settlementPreview, undefined);
+    await run();
+    assert.equal(await submissionValue(["limitlessLocator", "txHash"]), null);
     receiptTime = retainedTime;
     const seen = await run();
-    assert.equal(seen?.settlementPreview?.netSharesRaw, "19900000");
+    assert.ok(
+      seen && !("settlementPreview" in seen) && !("venueAcceptedAt" in seen),
+    );
+    assert.equal(await submissionValue(["limitlessLocator", "txHash"]), txHash);
     assert.equal(seen?.purchaseRef, null);
     assert.equal(seen?.executionStatus, "pending");
     historyAvailable = false;
-    assert.equal((await run())?.settlementPreview?.netSharesRaw, "19900000");
+    assert.equal((await run())?.executionStatus, "pending");
+    assert.equal(await submissionValue(["limitlessLocator", "txHash"]), txHash);
+    safeHead = true;
+    f.evidence.spentRaw -= 1;
+    assert.equal(
+      (await run())?.executionStatus,
+      "pending",
+      "an incomplete principal cannot produce early filled",
+    );
+    f.evidence.spentRaw += 1;
+    const executed = await run();
+    assert.equal(
+      executed?.executionStatus,
+      "filled",
+      "safe full frozen-order fill via the old GET contract",
+    );
+    assert.equal(
+      executed?.state,
+      "pending",
+      "no final attribution from execution visibility",
+    );
+    assert.equal(executed?.purchaseRef, null);
     assert.equal(
       (
         await client.query(
@@ -860,13 +914,11 @@ try {
     );
     stage = "orphaned";
     const orphaned = await run();
-    assert.equal(orphaned?.settlementPreview, undefined);
     assert.equal(orphaned?.executionStatus, "pending");
     stage = "final";
     historyAvailable = true;
     const final = await run();
     assert.equal(final?.executionStatus, "filled");
-    assert.equal(final?.settlementPreview, undefined);
     assert.ok(final?.purchaseRef);
     assert.deepEqual((await run())?.purchaseRef, final.purchaseRef);
     // A funded worker can record the venue's filled status before Base finality.

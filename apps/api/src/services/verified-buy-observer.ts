@@ -65,11 +65,11 @@ export type VerifiedBuyObserverDependencies = {
   assertEvidenceBudget?: (minimumReads: number) => void;
   limitlessPositionContract: string;
   limitlessExchangeAddress: string;
-  /** Presentation only. Never feed an unfinalized receipt into verification. */
+  /** Execution status only. Never feed an unfinalized receipt into accounting. */
   readRecentCopyReceipt?: (
     hash: string,
   ) => ReturnType<
-    typeof import("./verified-buy-evm-receipt.js").readCanonicalRecentBuyReceipt
+    typeof import("./verified-buy-evm-receipt.js").readCopyExecutionReceipt
   >;
   readLimitlessReceipt?: (
     hash: string,

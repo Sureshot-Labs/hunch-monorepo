@@ -104,21 +104,11 @@ export const socialPurchaseRef = z.object({
 export const socialCopyStatusParams = z.object({
   idempotencyKey: z.string().min(1),
 });
-// Display-only observation, never a purchase reference or spendable balance.
-export const copySettlementPreview = z.object({
-  netSharesRaw: z.string().regex(/^[1-9]\d*$/),
-  marketId: z.string().min(1),
-  tokenId: z.string().min(1),
-  observedAt: z.string().datetime(),
-  expiresAt: z.string().datetime(),
-});
 export const socialCopyStatusResponse = z.object({
   id: uuid,
   state: z.enum(["pending", "confirmed", "revoked", "failed"]),
   sourceRef: socialSourceRefSchema,
   purchaseRef: socialPurchaseRef.nullable(),
-  settlementPreview: copySettlementPreview.optional(),
-  venueAcceptedAt: timestamp.optional(),
   executionStatus: z
     .enum(["pending", "filled", "no_fill", "failed", "not_submitted"])
     .optional(),

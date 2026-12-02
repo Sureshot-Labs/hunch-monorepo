@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   readCanonicalFinalizedBuyReceipt,
   readAnchoredFinalizedBuyReceipt,
+  readCopyExecutionReceipt,
   type VerifiedBuyEvmProvider,
 } from "./services/verified-buy-evm-receipt.js";
 import { EvidenceBudgetExhausted } from "./services/verified-buy.js";
@@ -131,6 +132,39 @@ const unavailable = await check({
   error: new Error("fixture RPC unavailable"),
 });
 await assert.rejects(unavailable.run(), /RPC unavailable/);
+for (const [safeHead, expected] of [
+  [null, false],
+  [{ ...block, number: 99 }, false],
+  [{ ...block, hash: otherHash }, false],
+  [block, true],
+  [{ ...block, number: 101 }, true],
+] as const) {
+  let reads = 0;
+  const seen = await readCopyExecutionReceipt(
+    {
+      getTransactionReceipt: async () => receipt,
+      getBlock: async (tag) => (tag === "safe" ? safeHead : block),
+    },
+    txHash,
+    () => {
+      reads++;
+    },
+  );
+  assert.equal(seen?.safe, expected);
+  assert.equal(reads, 3);
+}
+assert.equal(
+  await readCopyExecutionReceipt(
+    {
+      getTransactionReceipt: async () => receipt,
+      getBlock: async (tag) =>
+        tag === "safe" ? block : { ...block, hash: otherHash },
+    },
+    txHash,
+    () => {},
+  ),
+  null,
+);
 console.log(
   "ok - canonical/finalized EVM receipts use height+hash, preserve failed receipts and the existing three-read budget",
 );

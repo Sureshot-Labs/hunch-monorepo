@@ -16,6 +16,47 @@ export type VerifiedBuyEvmProvider = {
   getBlock(block: number | "finalized"): Promise<EvidenceBlock | null>;
 };
 type ReceiptAnchor = { blockNumber: number; blockHash: string };
+
+/** Three bounded reads. A current credit is a locator; only a safe-chain credit
+ * can finish the execution UI. Neither is used for finalized accounting. */
+export async function readCopyExecutionReceipt(
+  provider: Pick<VerifiedBuyEvmProvider, "getTransactionReceipt"> & {
+    getBlock(block: number | "safe"): Promise<EvidenceBlock | null>;
+  },
+  hash: string,
+  beforeRead: () => void,
+) {
+  beforeRead();
+  const receipt = await provider.getTransactionReceipt(hash);
+  if (
+    !receipt ||
+    receipt.status !== 1 ||
+    receipt.hash.toLowerCase() !== hash.toLowerCase() ||
+    !Number.isSafeInteger(receipt.blockNumber) ||
+    receipt.blockNumber < 0 ||
+    !/^0x[0-9a-f]{64}$/i.test(receipt.blockHash)
+  )
+    return null;
+  beforeRead();
+  const safe = await provider.getBlock("safe").catch(() => null);
+  beforeRead();
+  const block = await provider.getBlock(receipt.blockNumber);
+  if (
+    block?.number !== receipt.blockNumber ||
+    block.hash?.toLowerCase() !== receipt.blockHash.toLowerCase()
+  )
+    return null;
+  return {
+    ...canonicalReceiptValue(receipt, block),
+    safe:
+      !!safe?.hash &&
+      /^0x[0-9a-f]{64}$/i.test(safe.hash) &&
+      Number.isSafeInteger(safe.number) &&
+      (safe.number > block.number ||
+        (safe.number === block.number &&
+          safe.hash.toLowerCase() === receipt.blockHash.toLowerCase())),
+  };
+}
 function canonicalReceiptValue(receipt: EvidenceReceipt, block: EvidenceBlock) {
   return {
     canonicalBlock: {

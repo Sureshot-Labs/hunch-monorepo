@@ -484,7 +484,6 @@ export type IntentLiquidityProjection = Readonly<{
   suggestedMarketBuy?: Readonly<{
     originalAmountUsdCents: number;
     amountUsdCents: number;
-    requiredCollateralRaw?: RawAmount;
     expiresAt: string;
   }>;
   liquidityProjectionId: string;
