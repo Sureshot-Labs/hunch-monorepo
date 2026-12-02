@@ -40,6 +40,7 @@ import {
   refreshOpenRouterModelPricing,
 } from "./lib/ai-pricing.js";
 import { buildMapOpenRouterOptions } from "./services/map-openrouter-request.js";
+import { postOpenRouterChat } from "./lib/openrouter-chat.js";
 import type { OpenRouterReasoningEffort } from "./lib/openrouter-reasoning.js";
 import { aiCompletionError } from "./lib/ai-completion-diagnostics.js";
 import { extractProviderCostUsd, resolveAiCost } from "./lib/ai-cost.js";
@@ -1209,14 +1210,10 @@ async function callOpenRouterLabel(params: {
   const timeout = setTimeout(() => controller.abort(), params.timeoutMs);
   let response: Response;
   try {
-    response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${env.openRouterKey}`,
-        "Content-Type": "application/json",
-        "X-Title": "Hunch Market Map Labels",
-      },
-      body: JSON.stringify({
+    response = await postOpenRouterChat({
+      key: env.openRouterKey,
+      title: "Hunch Market Map Labels",
+      body: {
         model: params.model,
         messages: [
           { role: "system", content: params.prompt.system },
@@ -1229,7 +1226,7 @@ async function callOpenRouterLabel(params: {
           stage: "label",
         }),
         max_tokens: params.labelMaxTokens,
-      }),
+      },
       signal: controller.signal,
     });
   } catch (error) {

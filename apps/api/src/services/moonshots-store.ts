@@ -1,0 +1,110 @@
+import { traderRedisCommand } from "./trader-collection-service.js";
+import { RESERVE_MICROS } from "./moonshots-policy.js";
+export const PREFIX = "discovery:moonshots:v1:";
+export const ADMIT = `if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('EXISTS',KEYS[3])==1 then return 0 end
+local spent=tonumber(redis.call('HGET',KEYS[2],'micros') or '0')
+if spent+tonumber(ARGV[3])>tonumber(ARGV[4]) then return 0 end
+redis.call('HINCRBY',KEYS[2],'micros',ARGV[3]); redis.call('HINCRBY',KEYS[2],'calls',1)
+redis.call('EXPIRE',KEYS[2],172800); redis.call('SET',KEYS[3],ARGV[2],'EX',900);return 1`;
+export const SETTLE = `if redis.call('GET',KEYS[3])~=ARGV[2] then return 0 end
+if redis.call('EXISTS',KEYS[2])==1 then redis.call('HINCRBY',KEYS[2],'micros',ARGV[3]) end
+if redis.call('GET',KEYS[1])~=ARGV[1] then redis.call('SET',KEYS[3],'{"error":"lease_lost"}','EX',900);return 0 end
+redis.call('SET',KEYS[3],ARGV[4],'EX',ARGV[5]);return 1`;
+// A new owner (or process restart) may never publish an older snapshot or pool.
+export const PUT = `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[3]);return 1`;
+export const POOL_PUT = `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[3]);redis.call('SET',KEYS[3],ARGV[4],'PX',ARGV[3]);return 1`;
+export const SNAP_PUT = `if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('GET',KEYS[3])~=ARGV[4] then return 0 end
+redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[3]);return 1`;
+export const ACQUIRE = `if redis.call('EXISTS',KEYS[1])==1 or redis.call('EXISTS',KEYS[2])==1 then return 0 end
+redis.call('SET',KEYS[1],ARGV[1],'PX',ARGV[2]);redis.call('SET',KEYS[2],ARGV[1],'PX',ARGV[3]);return 1`;
+// Keep a compact, bounded audit of first publication; no order-book history or user data.
+export const PICK_LOG = `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+for i=3,#KEYS do if redis.call('SET',KEYS[i],'1','NX','EX',1209600) then
+redis.call('LPUSH',KEYS[2],ARGV[i-1]) end end
+redis.call('LTRIM',KEYS[2],0,511);redis.call('EXPIRE',KEYS[2],7776000);return 1`;
+export async function moonStore(lane: string) {
+  const { getDedicatedRedis, discardDedicatedRedis } =
+    await import("../redis.js");
+  const name = "moonshots-" + lane,
+    r = await getDedicatedRedis(name, { connectDeadlineMs: 1200 });
+  if (!r) throw Error("redis_unavailable");
+  const op = <T>(fn: () => Promise<T>) =>
+    traderRedisCommand(fn, () => discardDedicatedRedis(name, r));
+  const script = (s: string, keys: string[], args: string[]) =>
+    op(() => r.eval(s, { keys, arguments: args })).then((n) => n === 1);
+  return {
+    get: (k: string) => op(() => r.get(k)),
+    mGet: (k: string[]) =>
+      k.length ? op(() => r.mGet(k)) : Promise.resolve([]),
+    claim: (token: string, ttl: number, period: number) =>
+      script(
+        ACQUIRE,
+        [PREFIX + lane + ":lock", PREFIX + lane + ":tick"],
+        [token, String(ttl), String(period)],
+      ),
+    put: (token: string, key: string, value: string, ttl: number) =>
+      script(
+        PUT,
+        [PREFIX + lane + ":lock", PREFIX + key],
+        [token, value, String(ttl)],
+      ),
+    pool: (token: string, id: string, value: string, ttl: number) =>
+      script(
+        POOL_PUT,
+        [PREFIX + lane + ":lock", PREFIX + "pool", PREFIX + "pool-id"],
+        [token, value, String(ttl), id],
+      ),
+    snapshot: (token: string, id: string, value: string, ttl: number) =>
+      script(
+        SNAP_PUT,
+        [PREFIX + lane + ":lock", PREFIX + "snap", PREFIX + "pool-id"],
+        [token, value, String(ttl), id],
+      ),
+    picks: (token: string, rows: { digest: string; value: string }[]) =>
+      script(
+        PICK_LOG,
+        [
+          PREFIX + lane + ":lock",
+          PREFIX + "published",
+          ...rows.map((r) => PREFIX + "seen:" + r.digest),
+        ],
+        [token, ...rows.map((r) => r.value)],
+      ),
+    admit: (
+      token: string,
+      day: string,
+      digest: string,
+      marker: string,
+      budgetMicros: number,
+    ) =>
+      script(
+        ADMIT,
+        [
+          PREFIX + lane + ":lock",
+          PREFIX + "usd:" + day,
+          PREFIX + "d:" + digest,
+        ],
+        [token, marker, String(RESERVE_MICROS), String(budgetMicros)],
+      ),
+    settle: (
+      token: string,
+      day: string,
+      digest: string,
+      marker: string,
+      cost: number,
+      value: string,
+      ttl: number,
+    ) =>
+      script(
+        SETTLE,
+        [
+          PREFIX + lane + ":lock",
+          PREFIX + "usd:" + day,
+          PREFIX + "d:" + digest,
+        ],
+        [token, marker, String(cost - RESERVE_MICROS), value, String(ttl)],
+      ),
+  };
+}
