@@ -8,6 +8,7 @@ import { retainLimitlessCopySubmission } from "./services/limitless-copy-submiss
 import {
   getCopyAttributionStatus,
   markCopySubmissionStarted,
+  noteLimitlessCopyLocator,
   retainClientCopyBeforeSubmission,
   retainCopyBeforeSubmission,
   type RetainedCopyAttempt,
@@ -75,6 +76,8 @@ async function fixture(
     exchange?: string;
     legacy?: boolean;
     collateralFee?: boolean;
+    marketFok?: boolean;
+    copyExecutionResponseVersion?: 1;
     metadata?: unknown;
   } = {},
 ) {
@@ -94,7 +97,7 @@ async function fixture(
     taker: `0x${"0".repeat(40)}`,
     tokenId: tokenRaw,
     makerAmount: "10000000",
-    takerAmount: "20000000",
+    takerAmount: input.marketFok ? "1" : "20000000",
     expiration: "0",
     nonce: "0",
     feeRateBps: "0",
@@ -196,6 +199,7 @@ async function fixture(
         preparedFingerprint: context.orderHash,
         orderType: "FOK",
         limitlessPositionContract: position,
+        copyExecutionResponseVersion: input.copyExecutionResponseVersion,
         ...(input.collateralFee ? { limitlessProviderOwnerId: 7 } : {}),
         ...(!input.legacy
           ? {
@@ -376,6 +380,8 @@ async function fixture(
   }
   return {
     key,
+    providerOrderId,
+    attempt: firstAttempt as RetainedCopyAttempt,
     note,
     marketId,
     tokenId,
@@ -747,8 +753,174 @@ try {
     }
   }
   await client.query("deallocate limitless_copy_market");
+  await test("MAR33: a young accepted Copy exposes only exact canonical credit, survives not_found, then finalizes once", async () => {
+    const f = await fixture({
+      path: "client",
+      collateralFee: true,
+      marketFok: true,
+      copyExecutionResponseVersion: 1,
+    });
+    const retainedTime = (
+      await client.query(
+        "select date_trunc('second',created_at) as retained from copy_attributions where copier_user_id=$1 and idempotency_key=$2",
+        [copier, f.key],
+      )
+    ).rows[0].retained as Date;
+    let receiptTime = retainedTime;
+    const locator = { providerOrderId: f.providerOrderId, txHash: null };
+    await noteLimitlessCopyLocator(db, copier, f.attempt, locator);
+    assert.equal(
+      (await getCopyAttributionStatus(db, copier, f.key))?.venueAcceptedAt,
+      undefined,
+    );
+    await noteLimitlessCopyLocator(db, copier, f.attempt, locator, true);
+    assert.ok(
+      (await getCopyAttributionStatus(db, copier, f.key))?.venueAcceptedAt,
+    );
+    const receipt = async () => {
+      const observed = await f.deps.readEvmReceipt(8453, txHash);
+      assert.ok(observed);
+      const block = { hash: wrongHash, number: 123 };
+      return {
+        timestamp: receiptTime.toISOString(),
+        canonicalBlock: block,
+        head: { ...block, timestamp: 1 },
+        receipt: observed.receipt as {
+          hash: string;
+          status: number;
+          logs: {
+            address: string;
+            index: number;
+            topics: string[];
+            data: string;
+          }[];
+        },
+      };
+    };
+    let stage: "recent" | "orphaned" | "final" = "recent";
+    let historyReads = 0;
+    let historyAvailable = true;
+    const run = async () => {
+      await client.query(
+        "update copy_attributions set repair_due_at=now() where copier_user_id=$1 and idempotency_key=$2",
+        [copier, f.key],
+      );
+      await repairUnrecordedCopies(
+        db,
+        {
+          ...f.deps,
+          readLimitlessOrder: async () => ({
+            status: "not_found",
+            clientOrderId: f.order.clientOrderId,
+            orderId: f.providerOrderId,
+          }),
+          readLimitlessHistoryPage: async () => {
+            historyReads++;
+            if (!historyAvailable) return null;
+            return {
+              exactClientFound: false,
+              coversSubmission: true,
+              locators: [],
+              unboundLocators:
+                stage === "orphaned"
+                  ? []
+                  : [{ tx_hash: txHash, provider_order_id: null }],
+            };
+          },
+          readEvmReceipt: async () => (stage === "final" ? receipt() : null),
+          readRecentCopyReceipt: async () =>
+            stage === "recent" ? receipt() : null,
+        },
+        policy,
+        async () => (stage === "final" ? receipt() : null),
+      );
+      return getCopyAttributionStatus(db, copier, f.key);
+    };
+    f.evidence.logOwner = otherOwner;
+    assert.equal((await run())?.settlementPreview, undefined);
+    assert.ok(historyReads > 0, "positive search must not wait five minutes");
+    f.evidence.logOwner = owner;
+    receiptTime = new Date(retainedTime.getTime() - 1000);
+    assert.equal((await run())?.settlementPreview, undefined);
+    receiptTime = retainedTime;
+    const seen = await run();
+    assert.equal(seen?.settlementPreview?.netSharesRaw, "19900000");
+    assert.equal(seen?.purchaseRef, null);
+    assert.equal(seen?.executionStatus, "pending");
+    historyAvailable = false;
+    assert.equal((await run())?.settlementPreview?.netSharesRaw, "19900000");
+    assert.equal(
+      (
+        await client.query(
+          "select count(*)::int as n from orders where user_id=$1",
+          [copier],
+        )
+      ).rows[0].n,
+      0,
+    );
+    stage = "orphaned";
+    const orphaned = await run();
+    assert.equal(orphaned?.settlementPreview, undefined);
+    assert.equal(orphaned?.executionStatus, "pending");
+    stage = "final";
+    historyAvailable = true;
+    const final = await run();
+    assert.equal(final?.executionStatus, "filled");
+    assert.equal(final?.settlementPreview, undefined);
+    assert.ok(final?.purchaseRef);
+    assert.deepEqual((await run())?.purchaseRef, final.purchaseRef);
+    // A funded worker can record the venue's filled status before Base finality.
+    // It isn't an independent fill proof for an acknowledged DELAYED Copy.
+    const readStatus = async () =>
+      (await getCopyAttributionStatus(db, copier, f.key))?.executionStatus;
+    await client.query(
+      "update orders set verified_buy_state='pending', verified_buy_facts=null where id=$1",
+      [final.purchaseRef.id],
+    );
+    assert.equal(
+      await readStatus(),
+      "filled",
+      "confirmed Copy facts remain valid with a linked order",
+    );
+    await client.query(
+      "update copy_attributions set state='pending', execution_facts=null where copier_user_id=$1 and idempotency_key=$2",
+      [copier, f.key],
+    );
+    assert.equal(
+      await readStatus(),
+      "pending",
+      "venue filled alone is provisional",
+    );
+    await client.query(
+      "update orders set verified_buy_state='verified' where id=$1",
+      [final.purchaseRef.id],
+    );
+    assert.equal(await readStatus(), "filled");
+    await client.query(
+      "update orders set verified_buy_state='pending' where id=$1",
+      [final.purchaseRef.id],
+    );
+    await client.query(
+      "update copy_attributions set source_snapshot=source_snapshot #- '{submission,limitlessAcceptedAt}' where copier_user_id=$1 and idempotency_key=$2",
+      [copier, f.key],
+    );
+    assert.equal(
+      await readStatus(),
+      "pending",
+      "lost post-dispatch acknowledgement cannot downgrade the pre-dispatch proof policy",
+    );
+    await client.query(
+      "update copy_attributions set source_snapshot=source_snapshot #- '{submission,copyExecutionResponseVersion}' where copier_user_id=$1 and idempotency_key=$2",
+      [copier, f.key],
+    );
+    assert.equal(
+      await readStatus(),
+      "filled",
+      "legacy polling semantics are unchanged",
+    );
+  });
   console.log(
-    `Limitless Copy recovery PG16: ${passed} scenarios passed; ${fixtureIndex} retained identities, zero local buys/executions`,
+    `Limitless Copy recovery PG16: ${passed} scenarios passed; ${fixtureIndex} retained identities`,
   );
 } finally {
   await client.query("rollback");

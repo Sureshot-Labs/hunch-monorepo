@@ -4723,6 +4723,10 @@ export async function submitLimitlessClientSignedOrder(input: {
         limitlessClobSubmissionContext: copySubmissionContext,
         limitlessProviderOwnerId: ownerId,
         limitlessProviderMarketSlug: input.body.marketSlug,
+        copyExecutionResponseVersion:
+          !directHandoffBinding && isFrozenCollateralFok
+            ? input.body.copyExecutionResponseVersion
+            : undefined,
         onRetained: (attempt) => {
           copyAttempt = attempt;
         },
@@ -4989,6 +4993,7 @@ export async function submitLimitlessClientSignedOrder(input: {
         input.userId,
         copyAttempt,
         locator,
+        Boolean(acknowledgeDelayedCopy),
       )
         .then(() => true)
         .catch(keepCopyPendingOnPersistenceError);
