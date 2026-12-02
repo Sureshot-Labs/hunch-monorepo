@@ -1,0 +1,166 @@
+import { z } from "zod";
+const amount = z.string().regex(/^\d+(?:\.\d+)?$/);
+export const liquiditySchema = z.object({
+  bid: amount,
+  ask: amount,
+  midpoint: amount,
+  spreadPct: amount,
+  entryDepthUsd: amount,
+  exitDepthUsd: amount,
+  buy100Average: amount,
+  immediateExitUsd: amount,
+  observedAt: z.string().datetime(),
+});
+// Integer fixed point. Thresholds use the unrounded midpoint; no displayed rounding in gates.
+const U = 100_000_000n;
+function units(s: unknown) {
+  if (typeof s !== "string" || !/^\d{1,15}(?:\.\d{1,8})?$/.test(s))
+    throw Error("invalid_level");
+  const [a, b = ""] = s.split(".");
+  return BigInt(a) * U + BigInt(b.padEnd(8, "0"));
+}
+function fmt(x: bigint) {
+  return (x / U).toString() + "." + String(x % U).padStart(8, "0");
+}
+function levels(rows: unknown, asc: boolean) {
+  if (!Array.isArray(rows) || rows.length > 6000) throw Error("invalid_book");
+  const seen = new Set<bigint>();
+  return rows
+    .map((v) => {
+      const p = units(v.price),
+        s = units(v.size);
+      if (p <= 0n || p >= U || s <= 0n || seen.has(p))
+        throw Error("invalid_level");
+      seen.add(p);
+      return [p, s] as const;
+    })
+    .sort(([a], [b]) => (a === b ? 0 : a < b === asc ? -1 : 1));
+}
+function topRejection(bid: bigint, ask: bigint) {
+  if (bid <= 0n || ask >= U || bid >= ask) return "invalid_book";
+  if (ask < U / 200n || ask > U / 20n) return "price";
+  if ((ask - bid) * 8n > bid + ask) return "spread";
+  return null;
+}
+/** A catalog quote is not evidence of executable depth.
+ * Only a well-formed two-sided top can rule a token out without a book. */
+export function moonTopRejection(bid: unknown, ask: unknown) {
+  try {
+    const result = topRejection(units(bid), units(ask));
+    return result === "price" || result === "spread" ? result : null;
+  } catch {
+    return null;
+  }
+}
+export function bookCheck(
+  raw: unknown,
+  token: string,
+  now: number,
+): { rejected: string } | { liquidity: z.infer<typeof liquiditySchema> } {
+  try {
+    const b = raw as Record<string, unknown>;
+    if (!b || b.asset_id !== token) return { rejected: "book_unavailable" };
+    const bids = levels(b.bids, false),
+      asks = levels(b.asks, true);
+    if (!bids.length || !asks.length) return { rejected: "one_sided" };
+    const bid = bids[0][0],
+      ask = asks[0][0],
+      sum = bid + ask;
+    const rejected = topRejection(bid, ask);
+    if (rejected) return { rejected };
+    const A = asks.filter(([p]) => 5n * p <= 3n * sum),
+      B = bids.filter(([p]) => 5n * p >= 2n * sum);
+    const depth = (ls: typeof A) => ls.reduce((v, [p, s]) => v + p * s, 0n);
+    const buy = depth(A),
+      sell = depth(B),
+      cash = 100n * U * U;
+    if (buy < cash) return { rejected: "entry_depth" };
+    if (sell < cash) return { rejected: "exit_depth" };
+    let left = cash,
+      shares = 0n;
+    for (const [p, s] of A) {
+      const take = left < p * s ? left / p : s;
+      shares += take;
+      if (left <= p * s) break;
+      left -= p * s;
+    }
+    let remaining = shares,
+      proceeds = 0n;
+    for (const [p, s] of B) {
+      const take = s < remaining ? s : remaining;
+      proceeds += take * p;
+      remaining -= take;
+      if (!remaining) break;
+    }
+    return {
+      liquidity: {
+        ask: fmt(ask),
+        bid: fmt(bid),
+        midpoint: fmt(sum / 2n),
+        spreadPct: fmt(((ask - bid) * 200n * U) / sum),
+        entryDepthUsd: fmt(buy / U),
+        exitDepthUsd: fmt(sell / U),
+        buy100Average: fmt(cash / shares),
+        immediateExitUsd: fmt(proceeds / U),
+        observedAt: new Date(now).toISOString(),
+      },
+    };
+  } catch {
+    return { rejected: "invalid_book" };
+  }
+}
+export const moonDepthKey = (token: string) =>
+  "discovery:moon-depth:v1:" + token;
+export const moonDemandKey = (token: string) =>
+  "discovery:moon-depth:want:v1:" + token;
+export const MOON_DEPTH_TTL_SEC = 32 * 60;
+const evidenceSchema = z.object({
+  token: z.string(),
+  at: z.number().int(),
+  bid: z.number().nullable(),
+  ask: z.number().nullable(),
+  result: z.union([
+    z.object({ liquidity: liquiditySchema }),
+    z.object({
+      rejected: z.enum([
+        "invalid_book",
+        "one_sided",
+        "price",
+        "spread",
+        "entry_depth",
+        "exit_depth",
+      ]),
+    }),
+  ]),
+});
+export type MoonEvidence = z.infer<typeof evidenceSchema>;
+export function parseMoonEvidence(
+  raw: string | null,
+  token: string,
+  now: number,
+  maxAge: number,
+): MoonEvidence | null {
+  try {
+    if (!raw) return null;
+    const e = evidenceSchema.parse(JSON.parse(raw));
+    if (
+      e.token !== token ||
+      e.at > now ||
+      now - e.at >= maxAge ||
+      ("liquidity" in e.result &&
+        Date.parse(e.result.liquidity.observedAt) !== e.at)
+    )
+      return null;
+    return e;
+  } catch {
+    return null;
+  }
+}
+// Concurrent indexer waves must not overwrite a newer completed read or clear
+// demand that arrived after this observation. Inputs are small, local envelopes.
+export const WRITE_MOON_DEPTH = `local old=redis.call('GET',KEYS[1])
+if old then local ok,obj=pcall(cjson.decode,old); if ok and type(obj)=='table' and tonumber(obj.at) and tonumber(obj.at)>tonumber(ARGV[1]) then return 0 end end
+redis.call('SET',KEYS[1],ARGV[2],'EX',ARGV[3])
+local demand=tonumber(redis.call('GET',KEYS[2]) or '0')
+if demand and demand<=tonumber(ARGV[1]) then redis.call('DEL',KEYS[2]) end
+return 1`;

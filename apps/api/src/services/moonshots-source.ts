@@ -28,11 +28,17 @@ export const NOTES_SQL = `WITH recent_notes AS MATERIALIZED (
  AND n.producer_type='map_signals' ORDER BY n.created_at DESC LIMIT 2000)
  SELECT t.target_id AS event_id,n.refs FROM recent_notes n JOIN ai_note_targets t
  ON t.note_id=n.id AND t.target_kind='event' WHERE t.target_id LIKE 'polymarket:%'`;
-export const EVENT_MARKETS_SQL = `SELECT m.id,m.event_id FROM unnest($1::text[]) ev(event_id)
+// The same event end used by eligibleCard. Fence these few PK lookups before
+// expanding active siblings; the nullable LEFT JOIN matches card hydration.
+export const EVENT_MARKETS_SQL = `WITH eligible_events AS MATERIALIZED (
+ SELECT wanted.event_id FROM unnest($1::text[]) wanted(event_id)
+ LEFT JOIN unified_events e ON e.id=wanted.event_id
+ WHERE e.end_date IS NULL OR e.end_date >= $2::timestamptz)
+ SELECT m.id,m.event_id FROM eligible_events ev
  JOIN LATERAL (SELECT um.id,um.event_id FROM unified_markets um
  WHERE um.event_id=ev.event_id AND um.venue='polymarket' AND um.status='ACTIVE'
  AND um.resolved_outcome IS NULL AND um.expiration_time >= $2::timestamptz
- ORDER BY um.id LIMIT 161) m ON true`;
+ LIMIT 161) m ON true`;
 export const LISTINGS_SQL = `WITH listing_page AS MATERIALIZED (
  SELECT m.id,m.event_id,m.venue,m.expiration_time,m.created_at_db FROM unified_markets m
  WHERE m.status='ACTIVE' AND (m.created_at_db,m.id)>($1::timestamptz,$2::text)
@@ -48,6 +54,11 @@ export interface Sources {
   searchGaps: number;
 }
 // Preserve unknown on otherwise eligible instruments for diagnostics/recovery; never a publish permit.
+export function moonQuote(row: RawDiscoveryRow, asOf: string | null) {
+  const price = (v: unknown) =>
+    typeof v === "string" || typeof v === "number" ? String(v) : null;
+  return { bid: price(row.best_bid), ask: price(row.best_ask), asOf };
+}
 export function moonCandidate(row: RawDiscoveryRow, now: number) {
   const card = marketCard(row, now, "");
   return card
@@ -295,9 +306,11 @@ export async function ideasForEvents(
   src: Sources,
   ids: string[],
   now: number,
+  signal?: AbortSignal,
 ) {
   const ideas: Idea[] = [];
   for (let i = 0; i < ids.length; i += 32) {
+    signal?.throwIfAborted();
     const page = await repo.query(
       EVENT_MARKETS_SQL,
       [ids.slice(i, i + 32), new Date(now + 90 * DAY).toISOString()],
@@ -307,6 +320,7 @@ export async function ideasForEvents(
     for (const m of page) size.set(m.event_id, (size.get(m.event_id) ?? 0) + 1);
     const markets = page.filter((m) => (size.get(m.event_id) ?? 0) <= 160);
     for (let j = 0; j < markets.length; j += 100) {
+      signal?.throwIfAborted();
       const rows = await repo.marketCards(
         markets.slice(j, j + 100).map((m) => String(m.id)),
       );
@@ -314,13 +328,6 @@ export async function ideasForEvents(
         const candidate = moonCandidate(row, now),
           c = candidate?.card;
         if (!c || !eligibleCard(c, now)) continue;
-        const ask = Number(c.quote.ask);
-        if (
-          c.quote.status === "fresh" &&
-          ask > 0 &&
-          (ask < 0.001 || ask > 0.08)
-        )
-          continue;
         const fs = cleanFacts(src.events.get(c.market.eventId) ?? [], now)
           .map((f) => ({
             f,
@@ -341,6 +348,7 @@ export async function ideasForEvents(
         ideas.push({
           card,
           acceptanceUnknown: candidate?.acceptanceUnknown,
+          quote: moonQuote(row, c.quote.asOf),
           facts,
           score: fs[0].score,
           digest: ideaDigest(card, facts),
@@ -357,6 +365,7 @@ export function selectIdeas(
 ) {
   ideas.sort(
     (a, b) =>
+      Number(!!a.acceptanceUnknown) - Number(!!b.acceptanceUnknown) ||
       b.score - a.score ||
       b.facts[0].publishedAt.localeCompare(a.facts[0].publishedAt) ||
       a.digest.localeCompare(b.digest),
@@ -375,6 +384,10 @@ export function selectIdeas(
   const tail = unique
     .filter((i) => !head.includes(i))
     .map((i) => ({ i, t: ticket(i) }))
-    .sort((a, b) => a.t.localeCompare(b.t));
+    .sort(
+      (a, b) =>
+        Number(!!a.i.acceptanceUnknown) - Number(!!b.i.acceptanceUnknown) ||
+        a.t.localeCompare(b.t),
+    );
   return [...head, ...tail.map((x) => x.i)].slice(0, 48);
 }

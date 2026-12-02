@@ -1,5 +1,10 @@
 import { traderRedisCommand } from "./trader-collection-service.js";
 import { RESERVE_MICROS } from "./moonshots-policy.js";
+import { moonDemandKey } from "@hunch/shared";
+import {
+  enqueuePriceRefreshTokens,
+  type PriceRefreshRedis,
+} from "@hunch/infra";
 export const PREFIX = "discovery:moonshots:v1:";
 export const ADMIT = `if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('EXISTS',KEYS[3])==1 then return 0 end
 local spent=tonumber(redis.call('HGET',KEYS[2],'micros') or '0')
@@ -38,6 +43,26 @@ export async function moonStore(lane: string) {
     get: (k: string) => op(() => r.get(k)),
     mGet: (k: string[]) =>
       k.length ? op(() => r.mGet(k)) : Promise.resolve([]),
+    requestDepth: async (ids: string[], cap: number, maxQueueSize: number) => {
+      const tokens = [...new Set(ids)].slice(0, cap);
+      if (!tokens.length) return;
+      // Register demand before enqueuing. Both expire/retry safely if the other
+      // process dies in between. The existing sorted set deduplicates all producers.
+      const tx = r.multi(),
+        now = String(Date.now());
+      for (const token of tokens)
+        tx.set(moonDemandKey(token), now, { EX: 180 });
+      await op(() => tx.exec());
+      await op(() =>
+        enqueuePriceRefreshTokens(r as unknown as PriceRefreshRedis, {
+          tokenIds: tokens,
+          venue: "polymarket",
+          priority: "normal",
+          maxQueueSize,
+          maxTokens: cap,
+        }),
+      );
+    },
     claim: (token: string, ttl: number, period: number) =>
       script(
         ACQUIRE,
