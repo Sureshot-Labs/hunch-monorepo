@@ -10,6 +10,7 @@ import {
   decisionSchema,
   type Idea,
 } from "./moonshots-domain.js";
+import { MOON_CATALYST_MIN_SCORE } from "./moonshots-catalyst.js";
 export type Counts = Record<string, number>;
 export type Repair = { price: string[]; depth: string[] };
 export type Coverage = Repair & { counts: Counts };
@@ -69,6 +70,24 @@ export function editorialBook(
   if (!e || now - e.at >= BOOK_MS || !compatible(e, idea.quote))
     return "pending";
   return "liquidity" in e.result ? "ready" : "rejected";
+}
+export function urgentMoonTokens(
+  ranked: Idea[],
+  planned: Set<string>,
+  books: Map<string, MoonEvidence>,
+  now: number,
+) {
+  const urgent = new Set<string>();
+  for (const idea of ranked) {
+    const token = idea.card.selection.instrument?.tokenId;
+    if (!token || !planned.has(token)) continue;
+    const book = books.get(token);
+    if (book && now - book.at < BOOK_MS / 2 && compatible(book, idea.quote))
+      continue;
+    urgent.add(token);
+    if (urgent.size === 8) break;
+  }
+  return [...urgent];
 }
 export function classifyMoonSides(
   ideas: Idea[],
@@ -185,9 +204,17 @@ export async function screenLocal(
   prefix: string,
 ) {
   const todo: Idea[] = [],
+    grounded: Idea[] = [],
+    weak: Record<string, number> = {},
     skips: Record<string, number> = {};
-  for (let n = 0; n < ideas.length; n += 80) {
-    const batch = ideas.slice(n, n + 80),
+  for (const idea of ideas) {
+    const event = idea.card.market.eventId;
+    if (idea.score < MOON_CATALYST_MIN_SCORE)
+      weak[event] = (weak[event] ?? 0) + 1;
+    else grounded.push(idea);
+  }
+  for (let n = 0; n < grounded.length; n += 80) {
+    const batch = grounded.slice(n, n + 80),
       decisions = await reader.mGet(batch.map((i) => prefix + i.digest));
     batch.forEach((i, j) => {
       const raw = decisions[j];
@@ -213,6 +240,11 @@ export async function screenLocal(
   for (const [id, n] of Object.entries(skips)) {
     const c = (x.byEvent[id] ??= { price: [], depth: [], counts: {} }).counts;
     c.screen_editorial_skip = n;
+    c.screen_sides = (c.screen_sides ?? 0) + n;
+  }
+  for (const [id, n] of Object.entries(weak)) {
+    const c = (x.byEvent[id] ??= { price: [], depth: [], counts: {} }).counts;
+    c.screen_catalyst_weak = n;
     c.screen_sides = (c.screen_sides ?? 0) + n;
   }
   return x;

@@ -113,6 +113,8 @@ export const moonDepthKey = (token: string) =>
   "discovery:moon-depth:v1:" + token;
 export const moonDemandKey = (token: string) =>
   "discovery:moon-depth:want:v1:" + token;
+export const moonUrgentDemandKey = (token: string) =>
+  "discovery:moon-depth:urgent:v1:" + token;
 export const MOON_DEPTH_TTL_SEC = 32 * 60;
 const evidenceSchema = z.object({
   token: z.string(),

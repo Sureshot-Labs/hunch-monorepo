@@ -1,15 +1,14 @@
 import { traderRedisCommand } from "./trader-collection-service.js";
 import { RESERVE_MICROS } from "./moonshots-policy.js";
-import { moonDemandKey } from "@hunch/shared";
+import { moonDemandKey, moonUrgentDemandKey } from "@hunch/shared";
 import {
   enqueuePriceRefreshTokens,
   type PriceRefreshRedis,
 } from "@hunch/infra";
 export const PREFIX = "discovery:moonshots:v1:";
 export const ADMIT = `if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('EXISTS',KEYS[3])==1 then return 0 end
-if redis.call('GET',KEYS[4])~=ARGV[5] or redis.call('GET',KEYS[5])~=ARGV[6] then return 0 end
-local spent=tonumber(redis.call('HGET',KEYS[2],'micros') or '0')
-if spent+tonumber(ARGV[3])>tonumber(ARGV[4]) then return 0 end
+if redis.call('GET',KEYS[4])~=ARGV[4] or redis.call('GET',KEYS[5])~=ARGV[5] then return 0 end
+-- budget is enforced in PostgreSQL; this is only an observability counter
 redis.call('HINCRBY',KEYS[2],'micros',ARGV[3]); redis.call('HINCRBY',KEYS[2],'calls',1)
 redis.call('EXPIRE',KEYS[2],172800); redis.call('SET',KEYS[3],ARGV[2],'EX',900);return 1`;
 export const SETTLE = `if redis.call('GET',KEYS[3])~=ARGV[2] then return 0 end
@@ -45,21 +44,29 @@ export async function moonStore(lane: string) {
     get: (k: string) => op(() => r.get(k)),
     mGet: (k: string[]) =>
       k.length ? op(() => r.mGet(k)) : Promise.resolve([]),
-    requestDepth: async (ids: string[], cap: number, maxQueueSize: number) => {
+    requestDepth: async (
+      ids: string[],
+      cap: number,
+      maxQueueSize: number,
+      priority: "normal" | "high" = "normal",
+    ) => {
       const tokens = [...new Set(ids)].slice(0, cap);
       if (!tokens.length) return;
       // Register demand before enqueuing. Both expire/retry safely if the other
       // process dies in between. The existing sorted set deduplicates all producers.
       const tx = r.multi(),
         now = String(Date.now());
-      for (const token of tokens)
+      for (const token of tokens) {
         tx.set(moonDemandKey(token), now, { EX: 180 });
+        if (priority === "high")
+          tx.set(moonUrgentDemandKey(token), "1", { EX: 60 });
+      }
       await op(() => tx.exec());
       await op(() =>
         enqueuePriceRefreshTokens(r as unknown as PriceRefreshRedis, {
           tokenIds: tokens,
           venue: "polymarket",
-          priority: "normal",
+          priority,
           maxQueueSize,
           maxTokens: cap,
         }),
@@ -110,7 +117,6 @@ export async function moonStore(lane: string) {
       day: string,
       digest: string,
       marker: string,
-      budgetMicros: number,
       poolId: string,
       sweepOwner: string,
     ) =>
@@ -123,14 +129,7 @@ export async function moonStore(lane: string) {
           PREFIX + "pool-id",
           PREFIX + "ideas:tick",
         ],
-        [
-          token,
-          marker,
-          String(RESERVE_MICROS),
-          String(budgetMicros),
-          poolId,
-          sweepOwner,
-        ],
+        [token, marker, String(RESERVE_MICROS), poolId, sweepOwner],
       ),
     settle: (
       token: string,

@@ -3,6 +3,7 @@ import {
   bookCheck,
   moonDepthKey,
   moonDemandKey,
+  moonUrgentDemandKey,
   WRITE_MOON_DEPTH,
   MOON_DEPTH_TTL_SEC,
   readPolymarketIndexedAssets,
@@ -1560,12 +1561,18 @@ export function planDepthRefresh(
   staleTokenIds: string[],
   demand: ReadonlySet<string>,
   urgent: boolean,
+  urgentDepth: ReadonlySet<string> = new Set(),
 ) {
   const markedFresh = freshTokenIds.filter((id) => demand.has(id));
+  const fastFresh = urgent
+    ? markedFresh.filter((id) => urgentDepth.has(id))
+    : markedFresh;
   return {
-    snapshotScope: urgent ? staleTokenIds : [...staleTokenIds, ...markedFresh],
-    normalHandoff: urgent ? markedFresh : [],
-    freshSkipped: freshTokenIds.length - (urgent ? 0 : markedFresh.length),
+    snapshotScope: [...staleTokenIds, ...fastFresh],
+    normalHandoff: urgent
+      ? markedFresh.filter((id) => !urgentDepth.has(id))
+      : [],
+    freshSkipped: freshTokenIds.length - fastFresh.length,
   };
 }
 export async function processPriceRefreshQueue(
@@ -1631,15 +1638,24 @@ export async function processPriceRefreshQueue(
       now: new Date(startedAt),
     });
     // A fresh top is not proof of executable depth. Only explicitly marked
-    // tokens bypass the top-only freshness skip; the urgent lane is unchanged.
+    // tokens bypass freshness. Most depth work stays in the normal queue;
+    // only the bounded shortlist explicitly gets expedited depth.
     const wanted = await redis.mGet(tokenIds.map(moonDemandKey));
     const demand = new Set(tokenIds.filter((_, i) => wanted[i] != null));
+    const urgentCandidates =
+      options.priority === "high"
+        ? freshness.freshTokenIds.filter((id) => demand.has(id))
+        : [];
+    const urgentMarkers = urgentCandidates.length
+      ? await redis.mGet(urgentCandidates.map(moonUrgentDemandKey))
+      : [];
     staleTokenIds = freshness.staleTokenIds;
     const plan = planDepthRefresh(
       freshness.freshTokenIds,
       staleTokenIds,
       demand,
       options.priority === "high",
+      new Set(urgentCandidates.filter((_, i) => urgentMarkers[i] === "1")),
     );
     const { snapshotScope, normalHandoff } = plan;
     // A high-priority claim removed the same member from the shared sorted set.
@@ -1757,7 +1773,7 @@ export async function processPriceRefreshQueue(
       // urgent busy loop. Preserve them in the existing queue without delay.
       await requeuePriceRefreshTokens(redisClient, {
         venue: "polymarket",
-        tokenIds: staleTokenIds.filter((tokenId) => !tradable.has(tokenId)),
+        tokenIds: snapshotScope.filter((tokenId) => !tradable.has(tokenId)),
         delayMs: 0,
         maxQueueSize: env.priceRefreshQueueMax,
       });

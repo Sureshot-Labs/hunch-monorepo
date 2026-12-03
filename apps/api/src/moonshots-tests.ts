@@ -46,11 +46,14 @@ import {
   minuteEvidence,
   screenLocal,
   nextRepair,
+  urgentMoonTokens,
 } from "./services/moonshots-screen.js";
 import {
   editorialPass,
   modelOrder,
   rankMoonFacts,
+  MOON_CATALYST_MIN_SCORE,
+  diverseEditorialOrder,
   storiesFor,
 } from "./services/moonshots-catalyst.js";
 import {
@@ -220,6 +223,137 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
       ).score,
   );
   assert.equal(open.facts[0], ipo);
+  const roundup = news(
+    "2028 U.S. Presidential Election — Primary Polls and Candidates",
+    "roundup",
+    "Donald Trump Jr., Thomas Massie and Ted Cruz are listed among other possible candidates.",
+  );
+  const quantum = news(
+    "Tech companies urge an accelerated transition to post-quantum cryptography",
+    "pqc",
+  );
+  for (const [title, event, f, eligible] of [
+    [
+      "Donald Trump Jr.",
+      "Republican Presidential Nominee 2028",
+      news(
+        "Emerson releases new 2028 Republican presidential primary poll",
+        "emerson-jr",
+        "Donald Trump Jr. leads the Republican primary poll at 37%, up 12 points since last month.",
+      ),
+      true,
+    ],
+    [
+      "25 bps decrease",
+      "Fed Decision in March?",
+      news(
+        "Fed Meeting Schedule: next decision March 10",
+        "fed-two",
+        "The possible outcomes at the Fed meeting are a 25 bps decrease, a rate increase, or no change.",
+      ),
+      false,
+    ],
+    [
+      "25 bps decrease",
+      "Fed Decision in March?",
+      news(
+        "Fed chair signals a 25 bps decrease at the March meeting",
+        "fed-real",
+      ),
+      true,
+    ],
+    [
+      "March 31, 2027",
+      "Will the RSA-2048 challenge number be factored by...?",
+      news("Why post-quantum cryptography standards are urgent", "pqc-primer2"),
+      false,
+    ],
+    [
+      "December 31, 2027",
+      "Quantum breaks Bitcoin by ___?",
+      news(
+        "NIST announces post-quantum cryptography standards for Bitcoin and banks",
+        "pqc-btc",
+        "Bitcoin private keys are an example of a possible future concern.",
+      ),
+      false,
+    ],
+    [
+      "Donald Trump Jr.",
+      "Republican Presidential Nominee 2028",
+      news(
+        "Republican contenders for 2028: our complete list",
+        "roundup-2",
+        "The list of Republican candidates, published Tuesday, includes Donald Trump Jr. and Thomas Massie.",
+      ),
+      false,
+    ],
+    [
+      "Kamala Harris",
+      "Democratic Presidential Nominee 2028",
+      news(
+        "New Emerson primary poll: Kamala Harris surges to 41%; Newsom trails",
+        "emerson",
+      ),
+      true,
+    ],
+    [
+      "March 31, 2027",
+      "Will the RSA-2048 challenge number be factored by...?",
+      news("Post-quantum cryptography standards: a primer", "pqc-primer"),
+      false,
+    ],
+    [
+      "March 31, 2027",
+      "Will the RSA-2048 challenge number be factored by...?",
+      news(
+        "Post-quantum cryptography",
+        "pqc-news",
+        "Technology companies urged customers to accelerate the migration.",
+      ),
+      true,
+    ],
+    [
+      "Donald Trump Jr.",
+      "Republican Presidential Nominee 2028",
+      roundup,
+      false,
+    ],
+    ["Kamala Harris", "Democratic Presidential Nominee 2028", poll, true],
+    [
+      "March 31, 2027",
+      "Will Jensen Huang join SpaceX by...?",
+      news(
+        "Jensen Huang returns: timeline of the resignation and comeback",
+        "returns",
+      ),
+      false,
+    ],
+    [
+      "March 31, 2027",
+      "Will Jensen Huang join SpaceX by...?",
+      news("SpaceX confirms talks with Jensen Huang", "spacex"),
+      true,
+    ],
+    [
+      "25 bps decrease",
+      "Fed Decision in March?",
+      news("Fed Meeting Schedule: next decision March 10", "fed"),
+      false,
+    ],
+    [
+      "March 31, 2027",
+      "Will the RSA-2048 challenge number be factored by...?",
+      quantum,
+      true,
+    ],
+    ["December 31, 2027", "Quantum breaks Bitcoin by ___?", quantum, false],
+  ] as const)
+    assert.equal(
+      make(sourceCard(title, event), [f]).score >= MOON_CATALYST_MIN_SCORE,
+      eligible,
+      event,
+    );
   assert.equal(istanbul.facts[0], named);
   assert.ok(open.score > weak.score && istanbul.score > weak.score);
   assert.ok(
@@ -387,8 +521,7 @@ for (const [dry, calls, expected] of [
       0,
       src.searchGaps,
     );
-  if (expected) assert.throws(make, /partial_unavailable/);
-  else assert.deepEqual(make().items, []);
+  assert.equal(make().status, expected ? "checking" : "no_qualifying_picks");
 }
 const listingSrc: Sources = {
   run: "r",
@@ -416,28 +549,77 @@ const part = await listingEdges(listingRepo, listingSrc, null, now);
 assert.equal(part.id, "2048");
 assert.equal(part.hasMore, true);
 assert.equal(listingSrc.events.size, 0);
-assert.throws(
-  () =>
-    makeMoonSnapshot(
-      [],
-      new Map(),
-      new Map(),
-      [],
-      now,
-      now,
-      0,
-      0,
-      0,
-      0,
-      0,
-      part.hasMore,
-    ),
-  /partial_unavailable/,
+assert.equal(
+  makeMoonSnapshot(
+    [],
+    new Map(),
+    new Map(),
+    [],
+    now,
+    now,
+    0,
+    0,
+    0,
+    0,
+    0,
+    part.hasMore,
+  ).status,
+  "checking",
 );
 const rest = await listingEdges(listingRepo, listingSrc, part, now);
 assert.equal(rest.hasMore, false);
 assert.equal(rest.id, "2049");
 assert.ok(listingSrc.events.has("polymarket:123"));
+{
+  const source = await trendSources(
+    {
+      get: async (key) =>
+        key.endsWith(":latest")
+          ? "r"
+          : JSON.stringify({
+              run: { runId: "r" },
+              generatedAt: iso(now),
+              config: { dryRun: false },
+              calls: [],
+              evidence: [
+                {
+                  assignedNodeId: "tech",
+                  confirmation: "confirmed",
+                  sourceUrl: "https://news.example.com/pqc-upgrade",
+                  headline: "Post-quantum cryptography",
+                  summary:
+                    "Technology companies urged customers to accelerate the migration.",
+                  publishedAt: iso(now - 1000),
+                },
+                {
+                  assignedNodeId: "tech",
+                  confirmation: "unverified",
+                  sourceUrl: "https://news.example.com/pqc-rumor",
+                  headline:
+                    "A country mandates migration to post-quantum cryptography",
+                  publishedAt: iso(now - 1000),
+                },
+              ],
+            }),
+      mGet: async () => [JSON.stringify([{ eventId: "polymarket:321" }])],
+    },
+    { query: async () => [] },
+    now,
+  );
+  const tail = await listingEdges(
+    {
+      query: async () => [], // already past the existing RSA listing
+    },
+    source,
+    rest,
+    now,
+  );
+  assert.equal(tail.id, rest.id);
+  assert.deepEqual(
+    source.events.get("polymarket:1482030")?.map((f) => f.url),
+    ["https://news.example.com/pqc-upgrade"],
+  );
+}
 for (const [rawFacts, expected] of [
   [facts, 1],
   [[], 0],
@@ -567,6 +749,7 @@ const evidence = (id: string, value: unknown, at = now) =>
 {
   const rows = Array.from({ length: 49 }, (_, i) => ({
     ...idea,
+    score: MOON_CATALYST_MIN_SCORE,
     digest: String(i),
   }));
   for (const unknown of [false, true]) {
@@ -609,12 +792,59 @@ const evidence = (id: string, value: unknown, at = now) =>
         new Set(),
         stats,
       );
-    if (unknown) assert.throws(snapshot, /partial_unavailable/);
-    else assert.deepEqual(snapshot().items, []);
+    assert.equal(
+      snapshot().status,
+      unknown ? "checking" : "no_qualifying_picks",
+    );
   }
+  const weak = await screenLocal(
+    {
+      mGet: async () => {
+        throw Error("weak idea must not read prices or editorial cache");
+      },
+    },
+    [idea],
+    now,
+    "d:",
+  );
+  assert.equal(weak.byEvent.E.counts.screen_catalyst_weak, 1);
+  assert.deepEqual(weak.byEvent.E.price, []);
 }
 const good = evidence("123", bk);
 assert.ok(good);
+{
+  const withToken = (tokenId: string): Idea => ({
+    ...idea,
+    card: baseCard.parse({
+      ...card,
+      selection: {
+        ...card.selection,
+        instrument: { ...card.selection.instrument, tokenId },
+      },
+    }),
+  });
+  const ranked = [
+    "123",
+    "90",
+    "80",
+    "70",
+    "60",
+    "50",
+    "40",
+    "30",
+    "20",
+    "10",
+  ].map(withToken);
+  assert.deepEqual(
+    urgentMoonTokens(
+      ranked,
+      new Set(["123", "90", "80", "70", "60", "50", "40", "30", "20", "10"]),
+      new Map([["123", good]]),
+      now,
+    ),
+    ["90", "80", "70", "60", "50", "40", "30", "20"],
+  );
+}
 {
   const cards = new Map([[identity(card), card]]),
     books = new Map([["123", good]]);
@@ -690,6 +920,32 @@ assert.ok(good);
       "Organizers announce venue, moderators and date.",
     );
   const groups = storiesFor([c, b, a]);
+  const diverse = [a, b, c, { ...c, digest: "d" }, { ...c, digest: "e" }].map(
+    (x, n) => ({
+      ...x,
+      facts: [
+        {
+          ...x.facts[0],
+          headline: "Story " + n,
+          url: "https://news.example.com/story/" + n,
+        },
+      ],
+      score: 100 - n,
+      card: {
+        ...x.card,
+        market: {
+          ...x.card.market,
+          eventId: ["race", "race", "race", "ipo", "summit"][n],
+        },
+      },
+    }),
+  );
+  assert.deepEqual(
+    diverseEditorialOrder(diverse, (x) => x.digest)
+      .slice(0, 3)
+      .map((x) => x.card.market.eventId),
+    ["race", "ipo", "summit"],
+  );
   const poll1 = make(
     "p1",
     "Emerson releases new New Hampshire Republican primary poll: Vance leads",
@@ -730,16 +986,19 @@ assert.ok(good);
     "obsolete",
     "changed_after_admission",
     "pending_alternate",
+    "midnight_after_admission",
   ] as const) {
     const alternate = scenario === "pending_alternate",
       obsolete = scenario === "obsolete",
       changed = scenario === "changed_after_admission";
-    const t = Date.now(),
+    const midnight = scenario === "midnight_after_admission";
+    const savedNow = Date.now;
+    const t = midnight ? Date.parse("2026-12-03T23:59:59.999Z") : Date.now(),
       pass = { owner: "scan", started: t - 11 * 60000 };
     let who = "",
       sent = 0,
-      jev = 0,
       settled = 0,
+      durableSettled = 0,
       cancelled = 0,
       admitted = 0;
     const live = { ...good, at: t, result: bookCheck(bk, "123", t) };
@@ -769,14 +1028,14 @@ assert.ok(good);
       store: async () => store,
       admit: async () => {
         admitted++;
+        if (midnight) Date.now = () => t + 2;
         return "admitted";
       },
       cancel: async () => {
         cancelled++;
       },
-      select: async () => {
-        jev++;
-        return { choice: null, costMicros: 40000 };
+      settleCost: async () => {
+        durableSettled++;
       },
       judge: async (chosen: Idea) => {
         if (alternate) assert.equal(chosen.digest, c.digest);
@@ -784,41 +1043,46 @@ assert.ok(good);
         return { decision: null, error: "test", costMicros: 0 };
       },
     };
-    await dispatchMoonEditorial(
-      {
-        poolId: "pool",
-        pass,
-        ideas: [a, b, c],
-        ready: alternate ? [a] : [a, b],
-        pending: alternate ? [c] : [],
-        signal: new AbortController().signal,
-        db: {
-          query: async () => ({
-            rows: alternate
-              ? [
-                  {
-                    pass_ms: String(pass.started),
-                    pass_calls: 1,
-                    pass_stories: [groups.get(a.digest)],
-                    day_calls: 1,
-                  },
-                ]
-              : [],
+    if (midnight) Date.now = () => t;
+    try {
+      await dispatchMoonEditorial(
+        {
+          poolId: "pool",
+          pass,
+          ideas: [a, b, c],
+          ready: alternate ? [a] : [a, b],
+          pending: alternate ? [c] : [],
+          signal: new AbortController().signal,
+          db: {
+            query: async () => ({
+              rows: alternate
+                ? [
+                    {
+                      pass_ms: String(pass.started),
+                      pass_calls: 1,
+                      pass_stories: [groups.get(a.digest)],
+                      charged_micros: "40000",
+                    },
+                  ]
+                : [],
+            }),
+          } as never,
+          policy: async () => ({
+            effective: DEFAULT_MOONSHOTS_POLICY,
+            invalidOverride: false,
           }),
-        } as never,
-        policy: async () => ({
-          effective: DEFAULT_MOONSHOTS_POLICY,
-          invalidOverride: false,
-        }),
-        enabled: async () => true,
-        key: "fixture",
-      },
-      deps as never,
-    );
+          enabled: async () => true,
+          key: "fixture",
+        },
+        deps as never,
+      );
+    } finally {
+      Date.now = savedNow;
+    }
     assert.equal(sent, scenario === "current" || alternate ? 1 : 0);
-    assert.equal(jev, scenario === "current" ? 1 : 0);
-    assert.equal(settled, obsolete ? 0 : changed || alternate ? 1 : 2);
-    assert.equal(cancelled, changed ? 1 : 0);
+    assert.equal(durableSettled, sent);
+    assert.equal(settled, obsolete ? 0 : 1);
+    assert.equal(cancelled, changed || midnight ? 1 : 0);
   }
 }
 {
@@ -978,34 +1242,32 @@ assert.equal(
   0,
 );
 revised.market.resolutionCondition += " Revised";
-assert.throws(
-  () =>
-    makeMoonSnapshot(
-      [idea],
-      books,
-      new Map([[identity(revised), revised]]),
-      [JSON.stringify(dec)],
-      now,
-      now,
-      1,
-    ),
-  /partial_unavailable/,
+assert.equal(
+  makeMoonSnapshot(
+    [idea],
+    books,
+    new Map([[identity(revised), revised]]),
+    [JSON.stringify(dec)],
+    now,
+    now,
+    1,
+  ).status,
+  "checking",
 );
 const replaced = structuredClone(card);
 if (replaced.selection.instrument)
   replaced.selection.instrument.generation = "g2";
-assert.throws(
-  () =>
-    makeMoonSnapshot(
-      [idea],
-      books,
-      new Map([[identity(replaced), replaced]]),
-      [JSON.stringify(dec)],
-      now,
-      now,
-      1,
-    ),
-  /partial_unavailable/,
+assert.equal(
+  makeMoonSnapshot(
+    [idea],
+    books,
+    new Map([[identity(replaced), replaced]]),
+    [JSON.stringify(dec)],
+    now,
+    now,
+    1,
+  ).status,
+  "checking",
 );
 assert.equal(snap.items.length, 1);
 assert.equal(snap.items[0]?.reason.sources[0]?.url, facts[0]?.url);
@@ -1026,40 +1288,59 @@ assert.equal(
   ).items.length,
   0,
 );
-assert.throws(() =>
-  makeMoonSnapshot([idea], new Map(), live, [JSON.stringify(dec)], now, now, 1),
+assert.equal(
+  makeMoonSnapshot([idea], new Map(), live, [JSON.stringify(dec)], now, now, 1)
+    .status,
+  "checking",
 );
-assert.throws(() => makeMoonSnapshot([idea], books, live, [null], now, now, 1));
-assert.throws(
-  () =>
-    makeMoonSnapshot(
-      [idea],
-      books,
-      live,
-      [JSON.stringify(dec)],
-      now,
-      now,
-      1,
-      0,
-      0,
-      0,
-      0,
-      false,
-      new Set([identity(card)]),
-    ),
-  /partial_unavailable/,
+assert.equal(
+  makeMoonSnapshot([idea], books, live, [null], now, now, 1).status,
+  "checking",
 );
-assert.throws(() => makeMoonSnapshot([], books, live, [], now, now, 0, 1));
-assert.throws(() => makeMoonSnapshot([], books, live, [], now, now, 0, 0, 1));
-assert.throws(() =>
-  makeMoonSnapshot([], books, live, [], now, now, 0, 0, 0, 1),
+assert.equal(
+  makeMoonSnapshot(
+    [idea],
+    books,
+    live,
+    [JSON.stringify(dec)],
+    now,
+    now,
+    1,
+    0,
+    0,
+    0,
+    0,
+    false,
+    new Set([identity(card)]),
+  ).status,
+  "checking",
 );
-assert.deepEqual(makeMoonSnapshot([], books, live, [], now, now, 0).items, []);
+assert.equal(
+  makeMoonSnapshot([], books, live, [], now, now, 0, 1).status,
+  "checking",
+);
+assert.equal(
+  makeMoonSnapshot([], books, live, [], now, now, 0, 0, 1).status,
+  "checking",
+);
+assert.equal(
+  makeMoonSnapshot([], books, live, [], now, now, 0, 0, 0, 1).status,
+  "checking",
+);
+assert.equal(
+  makeMoonSnapshot([], books, live, [], now, now, 0).status,
+  "no_qualifying_picks",
+);
 assert.throws(() => readableSnapshot(JSON.stringify(snap), now + 90000));
+assert.equal(readableSnapshot(null, now, now + 1).status, "checking");
+assert.throws(() => readableSnapshot(null, now, now), /snapshot_unavailable/);
 const short = structuredClone(snap);
 short.items[0].reason.reviewBy = iso(now + 15000);
 short.diagnostics.remaining_events = 2;
-assert.throws(() => readableSnapshot(JSON.stringify(short), now + 16000));
+assert.equal(
+  readableSnapshot(JSON.stringify(short), now + 16000).status,
+  "checking",
+);
 const mapA = new Map([
     ["1", facts],
     ["2", facts],
@@ -1209,8 +1490,27 @@ await app.register(swagger, {
 let reads = 0;
 await app.register(
   createMoonshotsRoutes(async () => {
-    if (reads++ > 0) throw Error();
-    return snap;
+    if (reads++ === 0) return snap;
+    if (reads === 2)
+      return makeMoonSnapshot(
+        [],
+        new Map(),
+        new Map(),
+        [],
+        now,
+        now,
+        0,
+        0,
+        0,
+        0,
+        0,
+        false,
+        new Set(),
+        { catalog_warming: 1 },
+      );
+    if (reads === 3)
+      return makeMoonSnapshot([], new Map(), new Map(), [], now, now, 0);
+    throw Error();
   }),
 );
 await app.ready();
@@ -1218,10 +1518,17 @@ assert.ok(app.swagger().paths?.["/discovery/moonshots"]);
 const ok = await app.inject("/discovery/moonshots");
 assert.equal(ok.statusCode, 200);
 assert.equal(ok.json().items.length, 1);
+assert.equal(ok.json().status, "ready");
+for (const status of ["checking", "no_qualifying_picks"]) {
+  const res = await app.inject("/discovery/moonshots");
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json().status, status);
+  assert.deepEqual(res.json().items, []);
+}
 const err = await app.inject("/discovery/moonshots");
 assert.equal(err.statusCode, 503);
 assert.equal(err.headers["retry-after"], "60");
-assert.equal(reads, 2);
+assert.equal(reads, 4);
 await app.close();
 console.log(
   "Moonshots: domain, economics, model, freshness and API/OpenAPI OK.",

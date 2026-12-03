@@ -13,34 +13,47 @@ import {
   type Snapshot,
 } from "./moonshots-domain.js";
 export const SNAP_TTL = 90_000;
-export class PartialMoonSnapshot extends Error {
-  constructor(readonly diagnostics: Snapshot["diagnostics"]) {
-    super("partial_unavailable");
-  }
+export function warmingMoonSnapshot(now: number, sourceAt = now): Snapshot {
+  return makeMoonSnapshot(
+    [],
+    new Map(),
+    new Map(),
+    [],
+    now,
+    sourceAt,
+    0,
+    0,
+    0,
+    0,
+    0,
+    false,
+    new Set(),
+    { catalog_warming: 1 },
+  );
 }
-function requireCoverage(
+function status(
   items: Snapshot["items"],
   diagnostics: Snapshot["diagnostics"],
-) {
-  if (
-    !items.length &&
-    [
-      "book_unavailable",
-      "invalid_book",
-      "model_unavailable",
-      "remaining_events",
-      "missing_news_nodes",
-      "deferred_events",
-      "awaiting_evaluation",
-      "search_gaps",
-      "listing_backlog",
-      "acceptance_unknown",
-      "outside_shortlist",
-      "screen_quote_pending",
-      "screen_depth_pending",
-    ].some((k) => (diagnostics[k] ?? 0) > 0)
-  )
-    throw new PartialMoonSnapshot(diagnostics);
+): Snapshot["status"] {
+  if (items.length) return "ready";
+  return [
+    "catalog_warming",
+    "book_unavailable",
+    "invalid_book",
+    "model_unavailable",
+    "remaining_events",
+    "missing_news_nodes",
+    "deferred_events",
+    "awaiting_evaluation",
+    "search_gaps",
+    "listing_backlog",
+    "acceptance_unknown",
+    "outside_shortlist",
+    "screen_quote_pending",
+    "screen_depth_pending",
+  ].some((k) => (diagnostics[k] ?? 0) > 0)
+    ? "checking"
+    : "no_qualifying_picks";
 }
 export function makeMoonSnapshot(
   ideas: Idea[],
@@ -160,9 +173,9 @@ export function makeMoonSnapshot(
   if (deferred) diagnostics.deferred_events = deferred;
   if (searchGaps) diagnostics.search_gaps = searchGaps;
   if (listingBacklog) diagnostics.listing_backlog = 1;
-  requireCoverage(items, diagnostics);
   return snapshotSchema.parse({
     section: "moonshots",
+    status: status(items, diagnostics),
     snapshotId: randomUUID(),
     generatedAt: new Date(now).toISOString(),
     sourceAsOf: new Date(sourceAt).toISOString(),
@@ -171,7 +184,12 @@ export function makeMoonSnapshot(
     diagnostics,
   });
 }
-export function readableSnapshot(raw: string | null, now: number) {
+export function readableSnapshot(
+  raw: string | null,
+  now: number,
+  warmingUntil = 0,
+) {
+  if (!raw && now < warmingUntil) return warmingMoonSnapshot(now);
   if (!raw) throw Error("snapshot_unavailable");
   const s = snapshotSchema.parse(JSON.parse(raw)),
     age = now - Date.parse(s.generatedAt);
@@ -187,6 +205,6 @@ export function readableSnapshot(raw: string | null, now: number) {
   s.items = fresh.filter(
     (i) => Date.parse(i.reason.reviewBy) > now && eligibleCard(i, now),
   );
-  requireCoverage(s.items, s.diagnostics);
+  s.status = status(s.items, s.diagnostics);
   return s;
 }

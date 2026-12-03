@@ -18,6 +18,7 @@ import {
   compatible,
   minuteEvidence,
   nextRepair,
+  urgentMoonTokens,
   sumCounts,
   type Coverage,
 } from "./moonshots-screen.js";
@@ -32,8 +33,8 @@ import {
 } from "./moonshots-domain.js";
 import {
   makeMoonSnapshot,
-  PartialMoonSnapshot,
   readableSnapshot,
+  warmingMoonSnapshot,
   SNAP_TTL,
 } from "./moonshots-snapshot.js";
 import {
@@ -49,8 +50,9 @@ import {
 } from "./moonshots-source.js";
 import { moonStore, PREFIX } from "./moonshots-store.js";
 type Store = Awaited<ReturnType<typeof moonStore>>;
+const SCAN_VERSION = 4;
 type PoolState = {
-  scanVersion: 3;
+  scanVersion: typeof SCAN_VERSION;
   failed: string[];
   perEvent: Record<string, Coverage>;
   id: string;
@@ -85,12 +87,17 @@ async function enabled() {
     1500,
   );
 }
-async function warm(s: Store, ids: string[]) {
+async function warm(
+  s: Store,
+  ids: string[],
+  priority: "normal" | "high" = "normal",
+) {
   if (env.priceRefreshQueueEnabled)
     await s.requestDepth(
       ids,
       env.priceRefreshEnqueueMaxPerRequest,
       env.priceRefreshQueueMax,
+      priority,
     );
 }
 async function warmPending(s: Store, p: PoolState, owner: string) {
@@ -114,14 +121,28 @@ async function warmPending(s: Store, p: PoolState, owner: string) {
     cap,
     live,
   );
-  await warm(s, plan.tokens);
+  // Use only a few high-priority slots for grounded finalists. The rest of
+  // the existing price/depth rotation still advances within the same cap.
+  const now = Date.now();
+  const urgent = urgentMoonTokens(
+    p.ideas,
+    new Set(plan.tokens),
+    await readDepth(s, p.ideas, now),
+    now,
+  );
+  const urgentTokens = new Set(urgent);
+  await warm(s, urgent, "high");
+  await warm(
+    s,
+    plan.tokens.filter((token) => !urgentTokens.has(token)),
+  );
   await s.put(owner, key, JSON.stringify(plan.cursor), 2 * DAY);
 }
 async function slow(s: Store, owner: string, signal: AbortSignal) {
   if (!(await enabled())) return;
   const prevRaw = await s.get(PREFIX + "pool"),
     parsed = prevRaw ? (JSON.parse(prevRaw) as PoolState) : null,
-    prev = parsed?.scanVersion === 3 ? parsed : null;
+    prev = parsed?.scanVersion === SCAN_VERSION ? parsed : null;
   const now = Date.now(),
     src = await trendSources(s, repo, now);
   const listingRaw = await s.get(PREFIX + "listing");
@@ -208,7 +229,7 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       ...new Set([...remaining.filter((id) => failures.has(id)), ...later]),
     ];
     const state: PoolState = {
-      scanVersion: 3,
+      scanVersion: SCAN_VERSION,
       perEvent,
       failed,
       id: randomUUID(),
@@ -262,9 +283,17 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
   const raw = await s.get(PREFIX + "pool");
   if (!raw) throw Error("awaiting_pool");
   const p: PoolState = JSON.parse(raw);
-  if (p.scanVersion !== 3) throw Error("awaiting_pool");
-  if (Date.now() - p.written > 2 * IDEAS_MS || Date.now() - p.sourceAt > DAY)
+  const now = Date.now();
+  if (now - p.written > 2 * IDEAS_MS || now - p.sourceAt > DAY)
     throw Error("stale_pool");
+  if (p.scanVersion !== SCAN_VERSION) {
+    // At rollout a recent checkpoint can still establish that the collection
+    // is warming, but must not authorize new decisions under old screening.
+    const warming = warmingMoonSnapshot(now, p.sourceAt);
+    if (!signal.aborted)
+      await s.snapshot(owner, p.id, JSON.stringify(warming), SNAP_TTL);
+    return;
+  }
   await warmPending(s, p, owner);
   const [rows, decisions] = await Promise.all([
     repo.marketCards([...new Set(p.ideas.map((i) => i.card.market.marketId))]),
@@ -362,39 +391,22 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
     if (token && e && compatible(e, quotes.get(identity(i.card))))
       found.set(token, e);
   }
-  let snapshot;
-  try {
-    snapshot = makeMoonSnapshot(
-      p.ideas,
-      found,
-      current,
-      decisions,
-      Date.now(),
-      p.sourceAt,
-      p.total,
-      p.remaining.length,
-      p.missingNodes,
-      p.deferred,
-      p.searchGaps,
-      p.listingBacklog,
-      unknownAcceptance,
-      sumCounts(Object.values(p.perEvent).map((r) => r.counts)),
-    );
-  } catch (e) {
-    if (!signal.aborted)
-      await s.snapshot(
-        owner,
-        p.id,
-        JSON.stringify({
-          unavailable: true,
-          checkedAt: new Date().toISOString(),
-          diagnostics:
-            e instanceof PartialMoonSnapshot ? e.diagnostics : undefined,
-        }),
-        SNAP_TTL,
-      );
-    throw e;
-  }
+  const snapshot = makeMoonSnapshot(
+    p.ideas,
+    found,
+    current,
+    decisions,
+    Date.now(),
+    p.sourceAt,
+    p.total,
+    p.remaining.length,
+    p.missingNodes,
+    p.deferred,
+    p.searchGaps,
+    p.listingBacklog,
+    unknownAcceptance,
+    sumCounts(Object.values(p.perEvent).map((r) => r.counts)),
+  );
   if (
     !signal.aborted &&
     (await s.snapshot(owner, p.id, JSON.stringify(snapshot), SNAP_TTL)) &&
@@ -430,13 +442,16 @@ export async function readMoonshots() {
   return readableSnapshot(
     await (await moonStore("http")).get(PREFIX + "snap"),
     Date.now(),
+    warmingUntil,
   );
 }
 let controller: AbortController | null = null;
+let warmingUntil = 0;
 const timers: ReturnType<typeof setInterval>[] = [];
 export function startMoonshots() {
   if (controller) return;
   controller = new AbortController();
+  warmingUntil = Date.now() + SNAP_TTL;
   const signal = controller.signal;
   for (const [lane, period, ttl, work] of [
     ["ideas", IDEAS_MS, 240_000, slow],
@@ -452,9 +467,10 @@ export function startMoonshots() {
         if (!signal.aborted && (await s.claim(owner, ttl, period)))
           await work(s, owner, signal);
       } catch (e) {
+        if (lane === "ideas" && !signal.aborted) warmingUntil = 0;
         const safe =
           e instanceof Error &&
-          /^(book_unavailable|duplicate_book|model_key_unavailable|awaiting_pool|stale_pool|partial_unavailable|map_unavailable|map_outdated)$/.test(
+          /^(book_unavailable|duplicate_book|model_key_unavailable|awaiting_pool|stale_pool|map_unavailable|map_outdated)$/.test(
             e.message,
           )
             ? e.message
@@ -474,5 +490,6 @@ export function startMoonshots() {
 export function stopMoonshots() {
   controller?.abort();
   controller = null;
+  warmingUntil = 0;
   for (const timer of timers.splice(0)) clearInterval(timer);
 }
