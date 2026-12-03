@@ -53,6 +53,35 @@ const thematic = (s: string) =>
     /\b(?:initial public offering|to list|stock market listing)\b/gi,
     " IPO ",
   );
+// A migration announcement is a potential attention catalyst for factoring,
+// not evidence of a factorization or of an attack on a Bitcoin address.
+const QUANTUM_TRANSITION = "pqc-rsa-transition";
+// Curated, exact venue event anchor for a known indirect relationship. A new
+// article must still qualify on its own merits, and every sibling is screened.
+export const MOON_BRIDGE_EVENTS: Readonly<Record<string, string>> = {
+  [QUANTUM_TRANSITION]: "polymarket:1482030",
+};
+const rsaChallenge = /\brsa[-\s]?2048\b/i;
+export function moonCatalystAnchor(text: string, isMarket: boolean) {
+  if (isMarket)
+    return rsaChallenge.test(text) &&
+      /\b(?:factor\w*|challenge number)\b/i.test(text)
+      ? [QUANTUM_TRANSITION]
+      : [];
+  return /\bpost[-\s]quantum cryptograph\w*\b/i.test(text) &&
+    /\b(?:urge[sd]?|urging|accelerat\w*|advisory|mandat\w*|announc\w*)\b/i.test(
+      text,
+    ) &&
+    /\b(?:migrat\w*|transition\w*|upgrad\w*|standards)\b/i.test(text)
+    ? [QUANTUM_TRANSITION]
+    : [];
+}
+export const MOON_CATALYST_MIN_SCORE = 60;
+const namedCampaignAction =
+  /\b(?:endorse\w*|launch\w*|enter\w*|drop(?:s|ped)? out|withdraw\w*|announc\w*|declar\w*|file[ds]?|lead(?:s|ing)?|gain(?:s|ed)?|surge\w*|polls? at|trails?)\b/i;
+const broadPollRoundup =
+  /\b(?:poll(?:ing)? averages?|poll(?:ing)? aggregates?|primary polls and candidates|poll(?:ing)? trackers?|(?:full|complete) list|list of (?:\w+ )?(?:candidates|contenders))\b/i;
+const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
 export function rankMoonFacts(
   card: Pick<Base, "market" | "selection">,
   facts: Fact[],
@@ -66,15 +95,43 @@ export function rankMoonFacts(
   const surname = topics.includes(beats[0])
     ? candidateSurname(card.market.title)
     : undefined;
+  const employer = anchors(
+    /\b(?:join|return to)\s+(.+?)(?:\s+by\b|\?|$)/i.exec(
+      card.market.eventTitle,
+    )?.[1] ?? "",
+  );
   const subject = [
     ...anchors(card.market.title + " " + card.selection.outcomeLabel),
   ].filter((w) => !topic.has(w));
+  const canBridge = moonCatalystAnchor(card.market.eventTitle, true).length > 0;
   const ranked = facts
     .map((f) => {
-      let score = 0;
+      const parts = Array.from(sentences.segment(f.summary), (s) => s.segment);
+      const bridge =
+        canBridge &&
+        moonCatalystAnchor(f.headline + " " + f.summary, false).length > 0;
+      if (
+        !canBridge &&
+        /\bquantum\b.*\b(?:break\w*|crack\w*)\b.*\bbitcoin\b/i.test(
+          card.market.eventTitle,
+        ) &&
+        moonCatalystAnchor(f.headline + " " + f.summary, false).length > 0 &&
+        ![f.headline, ...parts].some(
+          (part) =>
+            /\b(?:bitcoin|BIP[-\s]?\d+)\b/i.test(part) &&
+            /\b(?:demonstrat\w*|test(?:ed|ing)|implement\w*|deploy\w*|propos(?:e|ed|es|al))\b/i.test(
+              part,
+            ) &&
+            /\b(?:private keys?|protocol|upgrade|benchmarks?|BIP[-\s]?\d+)\b/i.test(
+              part,
+            ),
+        )
+      )
+        return { f, score: 0 };
+      let score = bridge ? MOON_CATALYST_MIN_SCORE : 0;
       for (const [part, headline] of [
         [f.headline, true],
-        ...f.summary.split(/[.!?;]\s+/u).map((s) => [s, false] as const),
+        ...parts.map((s) => [s, false] as const),
       ] as const) {
         const terms = new Set(words(thematic(part)));
         const n = [...topic].filter((w) => terms.has(w)).length;
@@ -90,8 +147,35 @@ export function rankMoonFacts(
         const linked = subject.length
           ? (exact || short) && context
           : n >= Math.min(2, Math.max(1, topic.size)) || (n > 0 && beat);
+        const campaignGrounded =
+          !nomination ||
+          !subject.length ||
+          !(broadPollRoundup.test(f.headline) || broadPollRoundup.test(part)) ||
+          (namedCampaignAction.test(part) &&
+            !/\b(?:among|list(?:ed|s)?|roundup|included|features?)\b/i.test(
+              part,
+            ));
+        const calendarOnly =
+          /\b(?:fed|fomc)\b/i.test(card.market.eventTitle) &&
+          /\b(?:calendar|meeting schedule|decision dates)\b/i.test(
+            f.headline,
+          ) &&
+          !/\b(?:expect\w*|signal\w*|weigh\w*|guidance|forecasts?|project\w*|lean\w*)\b/i.test(
+            part,
+          );
         const tier =
-          linked && actions.test(part) ? 3 : linked ? 2 : m || n ? 1 : 0;
+          linked &&
+          (actions.test(part) ||
+            (nomination && namedCampaignAction.test(part))) &&
+          campaignGrounded &&
+          !calendarOnly &&
+          [...employer].every((w) => terms.has(w))
+            ? 3
+            : linked
+              ? 2
+              : m || n
+                ? 1
+                : 0;
         score = Math.max(
           score,
           tier * 20 +
@@ -276,6 +360,28 @@ export function modelOrder(ideas: Idea[]) {
     }
   }
   return [...first, ...rest];
+}
+export function diverseEditorialOrder(
+  ideas: Idea[],
+  storyOf: (idea: Idea) => string,
+) {
+  const stories = new Set<string>(),
+    events = new Set<string>();
+  const first: Idea[] = [],
+    sameEvent: Idea[] = [],
+    sameStory: Idea[] = [];
+  for (const idea of modelOrder(ideas)) {
+    const story = storyOf(idea),
+      event = idea.card.market.eventId;
+    if (stories.has(story)) sameStory.push(idea);
+    else if (events.has(event)) sameEvent.push(idea);
+    else {
+      first.push(idea);
+      events.add(event);
+      stories.add(story);
+    }
+  }
+  return [...first, ...sameEvent, ...sameStory];
 }
 
 export function editorialPass(ideas: Idea[]) {

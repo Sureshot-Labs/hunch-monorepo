@@ -4,12 +4,15 @@ import {
   DURABLE_ADMIT_SQL,
   CAN_TRY_ALTERNATE_SQL,
   CANCEL_UNSENT_SQL,
+  SETTLE_COST_SQL,
+  ADMISSION_STATUS_SQL,
 } from "./services/moonshots-admission.js";
 import {
   DEFAULT_MOONSHOTS_POLICY,
   moonBudget,
+  RESERVE_MICROS,
 } from "./services/moonshots-policy.js";
-const max = moonBudget(DEFAULT_MOONSHOTS_POLICY).maxReservations,
+const max = moonBudget(DEFAULT_MOONSHOTS_POLICY).micros,
   today = "(statement_timestamp() AT TIME ZONE 'UTC')::date";
 const passTime = "(now()-interval '10 minutes')";
 const admit = (
@@ -18,7 +21,6 @@ const admit = (
   day = today,
   passCap = 100,
   story = id,
-  selector = 0,
   pass = passTime,
 ) =>
   "EXECUTE admit('" +
@@ -33,9 +35,7 @@ const admit = (
   passCap +
   ",'" +
   story +
-  "'," +
-  selector +
-  ");";
+  "');";
 import {
   EVENT_MARKETS_SQL,
   LISTINGS_SQL,
@@ -70,9 +70,17 @@ console.log(
       ),
       "utf8",
     ),
+    readFileSync(
+      new URL(
+        "../../../packages/db/migrations/0308_moonshots_budget_settlement.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
     check("to_regclass('pg_temp.moonshots_model_admission') IS NOT NULL"),
     "PREPARE admit AS " + DURABLE_ADMIT_SQL + ";",
     "PREPARE cancel_unsent AS " + CANCEL_UNSENT_SQL + ";",
+    "PREPARE settle_cost AS " + SETTLE_COST_SQL + ";",
     admit("no-send", max, today, 1, "story"),
     "EXECUTE cancel_unsent('no-send'," + today + "," + passTime + ",'story');",
     check(
@@ -86,7 +94,7 @@ console.log(
     ...[
       ["first", max, 2, true],
       ["other", max, 2, false],
-      ["first", 1, 2, false],
+      ["first", RESERVE_MICROS, 2, false],
       ["first", max, 1, false],
     ].map(([ref, dayCap, cap, expected]) => {
       const bindings = [
@@ -96,7 +104,6 @@ console.log(
         passTime,
         String(cap),
         "'" + ref + "'",
-        "0",
       ];
       const query = CAN_TRY_ALTERNATE_SQL.replace(
         /\$(\d+)/g,
@@ -106,16 +113,7 @@ console.log(
     }),
     admit("after-redis-loss", max, today, 1),
     admit("different-article-same-story", max, today, 3, "first"),
-    admit("last-slot-not-for-jev", max, today, 2, "selector", 1),
-    admit(
-      "obsolete",
-      max,
-      today,
-      3,
-      "obsolete",
-      0,
-      "now()-interval '16 minutes'",
-    ),
+    admit("obsolete", max, today, 3, "obsolete", "now()-interval '16 minutes'"),
     check(
       "(SELECT request_refs=ARRAY['first'] AND pass_calls=1 FROM pg_temp.moonshots_model_admission)",
     ),
@@ -125,19 +123,21 @@ console.log(
       "(SELECT request_refs=ARRAY['first'] FROM pg_temp.moonshots_model_admission)",
     ),
     "UPDATE pg_temp.moonshots_model_admission SET pass_started_at=statement_timestamp()-interval '16 minutes';",
-    ...Array.from({ length: max + 2 }, (_, i) => admit("ref" + i, max)),
+    ...Array.from({ length: max / RESERVE_MICROS + 2 }, (_, i) =>
+      admit("ref" + i, max),
+    ),
     admit("ref0", max),
-    admit("lowered", 1),
+    admit("lowered", RESERVE_MICROS),
     admit("disabled", 0),
     check(
       "(SELECT cardinality(request_refs) FROM pg_temp.moonshots_model_admission)=" +
-        max,
+        max / RESERVE_MICROS,
     ),
-    admit("raised", max + 1),
-    admit("raised", max + 2),
+    admit("raised", max + RESERVE_MICROS),
+    admit("raised", max + 2 * RESERVE_MICROS),
     check(
       "(SELECT cardinality(request_refs) FROM pg_temp.moonshots_model_admission)=" +
-        (max + 1),
+        (max / RESERVE_MICROS + 1),
     ),
     "UPDATE pg_temp.moonshots_model_admission SET budget_day=budget_day-1;",
     admit("new", max),
@@ -145,6 +145,42 @@ console.log(
     check(
       "(SELECT request_refs=ARRAY['new'] FROM pg_temp.moonshots_model_admission)",
     ),
+    "TRUNCATE pg_temp.moonshots_model_admission;",
+    // Simulate deployment on an existing ledger row written by the old API.
+    "INSERT INTO pg_temp.moonshots_model_admission(lane_id,budget_day,request_refs,pass_started_at,pass_calls,pass_stories) VALUES (1," +
+      today +
+      ",ARRAY['legacy']," +
+      passTime +
+      ",1,ARRAY['legacy']);",
+    "EXECUTE settle_cost('legacy'," + today + ",1000);",
+    admit("too-expensive", 79999),
+    admit("paid", 80000),
+    admit("too-soon", 80000),
+    "EXECUTE settle_cost('paid'," + today + ",1000);",
+    "EXECUTE settle_cost('paid'," + today + ",1000);",
+    "EXECUTE cancel_unsent('paid'," + today + "," + passTime + ",'paid');",
+    check(
+      "(SELECT charged_micros FROM (" +
+        ADMISSION_STATUS_SQL +
+        ") AS ledger_status)=41000",
+    ),
+    admit("short-by-one", 80999),
+    admit("reopened", 81000),
+    check(
+      "(SELECT charged_micros FROM (" +
+        ADMISSION_STATUS_SQL +
+        ") AS ledger_status)=81000",
+    ),
+    "EXECUTE settle_cost('reopened'," + today + ",40000);",
+    "UPDATE pg_temp.moonshots_model_admission SET budget_day=budget_day-1,settlement_day=settlement_day-1;",
+    admit("fresh-day", 40000),
+    "EXECUTE settle_cost('paid'," + today + "-1,0);",
+    check(
+      "(SELECT charged_micros FROM (" +
+        ADMISSION_STATUS_SQL +
+        ") AS ledger_status)=40000",
+    ),
+    "EXPLAIN (ANALYZE, BUFFERS) " + ADMISSION_STATUS_SQL + ";",
     "PREPARE news AS " + NOTES_SQL + ";",
     "EXECUTE news(now());",
     "CREATE TEMP TABLE unified_events(id text primary key,end_date timestamptz);",

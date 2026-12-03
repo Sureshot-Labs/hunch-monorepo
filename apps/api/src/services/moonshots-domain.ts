@@ -58,6 +58,9 @@ export const itemSchema = baseCard.extend({
 });
 export const snapshotSchema = z.object({
   section: z.literal("moonshots"),
+  status: z
+    .enum(["ready", "checking", "no_qualifying_picks"])
+    .default("checking"),
   snapshotId: z.string().uuid(),
   generatedAt: z.string().datetime(),
   sourceAsOf: z.string().datetime(),

@@ -21,6 +21,8 @@ import {
 
 import {
   modelOrder,
+  MOON_BRIDGE_EVENTS,
+  moonCatalystAnchor,
   priority,
   rankMoonFacts,
   sharedSurnames,
@@ -228,12 +230,21 @@ export async function trendSources(
     all.push(...facts);
     add(events, n.event_id, facts);
   }
+  // Existing listings must see new linked facts even if the listing cursor
+  // has already moved past them. Limit to confirmed evidence and exact IDs.
+  const rawFacts = cleanFacts(all, now);
+  for (const fact of rawFacts)
+    for (const anchor of moonCatalystAnchor(
+      fact.headline + " " + fact.summary,
+      false,
+    ))
+      add(events, MOON_BRIDGE_EVENTS[anchor], [fact]);
   for (const [id, fs] of events) events.set(id, cleanFacts(fs, now));
   return {
     run,
     at,
     events,
-    rawFacts: cleanFacts(all, now),
+    rawFacts,
     missingNodes,
     searchGaps,
   };
@@ -246,7 +257,10 @@ export async function listingEdges(
 ) {
   const byAnchor = new Map<string, Fact[]>();
   for (const f of src.rawFacts)
-    for (const a of extractEvidenceAnchors(f.headline)) {
+    for (const a of [
+      ...extractEvidenceAnchors(f.headline),
+      ...moonCatalystAnchor(f.headline + " " + f.summary, false),
+    ]) {
       const list = byAnchor.get(a);
       if (list) list.push(f);
       else byAnchor.set(a, [f]);
@@ -281,9 +295,10 @@ export async function listingEdges(
       )
         titles.set(String(m.event_id), String(m.title));
     for (const [eid, title] of titles) {
-      const fs = extractTargetAnchors(title).flatMap(
-        (a) => byAnchor.get(a) ?? [],
-      );
+      const fs = [
+        ...extractTargetAnchors(title),
+        ...moonCatalystAnchor(title, true),
+      ].flatMap((a) => byAnchor.get(a) ?? []);
       if (fs.length)
         matches[eid] = cleanFacts([...(matches[eid] ?? []), ...fs], now).slice(
           0,

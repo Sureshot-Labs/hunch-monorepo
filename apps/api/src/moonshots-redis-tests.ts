@@ -56,11 +56,11 @@ try {
   );
   const admitted = await Promise.all(
     Array.from({ length: 20 }, (_, i) =>
-      run(ADMIT, ["lock", "day", "d" + i], ["a", "ticket", "40000", "480000"]),
+      run(ADMIT, ["lock", "day", "d" + i], ["a", "ticket", "40000"]),
     ),
   );
-  assert.equal(admitted.filter((x) => x === 1).length, 12);
-  assert.equal(await r.hGet(k("day"), "micros"), "480000");
+  assert.equal(admitted.filter((x) => x === 1).length, 20);
+  assert.equal(await r.hGet(k("day"), "micros"), "800000");
   assert.equal(
     await run(
       SETTLE,
@@ -77,46 +77,26 @@ try {
     ),
     0,
   );
-  assert.equal(await r.hGet(k("day"), "micros"), "441000");
+  assert.equal(await r.hGet(k("day"), "micros"), "761000");
   assert.equal(
     await r.eval(ADMIT, {
       keys: ["lock", "day", "new", "pool-id", "ideas-tick"].map(k),
-      arguments: ["a", "ticket", "40000", "1000000", "obsolete", "sweep-1"],
+      arguments: ["a", "ticket", "40000", "obsolete", "sweep-1"],
     }),
     0,
   );
   assert.equal(
-    await run(
-      ADMIT,
-      ["lock", "newday", "d0"],
-      ["a", "ticket2", "40000", "1000000"],
-    ),
+    await run(ADMIT, ["lock", "newday", "d0"], ["a", "ticket2", "40000"]),
     0,
   );
-  await r.hSet(k("otherday"), "micros", "960001");
+  // A stale Redis counter after losing settlement does not override PG.
+  await r.hSet(k("otherday"), "micros", "1000000");
   await r.expire(k("otherday"), 60);
   assert.equal(
-    await run(
-      ADMIT,
-      ["lock", "otherday", "d80"],
-      ["a", "t", "40000", "1000000"],
-    ),
-    0,
+    await run(ADMIT, ["lock", "otherday", "d80"], ["a", "t", "40000"]),
+    1,
   );
-  for (const [limit, ok] of [
-    ["0", 0],
-    ["100000", 0],
-    ["1100000", 1],
-  ] as const) {
-    assert.equal(
-      await run(
-        ADMIT,
-        ["lock", "otherday", "raised"],
-        ["a", "t", "40000", limit],
-      ),
-      ok,
-    );
-  }
+  assert.equal(await r.hGet(k("otherday"), "micros"), "1040000");
   assert.equal(await run(PUT, ["lock", "snap"], ["wrong", "old", "1000"]), 0);
   assert.equal(
     await run(
@@ -146,7 +126,7 @@ try {
   assert.equal(await run(PICK_LOG, ["lock", "log", "seen"], ["a", "two"]), 1);
   assert.deepEqual(await r.lRange(k("log"), 0, -1), ["one"]);
   console.log(
-    "Moonshots: distributed admission, budget, settlement, fencing and pick dedup OK.",
+    "Moonshots: Redis claim, settlement telemetry, fencing and pick dedup OK.",
   );
 } finally {
   await r.del(

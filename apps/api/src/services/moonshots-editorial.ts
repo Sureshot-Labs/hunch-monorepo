@@ -11,16 +11,20 @@ import {
   identity,
   type Idea,
 } from "./moonshots-domain.js";
-import { modelOrder, storiesFor } from "./moonshots-catalyst.js";
+import { diverseEditorialOrder, storiesFor } from "./moonshots-catalyst.js";
 import { editorialBook, readDepth } from "./moonshots-screen.js";
-import { moonBudget, type MoonshotsPolicy } from "./moonshots-policy.js";
-import { durableAdmit, cancelUnsent } from "./moonshots-admission.js";
-import { evaluateMoonshot, modelInput } from "./moonshots-model.js";
 import {
-  selectionKey,
-  selectMoonshot,
-  selectorInput,
-} from "./moonshots-selector.js";
+  moonBudget,
+  RESERVE_MICROS,
+  type MoonshotsPolicy,
+} from "./moonshots-policy.js";
+import {
+  ADMISSION_STATUS_SQL,
+  durableAdmit,
+  cancelUnsent,
+  settleCost,
+} from "./moonshots-admission.js";
+import { evaluateMoonshot, modelInput } from "./moonshots-model.js";
 import { moonStore, PREFIX } from "./moonshots-store.js";
 
 export function scoreReadyBooks(
@@ -70,12 +74,11 @@ type Context = {
   enabled: () => Promise<boolean>;
   key?: string | null;
 };
-const SELECTOR = "selector:v1";
 const runtime = {
   store: moonStore,
   admit: durableAdmit,
   cancel: cancelUnsent,
-  select: selectMoonshot,
+  settleCost,
   judge: evaluateMoonshot,
 };
 export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
@@ -93,24 +96,20 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
         pass_ms: string;
         pass_calls: number;
         pass_stories: string[];
-        day_calls: number;
-      }>(`SELECT extract(epoch FROM pass_started_at)*1000 AS pass_ms, pass_calls, pass_stories,
- CASE WHEN budget_day=(statement_timestamp() AT TIME ZONE 'UTC')::date THEN cardinality(request_refs) ELSE 0 END AS day_calls
- FROM moonshots_model_admission WHERE lane_id=1`)
+        charged_micros: string;
+      }>(ADMISSION_STATUS_SQL)
     ).rows[0];
     const same = Number(row?.pass_ms) === pass.started;
     const used = new Set(same ? row?.pass_stories : []);
     const pol = await ctx.policy();
     if (
       pol.invalidOverride ||
-      (row?.day_calls ?? 0) >= moonBudget(pol.effective).maxReservations ||
+      Number(row?.charged_micros ?? 0) + RESERVE_MICROS >
+        moonBudget(pol.effective).micros ||
       (same && row.pass_calls >= pol.effective.maxCallsPerPass)
     )
       return;
-    const seen = await s.get(PREFIX + "deferred:" + ctx.poolId);
-    const deferred = new Set<string>(seen ? JSON.parse(seen) : []);
-    const selectable = (i: Idea) =>
-      !used.has(storyOf(i)) && !deferred.has(i.digest);
+    const selectable = (i: Idea) => !used.has(storyOf(i));
     let executable = ctx.ready.filter(selectable);
     const waiting = (ctx.pending ?? []).filter(selectable);
     while (
@@ -130,20 +129,7 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
       )
         break;
     }
-    const ordered = modelOrder(executable);
-    const first = new Set<string>(),
-      alternates: Idea[] = [];
-    let ready = ordered
-      .filter((i) => {
-        const story = storyOf(i);
-        if (first.has(story)) {
-          alternates.push(i);
-          return false;
-        }
-        first.add(story);
-        return true;
-      })
-      .concat(alternates);
+    const ready = diverseEditorialOrder(executable, storyOf);
     if (
       !ready.length ||
       now - pass.started >= IDEAS_MS ||
@@ -168,37 +154,23 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
     };
     // Split paid work from the minute snapshot lease. Re-read depth after each
     // provider round trip; a changed/expired book never authorizes a new call.
-    async function reserve(
-      digest: string,
-      story: string,
-      batch: Idea[],
-      selector: boolean,
-    ) {
+    async function reserve(i: Idea, story: string) {
+      const { digest } = i;
       if (!(await active())) return "blocked" as const;
       const policy = await ctx.policy(),
         budget = moonBudget(policy.effective);
-      if (policy.invalidOverride || !budget.maxReservations)
+      if (policy.invalidOverride || budget.micros < RESERVE_MICROS)
         return "blocked" as const;
       const date = Date.now(),
         day = new Date(date).toISOString().slice(0, 10),
         marker = JSON.stringify({ pending: randomUUID() });
       const fresh = async () => {
-        const books = await readDepth(s, batch, Date.now());
-        return batch.every(
-          (i) => editorialBook(i, books, Date.now()) === "ready",
-        );
+        const books = await readDepth(s, [i], Date.now());
+        return editorialBook(i, books, Date.now()) === "ready";
       };
       if (
         !(await fresh()) ||
-        !(await s.admit(
-          owner,
-          day,
-          digest,
-          marker,
-          budget.micros,
-          ctx.poolId,
-          pass.owner,
-        ))
+        !(await s.admit(owner, day, digest, marker, ctx.poolId, pass.owner))
       )
         return "duplicate" as const;
       const settle = (cost: number, v: unknown, ttl: number) =>
@@ -207,11 +179,10 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
         db,
         date,
         digest,
-        budget.maxReservations,
+        budget.micros,
         pass.started,
         policy.effective.maxCallsPerPass,
         story,
-        selector,
       );
       if (admission !== "admitted") {
         await settle(0, null, 0);
@@ -227,49 +198,39 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
         }
       }
       if (!dispatchable) return "duplicate" as const;
-      return { settle, model: policy.effective.model };
+      return {
+        day,
+        cancel: async () => {
+          await deps.cancel(db, day, pass.started, digest, story);
+          await settle(0, null, 0);
+        },
+        model: policy.effective.model,
+        settle: async (cost: number, decision: unknown, ttl: number) => {
+          try {
+            await deps.settleCost(db, day, pass.started, digest, cost);
+          } finally {
+            await settle(cost, decision, ttl);
+          }
+        },
+      };
     }
-    // At most one selector charge per sweep. "none" defers only these exact
-    // digests for this checkpoint. It is not a permanent skip or a publish vote.
-    const opts = ready.slice(0, 3);
-    if (selectorInput(opts, Date.now())) {
-      const sk = selectionKey(opts, ctx.poolId),
-        cached = await s.get(PREFIX + "d:" + sk);
-      let choice: string | null = cached ? JSON.parse(cached)?.choice : null;
-      if (!cached && !used.has(SELECTOR)) {
-        const ticket = await reserve(sk, SELECTOR, opts, true);
-        if (typeof ticket === "object") {
-          const vote = await deps.select(opts, Date.now(), key, signal);
-          choice = vote.choice;
-          await ticket.settle(vote.costMicros, { choice }, choice ? 900 : 60);
-          console.info("[moonshots] selector", {
-            choices: opts.length,
-            result: choice === "none" ? "none" : choice ? "ranked" : "fallback",
-          });
-        }
-      }
-      if (choice === "none") {
-        for (const i of opts) deferred.add(i.digest);
-        await s.put(
-          owner,
-          "deferred:" + ctx.poolId,
-          JSON.stringify([...deferred]),
-          IDEAS_MS,
-        );
-        ready = ready.filter((i) => !deferred.has(i.digest));
-      } else if (choice && opts.some((i) => i.digest === choice))
-        ready.sort(
-          (a, b) => Number(b.digest === choice) - Number(a.digest === choice),
-        );
-    }
+    // The production sample found no useful Jev shortlist choice. Let the
+    // deterministic evidence gate choose which stories reach the final editor.
     for (const i of ready) {
       const story = storyOf(i);
       if (used.has(story)) continue;
-      const ticket = await reserve(i.digest, story, [i], false);
+      const ticket = await reserve(i, story);
       if (ticket === "blocked") break;
       if (ticket === "duplicate") continue;
+      // The final fresh-book and fencing reads can cross UTC midnight.
+      // Nothing is sent under yesterday's reservation on the new day.
+      const dispatchAt = Date.now();
+      if (new Date(dispatchAt).toISOString().slice(0, 10) !== ticket.day) {
+        await ticket.cancel();
+        break;
+      }
       used.add(story);
-      const result = await deps.judge(i, Date.now(), key, signal, ticket.model);
+      const result = await deps.judge(i, dispatchAt, key, signal, ticket.model);
       await ticket.settle(
         result.costMicros,
         result.decision ?? { error: result.error },

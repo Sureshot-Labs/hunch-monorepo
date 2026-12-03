@@ -19,6 +19,16 @@ assert.deepEqual(planDepthRefresh(["fresh", "other"], ["cold"], wants, false), {
   normalHandoff: [],
   freshSkipped: 1,
 });
+assert.deepEqual(
+  planDepthRefresh(
+    ["fresh", "other"],
+    ["cold"],
+    wants,
+    true,
+    new Set(["fresh", "other"]),
+  ),
+  { snapshotScope: ["cold", "fresh"], normalHandoff: [], freshSkipped: 1 },
+);
 let queryCount = 0;
 const db = {
   query: async (sql: string, params: unknown[]) => {
