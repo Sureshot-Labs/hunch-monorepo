@@ -35,6 +35,8 @@ import { mapSearchGaps, moonCandidate, moonQuote } from "./moonshots-source.js";
 const RECENT_NEWS = "ai:map_search:v1:recent_evidence";
 export const MOON_QUOTE_PAGE = 360;
 const MOON_QUOTE_SQL_PAGE = 120;
+const MOON_QUOTE_REPAIR_PAGE = 30;
+const MOON_QUOTE_TIMEOUT_MS = 15_000;
 export const MOON_NEWS_LIMIT = 300;
 const HOT_NEWS_LIMIT = 180;
 const MAX_HYDRATE = 64;
@@ -42,12 +44,12 @@ const MAX_FACTS_PER_SIDE = 3;
 const EVIDENCE_PREFIX = "ai:map_search:v1:evidence:";
 // Shortlist generation only. No fixed similarity or word threshold certifies a
 // relationship; weak semantic neighbors can be rejected independently by Jev.
-export const MOON_PAGE_SQL = `WITH volume_page AS MATERIALIZED (
+const moonPageSql = (pageSize: number) => `WITH volume_page AS MATERIALIZED (
  SELECT metric.market_id,metric.volume_last_24h
  FROM unified_market_activity_metrics_24h metric
  WHERE metric.volume_valid AND metric.volume_last_24h>0
  AND (metric.volume_last_24h,metric.market_id)<(coalesce($1::numeric,'Infinity'::numeric),coalesce($2::text,''))
- ORDER BY metric.volume_last_24h DESC,metric.market_id DESC LIMIT ${MOON_QUOTE_SQL_PAGE}
+ ORDER BY metric.volume_last_24h DESC,metric.market_id DESC LIMIT ${pageSize}
 ), candidates AS MATERIALIZED (
  SELECT p.market_id,p.volume_last_24h, m.event_id,
  (q_yes.best_ask BETWEEN ${MOON_MIN_ASK} AND ${MOON_MAX_ASK} AND q_yes.best_bid>0 AND q_yes.best_bid<q_yes.best_ask
@@ -68,6 +70,8 @@ export const MOON_PAGE_SQL = `WITH volume_page AS MATERIALIZED (
  c.event_id,c.cheap_yes,c.cheap_no
  FROM volume_page p LEFT JOIN candidates c ON c.market_id=p.market_id
  ORDER BY p.volume_last_24h DESC,p.market_id DESC`;
+export const MOON_PAGE_SQL = moonPageSql(MOON_QUOTE_SQL_PAGE);
+export const MOON_REPAIR_PAGE_SQL = moonPageSql(MOON_QUOTE_REPAIR_PAGE);
 
 export type MoonCursor = { volume: string; id: string };
 const cursorFor = (r: Record<string, unknown>): MoonCursor => ({
@@ -80,18 +84,23 @@ export async function readMoonMarketPage(
   cutoff: string,
 ) {
   const rows: Awaited<ReturnType<DiscoveryRepository["query"]>> = [];
-  let cursor = start;
-  for (let n = 0; n < MOON_QUOTE_PAGE / MOON_QUOTE_SQL_PAGE; n++) {
+  let cursor = start,
+    timedOut = false;
+  for (
+    let n = 0;
+    n < MOON_QUOTE_PAGE / MOON_QUOTE_SQL_PAGE + 1 &&
+    rows.length < MOON_QUOTE_PAGE;
+    n++
+  ) {
+    const pageSize = timedOut ? MOON_QUOTE_REPAIR_PAGE : MOON_QUOTE_SQL_PAGE;
     let page: typeof rows;
     try {
       page = await repo.query(
-        MOON_PAGE_SQL,
+        timedOut ? MOON_REPAIR_PAGE_SQL : MOON_PAGE_SQL,
         [cursor?.volume ?? null, cursor?.id ?? null, cutoff],
-        1800,
+        MOON_QUOTE_TIMEOUT_MS,
       );
     } catch (error) {
-      // One cold catalog slice must not stop cached evidence from routing in
-      // reverse. Retry the unread cursor on the next sweep, never skip it.
       if (
         typeof error !== "object" ||
         !error ||
@@ -99,14 +108,17 @@ export async function readMoonMarketPage(
         error.code !== "57014"
       )
         throw error;
-      return { rows, cursor, timedOut: true };
+      // Try the same position in smaller pieces within the fixed read budget.
+      // A second timeout leaves the unread position for the next sweep.
+      if (timedOut) return { rows, cursor, timedOut };
+      timedOut = true;
+      continue;
     }
     rows.push(...page);
-    if (page.length < MOON_QUOTE_SQL_PAGE)
-      return { rows, cursor: null, timedOut: false };
+    if (page.length < pageSize) return { rows, cursor: null, timedOut };
     cursor = cursorFor(page[page.length - 1]);
   }
-  return { rows, cursor, timedOut: false };
+  return { rows, cursor, timedOut };
 }
 export type MoonNews = Fact & {
   key: string;
