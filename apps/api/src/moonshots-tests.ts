@@ -12,8 +12,10 @@ import {
   cleanFacts,
   DAY,
   eligibleCard,
+  explicitOutcomeCutoff,
   identity,
   ideaDigest,
+  MOON_MIN_HORIZON_DAYS,
   type Decision,
   type Idea,
 } from "./services/moonshots-domain.js";
@@ -844,6 +846,7 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     "Stockholm",
   );
   const question = JSON.parse(request);
+  assert.match(question.state.policy, /deadline under 7 days/);
   assert.equal(question.state.pairs.p0.side, "YES");
   assert.equal(
     question.state.sources[question.state.pairs.p0.sourceIndex].summary,
@@ -1357,6 +1360,35 @@ const listingRepo = {
     return listingRows.slice(cursor, cursor + 513);
   },
 };
+{
+  const at = now + 500;
+  const exactly = new Date(at + 7 * DAY);
+  const src = { ...listingSrc, events: new Map() };
+  await listingEdges(
+    {
+      query: async () => [
+        {
+          ...listingRows[0],
+          id: "edge",
+          venue: "polymarket",
+          event_id: "polymarket:1001",
+          expiration_time: exactly,
+        },
+        {
+          ...listingRows[0],
+          id: "before",
+          venue: "polymarket",
+          event_id: "polymarket:1002",
+          expiration_time: new Date(exactly.getTime() - 1),
+        },
+      ],
+    },
+    src,
+    null,
+    at,
+  );
+  assert.deepEqual([...src.events.keys()], ["polymarket:1001"]);
+}
 const part = await listingEdges(listingRepo, listingSrc, null, now);
 assert.equal(part.id, "2048");
 assert.equal(part.hasMore, true);
@@ -2141,7 +2173,8 @@ for (const b of [
 ])
   assert.ok("liquidity" in check(b)); // equality at 25% of midpoint
 assert.equal(eligibleCard(card, now), true);
-for (const title of ["Before January 2027", "December 31, 2026"]) {
+assert.equal(MOON_MIN_HORIZON_DAYS, 7);
+for (const title of ["Before December 9, 2026", "December 8, 2026"]) {
   assert.equal(
     eligibleCard({ ...card, market: { ...card.market, title } }, now),
     false,
@@ -2161,12 +2194,55 @@ const cutoff = {
     eventEndAt: null,
   },
 };
-const beforeCutoff = Date.parse("2027-01-08T00:00:00.000Z");
+const beforeCutoff = Date.parse("2027-04-01T00:00:00.000Z");
+assert.equal(
+  explicitOutcomeCutoff("Official results delayed through April 8, 2027?"),
+  "2027-04-09T00:00:00.000Z",
+);
+for (const rules of [
+  'This market will resolve to "Yes" if the index closing price according to the exchange or its backup provider exceeds the target by April 8, 2027.',
+  'This market will resolve to "Yes" if the official source has not published the data by April 8, 2027.',
+  'This market will resolve to "Yes" if the official results are delayed through April 8, 2027.',
+]) {
+  assert.equal(
+    explicitOutcomeCutoff("Index target?", rules),
+    "2027-04-09T00:00:00.000Z",
+  );
+}
+assert.equal(
+  explicitOutcomeCutoff(
+    "Index target?",
+    'This market will resolve to "Yes" if the index exceeded the target, but delayed data will be accepted through April 8, 2027.',
+  ),
+  null,
+);
+assert.equal(
+  explicitOutcomeCutoff(
+    "Index target?",
+    'If the data is delayed through April 5, 2027, this market will resolve to "Yes" if the index exceeded the target for any date between market creation and April 8, 2027.',
+  ),
+  "2027-04-09T00:00:00.000Z",
+);
+assert.equal(
+  explicitOutcomeCutoff(
+    "Index target?",
+    'This market will resolve to "Yes" if the index finishes above the target at its next release, using a backup provider if its primary source fails to report data for any date between market creation and April 8, 2027.',
+  ),
+  null,
+);
+assert.equal(
+  explicitOutcomeCutoff(
+    "Index target?",
+    'This market will resolve to "Yes" if the index exceeded the target for any date between market creation and April 8, 2027. If the source has not published the data by April 5, 2027, this market will resolve using a backup provider.',
+  ),
+  "2027-04-09T00:00:00.000Z",
+);
 assert.equal(eligibleCard(cutoff, beforeCutoff), true);
 assert.equal(eligibleCard(cutoff, beforeCutoff + 3 * DAY), false);
 for (const resolutionCondition of [
   'This market will resolve to "Yes" if the acquisition is announced no later than April 8, 2027.',
   'This market will resolve to "Yes" if the acquisition is announced. To qualify, the announcement must be dated by April 8, 2027.',
+  'This market will resolve to "Yes" if the index exceeded the target for any date between market creation and April 8, 2027. The venue may hold the market open for corrections through October 1, 2027.',
 ]) {
   assert.equal(
     eligibleCard(
@@ -2212,10 +2288,17 @@ assert.equal(
 );
 assert.equal(
   eligibleCard(
-    { ...card, timing: { ...card.timing, closeAt: iso(now + 89 * DAY) } },
+    { ...card, timing: { ...card.timing, closeAt: iso(now + 7 * DAY - 1) } },
     now,
   ),
   false,
+);
+assert.equal(
+  eligibleCard(
+    { ...card, timing: { ...card.timing, closeAt: iso(now + 7 * DAY) } },
+    now,
+  ),
+  true,
 );
 assert.equal(
   eligibleCard(
@@ -2249,7 +2332,7 @@ const snap = makeMoonSnapshot(
 );
 const revised = structuredClone(card);
 const edge = structuredClone(snap);
-edge.items[0].timing.closeAt = iso(now + 90 * DAY + 1000);
+edge.items[0].timing.closeAt = iso(now + 7 * DAY + 1000);
 assert.equal(readableSnapshot(JSON.stringify(edge), now).items.length, 1);
 assert.equal(
   readableSnapshot(JSON.stringify(edge), now + 2000).items.length,

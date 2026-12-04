@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { DiscoveryRepository } from "../repos/discovery.js";
-import { marketCard, type RawDiscoveryRow } from "./discovery-domain.js";
+import { iso, marketCard, type RawDiscoveryRow } from "./discovery-domain.js";
 import { marketMapRunNodeEventsKey } from "./market-map.js";
 import {
   extractEvidenceAnchors,
@@ -15,6 +15,7 @@ import {
   factSchema,
   identity,
   ideaDigest,
+  MOON_MIN_HORIZON_DAYS,
   type Fact,
   type Idea,
 } from "./moonshots-domain.js";
@@ -290,8 +291,8 @@ export async function listingEdges(
       if (
         m.venue === "polymarket" &&
         m.title &&
-        m.expiration_time &&
-        new Date(String(m.expiration_time)).getTime() >= now + 90 * DAY
+        Date.parse(iso(m.expiration_time) ?? "") >=
+          now + MOON_MIN_HORIZON_DAYS * DAY
       )
         titles.set(String(m.event_id), String(m.title));
     for (const [eid, title] of titles) {
@@ -328,7 +329,10 @@ export async function ideasForEvents(
     signal?.throwIfAborted();
     const page = await repo.query(
       EVENT_MARKETS_SQL,
-      [ids.slice(i, i + 32), new Date(now + 90 * DAY).toISOString()],
+      [
+        ids.slice(i, i + 32),
+        new Date(now + MOON_MIN_HORIZON_DAYS * DAY).toISOString(),
+      ],
       2000,
     );
     const size = new Map<unknown, number>();

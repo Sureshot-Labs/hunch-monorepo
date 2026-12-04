@@ -21,10 +21,12 @@ import type { DiscoveryRepository } from "../repos/discovery.js";
 import {
   baseCard,
   cleanFacts,
+  DAY,
   eligibleCard,
   factSchema,
   identity,
   ideaDigest,
+  MOON_MIN_HORIZON_DAYS,
   type Fact,
   type Idea,
 } from "./moonshots-domain.js";
@@ -328,7 +330,7 @@ export async function collectMoonRetrieval(
   now: number,
   newsCursor: MoonNewsCursor | null = null,
 ) {
-  const nextAfter = new Date(now + 90 * 86_400_000).toISOString();
+  const nextAfter = new Date(now + MOON_MIN_HORIZON_DAYS * DAY).toISOString();
   const archiveLimit = MOON_NEWS_LIMIT - HOT_NEWS_LIMIT;
   const [generation, [newestIds, archive], marketPage, run] = await Promise.all(
     [
