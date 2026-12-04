@@ -68,6 +68,8 @@ const STATUS_BATCH_MAX_ITEMS = 50;
 const MAX_STATUS_RESPONSE_BYTES = 256 * 1_024;
 const MAX_DIRECT_SCOPED_STATUS_OWNERS = 2;
 const DIRECT_SCOPED_STATUS_TIMEOUT_MS = 3_000;
+const FUNDED_DELAYED_RECHECK_MS = 3_000;
+const FUNDED_DELAYED_FAST_WINDOW_MS = 30_000;
 export const LIMITLESS_TRADE_ABSENCE_MIN_AGE_MS = 5 * 60_000;
 
 export type LimitlessFundingReconciliationConfig = Readonly<{
@@ -90,6 +92,27 @@ type ExactStatusLookup = (
   clientOrderIds: readonly string[],
   ownerId?: number,
 ) => Promise<Map<string, LimitlessExactClientOrderStatus>>;
+
+/** Shorten the observation lease only for a recent, exact venue acknowledgement. */
+export function nextFundedLimitlessDelayedObservationAt(input: {
+  resolvedAt: Date | null;
+  now: Date;
+  providerOrderId: string | null;
+  status: "delayed" | "inconclusive" | "other";
+  acknowledgedBySubmit: boolean;
+  conflicting: boolean;
+}): Date | null {
+  if (!input.resolvedAt) return null;
+  const age = input.now.getTime() - input.resolvedAt.getTime();
+  return (input.status === "delayed" ||
+    (input.status === "inconclusive" && input.acknowledgedBySubmit)) &&
+    input.providerOrderId &&
+    !input.conflicting &&
+    age >= 0 &&
+    age < FUNDED_DELAYED_FAST_WINDOW_MS
+    ? new Date(input.now.getTime() + FUNDED_DELAYED_RECHECK_MS)
+    : null;
+}
 
 function normalizeBaseUrl(value: string): string {
   const trimmed = value.trim();
@@ -691,7 +714,39 @@ export async function runLimitlessTradeAttemptReconciliationBatch(
             continue;
           }
         }
-        if (statusIsOpen || !negativeEvidenceCleared) {
+        if (
+          statusIsOpen ||
+          !negativeEvidenceCleared ||
+          !status ||
+          status.kind === "unknown"
+        ) {
+          if (frozenOrder) {
+            const retryAt = nextFundedLimitlessDelayedObservationAt({
+              resolvedAt: attempt.resolvedAt,
+              now: input.now ?? new Date(),
+              providerOrderId: savedLocator.providerOrderId,
+              status: !observedStatus
+                ? "inconclusive"
+                : statusIsOpen && observedStatus.settlementStatus === "delayed"
+                  ? "delayed"
+                  : "other",
+              // Only the accepted DELAYED submission response records an
+              // ambiguous Limitless attempt without an error code. This is
+              // a cadence hint even if both status lookups lack a usable result.
+              acknowledgedBySubmit: attempt.errorCode === null,
+              conflicting:
+                conflictingStatus ||
+                observedStatus?.hasConflictingMatch === true ||
+                (observedStatus?.venueOrderId != null &&
+                  observedStatus.venueOrderId !== exactProviderId),
+            });
+            if (retryAt)
+              await yieldLimitlessHistoryObservationLease(
+                pool,
+                attempt,
+                retryAt,
+              );
+          }
           requeued++;
           continue;
         }

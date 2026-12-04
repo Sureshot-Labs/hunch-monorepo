@@ -1183,17 +1183,16 @@ export async function claimAmbiguousLimitlessTradeAttemptsForReconciliation(
   return claimed;
 }
 
-/** A status batch can lease more rows than it can inspect in wallet history.
- * Yield only the unused observation lease, never the funding reservation. */
+/** Move an owned observation lease earlier, never release the trade reservation. */
 export async function yieldLimitlessHistoryObservationLease(
   db: Pick<Pool, "query">,
   attempt: FundingTradeAttempt,
-  now: Date,
+  retryAt: Date,
 ): Promise<void> {
   await db.query(
     `update funding_trade_attempts set claim_lease_until=$4
     where id=$1 and user_id=$2 and claim_token=$3::uuid and state='ambiguous' and claim_lease_until>$4`,
-    [attempt.id, attempt.userId, attempt.claimToken, now],
+    [attempt.id, attempt.userId, attempt.claimToken, retryAt],
   );
 }
 

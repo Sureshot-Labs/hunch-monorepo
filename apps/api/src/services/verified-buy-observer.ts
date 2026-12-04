@@ -622,7 +622,8 @@ export async function observeVerifiedBuySource(
         let priorProofUnavailable = false;
         const parts: VerifiedPurchaseEvidence[] = [];
         const invalidated: string[] = [];
-        let reason = "receipt_exact_fill_unavailable";
+        let receiptPending = false;
+        let receiptReadFailure: string | null = null;
         for (const [hash, orderId] of hashes) {
           const cached = progressive
             ? collateralLocatorProgress.get(hash)
@@ -652,12 +653,15 @@ export async function observeVerifiedBuySource(
             ? cached.observed
             : await deps.readEvmReceipt(8453, hash).catch((error: unknown) => {
                 if (error instanceof EvidenceBudgetExhausted) throw error;
-                reason = observationFailureReason(error);
+                receiptReadFailure = observationFailureReason(error);
                 return null;
               });
           if (progressive && !reuse)
             saveCollateralLocatorProgress(hash, observed);
           if (!observed) {
+            // The finalized reader returns null for a missing or not-yet-
+            // finalized receipt. No exact fill has been checked in that case.
+            receiptPending = true;
             if (progressive) coverageIncomplete = true;
             priorProofUnavailable ||= priorIds.has(hash);
             continue;
@@ -699,7 +703,12 @@ export async function observeVerifiedBuySource(
                 reason: "receipt_exact_fill_unavailable",
                 invalidatedEvidenceIds: invalidated,
               }
-            : pending(parts.length > 1 ? "receipt_locator_conflict" : reason);
+            : pending(
+                receiptReadFailure ??
+                  (receiptPending
+                    ? "receipt_pending"
+                    : "receipt_exact_fill_unavailable"),
+              );
       }
     }
     if (

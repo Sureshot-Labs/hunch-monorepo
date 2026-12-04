@@ -101,6 +101,7 @@ import {
   proveAmbiguousLimitlessFokNoFillInTransaction,
   proveAmbiguousLimitlessTerminalRejectionInTransaction,
   recoverFundingTradeAttemptForOrderInTransaction,
+  recordFundingTradeAttemptOutcome,
   recordFundingTradeAttemptOutcomeInTransaction,
   yieldLimitlessHistoryObservationLease,
 } from "../../persistence/funding-trade-attempt-repository.js";
@@ -114,6 +115,7 @@ import {
 import {
   buildLimitlessReconciledOrderStoreInput,
   persistLimitlessReconciledOrderInTransaction,
+  runLimitlessTradeAttemptReconciliationBatch,
 } from "../../reconciliation/limitless-trade-attempt-reconciler.js";
 import { buildFundingTradeConsumerIntent } from "../../persistence/funding-trade-consumer-intent.js";
 import { fundingReservationHoldSql } from "../../persistence/source-reservation-hold.js";
@@ -8267,7 +8269,9 @@ async function testTransactionalPersistenceContracts(): Promise<void> {
   }
 }
 
-async function testFundedTradeTerminalLockRace(): Promise<void> {
+async function testFundedLimitlessReconciliation(
+  scenario: "race" | "delayed",
+): Promise<void> {
   const setup = await pool.connect();
   let userId = "";
   let operationId = "";
@@ -8593,6 +8597,107 @@ async function testFundedTradeTerminalLockRace(): Promise<void> {
       setup.release();
     }
 
+    if (scenario === "delayed") {
+      // Reproduce the submit handler's accepted-DELAYED state. No venue or RPC traffic.
+      const acceptedAt = new Date(attemptClaimLeaseUntil.getTime() - 10_000);
+      const providerOrderId = opaque("accepted-venue-order");
+      await noteFundingLimitlessClobLocator(pool, {
+        operationId,
+        userId,
+        attemptId,
+        clientOrderId,
+        providerOrderId,
+        txHash: null,
+      });
+      const accepted = await recordFundingTradeAttemptOutcome(pool, {
+        userId,
+        attemptId,
+        externalReference: clientOrderId,
+        outcome: "ambiguous",
+        broadcastMayHaveOccurred: true,
+        now: acceptedAt,
+      });
+      await yieldLimitlessHistoryObservationLease(pool, accepted, acceptedAt);
+      const run = (now: Date, response: "missing" | "conflicting") =>
+        runLimitlessTradeAttemptReconciliationBatch(pool, {
+          batchSize: 1,
+          now,
+          leaseSeconds: 30,
+          config: {
+            apiBase: "https://unused.invalid",
+            hmacSecret: "unused",
+            hmacTokenId: "unused",
+          },
+          lookup: async (ids) => {
+            assert.deepEqual(ids, [clientOrderId]);
+            return new Map([
+              [
+                clientOrderId,
+                response === "missing"
+                  ? { kind: "not_found" }
+                  : {
+                      kind: "found",
+                      item: {
+                        clientOrderId,
+                        orderId: providerOrderId,
+                        providerOrderId,
+                        payload: {
+                          order: { id: "different-nested-order" },
+                          execution: { settlementStatus: "DELAYED" },
+                        },
+                      },
+                    },
+              ],
+            ]);
+          },
+          readHistoryReceipt: async () => {
+            throw new Error("No receipt expected");
+          },
+          readFreshHistory: async () => {
+            throw new Error("No history expected on a new attempt");
+          },
+        });
+      const retryAt = new Date(acceptedAt.getTime() + 3_000);
+      const expectObservationLease = async (leaseUntil: Date) => {
+        const { rows } = await pool.query(
+          `select attempt.claim_lease_until, attempt.state as attempt_state,
+          reservation.state as reservation_state, stored_order.status as order_status
+          from funding_trade_attempts attempt
+          join balance_reservations reservation on reservation.id=attempt.reservation_id
+          join orders stored_order on stored_order.id=$2
+          where attempt.id=$1`,
+          [attemptId, orderId],
+        );
+        assert.deepEqual(rows[0], {
+          claim_lease_until: leaseUntil,
+          attempt_state: "ambiguous",
+          reservation_state: "active",
+          order_status: "submitted",
+        });
+      };
+      assert.deepEqual(await run(acceptedAt, "missing"), {
+        claimed: 1,
+        requeued: 1,
+        found: 0,
+        provenAbsent: 0,
+        failed: 0,
+      });
+      await expectObservationLease(retryAt);
+      assert.equal(
+        (await run(new Date(retryAt.getTime() - 1), "missing")).claimed,
+        0,
+      );
+      assert.deepEqual(await run(retryAt, "conflicting"), {
+        claimed: 1,
+        requeued: 1,
+        found: 0,
+        provenAbsent: 0,
+        failed: 0,
+      });
+      await expectObservationLease(new Date(retryAt.getTime() + 30_000));
+      return;
+    }
+
     const takeoverNow = new Date(attemptClaimLeaseUntil.getTime() + 1);
     const crashTakeover = await claimLimitlessTradeAttemptForReconciliation(
       pool,
@@ -8747,22 +8852,37 @@ async function testFundedTradeTerminalLockRace(): Promise<void> {
           error instanceof FundingTradeAttemptError &&
           error.code === "limitless_history_conflict",
       );
+      const readObservationLease = async () =>
+        (
+          await mergeClient.query<{ claim_lease_until: Date; state: string }>(
+            "select claim_lease_until,state from funding_trade_attempts where id=$1",
+            [attemptId],
+          )
+        ).rows[0];
+      await yieldLimitlessHistoryObservationLease(
+        mergeClient,
+        { ...crashTakeover, claimToken: attemptClaimToken },
+        takeoverNow,
+      );
+      assert.deepEqual(await readObservationLease(), {
+        claim_lease_until: crashTakeover.claimLeaseUntil,
+        state: "ambiguous",
+      });
+      const retryAt = new Date(takeoverNow.getTime() + 3_000);
       await yieldLimitlessHistoryObservationLease(
         mergeClient,
         crashTakeover,
-        takeoverNow,
+        retryAt,
       );
-      const leaseAfterYield = (
-        await mergeClient.query(
-          "select claim_lease_until,state from funding_trade_attempts where id=$1",
-          [attemptId],
-        )
-      ).rows[0];
-      assert.equal(
-        leaseAfterYield.claim_lease_until.getTime(),
-        takeoverNow.getTime(),
+      await yieldLimitlessHistoryObservationLease(
+        mergeClient,
+        crashTakeover,
+        crashTakeover.claimLeaseUntil,
       );
-      assert.equal(leaseAfterYield.state, "ambiguous");
+      assert.deepEqual(await readObservationLease(), {
+        claim_lease_until: retryAt,
+        state: "ambiguous",
+      });
       await mergeClient.query("rollback to savepoint exact_history_conflict");
       await mergeClient.query("update orders set status='open' where id=$1", [
         orderId,
@@ -10028,7 +10148,11 @@ await testTransactionalPersistenceContracts();
 console.log(
   "[funding-persistence-integration-tests] ok ownership, evidence, accounting, reducer, and leases",
 );
-await testFundedTradeTerminalLockRace();
+await testFundedLimitlessReconciliation("delayed");
+console.log(
+  "[funding-persistence-integration-tests] ok accepted Limitless DELAYED accelerates the exact read without releasing funding",
+);
+await testFundedLimitlessReconciliation("race");
 console.log(
   "[funding-persistence-integration-tests] ok funded trade consume versus absence-proof race has one authoritative outcome",
 );
