@@ -41,7 +41,13 @@ export const MOON_NEWS_LIMIT = 300;
 const HOT_NEWS_LIMIT = 180;
 const MAX_HYDRATE = 64;
 const MAX_FACTS_PER_SIDE = 3;
+const REVERSE_MARKETS_PER_FACT = 8;
+const REVERSE_EVENTS_PER_FACT = 32;
+const REVERSE_MARKETS_PER_FAMILY = 16;
 const EVIDENCE_PREFIX = "ai:map_search:v1:evidence:";
+const cheapSideSql = (quote: string) =>
+  `(${quote}.best_ask BETWEEN ${MOON_MIN_ASK} AND ${MOON_MAX_ASK} AND ${quote}.best_bid>0 AND ${quote}.best_bid<${quote}.best_ask
+ AND (${quote}.best_ask-${quote}.best_bid)*8<=${quote}.best_bid+${quote}.best_ask)`;
 // Shortlist generation only. No fixed similarity or word threshold certifies a
 // relationship; weak semantic neighbors can be rejected independently by Jev.
 const moonPageSql = (pageSize: number) => `WITH volume_page AS MATERIALIZED (
@@ -52,10 +58,8 @@ const moonPageSql = (pageSize: number) => `WITH volume_page AS MATERIALIZED (
  ORDER BY metric.volume_last_24h DESC,metric.market_id DESC LIMIT ${pageSize}
 ), candidates AS MATERIALIZED (
  SELECT p.market_id,p.volume_last_24h, m.event_id,
- (q_yes.best_ask BETWEEN ${MOON_MIN_ASK} AND ${MOON_MAX_ASK} AND q_yes.best_bid>0 AND q_yes.best_bid<q_yes.best_ask
- AND (q_yes.best_ask-q_yes.best_bid)*8<=q_yes.best_bid+q_yes.best_ask) AS cheap_yes,
- (q_no.best_ask BETWEEN ${MOON_MIN_ASK} AND ${MOON_MAX_ASK} AND q_no.best_bid>0 AND q_no.best_bid<q_no.best_ask
- AND (q_no.best_ask-q_no.best_bid)*8<=q_no.best_bid+q_no.best_ask) AS cheap_no
+ ${cheapSideSql("q_yes")} AS cheap_yes,
+ ${cheapSideSql("q_no")} AS cheap_no
  FROM volume_page p JOIN unified_markets m ON m.id=p.market_id
  JOIN polymarket_markets pm ON m.venue='polymarket' AND pm.id=m.venue_market_id
  LEFT JOIN unified_events e ON e.id=m.event_id
@@ -72,6 +76,41 @@ const moonPageSql = (pageSize: number) => `WITH volume_page AS MATERIALIZED (
  ORDER BY p.volume_last_24h DESC,p.market_id DESC`;
 export const MOON_PAGE_SQL = moonPageSql(MOON_QUOTE_SQL_PAGE);
 export const MOON_REPAIR_PAGE_SQL = moonPageSql(MOON_QUOTE_REPAIR_PAGE);
+
+// Nearest events are cheaper to diversify than dozens of sibling contracts.
+// The indexed expansion considers exact binary sides only after the family
+// search. Quotes here rank research work; they never replace live book proof.
+export const MOON_EVENT_ROUTE_SQL = `WITH candidate_family AS MATERIALIZED (
+ SELECT candidate.id, candidate.end_date, input_rank.topic_rank
+ FROM unnest($1::text[]) WITH ORDINALITY AS input_rank(event_id, topic_rank)
+ JOIN unified_events candidate ON candidate.id = input_rank.event_id
+ WHERE candidate.status = 'ACTIVE' AND candidate.venue = 'polymarket'
+   AND (candidate.end_date IS NULL OR candidate.end_date >= $2::timestamptz)
+)
+SELECT market_pick.id FROM candidate_family family
+JOIN LATERAL (
+ WITH family_page AS MATERIALIZED (
+   SELECT m.id, m.venue_market_id
+   FROM unified_markets m
+   WHERE m.event_id = family.id AND m.venue = 'polymarket' AND m.status = 'ACTIVE'
+     AND m.resolved_outcome IS NULL AND m.resolved_outcome_pct IS NULL
+     AND m.expiration_time >= $2::timestamptz
+     AND least(m.expiration_time,m.close_time,family.end_date) >= $2::timestamptz
+   ORDER BY m.expiration_time, m.id LIMIT ${REVERSE_MARKETS_PER_FAMILY}
+ )
+ SELECT m.id, row_number() OVER (ORDER BY m.id) AS family_pick
+ FROM family_page m
+ JOIN polymarket_markets venue_market ON venue_market.id = m.venue_market_id
+ JOIN LATERAL (${canonicalMarketTokenPairSql("m")}) tokens ON true
+ LEFT JOIN unified_token_top_latest quote_yes ON quote_yes.token_id = tokens.token_yes
+ LEFT JOIN unified_token_top_latest quote_no ON quote_no.token_id = tokens.token_no
+ WHERE venue_market.accepting_orders IS TRUE AND venue_market.closed IS NOT TRUE
+   AND venue_market.archived IS NOT TRUE AND venue_market.active IS NOT FALSE
+   AND (${cheapSideSql("quote_yes")} OR ${cheapSideSql("quote_no")})
+ ORDER BY m.id LIMIT ${REVERSE_MARKETS_PER_FACT}
+) market_pick ON true
+ORDER BY market_pick.family_pick, family.topic_rank, market_pick.id
+LIMIT ${REVERSE_MARKETS_PER_FACT}`;
 
 export type MoonCursor = { volume: string; id: string };
 const cursorFor = (r: Record<string, unknown>): MoonCursor => ({
@@ -138,7 +177,55 @@ type Cache = {
   ): Promise<[string[], string[]]>;
   marketVectors(keys: string[]): Promise<(Buffer | null)[]>;
   relatedPolymarket(g: EmbeddingGeneration, v: number[]): Promise<string[]>;
+  relatedPolymarketEvents?(
+    g: EmbeddingGeneration,
+    v: number[],
+  ): Promise<string[]>;
 };
+export async function moonReverseLookup(
+  reader: Pick<Cache, "relatedPolymarket" | "relatedPolymarketEvents">,
+  repo: Pick<DiscoveryRepository, "query">,
+  generation: EmbeddingGeneration,
+  vector: number[],
+  cutoff: string,
+) {
+  const [direct, events] = await Promise.allSettled([
+    reader.relatedPolymarket(generation, vector),
+    (async () => {
+      const eventIds = [
+        ...new Set(await reader.relatedPolymarketEvents?.(generation, vector)),
+      ].slice(0, REVERSE_EVENTS_PER_FACT);
+      const rows = eventIds.length
+        ? await repo.query(
+            MOON_EVENT_ROUTE_SQL,
+            [eventIds, cutoff],
+            MOON_QUOTE_TIMEOUT_MS,
+          )
+        : [];
+      return rows.flatMap((row) =>
+        typeof row.id === "string" ? [row.id] : [],
+      );
+    })(),
+  ]);
+  if (direct.status === "rejected" && events.status === "rejected")
+    throw direct.reason;
+  const marketIds = direct.status === "fulfilled" ? direct.value : [];
+  const eventIds = events.status === "fulfilled" ? events.value : [];
+  // Keep the combined hydrate bound unchanged. Preserve both perspectives
+  // when they have candidates and let the other use empty space.
+  const directIds = new Set(marketIds);
+  const eventOnly = eventIds.filter((id) => !directIds.has(id));
+  const routed = new Set(eventOnly.slice(0, REVERSE_MARKETS_PER_FACT / 2));
+  for (const id of [...marketIds, ...eventIds]) {
+    if (routed.size >= REVERSE_MARKETS_PER_FACT) break;
+    routed.add(id);
+  }
+  return {
+    ids: [...routed],
+    eventMatches: eventOnly.filter((id) => routed.has(id)).length,
+    partial: direct.status === "rejected" || events.status === "rejected",
+  };
+}
 export const norm = (v: readonly number[]) => Math.hypot(...v);
 export const cosineMoon = (
   a: readonly number[],
@@ -467,12 +554,14 @@ export async function collectMoonRetrieval(
   );
   const searchNews = newsBatch.selected;
   const matches = await Promise.allSettled(
-    searchNews.map((f) => reader.relatedPolymarket(generation, f.vector)),
+    searchNews.map((f) =>
+      moonReverseLookup(reader, repo, generation, f.vector, nextAfter),
+    ),
   );
   const routed = new Map<string, Set<string>>();
   matches.forEach((result, j) => {
     if (result.status !== "fulfilled") return;
-    for (const id of result.value) {
+    for (const id of result.value.ids) {
       const facts = routed.get(id) ?? new Set<string>();
       facts.add(searchNews[j].key);
       routed.set(id, facts);
@@ -535,7 +624,10 @@ export async function collectMoonRetrieval(
   // unsuitable neighbors. Give an empty route one bounded second look.
   matches.forEach((result, j) => {
     const key = searchNews[j].key;
-    if (result.status === "fulfilled" && !foundReverse.has(key))
+    if (
+      result.status === "fulfilled" &&
+      (result.value.partial || !foundReverse.has(key))
+    )
       recover.add(key);
   });
   // The vector can become visible ahead of the catalog row. Retry once,
@@ -575,6 +667,13 @@ export async function collectMoonRetrieval(
       : 0,
     reverseLookups: searchNews.length,
     reverseFailures: matches.filter((r) => r.status === "rejected").length,
+    reverseEventMatches: matches.reduce(
+      (n, r) => n + (r.status === "fulfilled" ? r.value.eventMatches : 0),
+      0,
+    ),
+    reversePartial: matches.filter(
+      (r) => r.status === "fulfilled" && r.value.partial,
+    ).length,
   };
 }
 export function moonLinkKey(idea: Idea) {

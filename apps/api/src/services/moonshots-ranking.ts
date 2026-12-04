@@ -245,6 +245,7 @@ export function dedupeMoonPairs(
 export type MoonNewsCursor = {
   generation: string;
   visited: string[];
+  routeVersion?: number;
   archiveAfter?: string;
   retry?: { key: string; revision: string }[];
 };
@@ -302,7 +303,13 @@ export function selectMoonReverseNews<T extends FactScope>(
         .slice(0, 24),
     ]),
   );
-  const visited = new Set(prior?.visited.slice(-4096) ?? []);
+  // The old checkpoints certify only a market-vector lookup, not the new
+  // event-family route. Replay through the same bounded consumer; keep the
+  // archive position and queued retry identities from the previous route.
+  const routeVersion = 2;
+  const visited = new Set(
+    prior?.routeVersion === routeVersion ? prior.visited.slice(-4096) : [],
+  );
   const done = (f: T) => visited.has(revisions.get(f.key) ?? "");
   const storyOf = (f: T) => stories?.get(f.key) ?? f.key;
   const seenStories = new Set(news.filter(done).map(storyOf));
@@ -369,6 +376,7 @@ export function selectMoonReverseNews<T extends FactScope>(
       );
       return {
         generation,
+        routeVersion,
         visited: [
           ...new Set([
             ...visited,
