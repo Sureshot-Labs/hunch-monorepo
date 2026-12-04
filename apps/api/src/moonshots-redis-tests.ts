@@ -12,6 +12,7 @@ import {
   ADMIT,
   SETTLE,
   PUT,
+  FACTUAL_LINK_PUT,
   PICK_LOG,
   POOL_PUT,
   SNAP_PUT,
@@ -165,6 +166,28 @@ try {
   );
   assert.equal(await r.hGet(k("otherday"), "micros"), "1040000");
   assert.equal(await run(PUT, ["lock", "snap"], ["wrong", "old", "1000"]), 0);
+  const hint = (linkKey: string, value: string, owner = "a") =>
+    run(
+      FACTUAL_LINK_PUT,
+      ["lock", linkKey, "facts"],
+      [owner, "vote", "60000", value],
+    );
+  assert.equal(await hint("fact-old", "old"), 1);
+  const seenHints = await r.lRange(k("facts"), 0, -1);
+  assert.equal(await hint("fact-new", "late"), 1);
+  assert.equal(await hint("fact-invalid", "invalid", "wrong"), 0);
+  const checkpoint = (owner: string) =>
+    run(
+      POOL_PUT,
+      ["lock", "pool", "generation", "facts"],
+      [owner, "pool", "5000", "gen2", ...seenHints],
+    );
+  assert.equal(await checkpoint("wrong"), 0);
+  assert.deepEqual(await r.lRange(k("facts"), 0, -1), ["old", "late"]);
+  assert.equal(await checkpoint("a"), 1);
+  assert.deepEqual(await r.lRange(k("facts"), 0, -1), ["late"]);
+  assert.equal(await r.get(k("fact-new")), "vote");
+  assert.equal(await r.get(k("fact-invalid")), null);
   assert.equal(
     await run(
       POOL_PUT,
@@ -203,6 +226,9 @@ try {
       "day",
       "otherday",
       "log",
+      "facts",
+      "fact-old",
+      "fact-new",
       "seen",
       ...Array.from({ length: 20 }, (_, i) => "d" + i),
     ].map(k),

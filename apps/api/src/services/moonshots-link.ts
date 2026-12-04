@@ -15,6 +15,7 @@ export const MOON_LINK_CHOICES = [
   "direct",
   "attention",
   "context_only",
+  "context_only_fact",
   "unrelated",
   "insufficient_evidence",
 ] as const;
@@ -46,12 +47,16 @@ const policy = [
   "Attention requires a real development already underway and one inference from its next observable update to attention for this side. That update need not already be announced or dated: for example, the close or extension of a named, ongoing pre-IPO funding round can put a specific reported IPO window back in the news, even if a delay itself is not evidence in favor and the listing remains uncertain. This only links to contracts whose exact windows include the stated window, not any narrower month or valuation bracket. Broad sector attention without a side-specific hook is context_only.",
   "Distinguish a mere date change from a reported change in the terms of a live financing. A documented repricing of the named company's own active round can be attention for a public valuation band in the same direction if the next actual financing terms could plausibly matter to that band. Do not equate private financing terms with the public close or claim the round has closed. A peer's IPO or price alone has no side-specific hook without an observed link to the named company.",
   "Do not transfer news across companies, actors, contracts or deadlines. Price moves alone are not facts that satisfy either route.",
+  "PRICE-ONLY VETO: if the article only reports prices, trading, odds or percentages moving, use context_only for the same topic. This applies to the underlying stock/crypto price as well as prediction odds. A forecast without a new external event, unchanged status, routine calendar, list, joke or hypothetical is also background. Otherwise, when rejecting a side, use context_only_fact for a dated real-world change involving the shared subject: an action, incident, attributed statement, formal release or measurable change outside the market. The alternative need not be named. Example: damage closes a port, but the contract asks about new tariffs. Check nearby shipping activity contracts; the closure does not prove a tariff change. Reported statements are attributed, not treated as independently confirmed. Unrelated actors or topics do not qualify.",
 ].join(" ");
 const criteria: Record<MoonLink, string> = {
   direct: "Dated specific fact and directional mechanism for this exact side.",
   attention:
     "One grounded inference to a concrete upcoming attention hook for this side.",
-  context_only: "Same theme or actor, but no side-specific mechanism or hook.",
+  context_only:
+    "Same-topic background. Price/odds alone, including asset-price moves.",
+  context_only_fact:
+    "New external incident, action or attributable change; not price/odds alone.",
   unrelated:
     "Wrong actor, contract, threshold, scope or known ineligible outcome deadline.",
   insufficient_evidence: "Too little reliable information to determine a link.",
@@ -111,9 +116,9 @@ export function linkRequest(ideas: Idea[], now: number) {
         {
           type: "choice",
           instructions:
-            "Classify only state.pairs.p" +
+            "Classify p" +
             n +
-            " using its indexed full rules and article in state.rules and state.sources. Use state.policy. Each question is independent.",
+            " using its indexed rules and source. Apply state.policy independently.",
           criteria,
         },
       ]),

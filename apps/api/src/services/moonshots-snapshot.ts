@@ -39,6 +39,7 @@ function status(
   return [
     "catalog_warming",
     "link_pending",
+    "reroute_pending",
     "news_unavailable",
     "market_scan_pending",
     "book_unavailable",

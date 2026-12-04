@@ -41,6 +41,10 @@ import {
   LISTINGS_SQL,
   NOTES_SQL,
 } from "./services/moonshots-source.js";
+import {
+  MOON_EVENT_ROUTE_SQL,
+  MOON_REROUTE_EVENT_SQL,
+} from "./services/moonshots-retrieval.js";
 const migration = readFileSync(
   new URL(
     "../../../packages/db/migrations/0306_moonshots_model_admission.sql",
@@ -181,6 +185,8 @@ console.log(
         ") AS ledger_status)=40000",
     ),
     "EXPLAIN (ANALYZE, BUFFERS) " + ADMISSION_STATUS_SQL + ";",
+    "CREATE TEMP TABLE ai_notes(id bigint primary key, model_meta jsonb, note_type text, status text, created_at timestamptz, producer_type text);",
+    "CREATE TEMP TABLE ai_note_targets(note_id bigint, target_kind text, target_id text);",
     "PREPARE news AS " + NOTES_SQL + ";",
     "EXECUTE news(now());",
     "CREATE TEMP TABLE unified_events(id text primary key,end_date timestamptz);",
@@ -195,7 +201,30 @@ console.log(
     check(
       "(SELECT array_agg(id ORDER BY id) FROM result_scope WHERE event_id <> 'crowded')=ARRAY['future','missing','unknown']",
     ),
-    "DROP TABLE pg_temp.unified_events, pg_temp.unified_markets;",
+    "ALTER TABLE pg_temp.unified_events ADD COLUMN status text DEFAULT 'ACTIVE', ADD COLUMN venue text DEFAULT 'polymarket';",
+    "ALTER TABLE pg_temp.unified_markets ADD COLUMN venue_market_id text, ADD COLUMN resolved_outcome_pct numeric, ADD COLUMN close_time timestamptz;",
+    "CREATE TEMP TABLE polymarket_markets(id text primary key, accepting_orders boolean, closed boolean, archived boolean, active boolean);",
+    "CREATE TEMP TABLE unified_market_tokens(market_id text, outcome_side text, token_id text, updated_at timestamptz);",
+    "CREATE TEMP TABLE unified_token_top_latest(token_id text primary key,best_ask numeric,best_bid numeric);",
+    "INSERT INTO unified_events(id,end_date) VALUES ('reroute',now()+interval '100 days');",
+    "INSERT INTO unified_markets(id,event_id,venue,status,expiration_time,venue_market_id) SELECT sample_id,'reroute','polymarket','ACTIVE',now()+interval '90 days',sample_id FROM unnest(ARRAY['cheap','unquoted','costly','disabled','closed_soon']) AS fixtures(sample_id);",
+    "UPDATE unified_markets SET close_time=now()+interval '6 days' WHERE id='closed_soon';",
+    "INSERT INTO polymarket_markets SELECT id,id <> 'disabled',false,false,true FROM unified_markets WHERE event_id='reroute';",
+    "INSERT INTO unified_market_tokens SELECT market_row.id,side_row.outcome_side,market_row.id||side_row.outcome_side,now() FROM unified_markets AS market_row CROSS JOIN unnest(ARRAY['YES','NO']) AS side_row(outcome_side) WHERE market_row.event_id='reroute';",
+    "INSERT INTO unified_token_top_latest VALUES ('cheapYES',0.02,0.019),('cheapNO',0.981,0.98),('costlyYES',0.8,0.79),('costlyNO',0.21,0.2);",
+    "PREPARE reverse_ordinary AS " + MOON_EVENT_ROUTE_SQL + ";",
+    "PREPARE reverse_reroute AS " + MOON_REROUTE_EVENT_SQL + ";",
+    "CREATE TEMP TABLE ordinary_routes AS EXECUTE reverse_ordinary(ARRAY['reroute'],now()+interval '7 days');",
+    "CREATE TEMP TABLE factual_routes AS EXECUTE reverse_reroute(ARRAY['reroute'],now()+interval '7 days');",
+    check(
+      "(SELECT array_agg(id ORDER BY id) FROM ordinary_routes)=ARRAY['cheap']",
+    ),
+    check(
+      "(SELECT array_agg(id ORDER BY id) FROM factual_routes)=ARRAY['cheap','unquoted']",
+    ),
+    "EXPLAIN (ANALYZE, BUFFERS) EXECUTE reverse_reroute(ARRAY['reroute'],now()+interval '7 days');",
+    "ALTER TABLE pg_temp.unified_events ADD COLUMN title text;",
+    "ALTER TABLE pg_temp.unified_markets ADD COLUMN created_at_db timestamptz;",
     "PREPARE listing AS " + LISTINGS_SQL + ";",
     "EXECUTE listing(now(),'');",
     "ROLLBACK;",

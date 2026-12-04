@@ -82,7 +82,8 @@ export const MOON_PRIORITY_PAGE_SQL = moonPageSql(2 * MOON_QUOTE_SQL_PAGE);
 // Nearest events are cheaper to diversify than dozens of sibling contracts.
 // The indexed expansion considers exact binary sides only after the family
 // search. Quotes here rank research work; they never replace live book proof.
-export const MOON_EVENT_ROUTE_SQL = `WITH candidate_family AS MATERIALIZED (
+function moonEventRouteSql(allowMissingTop: boolean) {
+  return `WITH candidate_family AS MATERIALIZED (
  SELECT candidate.id, candidate.end_date, input_rank.topic_rank
  FROM unnest($1::text[]) WITH ORDINALITY AS input_rank(event_id, topic_rank)
  JOIN unified_events candidate ON candidate.id = input_rank.event_id
@@ -108,11 +109,14 @@ JOIN LATERAL (
  LEFT JOIN unified_token_top_latest quote_no ON quote_no.token_id = tokens.token_no
  WHERE venue_market.accepting_orders IS TRUE AND venue_market.closed IS NOT TRUE
    AND venue_market.archived IS NOT TRUE AND venue_market.active IS NOT FALSE
-   AND (${cheapSideSql("quote_yes")} OR ${cheapSideSql("quote_no")})
+   AND (${cheapSideSql("quote_yes")} OR ${cheapSideSql("quote_no")}${allowMissingTop ? " OR quote_yes.best_ask IS NULL OR quote_yes.best_bid IS NULL OR quote_no.best_ask IS NULL OR quote_no.best_bid IS NULL" : ""})
  ORDER BY m.id LIMIT ${REVERSE_MARKETS_PER_FACT}
 ) market_pick ON true
 ORDER BY market_pick.family_pick, family.topic_rank, market_pick.id
 LIMIT ${REVERSE_MARKETS_PER_FACT}`;
+}
+export const MOON_EVENT_ROUTE_SQL = moonEventRouteSql(false);
+export const MOON_REROUTE_EVENT_SQL = moonEventRouteSql(true);
 
 export type MoonCursor = { volume: string; id: string };
 const cursorFor = (r: Record<string, unknown>): MoonCursor => ({
@@ -284,6 +288,30 @@ function sourceFact(raw: string | null, now: number) {
 }
 function currentRevision(raw: string | null | undefined, id: string) {
   return raw == null || json(raw).id === id;
+}
+export async function readMoonRerouteNews(
+  reader: Pick<Cache, "mGet">,
+  generation: EmbeddingGeneration,
+  idea: Idea,
+  now: number,
+): Promise<MoonNews | "missing_vector" | null> {
+  const key = idea.evidenceKey;
+  if (!key || idea.facts.length !== 1) return null;
+  const [doc, revision, rawVector] = await reader.mGet([
+    EVIDENCE_PREFIX + key,
+    mapEvidenceUrlKey(idea.facts[0].url),
+    embeddingCachePrefix(generation) + ":news:" + key,
+  ]);
+  const f = sourceFact(doc ?? null, now);
+  if (
+    !f ||
+    f.url !== idea.facts[0].url ||
+    !currentRevision(revision, key) ||
+    ideaDigest(idea.card, [f]) !== idea.digest
+  )
+    return null;
+  const v = parseEmbeddingVector(json(rawVector), generation);
+  return v && norm(v) ? { ...f, key, vector: v } : "missing_vector";
 }
 export async function confirmedPreviousMoonIdeas(
   reader: Pick<Cache, "mGet">,
@@ -709,6 +737,7 @@ export async function collectMoonRetrieval(
     cards: cards.length,
     marketsWithVectors: markets.size,
     generation: generation.id,
+    activeGeneration: generation,
     sourceAt: now,
     mapSourceAt: Date.parse(String(json(mapRaw).generatedAt ?? "")) || null,
     searchGaps: Array.isArray(json(mapRaw).calls)

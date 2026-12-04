@@ -53,6 +53,14 @@ import {
   type MoonNewsCursor,
 } from "./moonshots-ranking.js";
 import { moonStore, PREFIX } from "./moonshots-store.js";
+import {
+  collectMoonReroutes,
+  MAX_DEFERRED_ALTERNATES,
+  MAX_PENDING_FACTS,
+  readMoonRerouteHint,
+  type MoonReroutePending,
+  type MoonRerouteReceipt,
+} from "./moonshots-reroute.js";
 type Store = Awaited<ReturnType<typeof moonStore>>;
 const SCAN_VERSION = 6;
 type PoolState = {
@@ -64,6 +72,9 @@ type PoolState = {
   written: number;
   sourceAt: number;
   ideas: Idea[];
+  rerouteReceipts?: MoonRerouteReceipt[];
+  reroutePending?: MoonReroutePending[];
+  rerouteDeferred?: Idea[];
   total: number;
   diagnostic: Record<string, number>;
   searchGaps: number;
@@ -207,9 +218,10 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     prev =
       parsed && [5, SCAN_VERSION].includes(parsed.scanVersion) ? parsed : null;
   const now = Date.now();
+  const previous = [...(prev?.ideas ?? []), ...(prev?.rerouteDeferred ?? [])];
   // Preserve already linked ideas while we rotate the indexed market page. A
   // late crawl must never replace a currently publishable exact-side decision.
-  const [next, previousLive] = await Promise.all([
+  const [next, previousLive, factualHints] = await Promise.all([
     collectMoonRetrieval(
       s,
       repo,
@@ -217,9 +229,10 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       now,
       prev?.newsCursor ?? null,
     ),
-    confirmLiveMoonIdeas(s, prev?.ideas ?? [], false),
+    confirmLiveMoonIdeas(s, previous, false),
+    s.factualHints(),
   ]);
-  const prior = (prev?.ideas ?? []).flatMap((i) => {
+  const prior = previous.flatMap((i) => {
     const live = previousLive.get(i.digest);
     return live
       ? [
@@ -231,9 +244,17 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
         ]
       : [];
   });
-  const candidates = [
-    ...new Map([...prior, ...next.ideas].map((i) => [i.digest, i])).values(),
-  ];
+  const candidatesByDigest = new Map<string, Idea>(
+    prior.map((i) => [i.digest, i]),
+  );
+  for (const i of next.ideas) {
+    const retained = candidatesByDigest.get(i.digest);
+    candidatesByDigest.set(
+      i.digest,
+      retained?.rerouted ? { ...i, rerouted: true } : i,
+    );
+  }
+  const candidates = [...candidatesByDigest.values()];
   const links: (string | null)[] = [];
   const decisions: (string | null)[] = [];
   for (let i = 0; i < candidates.length; i += 72) {
@@ -245,9 +266,14 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     links.push(...j);
     decisions.push(...d);
   }
-  const yes: Idea[] = [],
-    newPairs: Idea[] = [],
+  const takenHints = factualHints.slice(
+    0,
+    Math.max(0, MAX_PENDING_FACTS - (prev?.reroutePending?.length ?? 0)),
+  );
+  let newPairs: Idea[] = [],
     overflow: Idea[] = [];
+  const yes: Idea[] = [],
+    rerouteSeeds = takenHints.flatMap(readMoonRerouteHint);
   const fresh = new Set(next.ideas.map((i) => i.digest));
   const pinned: Idea[] = [];
   let linkRejected = 0,
@@ -270,6 +296,27 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     }
     (fresh.has(i.digest) ? newPairs : overflow).push(i);
   });
+  const reroute = await collectMoonReroutes({
+    reader: s,
+    repo,
+    generation: next.activeGeneration,
+    seeds: rerouteSeeds,
+    pending: prev?.reroutePending,
+    receipts: prev?.rerouteReceipts ?? [],
+    linkPrefix: PREFIX + "j:",
+    // Reserve room for all alternatives this sweep can discover. Never write
+    // a completion receipt if the full result cannot be checkpointed.
+    alternateCapacity:
+      MAX_DEFERRED_ALTERNATES -
+      [...yes, ...overflow, ...newPairs].filter((i) => i.rerouted).length,
+    now,
+  });
+  const reroutedDigests = new Set(reroute.ideas.map((i) => i.digest));
+  newPairs = [
+    ...newPairs.filter((i) => !reroutedDigests.has(i.digest)),
+    ...reroute.ideas,
+  ];
+  overflow = overflow.filter((i) => !reroutedDigests.has(i.digest));
   const rank = (ideas: Idea[]) => {
     return diverseEditorialOrder(ideas, (i) => leadKeys(i)[0] ?? i.digest);
   };
@@ -287,15 +334,45 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
   const keep = (i: Idea) => deduped.has(i.digest);
   const books = await readDepth(s, yes.filter(keep), now, 2 * IDEAS_MS);
   const rankedYes = rank(yes.filter(keep));
+  const deferredOrder = new Map(
+    (prev?.rerouteDeferred ?? []).map((i, n) => [i.digest, n]),
+  );
+  const oldestDeferredFirst = (a: Idea, b: Idea) =>
+    (deferredOrder.get(a.digest) ?? Number.MAX_SAFE_INTEGER) -
+    (deferredOrder.get(b.digest) ?? Number.MAX_SAFE_INTEGER);
   const isUnchecked = (i: Idea) =>
     !books.has(i.card.selection.instrument?.tokenId ?? "");
-  const linked = [
+  const linkedInOrder = [
     ...rankedYes.filter(isUnchecked),
     ...rankedYes.filter((i) => !isUnchecked(i)),
+  ];
+  const linkedAlternates = linkedInOrder
+    .filter((i) => i.rerouted)
+    .sort(oldestDeferredFirst);
+  // Give accepted alternatives that missed the previous shortlist room for
+  // depth/Sol within the same linked cap, without displacing publish pins.
+  const linked = [
+    ...new Map(
+      [
+        ...linkedAlternates
+          .filter(
+            (i) => deferredOrder.has(i.digest) && !pinnedDigests.has(i.digest),
+          )
+          .slice(0, 4),
+        ...linkedInOrder,
+      ].map((i) => [i.digest, i]),
+    ).values(),
   ].slice(0, 20);
+  // Carry price/Jev-pending alternates across the scan boundary too. Their
+  // source may be outside the current archive page and a receipt deliberately
+  // prevents rediscovery. Prefer the already waiting pairs before adding more.
+  const alternatives = rank(
+    [...overflow, ...newPairs].filter((i) => i.rerouted && keep(i)),
+  ).sort(oldestDeferredFirst);
   const backlog = [
     ...new Map(
       [
+        ...alternatives.slice(0, 6),
         ...rank(overflow.filter(keep)).slice(0, 8),
         ...rank(newPairs.filter(keep)).slice(0, 18),
         ...rank(newPairs.filter(keep)),
@@ -310,6 +387,10 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       ]),
     ).values(),
   ].slice(0, 48);
+  const included = new Set(ideas.map((i) => i.digest));
+  const rerouteDeferred = [...linkedAlternates, ...alternatives]
+    .filter((i) => !included.has(i.digest))
+    .sort(oldestDeferredFirst);
   const state: PoolState = {
     scanVersion: SCAN_VERSION,
     cursor: next.cursor,
@@ -319,6 +400,9 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     sourceAt: next.sourceAt,
     written: Date.now(),
     ideas,
+    rerouteReceipts: reroute.receipts,
+    reroutePending: reroute.pending,
+    rerouteDeferred,
     total: next.cards,
     diagnostic: {
       market_page: next.scanned,
@@ -335,6 +419,15 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       source_reverse_event_matches: next.reverseEventMatches,
       source_reverse_partial: next.reversePartial,
       link_rejected: linkRejected,
+      reroute_facts_checked: reroute.attempted,
+      reroute_pairs: reroute.ideas.length,
+      reroute_failed: reroute.failures,
+      reroute_pending:
+        reroute.pending.length +
+        rerouteDeferred.length +
+        factualHints.length -
+        takenHints.length,
+      reroute_dropped: reroute.dropped,
       screen_editorial_skip: editorRejected,
       ...(next.news.length ? {} : { news_unavailable: 1 }),
       source_search_gaps: next.searchGaps,
@@ -350,7 +443,7 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     searchGaps: 0,
   };
   if (!signal.aborted)
-    await s.pool(owner, state.id, JSON.stringify(state), 2 * DAY);
+    await s.pool(owner, state.id, JSON.stringify(state), 2 * DAY, takenHints);
 }
 async function confirmLiveMoonIdeas(
   s: Store,

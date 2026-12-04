@@ -83,17 +83,23 @@ import {
   moonLinkKey,
   moonReverseLookup,
   moonTopEligible,
+  MOON_REROUTE_EVENT_SQL,
   readMoonMarketPage,
   readMoonPriorityPage,
   selectMoonCatalogPage,
   retrievalIdeas,
 } from "./services/moonshots-retrieval.js";
+import {
+  collectMoonReroutes,
+  readMoonRerouteHint,
+} from "./services/moonshots-reroute.js";
 import { DEFAULT_JEV_MODEL } from "./lib/jev-model-identity.js";
 import { LEGACY_EMBEDDING_GENERATION } from "@hunch/embeddings";
 import {
   moonDepthKey,
   moonTopRejection,
   parseMoonEvidence,
+  resolvePolymarketMarketAssets,
   type MoonEvidence,
 } from "@hunch/shared";
 import {
@@ -969,14 +975,18 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
       Response.json({
         model: DEFAULT_JEV_MODEL,
         usage: { cost: 0.00016 },
-        answers: { p0: answer("attention"), p1: answer("unrelated") },
+        answers: { p0: answer("attention"), p1: answer("context_only_fact") },
       }),
   );
-  assert.deepEqual(response.links, ["attention", "unrelated"]);
+  assert.deepEqual(response.links, ["attention", "context_only_fact"]);
   assert.equal(response.costMicros, 160);
   assert.equal(moonLinkAccepted(readMoonLink('{"link":"attention"}')), true);
   assert.equal(
     moonLinkAccepted(readMoonLink('{"link":"context_only"}')),
+    false,
+  );
+  assert.equal(
+    moonLinkAccepted(readMoonLink('{"link":"context_only_fact"}')),
     false,
   );
   const partial = await linkMoonshots(
@@ -1510,6 +1520,246 @@ for (const flag of [null, undefined])
       ?.acceptanceUnknown,
     true,
   );
+{
+  const row = (id: string, side: "YES" | "NO", ask?: string) => ({
+    ...nativeRow,
+    id: `polymarket:${id}`,
+    event_id: "polymarket:family",
+    event_title: "Shipping activity through the strait",
+    side,
+    token_id: `${id}${side === "YES" ? "1" : "2"}`,
+    metadata: {
+      polymarketProtocol: resolvePolymarketMarketAssets({
+        version: "v1",
+        conditionId: "0x" + "1".repeat(64),
+        clobTokenIds: [`${id}1`, `${id}2`],
+        outcomes: ["Yes", "No"],
+      }),
+    },
+    pm_accepting_orders: true,
+    best_bid: ask ? (ask === "0.99" ? "0.98" : "0.019") : null,
+    best_ask: ask ?? null,
+    quote_at: iso(now),
+  });
+  const sourceCard = moonCandidate(row("123", "YES", "0.02"), now);
+  assert.ok(sourceCard);
+  const f = {
+    ...facts[0],
+    headline: "Port authority suspends ship transits",
+    summary:
+      "The port authority announced a temporary suspension after a collision.",
+  };
+  const seed = {
+    card: baseCard.parse(sourceCard.card),
+    facts: [f],
+    evidenceKey: "route-fact",
+    score: 0.6,
+    digest: ideaDigest(baseCard.parse(sourceCard.card), [f]),
+  };
+  const candidateRows = [
+    row("123", "YES", "0.02"),
+    row("123", "NO", "0.02"),
+    row("124", "YES"),
+    row("124", "NO"),
+    row("125", "YES", "0.99"),
+    row("126", "NO"),
+    row("127", "YES", "0.02"),
+    row("128", "YES"),
+  ];
+  const terminal = moonCandidate(candidateRows[6], now);
+  assert.ok(terminal);
+  const terminalDigest = ideaDigest(baseCard.parse(terminal.card), [f]);
+  const cached = moonCandidate(candidateRows[5], now);
+  assert.ok(cached);
+  const cachedDigest = ideaDigest(baseCard.parse(cached.card), [f]);
+  const routedKey = (digest: string) => "j:" + moonLinkKey({ ...seed, digest });
+  const doc = (fact: typeof f) =>
+    JSON.stringify({ ...fact, sourceUrl: fact.url, confirmation: "confirmed" });
+  const vector = JSON.stringify([
+    1,
+    ...Array(LEGACY_EMBEDDING_GENERATION.dimensions - 1).fill(0),
+  ]);
+  const evidence = new Map([[seed.evidenceKey, f]]);
+  let queries = 0;
+  const args = {
+    reader: {
+      mGet: async (keys: string[]) =>
+        keys[0]?.startsWith("ai:map_search:v1:evidence:")
+          ? (() => {
+              const key = keys[0].split(":").at(-1) ?? "";
+              const fact = evidence.get(key);
+              return fact
+                ? [doc(fact), JSON.stringify({ id: key }), vector]
+                : [null, null, null];
+            })()
+          : keys.map((k) =>
+              k === routedKey(terminalDigest)
+                ? '{"link":"context_only_fact"}'
+                : k === routedKey(cachedDigest)
+                  ? '{"link":"attention"}'
+                  : null,
+            ),
+      relatedPolymarket: async () => ["polymarket:128"],
+      relatedPolymarketEvents: async () => ["polymarket:neighbors"],
+    },
+    repo: {
+      query: async (sql: string, params: unknown[], timeout?: number) => {
+        queries++;
+        assert.equal(sql, MOON_REROUTE_EVENT_SQL);
+        assert.deepEqual(params, [
+          ["polymarket:family", "polymarket:neighbors"],
+          iso(now + 7 * DAY),
+        ]);
+        assert.equal(timeout, 15_000);
+        return candidateRows.slice(2, 7).map((r) => ({ id: r.id }));
+      },
+      marketCards: async (ids: string[]) =>
+        candidateRows.filter((r) => ids.includes(r.id)),
+    },
+    generation: LEGACY_EMBEDDING_GENERATION,
+    seeds: [seed, { ...seed }],
+    receipts: [],
+    linkPrefix: "j:",
+    now,
+  };
+  const out = await collectMoonReroutes(args);
+  assert.deepEqual(readMoonRerouteHint(JSON.stringify(seed)), [seed]);
+  assert.deepEqual(readMoonRerouteHint('{"digest":"incomplete"}'), []);
+  assert.equal(out.attempted, 1);
+  assert.equal(queries, 1);
+  assert.equal(out.receipts.length, 1);
+  assert.deepEqual(
+    out.ideas.map((i) => [i.card.market.marketId, i.card.selection.side]),
+    [
+      ["polymarket:123", "NO"],
+      ["polymarket:124", "NO"],
+      ["polymarket:126", "NO"],
+    ],
+  );
+  assert.ok(
+    out.ideas.every(
+      (i) =>
+        i.rerouted && i.facts[0] === f && i.evidenceKey === seed.evidenceKey,
+    ),
+  );
+  assert.equal(out.ideas.filter((i) => moonTopEligible(i, now)).length, 1);
+  assert.equal(
+    (await collectMoonReroutes({ ...args, receipts: out.receipts })).attempted,
+    0,
+  );
+  const missing = await collectMoonReroutes({
+    ...args,
+    reader: { ...args.reader, mGet: async () => [null, null, null] },
+  });
+  assert.equal(missing.ideas.length, 0);
+  assert.equal(missing.pending.length, 0);
+  const missingVector = await collectMoonReroutes({
+    ...args,
+    reader: {
+      ...args.reader,
+      mGet: async () => [
+        doc(f),
+        JSON.stringify({ id: seed.evidenceKey }),
+        null,
+      ],
+    },
+  });
+  assert.deepEqual(missingVector.pending, [{ seed, retried: true }]);
+  assert.equal(missingVector.receipts.length, 0);
+  const atCapacity = await collectMoonReroutes({
+    ...args,
+    alternateCapacity: 2,
+  });
+  assert.deepEqual(atCapacity.pending, [{ seed, retried: false }]);
+  assert.equal(atCapacity.attempted, 0);
+  assert.equal(
+    (await collectMoonReroutes({ ...args, seeds: [out.ideas[0]] })).attempted,
+    0,
+  );
+  assert.equal(queries, 1);
+  const temporary = await collectMoonReroutes({
+    ...args,
+    repo: {
+      ...args.repo,
+      query: async () => {
+        throw Error("timeout");
+      },
+    },
+  });
+  assert.deepEqual(temporary.pending, [{ seed, retried: true }]);
+  assert.equal(temporary.receipts.length, 0);
+  assert.deepEqual(
+    (
+      await collectMoonReroutes({
+        ...args,
+        seeds: [],
+        pending: temporary.pending,
+      })
+    ).ideas,
+    out.ideas,
+  );
+  const partial = await collectMoonReroutes({
+    ...args,
+    reader: {
+      ...args.reader,
+      relatedPolymarket: async () => {
+        throw Error("Qwen timeout");
+      },
+    },
+  });
+  assert.equal(partial.ideas.length, 0);
+  assert.equal(partial.receipts.length, 0);
+  assert.deepEqual(partial.pending, [{ seed, retried: true }]);
+  const staleOpposite = {
+    ...row("123", "NO", "0.99"),
+    quote_at: iso(now - 120_000),
+  };
+  const stale = await collectMoonReroutes({
+    ...args,
+    repo: { ...args.repo, marketCards: async () => [staleOpposite] },
+  });
+  assert.equal(stale.ideas.length, 1);
+  assert.equal(moonTopEligible(stale.ideas[0], now), false);
+  const freshCostly = await collectMoonReroutes({
+    ...args,
+    repo: { ...args.repo, marketCards: async () => [row("123", "NO", "0.99")] },
+  });
+  assert.equal(freshCostly.ideas.length, 0);
+  const extras = [
+    {
+      ...f,
+      headline: "Minister suspends highway patrols",
+      summary: "All patrols stood down after a budget freeze.",
+    },
+    {
+      ...f,
+      headline: "Bank chief resigns",
+      summary: "The bank board appointed an interim governor.",
+    },
+  ].map((fact, n) => {
+    const key = `archive-${n}`;
+    const article = { ...fact, url: new URL(key, f.url).href };
+    evidence.set(key, article);
+    return {
+      ...seed,
+      evidenceKey: key,
+      facts: [article],
+      digest: ideaDigest(seed.card, [article]),
+    };
+  });
+  const full = await collectMoonReroutes({ ...args, seeds: [seed, ...extras] });
+  assert.equal(full.attempted, 2);
+  assert.equal(full.pending.length, 1);
+  const rotated = await collectMoonReroutes({
+    ...args,
+    seeds: [],
+    pending: full.pending,
+    receipts: full.receipts,
+  });
+  assert.equal(rotated.attempted, 1);
+  assert.equal(rotated.pending.length, 0);
+  assert.equal(rotated.receipts.length, 3);
+}
 for (const [usd, max] of [
   [0, 0],
   [0.03, 0],
@@ -2685,6 +2935,27 @@ assert.equal(
 assert.equal(
   makeMoonSnapshot([], books, live, [], now, now, 0).status,
   "no_qualifying_picks",
+);
+assert.equal(
+  makeMoonSnapshot(
+    [],
+    books,
+    live,
+    [],
+    now,
+    now,
+    0,
+    0,
+    0,
+    0,
+    0,
+    false,
+    new Set(),
+    {
+      reroute_pending: 1,
+    },
+  ).status,
+  "checking",
 );
 assert.throws(() => readableSnapshot(JSON.stringify(snap), now + 90000));
 assert.equal(

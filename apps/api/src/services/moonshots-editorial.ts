@@ -162,7 +162,15 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
     const pack = () => {
       if (!canLink) return [];
       const eligible = allEligible();
-      const rank = (ideas: Idea[]) => diverseEditorialOrder(ideas, storyOf);
+      const rank = (ideas: Idea[]) => {
+        const ordered = diverseEditorialOrder(ideas, storyOf);
+        const alternate = ordered.find((i) => i.rerouted);
+        // Give a ready reroute one place ahead of ordinary candidates, not a
+        // separate model call or a budget outside the existing sweep.
+        return alternate
+          ? [alternate, ...ordered.filter((i) => i !== alternate)]
+          : ordered;
+      };
       if (round !== LATE_LINK_STORY)
         return packMoonLinks(rank(eligible), Date.now(), storyOf);
       const late = eligible.filter(isLate);
@@ -430,19 +438,27 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
         // Pair results are content-addressed, never tied to a changing pool id.
         // A stale lease may not write either old votes or editorial decisions.
         for (const [j, link] of result.links.entries()) {
-          if (link && !signal.aborted)
-            await s.put(
+          if (!link || signal.aborted) continue;
+          const idea = current[j];
+          const key = "j:" + moonLinkKey(idea);
+          const value = JSON.stringify({ link });
+          if (link === "context_only_fact" && !idea.rerouted)
+            await s.factualLink(
               owner,
-              "j:" + moonLinkKey(current[j]),
-              JSON.stringify({ link }),
+              key,
+              value,
               14 * DAY,
+              JSON.stringify(idea),
             );
+          else await s.put(owner, key, value, 14 * DAY);
         }
         console.info("[moonshots] linking", {
           round: round === LINK_STORY ? 1 : 2,
           pairs: current.length,
           direct: result.links.filter((x) => x === "direct").length,
           attention: result.links.filter((x) => x === "attention").length,
+          factualContext: result.links.filter((x) => x === "context_only_fact")
+            .length,
           result: result.error ?? "ok",
           costMicros: result.costMicros,
         });
