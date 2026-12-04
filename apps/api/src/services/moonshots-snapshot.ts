@@ -38,6 +38,9 @@ function status(
   if (items.length) return "ready";
   return [
     "catalog_warming",
+    "link_pending",
+    "news_unavailable",
+    "market_scan_pending",
     "book_unavailable",
     "invalid_book",
     "model_unavailable",

@@ -1,6 +1,13 @@
 import { traderRedisCommand } from "./trader-collection-service.js";
 import { RESERVE_MICROS } from "./moonshots-policy.js";
 import { moonDemandKey, moonUrgentDemandKey } from "@hunch/shared";
+import { RESP_TYPES } from "redis";
+import {
+  embeddingIndex,
+  embeddingKey,
+  embeddingVectorBuffer,
+  type EmbeddingGeneration,
+} from "@hunch/embeddings";
 import {
   enqueuePriceRefreshTokens,
   type PriceRefreshRedis,
@@ -44,6 +51,59 @@ export async function moonStore(lane: string) {
     get: (k: string) => op(() => r.get(k)),
     mGet: (k: string[]) =>
       k.length ? op(() => r.mGet(k)) : Promise.resolve([]),
+    recent: (key: string, limit: number) => op(() => r.zRange(key, -limit, -1)),
+    marketVectors: (keys: string[]) => {
+      const binary = r.withTypeMapping({ [RESP_TYPES.BLOB_STRING]: Buffer });
+      return op(() =>
+        Promise.all(keys.map((key) => binary.hGet(key, "embedding"))),
+      );
+    },
+    relatedPolymarket: async (g: EmbeddingGeneration, v: number[]) => {
+      const raw = await op(() =>
+        r.sendCommand([
+          "FT.SEARCH",
+          embeddingIndex(g, "market"),
+          "(@status:{ACTIVE} @venue:{polymarket})=>[KNN 8 @embedding $vec AS score]",
+          "PARAMS",
+          "2",
+          "vec",
+          embeddingVectorBuffer(v, g),
+          "SORTBY",
+          "score",
+          "RETURN",
+          "1",
+          "score",
+          "LIMIT",
+          "0",
+          "8",
+          "TIMEOUT",
+          "250",
+          "DIALECT",
+          "2",
+        ]),
+      );
+      const prefix = embeddingKey(g, "market", "");
+      return Array.isArray(raw)
+        ? raw
+            .filter((_, idx) => idx % 2 === 1)
+            .map(String)
+            .filter((k) => k.startsWith(prefix + "polymarket:"))
+            .map((k) => k.slice(prefix.length))
+            .slice(0, 8)
+        : [];
+    },
+    requestPrice: (ids: string[], cap: number, maxQueueSize: number) =>
+      ids.length
+        ? op(() =>
+            enqueuePriceRefreshTokens(r as unknown as PriceRefreshRedis, {
+              tokenIds: ids,
+              venue: "polymarket",
+              priority: "normal",
+              maxQueueSize,
+              maxTokens: cap,
+            }),
+          )
+        : Promise.resolve(),
     requestDepth: async (
       ids: string[],
       cap: number,

@@ -7,6 +7,7 @@ import { buildOpenRouterReasoningOptions } from "../lib/openrouter-reasoning.js"
 import {
   DAY,
   decisionSchema,
+  explicitOutcomeCutoff,
   publishable,
   type Decision,
   type Idea,
@@ -32,7 +33,12 @@ export function modelInput(idea: Idea, now: number) {
     side: selection.side,
     label: selection.outcomeLabel,
     deadline: timing.closeAt ?? timing.marketEndAt,
+    outcomeCutoff: explicitOutcomeCutoff(
+      market.title,
+      market.resolutionCondition,
+    ),
     rules: market.resolutionCondition,
+    linkHint: idea.link ?? null,
     sources: idea.facts.map((f, i) => ({ i, ...f })),
   });
   // Byte ceiling also upper bounds text tokens; leave headroom for schema and framing.
@@ -100,6 +106,22 @@ export async function evaluateMoonshot(
     const d = decisionSchema.parse(JSON.parse(raw.choices[0].message.content));
     if (d.action === "publish") {
       if (!publishable(d, idea.facts, now)) throw Error("unverified");
+      if (idea.link === "attention" && d.driver === "outcome")
+        return {
+          decision: {
+            ...d,
+            action: "skip",
+            driver: "none",
+            trend: "",
+            next: "",
+            invalidatedBy: "",
+            sourceIndexes: [],
+            reviewBy: "",
+            reason:
+              "The editor could not publish this attention-only link without claiming directional outcome evidence.",
+          },
+          costMicros,
+        };
       d.reviewBy = new Date(
         Math.min(
           Date.parse(d.reviewBy),

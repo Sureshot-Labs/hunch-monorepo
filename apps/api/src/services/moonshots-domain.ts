@@ -26,6 +26,8 @@ export type Idea = {
   facts: Fact[];
   score: number;
   digest: string;
+  evidenceKey?: string;
+  link?: "direct" | "attention";
   acceptanceUnknown?: boolean;
   quote?: { bid: string | null; ask: string | null; asOf: string | null };
 };
@@ -110,7 +112,12 @@ export function cleanFacts(rows: Fact[], now: number) {
     });
 }
 export function eligibleCard(c: Base, now: number) {
-  const end = [c.timing.closeAt, c.timing.marketEndAt, c.timing.eventEndAt]
+  const end = [
+    c.timing.closeAt,
+    c.timing.marketEndAt,
+    c.timing.eventEndAt,
+    explicitOutcomeCutoff(c.market.title, c.market.resolutionCondition),
+  ]
     .filter((v): v is string => !!v)
     .map(Date.parse);
   return (
@@ -123,6 +130,98 @@ export function eligibleCard(c: Base, now: number) {
       [c.market.category, c.market.eventTitle].join(" "),
     )
   );
+}
+const months =
+  "january february march april may june july august september october november december".split(
+    " ",
+  );
+const monthNames = [...months, ...months.map((s) => s.slice(0, 3)), "sept"];
+const namedDate = `(${monthNames.join("|")})\\.?(?: (\\d{1,2}),?)? (20\\d\\d)`;
+const dateLabel = new RegExp(`^(before )?${namedDate}(?: or earlier)?$`, "i");
+const cutoffClause = () =>
+  new RegExp(
+    `\\b(no later than|on or before|by|before|through) (?:the )?(?:end of (20\\d\\d)|${namedDate}|(20\\d\\d)-(\\d{2})-(\\d{2}))(?!\\d)`,
+    "gi",
+  );
+
+function parseOutcomeDate(
+  before: boolean,
+  name: string,
+  dayText: string | undefined,
+  yearText: string,
+) {
+  const month = months.findIndex(
+      (s) => s.slice(0, 3) === name.toLowerCase().slice(0, 3),
+    ),
+    year = Number(yearText),
+    day = Number(dayText);
+  if (
+    month < 0 ||
+    (dayText &&
+      (!Number.isFinite(day) ||
+        day < 1 ||
+        day > new Date(Date.UTC(year, month + 1, 0)).getUTCDate()))
+  )
+    return null;
+  // Use UTC for a conservative boundary when only a date label is supplied.
+  return new Date(
+    before
+      ? Date.UTC(year, month, dayText ? day : 1)
+      : dayText
+        ? Date.UTC(year, month, day + 1)
+        : Date.UTC(year, month + 1, 1),
+  ).toISOString();
+}
+// Some families keep trading open after the selected contract's explicitly
+// named decision date. Read labels and the lead resolution condition, not
+// dates from examples, footnotes or prose describing past events.
+export function explicitOutcomeCutoff(
+  title: string,
+  rules = "",
+): string | null {
+  const label = dateLabel.exec(title.trim());
+  const values = label
+    ? [parseOutcomeDate(!!label[1], label[2], label[3], label[4])]
+    : [];
+  const clauses = [
+    title,
+    ...rules
+      .trim()
+      .split(/\n\s*\n|(?<=[.!?])\s+(?=[A-Z])/u)
+      .filter((line) =>
+        /\b(?:market|contract) (?:will |would )?resolves?\b|\b(?:to qualify,? .{0,180}\bmust|resolution deadline)\b/i.test(
+          line,
+        ),
+      ),
+  ];
+  for (const clause of clauses) {
+    for (const [
+      ,
+      op,
+      yearEnd,
+      name,
+      day,
+      year,
+      isoYear,
+      isoMonth,
+      isoDay,
+    ] of clause.matchAll(cutoffClause())) {
+      const before = op.toLowerCase() === "before";
+      values.push(
+        yearEnd
+          ? new Date(Date.UTC(Number(yearEnd) + 1, 0, 1)).toISOString()
+          : name
+            ? parseOutcomeDate(before, name, day, year)
+            : parseOutcomeDate(
+                before,
+                months[Number(isoMonth) - 1] ?? "",
+                isoDay,
+                isoYear,
+              ),
+      );
+    }
+  }
+  return values.filter((x): x is string => x !== null).sort()[0] ?? null;
 }
 export function identity(c: Base) {
   return [
@@ -143,7 +242,7 @@ export function ideaDigest(c: Base, facts: Fact[]) {
         c.market.resolutionCondition,
         c.selection.outcomeLabel,
         c.timing,
-        facts,
+        facts.map((f) => [f.url, f.headline, f.summary, f.publishedAt]),
       ]),
     )
     .digest("hex");
