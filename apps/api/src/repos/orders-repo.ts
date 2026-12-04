@@ -9,6 +9,7 @@ import {
   normalizeWalletForStorage,
 } from "../lib/wallet-address.js";
 import { isRecord } from "../lib/type-guards.js";
+import { normalizeLimitlessScopedTokenId } from "../lib/limitless-token.js";
 import {
   buildLimitlessClobSubmissionContext,
   LIMITLESS_COLLATERAL_ATTEMPT_PROGRAM,
@@ -48,6 +49,7 @@ import {
 const POSITION_DELTA_APPLIED_MARKER = "_hunchPositionDeltaAppliedAt";
 const LIMITLESS_CLOB_CONTEXT_KEY = "_hunchLimitlessClob";
 const LIMITLESS_HISTORY_TX_KEY = "_hunchLimitlessHistoryTxHashes";
+const LIMITLESS_LEGACY_SELL_RECEIPT_KEY = "_hunchLimitlessLegacySellReceipt";
 
 const LIMITLESS_HISTORY_FALLBACK_STATUSES = [
   "submitted",
@@ -71,6 +73,7 @@ function withoutIncomingLimitlessClobContext(payload: unknown): unknown {
   delete sanitized[LIMITLESS_CLOB_CONTEXT_KEY];
   delete sanitized._hunchLimitlessReceiptSearchV1;
   delete sanitized[LIMITLESS_HISTORY_TX_KEY];
+  delete sanitized[LIMITLESS_LEGACY_SELL_RECEIPT_KEY];
   delete sanitized[LIMITLESS_RECEIPT_LOCATOR_HASHES_KEY];
   delete sanitized._hunchLimitlessDirectLocator;
   delete sanitized._hunchLimitlessDirectObservedAt;
@@ -152,6 +155,7 @@ function limitlessStoredUpstreamPayloadSqlExpression(
 ): string {
   return `coalesce(
     ${payloadExpression}->'_hunchUpstream',
+    ${payloadExpression}->'_hunchSubmitted'->'_hunchUpstream',
     ${payloadExpression}->'submitted'->'_hunchUpstream',
     ${payloadExpression}->'payload'->'_hunchUpstream',
     ${payloadExpression}->'submitted'->'payload'->'_hunchUpstream'
@@ -176,6 +180,7 @@ function limitlessStoredMarketSlugSqlExpression(
 ): string {
   return `coalesce(
     nullif(${payloadExpression}->>'marketSlug', ''),
+    nullif(${payloadExpression}->'_hunchSubmitted'->>'marketSlug', ''),
     nullif(${payloadExpression}->'submitted'->>'marketSlug', ''),
     nullif(${payloadExpression}->'payload'->>'marketSlug', ''),
     nullif(${payloadExpression}->'submitted'->'payload'->>'marketSlug', ''),
@@ -533,6 +538,7 @@ export type StoreOrderInput = {
   fundingTradeReconciliationClaimToken?: string | null;
   /** A status lookup recovered this Limitless FOK, rather than a fresh submit. */
   repairLimitlessPosition?: boolean;
+  observeLimitlessDelayedSell?: boolean;
   /** Evidence repair links funding separately under its immutable claim fence. */
   fundingRecoveryMode?: "explicit_only";
   /**
@@ -676,6 +682,7 @@ export async function storeOrderInTransaction(
   const existingOrder = await client.query<{
     id: string;
     token_id: string | null;
+    side: string | null;
     wallet_address: string | null;
     signer_address: string | null;
     price: number | null;
@@ -689,7 +696,7 @@ export async function storeOrderInTransaction(
     funding_reservation_id: string | null;
     funding_trade_attempt_id: string | null;
   }>(
-    `SELECT id, token_id, wallet_address, signer_address, price, size, status, posted_at, order_payload, order_payload_version, fee_policy_snapshot,
+    `SELECT id, token_id, side, wallet_address, signer_address, price, size, status, posted_at, order_payload, order_payload_version, fee_policy_snapshot,
             funding_operation_id, funding_reservation_id, funding_trade_attempt_id
      FROM orders
      WHERE venue = $1 AND venue_order_id = $2 AND user_id = $3
@@ -817,6 +824,30 @@ export async function storeOrderInTransaction(
       );
     if (
       limitlessSubmission &&
+      inputs.observeLimitlessDelayedSell &&
+      inputs.orderType === "FOK"
+    ) {
+      if (
+        (existing.side && existing.side.toUpperCase() !== inputs.side) ||
+        (existing.token_id &&
+          normalizeLimitlessScopedTokenId(existing.token_id) !==
+            inputs.tokenId) ||
+        (existing.wallet_address &&
+          normalizeWalletForStorage(existing.wallet_address) !==
+            resolvedWalletAddress)
+      )
+        throw new Error(
+          "Limitless DELAYED order conflicts with its existing owner or instrument",
+        );
+      updates.push("order_type = 'FOK'");
+      if (existing.token_id !== inputs.tokenId) {
+        updates.push(`token_id = $${++paramCount}`);
+        params.push(inputs.tokenId);
+      }
+      if (existing.side !== "SELL") updates.push("side = 'SELL'");
+    }
+    if (
+      limitlessSubmission &&
       existing.order_payload != null &&
       existingLimitlessContext === undefined
     ) {
@@ -825,7 +856,11 @@ export async function storeOrderInTransaction(
         inputs.orderType === "FOK"
       )
         updates.push("order_type = 'FOK'");
-      const localClientOrderId = limitlessSubmission.signedOrder.clientOrderId;
+      const localClientOrderId =
+        limitlessSubmission.signedOrder.clientOrderId ??
+        (inputs.observeLimitlessDelayedSell
+          ? incomingPayload?.clientOrderId
+          : null);
       if (
         typeof localClientOrderId === "string" &&
         existingPayload?.clientOrderId != null &&
@@ -853,7 +888,15 @@ export async function storeOrderInTransaction(
               ? { clientOrderId: localClientOrderId }
               : {}),
             [LIMITLESS_CLOB_CONTEXT_KEY]: limitlessSubmission.context,
-            _hunchSubmitted: limitlessSubmission.signedOrder,
+            _hunchSubmitted:
+              inputs.observeLimitlessDelayedSell && incomingPayload
+                ? {
+                    ...(withoutLimitlessRecoverySignatures(
+                      incomingPayload,
+                    ) as Record<string, unknown>),
+                    order: limitlessSubmission.signedOrder,
+                  }
+                : limitlessSubmission.signedOrder,
           }),
         ),
       );
@@ -1029,7 +1072,10 @@ export async function storeOrder(
   try {
     await client.query("BEGIN");
     const result = await storeOrderInTransaction(client, inputs);
-    if (inputs.venue === "limitless" && inputs.repairLimitlessPosition)
+    if (
+      inputs.venue === "limitless" &&
+      (inputs.repairLimitlessPosition || inputs.observeLimitlessDelayedSell)
+    )
       await enqueueLimitlessPositionProjection(client, result.order.id);
     await client.query("COMMIT");
     return result;
@@ -1354,6 +1400,7 @@ export async function retainLimitlessFeeReceiptLocators(
     userId: string;
     venueOrderId: string;
     hashes: readonly string[];
+    legacyDelayedSell?: boolean;
   },
 ): Promise<void> {
   const hashes = normalizeLimitlessReceiptLocatorHashes(input.hashes);
@@ -1369,19 +1416,22 @@ export async function retainLimitlessFeeReceiptLocators(
   await db.query(
     `update orders set order_payload=order_payload||jsonb_build_object('${locatorKey}',${merged})
      where id=$1 and user_id=$2 and venue_order_id=$3 and venue='limitless'
-       and ${isFrozenCollateralFokSql("orders")}
+       and (case when $5::boolean
+         then side='SELL' and order_type='FOK'
+         else ${isFrozenCollateralFokSql("orders")} end)
        and ${existing} is distinct from ${merged}`,
     [
       input.orderId,
       input.userId,
       input.venueOrderId,
       JSON.stringify({ hashes }),
+      input.legacyDelayedSell === true,
     ],
   );
 }
 
 export async function findLimitlessHistoryMatch(
-  pool: Pool,
+  pool: Pick<Pool, "query">,
   inputs: {
     clientOrderId?: string | null;
     orderHash?: string | null;
@@ -1393,6 +1443,7 @@ export async function findLimitlessHistoryMatch(
     orderType: string | null;
     postedAt: Date;
     windowMs?: number;
+    exactOnly?: boolean;
   },
 ): Promise<{
   id: string;
@@ -1426,8 +1477,16 @@ export async function findLimitlessHistoryMatch(
           and ($5::text is null or order_type is null or order_type = $5)
           and (venue_order_id is null or (venue_order_id not like 'history:%' and venue_order_id not like 'client:hunch-direct-%'))
           and (
+            not coalesce(order_payload ? '${LIMITLESS_LEGACY_SELL_RECEIPT_KEY}',false)
+            or (
+              ($6::text is null or venue_order_id=$6)
+              and ($8::text is null or ${limitlessHistoryClientIdSql("order_payload")}=$8)
+            )
+          )
+          and (
             ($6::text is not null and venue_order_id = $6)
-            or ($7::text is not null and order_hash = $7 and not (${isFrozenCollateralFokSql("orders")}))
+            or ($7::text is not null and not (${isFrozenCollateralFokSql("orders")})
+              and (order_hash=$7 or order_payload->>'${LIMITLESS_LEGACY_SELL_RECEIPT_KEY}'=lower($7)))
             or (
               $8::text is not null
               and order_payload is not null
@@ -1473,6 +1532,7 @@ export async function findLimitlessHistoryMatch(
     }
   }
 
+  if (inputs.exactOnly) return null;
   const windowMs = inputs.windowMs ?? 2 * 60 * 1000;
   const from = new Date(inputs.postedAt.getTime() - windowMs);
   const to = new Date(inputs.postedAt.getTime() + windowMs);
@@ -1501,6 +1561,7 @@ export async function findLimitlessHistoryMatch(
         and status = any($8::text[])
         and (venue_order_id is null or (venue_order_id not like 'history:%' and venue_order_id not like 'client:hunch-direct-%'))
         and not (${isFrozenCollateralFokSql("orders")})
+        and not coalesce(order_payload ? '${LIMITLESS_LEGACY_SELL_RECEIPT_KEY}',false)
         and posted_at between $6 and $7
       order by posted_at desc nulls last
       limit 2
@@ -1755,6 +1816,7 @@ export async function updateOrderFromHistory(
     lastUpdate: Date | null;
     orderHash: string | null;
     orderPayload?: unknown | null;
+    exactLegacySellReceipt?: boolean;
   },
 ): Promise<void> {
   const filledSize = inputs.size;
@@ -1799,6 +1861,7 @@ export async function updateOrderFromHistory(
         order_hash = case when ${isFrozenCollateralFokSql("orders")}
           then coalesce(order_hash, $8) else coalesce($8, order_hash) end,
         order_payload = case
+          when $10::boolean then order_payload || jsonb_build_object('${LIMITLESS_LEGACY_SELL_RECEIPT_KEY}',$8::text)
           when ${isFrozenCollateralFokSql("orders")} and $8::text ~* '^0x[0-9a-f]{64}$' then
             (${updatedPayload}) || jsonb_build_object('${LIMITLESS_HISTORY_TX_KEY}', (
               select to_jsonb(array(
@@ -1820,6 +1883,7 @@ export async function updateOrderFromHistory(
           else ${updatedPayload}
         end
       where id = $1
+        and not coalesce(order_payload ? '${LIMITLESS_LEGACY_SELL_RECEIPT_KEY}',false)
       ${
         wakeFeeObservation
           ? `and exists(select 1 from previous_fee_locator)
@@ -1848,6 +1912,7 @@ export async function updateOrderFromHistory(
         : JSON.stringify(
             withoutIncomingLimitlessClobContext(inputs.orderPayload),
           ),
+      inputs.exactLegacySellReceipt === true,
     ],
   );
 }
@@ -1881,6 +1946,11 @@ export async function expireStaleLimitlessFokOrders(
         -- Their ordinary evidence observer owns recovery, never re-submission.
         and upper(coalesce(side,'')) <> 'BUY'
         and not (${isFrozenCollateralFokSql("orders")})
+        and not (
+          upper(coalesce(${storedExecution}->>'settlementStatus', '')) = 'DELAYED'
+          and exists(select 1 from limitless_position_projection_jobs job_row
+            where job_row.order_id=orders.id)
+        )
         and not (
           coalesce(${storedExecution}->>'matched', 'false') = 'true'
           and upper(coalesce(

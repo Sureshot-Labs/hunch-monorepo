@@ -45,6 +45,8 @@ import { reconcileOrphanPolymarketAttempts } from "../funding/reconciliation/pol
 import { reconcileLegacyDebridgeEvidence } from "../funding/legacy/debridge-evidence-reconciler.js";
 import { runVerifiedBuyRepairJob as repairVerifiedBuyFacts } from "../services/verified-buy-runtime.js";
 import { env } from "../env.js";
+import { readDirectLimitlessHistory } from "../funding/reconciliation/limitless-trade-attempt-reconciler.js";
+import { createNotificationSafe } from "../services/notifications.js";
 import {
   createLimitlessPositionBalanceReader,
   createLimitlessPositionEvidenceReader,
@@ -70,6 +72,35 @@ export async function runLimitlessPositionProjectionJob() {
     pool,
     positionEvidence,
     positionBalance,
+    {
+      readHashes: async (scope) => {
+        const config = {
+          apiBase: env.limitlessApiBase,
+          apiVersion: env.limitlessApiVersion,
+          hmacSecret: env.limitlessHmacSecret,
+          hmacTokenId: env.limitlessHmacTokenId,
+          timeoutMs: env.limitlessApiTimeoutMs,
+        };
+        const head = await readDirectLimitlessHistory(config, scope);
+        const history =
+          head?.locators.length || !head?.nextScan
+            ? head
+            : await readDirectLimitlessHistory(config, {
+                ...scope,
+                historyScan: head.nextScan,
+              });
+        return [
+          ...(history?.locators ?? []),
+          ...(history?.unboundLocators ?? []),
+          ...(history !== head ? (head?.unboundLocators ?? []) : []),
+        ]
+          .slice(0, 8)
+          .map(({ tx_hash }) => tx_hash);
+      },
+      notifyFill: (event) => {
+        void createNotificationSafe(pool, event);
+      },
+    },
   );
 }
 

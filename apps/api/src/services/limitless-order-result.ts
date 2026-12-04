@@ -179,6 +179,10 @@ export function isLimitlessUnmatchedStatus(value: unknown): boolean {
   return status === "unmatched" || status === "no_fill";
 }
 
+export function isLimitlessPendingOrderStatus(status: string): boolean {
+  return LIMITLESS_OPEN_ORDER_STATUSES.has(status);
+}
+
 export function isLimitlessTerminalRejectedStatus(value: unknown): boolean {
   const status = normalizeStatus(value);
   return (

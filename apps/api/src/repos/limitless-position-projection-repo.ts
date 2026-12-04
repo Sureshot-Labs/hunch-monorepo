@@ -15,6 +15,7 @@ export async function enqueueLimitlessPositionProjection(
 export async function wakeLimitlessPositionProjection(
   client: Pick<PoolClient, "query">,
   ids: string[],
+  options: { historyEvidence?: boolean } = {},
 ): Promise<void> {
   if (!ids.length) return;
   await client.query(
@@ -22,8 +23,10 @@ export async function wakeLimitlessPositionProjection(
        set due_at=case when lease_token is null then now() else due_at end,
            attempts=case when due_at is null then 0 else attempts end,
            wake_generation=wake_generation+1
-       where order_id=any($1::uuid[]) and (due_at is null or due_at>now())`,
-    [ids],
+       where order_id=any($1::uuid[]) and
+         (case when $2::boolean then last_error_code in ('legacy_sell_waiting_for_history','legacy_sell_receipt_pending') or lease_token is not null
+               else due_at is null or due_at>now() end)`,
+    [ids, options.historyEvidence === true],
   );
 }
 
