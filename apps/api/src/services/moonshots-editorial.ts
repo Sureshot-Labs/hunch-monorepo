@@ -284,10 +284,12 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
       });
       if (ticket === "blocked") return false;
       if (ticket === "duplicate") return true;
-      // The final fresh-book and fencing reads can cross UTC midnight.
-      // Nothing is sent under yesterday's reservation on the new day.
+      // The final reads can cross midnight or the outcome eligibility edge.
       const dispatchAt = Date.now();
-      if (new Date(dispatchAt).toISOString().slice(0, 10) !== ticket.day) {
+      if (
+        new Date(dispatchAt).toISOString().slice(0, 10) !== ticket.day ||
+        !eligibleCard(i.card, dispatchAt)
+      ) {
         await ticket.cancel();
         return false;
       }
@@ -369,7 +371,9 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
         const at = Date.now();
         if (
           new Date(at).toISOString().slice(0, 10) === ticket.day &&
-          current.every((i) => moonTopEligible(i, at))
+          current.every(
+            (i) => moonTopEligible(i, at) && eligibleCard(i.card, at),
+          )
         )
           dispatchAt = at;
       } finally {

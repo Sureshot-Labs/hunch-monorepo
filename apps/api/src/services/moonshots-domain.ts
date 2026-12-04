@@ -7,6 +7,7 @@ import { discoveryItemSchema } from "../schemas/discovery.js";
 export const DAY = 86_400_000,
   IDEAS_MS = 15 * 60_000,
   BOOK_MS = 60_000;
+export const MOON_MIN_HORIZON_DAYS = 7;
 export const REVISION = "moonshots-v2-one-link";
 export const factSchema = z.object({
   url: z.string().url().max(1200),
@@ -139,7 +140,7 @@ export function eligibleCard(c: Base, now: number) {
     !!c.selection.instrument &&
     !!c.market.resolutionCondition.trim() &&
     end.length > 0 &&
-    Math.min(...end) >= now + 90 * DAY &&
+    Math.min(...end) >= now + MOON_MIN_HORIZON_DAYS * DAY &&
     !/\bsports?\b|\besports?\b|\bOscars?\b|\bGrammys?\b|\bEmmys?\b|\bawards? (?:show|ceremony)\b/i.test(
       [c.market.category, c.market.eventTitle].join(" "),
     )
@@ -154,9 +155,18 @@ const namedDate = `(${monthNames.join("|")})\\.?(?: (\\d{1,2}),?)? (20\\d\\d)`;
 const dateLabel = new RegExp(`^(before )?${namedDate}(?: or earlier)?$`, "i");
 const cutoffClause = () =>
   new RegExp(
-    `\\b(no later than|on or before|by|before|through) (?:the )?(?:end of (20\\d\\d)|${namedDate}|(20\\d\\d)-(\\d{2})-(\\d{2}))(?!\\d)`,
+    `\\b(no later than|on or before|by|before|through|for any (?:date|day) between (?:the date of )?market (?:creation|opening) and) (?:the )?(?:end of (20\\d\\d)|${namedDate}|(20\\d\\d)-(\\d{2})-(\\d{2}))(?!\\d)`,
     "gi",
   );
+// A venue may keep a closed observation window open for delayed or corrected
+// source data. A date attached to that housekeeping is not an outcome cutoff.
+const administrativeDate =
+  /\b(?:(?:data|quotes?|values?|results?)\s+(?:(?:is|are|was|were)\s+)?delayed|(?:delayed|corrected|revised)\s+(?:data|quotes?|values?|results?)\s+(?:(?:will|may|can)\s+)?(?:be\s+)?accepted|(?:market|contract)\s+(?:(?:will|may|can)\s+)?remain\s+open)\b/i;
+const useFallback =
+  /\b(?:use|using|switch to|rely on)\s+(?:(?:a|an|the)\s+)?(?:backup|fallback|alternate)\s+(?:provider|source)\b/i;
+const sourceMissing =
+  /\b(?:source|provider)\s+(?:fails? to (?:report|publish)|has not (?:reported|published))\s+(?:the\s+)?(?:data|quotes?|values?|results?)\b/i;
+const outcomeCondition = /\bresolves? to ["“']?(?:yes|no)["”']? if\b/i;
 
 function parseOutcomeDate(
   before: boolean,
@@ -209,17 +219,22 @@ export function explicitOutcomeCutoff(
       ),
   ];
   for (const clause of clauses) {
-    for (const [
-      ,
-      op,
-      yearEnd,
-      name,
-      day,
-      year,
-      isoYear,
-      isoMonth,
-      isoDay,
-    ] of clause.matchAll(cutoffClause())) {
+    for (const match of clause.matchAll(cutoffClause())) {
+      const localCondition =
+        clause
+          .slice(0, match.index)
+          .split(/[;,]|\b(?:but|however|otherwise)\b/i)
+          .at(-1) ?? "";
+      if (
+        clause !== title &&
+        ((administrativeDate.test(localCondition) &&
+          !outcomeCondition.test(localCondition)) ||
+          (sourceMissing.test(localCondition) &&
+            (useFallback.test(localCondition) ||
+              useFallback.test(clause.slice(match.index + match[0].length)))))
+      )
+        continue;
+      const [, op, yearEnd, name, day, year, isoYear, isoMonth, isoDay] = match;
       const before = op.toLowerCase() === "before";
       values.push(
         yearEnd
