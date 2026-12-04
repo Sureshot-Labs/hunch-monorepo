@@ -4,6 +4,10 @@ import { randomUUID } from "node:crypto";
 import { createClient } from "redis";
 import { WRITE_MOON_DEPTH } from "@hunch/shared";
 import {
+  MAP_EVIDENCE_REVISION_PUT,
+  mapEvidenceUrlKey,
+} from "./lib/map-search-evidence-url.js";
+import {
   ACQUIRE,
   ADMIT,
   SETTLE,
@@ -29,6 +33,35 @@ const prefix = "test:moonshots:" + randomUUID() + ":",
       arguments: s === ADMIT ? [...args, "pass-1", "sweep-1"] : args,
     });
 try {
+  assert.equal(
+    mapEvidenceUrlKey("https://EXAMPLE.com/news/?utm_source=abc"),
+    mapEvidenceUrlKey("https://example.com/news"),
+  );
+  const revision = (
+    id: string,
+    generation: number,
+    rank: number,
+    value: string,
+  ) =>
+    run(
+      MAP_EVIDENCE_REVISION_PUT,
+      ["news-" + id, "news-url"],
+      [value, "60", JSON.stringify({ id, run: generation, rank }), "120"],
+    );
+  assert.equal(await revision("old", 2, 0, "confirmed"), 1);
+  assert.equal(await revision("correction", 2, 1, "developing"), 1);
+  assert.equal(await revision("old", 2, 0, "confirmed"), 0);
+  assert.equal(await revision("correction", 1, 100, "confirmed"), 0);
+  assert.equal(
+    JSON.parse((await r.get(k("news-url"))) ?? "null").id,
+    "correction",
+  );
+  assert.equal(await r.get(k("news-correction")), "developing");
+  assert.ok((await r.ttl(k("news-url"))) > 60);
+  await r.pExpire(k("news-url"), 5000);
+  assert.equal(await revision("very-old", 1, 200, "confirmed"), 0);
+  const remaining = await r.pTTL(k("news-very-old"));
+  assert.ok(remaining > 0 && remaining <= 5000);
   await r.set(k("pool-id"), "pass-1", { EX: 60 });
   await r.set(k("ideas-tick"), "sweep-1", { EX: 60 });
   const write = (at: number) =>

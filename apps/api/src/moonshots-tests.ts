@@ -62,6 +62,21 @@ import {
 } from "./services/moonshots-editorial.js";
 import { selectMoonshot, selectionKey } from "./services/moonshots-selector.js";
 import {
+  linkMoonshots,
+  linkRequest,
+  packMoonLinks,
+  moonLinkAccepted,
+  MOON_LINK_CHOICES,
+  readMoonLink,
+} from "./services/moonshots-link.js";
+import {
+  confirmedPreviousMoonIdeas,
+  moonLinkKey,
+  moonTopEligible,
+  retrievalIdeas,
+} from "./services/moonshots-retrieval.js";
+import { DEFAULT_JEV_MODEL } from "./lib/jev-model-identity.js";
+import {
   moonDepthKey,
   moonTopRejection,
   parseMoonEvidence,
@@ -154,6 +169,144 @@ const facts = [
   },
 ];
 const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
+{
+  const news = [
+    { ...facts[0], key: "concrete", vector: [1, 0] },
+    {
+      ...facts[0],
+      key: "unrelated",
+      headline: "Another event",
+      url: "https://other.example.com/story",
+      vector: [0, 1],
+    },
+  ];
+  const ideas = retrievalIdeas(
+    [{ card, quote: { bid: "0.027", ask: "0.03", asOf: iso(now) } }],
+    new Map([[card.market.marketId, [1, 0]]]),
+    news,
+  );
+  assert.equal(ideas[0].digest, idea.digest);
+  assert.equal(ideas[0].evidenceKey, "concrete");
+  assert.notEqual(moonLinkKey(ideas[0]), moonLinkKey(ideas[1]));
+  assert.ok(moonTopEligible(ideas[0], now));
+  assert.ok(!moonTopEligible(ideas[0], now + 60_000));
+  assert.deepEqual(retrievalIdeas([{ card }], new Map(), news), []);
+  const cached = JSON.stringify({
+    headline: facts[0].headline,
+    summary: facts[0].summary,
+    sourceUrl: facts[0].url,
+    publishedAt: facts[0].publishedAt,
+    confirmation: "confirmed",
+  });
+  assert.equal(
+    (
+      await confirmedPreviousMoonIdeas(
+        { mGet: async () => [cached] },
+        ideas,
+        now,
+      )
+    ).length,
+    1,
+  );
+  assert.deepEqual(
+    await confirmedPreviousMoonIdeas(
+      { mGet: async () => [cached.replace("confirmed", "developing")] },
+      ideas,
+      now,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    await confirmedPreviousMoonIdeas(
+      {
+        mGet: async (keys) =>
+          keys.map((k) =>
+            k.includes(":evidence-url:") ? '{"id":"correction"}' : cached,
+          ),
+      },
+      [ideas[0]],
+      now,
+    ),
+    [],
+  );
+  const request = linkRequest(ideas, now);
+  assert.ok(request);
+  const question = JSON.parse(request);
+  assert.equal(question.state.pairs.p0.side, "YES");
+  assert.equal(
+    question.state.sources[question.state.pairs.p0.sourceIndex].summary,
+    facts[0].summary,
+  );
+  assert.ok(
+    !linkRequest(
+      Array.from({ length: 13 }, () => ideas[0]),
+      now,
+    ),
+  );
+  const oversized = {
+    ...ideas[0],
+    card: {
+      ...card,
+      market: { ...card.market, resolutionCondition: "A".repeat(16_000) },
+    },
+  };
+  assert.deepEqual(
+    packMoonLinks(
+      [...Array.from({ length: 12 }, () => oversized), ideas[0]],
+      now,
+    ),
+    [ideas[0]],
+  );
+  const answer = (choice: string) => ({
+    type: "choice",
+    choice,
+    confidence: 1,
+    probabilities: Object.fromEntries(
+      MOON_LINK_CHOICES.map((k) => [k, Number(k === choice)]),
+    ),
+  });
+  const response = await linkMoonshots(
+    ideas,
+    now,
+    "mock",
+    new AbortController().signal,
+    async () =>
+      Response.json({
+        model: DEFAULT_JEV_MODEL,
+        usage: { cost: 0.00016 },
+        answers: { p0: answer("attention"), p1: answer("unrelated") },
+      }),
+  );
+  assert.deepEqual(response.links, ["attention", "unrelated"]);
+  assert.equal(response.costMicros, 160);
+  assert.equal(moonLinkAccepted(readMoonLink('{"link":"attention"}')), true);
+  assert.equal(
+    moonLinkAccepted(readMoonLink('{"link":"context_only"}')),
+    false,
+  );
+  const partial = await linkMoonshots(
+    ideas,
+    now,
+    "mock",
+    new AbortController().signal,
+    async () =>
+      Response.json({
+        model: DEFAULT_JEV_MODEL,
+        usage: { cost: 0.00016 },
+        answers: { p0: answer("wrong_label"), p1: answer("direct") },
+      }),
+  );
+  assert.deepEqual(partial.links, [null, "direct"]);
+  const failed = await linkMoonshots(
+    ideas,
+    now,
+    "mock",
+    new AbortController().signal,
+    async () => new Response(null, { status: 429 }),
+  );
+  assert.equal(failed.costMicros, RESERVE_MICROS);
+  assert.deepEqual(failed.links, [null, null]);
+}
 {
   const news = (headline: string, slug: string, summary = "") => ({
     ...facts[0],
@@ -1196,6 +1349,75 @@ for (const b of [
 ])
   assert.ok("liquidity" in check(b)); // equality at 25% of midpoint
 assert.equal(eligibleCard(card, now), true);
+for (const title of ["Before January 2027", "December 31, 2026"]) {
+  assert.equal(
+    eligibleCard({ ...card, market: { ...card.market, title } }, now),
+    false,
+  );
+}
+const cutoff = {
+  ...card,
+  market: {
+    ...card.market,
+    resolutionCondition:
+      'This market will resolve to "Yes" if the acquisition is announced by April 8, 2027. The CEO was hired by January 2024.',
+  },
+  timing: {
+    ...card.timing,
+    closeAt: null,
+    marketEndAt: "2027-10-01T00:00:00.000Z",
+    eventEndAt: null,
+  },
+};
+const beforeCutoff = Date.parse("2027-01-08T00:00:00.000Z");
+assert.equal(eligibleCard(cutoff, beforeCutoff), true);
+assert.equal(eligibleCard(cutoff, beforeCutoff + 3 * DAY), false);
+for (const resolutionCondition of [
+  'This market will resolve to "Yes" if the acquisition is announced no later than April 8, 2027.',
+  'This market will resolve to "Yes" if the acquisition is announced. To qualify, the announcement must be dated by April 8, 2027.',
+]) {
+  assert.equal(
+    eligibleCard(
+      { ...cutoff, market: { ...cutoff.market, resolutionCondition } },
+      beforeCutoff + 3 * DAY,
+    ),
+    false,
+  );
+}
+assert.equal(
+  eligibleCard(
+    {
+      ...cutoff,
+      market: {
+        ...card.market,
+        resolutionCondition:
+          'This contract will resolve using the venue rules. This contract will resolve to "Yes" if the acquisition is announced by 2027-04-08.',
+      },
+    },
+    beforeCutoff + 3 * DAY,
+  ),
+  false,
+);
+assert.equal(
+  eligibleCard(
+    {
+      ...cutoff,
+      market: {
+        ...card.market,
+        title: "Will the acquisition be announced by Apr 8, 2027?",
+      },
+    },
+    beforeCutoff + 3 * DAY,
+  ),
+  false,
+);
+assert.equal(
+  eligibleCard(
+    { ...card, market: { ...card.market, title: "June 2027" } },
+    now,
+  ),
+  true,
+);
 assert.equal(
   eligibleCard(
     { ...card, timing: { ...card.timing, closeAt: iso(now + 89 * DAY) } },

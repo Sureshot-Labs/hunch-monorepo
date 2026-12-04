@@ -14,6 +14,12 @@ import {
   resolveConsumerEmbeddingModel,
 } from "./lib/embedding-consumer.js";
 import { createHash, randomUUID } from "node:crypto";
+import {
+  MAP_EVIDENCE_REVISION_PUT,
+  MAP_EVIDENCE_REVISION_TTL_SEC,
+  mapEvidenceUrlKey,
+  normalizeMapEvidenceUrl,
+} from "./lib/map-search-evidence-url.js";
 import { pathToFileURL } from "node:url";
 import { createRedisClient, ensureRedis } from "@hunch/infra";
 import { RESP_TYPES } from "redis";
@@ -1951,29 +1957,7 @@ function buildEvidenceId(evidence: {
   sourceUrl: string;
   headline: string;
 }): string {
-  let normalizedUrl = evidence.sourceUrl.trim().toLowerCase();
-  try {
-    const url = new URL(evidence.sourceUrl.trim());
-    const params = new URLSearchParams(url.search);
-    for (const key of Array.from(params.keys())) {
-      const lower = key.toLowerCase();
-      if (
-        lower.startsWith("utm_") ||
-        lower === "fbclid" ||
-        lower === "gclid" ||
-        lower === "mc_cid" ||
-        lower === "mc_eid"
-      ) {
-        params.delete(key);
-      }
-    }
-    const serializedParams = params.toString();
-    let pathname = url.pathname.replace(/\/+$/g, "");
-    if (!pathname) pathname = "/";
-    normalizedUrl = `${url.protocol}//${url.hostname.toLowerCase()}${pathname}${serializedParams ? `?${serializedParams}` : ""}`;
-  } catch {
-    // keep normalizedUrl fallback
-  }
+  const normalizedUrl = normalizeMapEvidenceUrl(evidence.sourceUrl);
   const normalizedHeadline = evidence.headline
     .trim()
     .toLowerCase()
@@ -2253,6 +2237,7 @@ async function runMapSearchWithSnapshot({
   const sourceDenySet = new Set(args.sourceDenyDomains);
   const nowIso = () => new Date().toISOString();
   let resumeLoaded = false;
+  const restoredEvidence = new Set<string>();
   let resumeStateReason: string | null = null;
   let sameRunSeedCandidates = 0;
   let sameRunSeedAssigned = 0;
@@ -2366,6 +2351,7 @@ async function runMapSearchWithSnapshot({
         const restored = fromPersistedEvidence(evidenceRaw, nodeById);
         if (!restored) continue;
         evidenceById.set(restored.id, restored);
+        restoredEvidence.add(restored.id);
         const assignedNodeId = restored.assignedNodeId ?? restored.nodeId;
         const set = leafEvidenceIds.get(assignedNodeId) ?? new Set<string>();
         set.add(restored.id);
@@ -4399,20 +4385,30 @@ async function runMapSearchWithSnapshot({
     if (evidenceItems.length > 0) {
       for (const evidence of evidenceItems) {
         generationPin?.assertHeld();
-        await redis.set(
-          mapSearchEvidenceDocKey(evidence.id),
-          JSON.stringify({
-            ...toPersistedEvidence(evidence),
-            runId,
-            capturedAt: nowIso(),
-          }),
-          {
-            EX: Math.max(
-              args.artifactTtlSec,
-              MAP_SEARCH_RECENT_EVIDENCE_TTL_SEC,
+        await redis.eval(MAP_EVIDENCE_REVISION_PUT, {
+          keys: [
+            mapSearchEvidenceDocKey(evidence.id),
+            mapEvidenceUrlKey(evidence.sourceUrl),
+          ],
+          arguments: [
+            JSON.stringify({
+              ...toPersistedEvidence(evidence),
+              runId,
+              capturedAt: nowIso(),
+            }),
+            String(
+              Math.max(args.artifactTtlSec, MAP_SEARCH_RECENT_EVIDENCE_TTL_SEC),
             ),
-          },
-        );
+            JSON.stringify({
+              id: evidence.id,
+              run: restoredEvidence.has(evidence.id) ? 0 : startedAt,
+              rank:
+                evidence.callIndex * 2 +
+                Number(evidence.confirmation !== "confirmed"),
+            }),
+            String(MAP_EVIDENCE_REVISION_TTL_SEC),
+          ],
+        });
         const publishedTs =
           parseDateIso(evidence.publishedAt)?.getTime() ?? nowMs;
         await redis.zAdd(MAP_SEARCH_RECENT_EVIDENCE_KEY, {
