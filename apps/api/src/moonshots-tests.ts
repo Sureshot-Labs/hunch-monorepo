@@ -81,11 +81,13 @@ import {
 import {
   confirmedPreviousMoonIdeas,
   moonLinkKey,
+  moonReverseLookup,
   moonTopEligible,
   readMoonMarketPage,
   retrievalIdeas,
 } from "./services/moonshots-retrieval.js";
 import { DEFAULT_JEV_MODEL } from "./lib/jev-model-identity.js";
+import { LEGACY_EMBEDDING_GENERATION } from "@hunch/embeddings";
 import {
   moonDepthKey,
   moonTopRejection,
@@ -453,6 +455,16 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
   assert.deepEqual(
     second.selected.map((n) => n.key),
     ["new", "2", "8", "7"],
+  );
+  const completed = first.advance(news.map((n) => n.key));
+  assert.equal(selectMoonReverseNews(news, "G", completed).selected.length, 0);
+  assert.deepEqual(
+    selectMoonReverseNews(news, "G", {
+      ...completed,
+      routeVersion: undefined,
+      archiveAfter: "unchanged-archive-position",
+    }).selected.map((n) => n.key),
+    ["0", "1", "9", "8"],
   );
   assert.equal(
     selectMoonReverseNews(news, "NEW", second.advance(["new", "2", "8", "7"]))
@@ -995,6 +1007,85 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     timedOut: true,
   });
   assert.equal(attempts, 2);
+}
+{
+  const generation = LEGACY_EMBEDDING_GENERATION;
+  const cutoff = "2027-04-04T00:00:00.000Z";
+  const old = Array.from({ length: 8 }, (_, i) => `market:${i}`);
+  const event = Array.from({ length: 40 }, (_, i) => `event:${i}`);
+  const reader = {
+    relatedPolymarket: async () => old,
+    relatedPolymarketEvents: async () => [event[0], ...event],
+  };
+  const repo = {
+    query: async (sql: string, args: unknown[], timeout = 0) => {
+      assert.match(
+        sql,
+        /ORDER BY market_pick\.family_pick, family\.topic_rank/,
+      );
+      assert.deepEqual(args, [event.slice(0, 32), cutoff]);
+      assert.equal(timeout, 15_000);
+      return [...old.slice(0, 1), "rsa", "ipo", "other", "alternate"].map(
+        (id) => ({ id }),
+      );
+    },
+  };
+  const found = await moonReverseLookup(reader, repo, generation, [1], cutoff);
+  assert.deepEqual(found, {
+    ids: ["rsa", "ipo", "other", "alternate", ...old.slice(0, 4)],
+    eventMatches: 4,
+    partial: false,
+  });
+  const overlap = await moonReverseLookup(
+    reader,
+    {
+      query: async () =>
+        [...old.slice(0, 4), "rsa", "ipo", "other", "alternate"].map((id) => ({
+          id,
+        })),
+    },
+    generation,
+    [1],
+    cutoff,
+  );
+  assert.deepEqual(overlap, found);
+  const unavailable = async () => {
+    throw Error("deadline");
+  };
+  assert.deepEqual(
+    await moonReverseLookup(
+      reader,
+      { query: unavailable },
+      generation,
+      [1],
+      cutoff,
+    ),
+    { ids: old, eventMatches: 0, partial: true },
+  );
+  assert.deepEqual(
+    await moonReverseLookup(
+      { ...reader, relatedPolymarket: unavailable },
+      repo,
+      generation,
+      [1],
+      cutoff,
+    ),
+    {
+      ids: [old[0], "rsa", "ipo", "other", "alternate"],
+      eventMatches: 5,
+      partial: true,
+    },
+  );
+  await assert.rejects(
+    moonReverseLookup(
+      { ...reader, relatedPolymarket: unavailable },
+      { query: unavailable },
+      generation,
+      [1],
+      cutoff,
+    ),
+    /deadline/,
+  );
 }
 {
   const news = (headline: string, slug: string, summary = "") => ({

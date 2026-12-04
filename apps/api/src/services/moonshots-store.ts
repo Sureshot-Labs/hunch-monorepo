@@ -64,6 +64,54 @@ export async function moonStore(lane: string) {
     traderRedisCommand(fn, () => discardDedicatedRedis(name, r));
   const script = (s: string, keys: string[], args: string[]) =>
     op(() => r.eval(s, { keys, arguments: args })).then((n) => n === 1);
+  const related = async (
+    g: EmbeddingGeneration,
+    v: number[],
+    kind: "market" | "event",
+    take: 8 | 32,
+  ) => {
+    // Drop a timed-out search connection without affecting the other index
+    // or the Redis client that checkpoints this scan.
+    const searchName = `moonshots-reverse-${kind}`;
+    const search = await getDedicatedRedis(searchName, {
+      connectDeadlineMs: 1200,
+    });
+    if (!search) throw Error("redis_unavailable");
+    const raw = await traderRedisCommand(
+      () =>
+        search.sendCommand([
+          "FT.SEARCH",
+          embeddingIndex(g, kind),
+          `(@status:{ACTIVE} @venue:{polymarket})=>[KNN ${take} @embedding $vec AS score]`,
+          "PARAMS",
+          "2",
+          "vec",
+          embeddingVectorBuffer(v, g),
+          "SORTBY",
+          "score",
+          "RETURN",
+          "1",
+          "score",
+          "LIMIT",
+          "0",
+          String(take),
+          "TIMEOUT",
+          "250",
+          "DIALECT",
+          "2",
+        ]),
+      () => discardDedicatedRedis(searchName, search),
+    );
+    const prefix = embeddingKey(g, kind, "");
+    return Array.isArray(raw)
+      ? raw
+          .filter((_, idx) => idx % 2 === 1)
+          .map(String)
+          .filter((k) => k.startsWith(prefix + "polymarket:"))
+          .map((k) => k.slice(prefix.length))
+          .slice(0, take)
+      : [];
+  };
   return {
     get: (k: string) => op(() => r.get(k)),
     mGet: (k: string[]) =>
@@ -93,40 +141,10 @@ export async function moonStore(lane: string) {
         Promise.all(keys.map((key) => binary.hGet(key, "embedding"))),
       );
     },
-    relatedPolymarket: async (g: EmbeddingGeneration, v: number[]) => {
-      const raw = await op(() =>
-        r.sendCommand([
-          "FT.SEARCH",
-          embeddingIndex(g, "market"),
-          "(@status:{ACTIVE} @venue:{polymarket})=>[KNN 8 @embedding $vec AS score]",
-          "PARAMS",
-          "2",
-          "vec",
-          embeddingVectorBuffer(v, g),
-          "SORTBY",
-          "score",
-          "RETURN",
-          "1",
-          "score",
-          "LIMIT",
-          "0",
-          "8",
-          "TIMEOUT",
-          "250",
-          "DIALECT",
-          "2",
-        ]),
-      );
-      const prefix = embeddingKey(g, "market", "");
-      return Array.isArray(raw)
-        ? raw
-            .filter((_, idx) => idx % 2 === 1)
-            .map(String)
-            .filter((k) => k.startsWith(prefix + "polymarket:"))
-            .map((k) => k.slice(prefix.length))
-            .slice(0, 8)
-        : [];
-    },
+    relatedPolymarket: (g: EmbeddingGeneration, v: number[]) =>
+      related(g, v, "market", 8),
+    relatedPolymarketEvents: (g: EmbeddingGeneration, v: number[]) =>
+      related(g, v, "event", 32),
     requestPrice: async (
       ids: string[],
       cap: number,

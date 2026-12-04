@@ -329,6 +329,8 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       same_story_deduped:
         yes.length + newPairs.length + overflow.length - deduped.size,
       source_reverse_processed: next.reverseLookups,
+      source_reverse_event_matches: next.reverseEventMatches,
+      source_reverse_partial: next.reversePartial,
       link_rejected: linkRejected,
       screen_editorial_skip: editorRejected,
       ...(next.news.length ? {} : { news_unavailable: 1 }),
