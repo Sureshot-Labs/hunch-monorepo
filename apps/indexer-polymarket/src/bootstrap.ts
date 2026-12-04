@@ -3,7 +3,9 @@ import {
   bookCheck,
   moonDepthKey,
   moonDemandKey,
+  moonTopDemandKey,
   moonUrgentDemandKey,
+  ACK_MOON_TOP,
   WRITE_MOON_DEPTH,
   MOON_DEPTH_TTL_SEC,
   readPolymarketIndexedAssets,
@@ -764,6 +766,7 @@ export async function snapshotBooks(
   options: {
     persistLatestBeforeReturn?: boolean;
     depthDemand?: ReadonlySet<string>;
+    topDemand?: ReadonlySet<string>;
     fetchTimeoutMs?: number;
     priority?: PriceRefreshPriority;
   } = {},
@@ -838,6 +841,17 @@ export async function snapshotBooks(
                 await Promise.all(
                   bookTops.map(async (entry) => {
                     const token = entry.book.asset_id;
+                    if (
+                      options.topDemand?.has(token) &&
+                      group.includes(token) &&
+                      books.filter((b) => b.asset_id === token).length === 1
+                    )
+                      await redis
+                        .eval(ACK_MOON_TOP, {
+                          keys: [moonTopDemandKey(token)],
+                          arguments: [String(readAt)],
+                        })
+                        .catch(() => undefined); // the short-lived marker also expires
                     if (
                       options.depthDemand?.has(token) &&
                       group.includes(token) &&
@@ -1562,15 +1576,22 @@ export function planDepthRefresh(
   demand: ReadonlySet<string>,
   urgent: boolean,
   urgentDepth: ReadonlySet<string> = new Set(),
+  topDemand: ReadonlySet<string> = new Set(),
 ) {
   const markedFresh = freshTokenIds.filter((id) => demand.has(id));
-  const fastFresh = urgent
+  const readyDepth = urgent
     ? markedFresh.filter((id) => urgentDepth.has(id))
     : markedFresh;
+  const fastFresh = [
+    ...new Set([
+      ...readyDepth,
+      ...freshTokenIds.filter((id) => topDemand.has(id)),
+    ]),
+  ];
   return {
     snapshotScope: [...staleTokenIds, ...fastFresh],
     normalHandoff: urgent
-      ? markedFresh.filter((id) => !urgentDepth.has(id))
+      ? markedFresh.filter((id) => !urgentDepth.has(id) && !topDemand.has(id))
       : [],
     freshSkipped: freshTokenIds.length - fastFresh.length,
   };
@@ -1640,8 +1661,14 @@ export async function processPriceRefreshQueue(
     // A fresh top is not proof of executable depth. Only explicitly marked
     // tokens bypass freshness. Most depth work stays in the normal queue;
     // only the bounded shortlist explicitly gets expedited depth.
-    const wanted = await redis.mGet(tokenIds.map(moonDemandKey));
+    const wanted = await redis.mGet([
+      ...tokenIds.map(moonDemandKey),
+      ...tokenIds.map(moonTopDemandKey),
+    ]);
     const demand = new Set(tokenIds.filter((_, i) => wanted[i] != null));
+    const topDemand = new Set(
+      tokenIds.filter((_, i) => wanted[tokenIds.length + i] != null),
+    );
     const urgentCandidates =
       options.priority === "high"
         ? freshness.freshTokenIds.filter((id) => demand.has(id))
@@ -1656,6 +1683,7 @@ export async function processPriceRefreshQueue(
       demand,
       options.priority === "high",
       new Set(urgentCandidates.filter((_, i) => urgentMarkers[i] === "1")),
+      topDemand,
     );
     const { snapshotScope, normalHandoff } = plan;
     // A high-priority claim removed the same member from the shared sorted set.
@@ -1745,6 +1773,7 @@ export async function processPriceRefreshQueue(
       const result = await snapshotBooks(snapshotTokenIds, {
         persistLatestBeforeReturn: true,
         depthDemand: demand,
+        topDemand,
         // Bound HTTP independently; DB/Redis persistence is not an HTTP deadline.
         fetchTimeoutMs: options.topOnly ? 10_000 : undefined,
         priority: options.topOnly ? "high" : undefined,
@@ -1755,7 +1784,7 @@ export async function processPriceRefreshQueue(
       result.failedTokenIds.push(
         ...snapshotTokenIds
           .slice(result.requested)
-          .filter((id) => demand.has(id)),
+          .filter((id) => demand.has(id) || topDemand.has(id)),
       );
       failed = result.failedTokenIds.length;
       if (result.failedTokenIds.length) {

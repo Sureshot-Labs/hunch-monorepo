@@ -1,6 +1,8 @@
 import {
   moonDepthKey,
   moonTopRejection,
+  MOON_MAX_ASK,
+  MOON_MIN_ASK,
   parseMoonEvidence,
   type MoonEvidence,
 } from "@hunch/shared";
@@ -129,7 +131,8 @@ export function classifyMoonSides(
       continue;
     }
     // Old prices affect only the order of repair, never eligibility.
-    const cheap = Number(q?.ask) >= 0.005 && Number(q?.ask) <= 0.05;
+    const cheap =
+      Number(q?.ask) >= MOON_MIN_ASK && Number(q?.ask) <= MOON_MAX_ASK;
     if (fresh || cheap) {
       c.depth.push(token);
       count("screen_depth_pending");

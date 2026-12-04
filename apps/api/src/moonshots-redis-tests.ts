@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createClient } from "redis";
-import { WRITE_MOON_DEPTH } from "@hunch/shared";
+import { ACK_MOON_TOP, WRITE_MOON_DEPTH } from "@hunch/shared";
 import {
   MAP_EVIDENCE_REVISION_PUT,
   mapEvidenceUrlKey,
@@ -15,6 +15,7 @@ import {
   PICK_LOG,
   POOL_PUT,
   SNAP_PUT,
+  READ_MOON_NEWS_PAGE,
 } from "./services/moonshots-store.js";
 // The only writable test target is explicitly selected loopback and unique expiring keys.
 const port = Number(process.env.MOONSHOTS_TEST_REDIS_PORT);
@@ -33,6 +34,32 @@ const prefix = "test:moonshots:" + randomUUID() + ":",
       arguments: s === ADMIT ? [...args, "pass-1", "sweep-1"] : args,
     });
 try {
+  await r.zAdd(k("news-order"), [
+    { value: "future", score: 101 },
+    { value: "hot-b", score: 100 },
+    { value: "hot-a", score: 100 },
+    { value: "archive-b", score: 80 },
+    { value: "archive-a", score: 80 },
+    { value: "tail", score: 40 },
+  ]);
+  await r.expire(k("news-order"), 60);
+  const newsPage = (after = "") =>
+    r.sendCommand([
+      "EVAL_RO",
+      READ_MOON_NEWS_PAGE,
+      "1",
+      k("news-order"),
+      "100",
+      "2",
+      "2",
+      after,
+    ]);
+  assert.deepEqual(await newsPage(), [
+    ["hot-b", "hot-a"],
+    ["archive-b", "archive-a"],
+  ]);
+  assert.deepEqual(await newsPage("archive-a"), [["hot-b", "hot-a"], ["tail"]]);
+  assert.deepEqual(await newsPage("expired-anchor"), await newsPage());
   assert.equal(
     mapEvidenceUrlKey("https://EXAMPLE.com/news/?utm_source=abc"),
     mapEvidenceUrlKey("https://example.com/news"),
@@ -78,6 +105,13 @@ try {
   assert.equal(await write(105), 1);
   assert.equal(await r.get(k("want")), null);
   assert.ok((await r.ttl(k("proof"))) > 0);
+  await r.set(k("top-want"), "202", { EX: 60 });
+  await r.set(k("want"), "201", { EX: 60 });
+  assert.equal(await run(ACK_MOON_TOP, ["top-want"], ["201"]), 0);
+  assert.equal(await r.get(k("top-want")), "202");
+  assert.equal(await run(ACK_MOON_TOP, ["top-want"], ["203"]), 1);
+  assert.equal(await r.get(k("top-want")), null);
+  assert.equal(await r.get(k("want")), "201");
 
   assert.equal(
     await run(ACQUIRE, ["lock", "slot"], ["a", "30000", "30000"]),

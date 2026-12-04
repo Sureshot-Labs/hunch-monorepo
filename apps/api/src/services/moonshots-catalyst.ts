@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Base, Fact, Idea } from "./moonshots-domain.js";
+import { DAY, moonFactContentKey } from "./moonshots-domain.js";
 
 // Scheduling heuristics, not publication rules. The model still judges the
 // direction, expiry and causal link against the full, unmodified evidence.
@@ -215,8 +216,9 @@ export function rankMoonFacts(
 }
 
 // URL aliases must not spend twice; keep query parameters that identify a
-// different article. Equal headlines also catch reprints on another domain.
-export function leadKeys(idea: Idea) {
+// different article. Identical normalized copy also catches wire reprints on
+// another domain, without merging different dispatches with the same headline.
+export function leadKeys(idea: Pick<Idea, "facts">) {
   const f = idea.facts[0];
   if (!f) return [];
   const url = new URL(f.url);
@@ -227,20 +229,39 @@ export function leadKeys(idea: Idea) {
   url.searchParams.sort();
   return [
     "url:" + url.host + url.pathname.replace(/\/$/, "") + url.search,
-    "headline:" + words(f.headline).join(" "),
+    "content:" + moonFactContentKey(f),
   ];
 }
 
 const storyHash = (s: string) => createHash("sha256").update(s).digest("hex");
+function storyQuantities(text: string) {
+  const quantities = new Map<string, Set<string>>();
+  const matches = text.matchAll(
+    /([\p{Sc}])\s*(\d[\d,.]*(?:\s*(?:[kmbt]|million|billion|trillion)\b)?)|\b(\d(?:[\d,.]*\d)?)\s*(%|bps\b|basis points?\b)/giu,
+  );
+  for (const [, currency, amount, magnitude, unit] of matches) {
+    const key = currency ?? (unit === "%" ? "%" : "bp");
+    const value = (amount ?? magnitude)
+      .replace(/[,\s]/g, "")
+      .replace(/\.$/, "")
+      .toLowerCase();
+    const seen = quantities.get(key) ?? new Set<string>();
+    seen.add(value);
+    quantities.set(key, seen);
+  }
+  return quantities;
+}
 // Public news carries no universal story ID. Only merge reports of the same
 // development; a shared politician, map node or market is not a story.
-function storyFeatures(i: Idea) {
+function storyFeatures(i: Pick<Idea, "facts">) {
   const f = i.facts[0],
     text = f.headline + " " + f.summary;
   const terms = new Set(
     words(text).filter((w) => !generic.has(w) && w.length > 2),
   );
   const numbers = new Set(text.match(/\b\d+(?:\.\d+)?%/g) ?? []);
+  const quantities = storyQuantities(text);
+  const headlineQuantities = storyQuantities(f.headline);
   const day = f.publishedAt.slice(0, 10);
   const raceYear = text
     .match(/\b20[2-9][0-9]\b/g)
@@ -260,14 +281,21 @@ function storyFeatures(i: Idea) {
   return {
     keys: leadKeys(i),
     day,
+    at: Date.parse(f.publishedAt),
+    headline: words(f.headline).join(" "),
     terms,
     numbers,
+    quantities,
+    headlineQuantities,
     roundup,
     raceYear,
     pollster,
   };
 }
-export function storiesFor(input: Idea[]) {
+export function storiesFor(
+  input: Pick<Idea, "digest" | "facts">[],
+  groupSyndicationAcrossMidnight = false,
+) {
   const ideas = [...input].sort((a, b) => a.digest.localeCompare(b.digest));
   const features = ideas.map(storyFeatures),
     parents = ideas.map((_, n) => n);
@@ -282,17 +310,38 @@ export function storiesFor(input: Idea[]) {
     f: ReturnType<typeof storyFeatures>,
     p: ReturnType<typeof storyFeatures>,
   ) => {
-    if (f.day !== p.day) return false;
-    if (f.pollster !== p.pollster) return false;
-    const overlap = [...f.terms].filter((w) => p.terms.has(w)).length;
-    if (f.roundup && p.roundup && f.raceYear === p.raceYear && overlap >= 6)
-      return true;
+    const sameDay = f.day === p.day;
     if (
-      f.numbers.size &&
-      p.numbers.size &&
-      ![...f.numbers].some((n) => p.numbers.has(n))
+      !sameDay &&
+      (!groupSyndicationAcrossMidnight ||
+        f.headline !== p.headline ||
+        Math.abs(f.at - p.at) > DAY)
     )
       return false;
+    if (f.pollster !== p.pollster) return false;
+    const overlap = [...f.terms].filter((w) => p.terms.has(w)).length;
+    if (
+      sameDay &&
+      f.roundup &&
+      p.roundup &&
+      f.raceYear === p.raceYear &&
+      overlap >= 6
+    )
+      return true;
+    for (const [unit, amounts] of f.headlineQuantities) {
+      const peer = p.headlineQuantities.get(unit);
+      if (peer && amounts.values().next().value !== peer.values().next().value)
+        return false;
+    }
+    for (const [unit, amounts] of f.quantities) {
+      const peer = p.quantities.get(unit);
+      if (peer && ![...amounts].some((value) => peer.has(value))) return false;
+    }
+    if (!sameDay)
+      return (
+        overlap >= 8 &&
+        overlap / (p.terms.size + f.terms.size - overlap) >= 0.72
+      );
     return (
       overlap >= 6 &&
       (overlap / (p.terms.size + f.terms.size - overlap) >= 0.55 ||
@@ -301,12 +350,14 @@ export function storiesFor(input: Idea[]) {
           overlap / Math.max(f.terms.size, p.terms.size) >= 0.57))
     );
   };
-  // Only called on the frozen <=48-side pool. Union all aliases, not just
-  // representatives: an update at one URL may be syndicated under its new title.
+  // Union all shared aliases in linear time before comparing distinct stories.
+  const firstByKey = new Map<string, number>();
   for (let a = 0; a < ideas.length; a++)
-    for (let b = 0; b < a; b++)
-      if (features[a].keys.some((k) => features[b].keys.includes(k)))
-        parents[root(a)] = root(b);
+    for (const key of features[a].keys) {
+      const b = firstByKey.get(key);
+      if (b === undefined) firstByKey.set(key, a);
+      else parents[root(a)] = root(b);
+    }
   const exact = new Map<number, number[]>();
   features.forEach((_, n) => {
     const k = root(n);

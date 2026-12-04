@@ -1,0 +1,384 @@
+import { createHash } from "node:crypto";
+import type { Base, Fact, Idea } from "./moonshots-domain.js";
+import { identity } from "./moonshots-domain.js";
+import {
+  diverseEditorialOrder,
+  leadKeys,
+  priority,
+  storiesFor,
+} from "./moonshots-catalyst.js";
+
+type FactScope = Fact & {
+  key: string;
+  tier?: string;
+  eventScope?: ReadonlySet<string>;
+};
+const grammar = new Set(
+  "a an and are as at be before by can do does for from had has have in into is it no of on or that the their there they this to up was were what when where which who will with would yes".split(
+    " ",
+  ),
+);
+
+const rawTokens = (s: string) =>
+  s
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .replace(/(?<=\d),(?=\d{3}(?!\d))/g, "")
+    .match(/\p{L}[\p{L}\p{N}]*|\d+(?:\.\d+)?(?:[bmk]|%)?/giu) ?? [];
+const tokens = (s: string) =>
+  rawTokens(s)
+    .map((w) => w.toLowerCase())
+    .filter((w) => w.length > 1 && !grammar.has(w));
+const quantity = (token: string) => /^\d/.test(token);
+const quantityScaffolding = new Set(
+  "above after average before below between cap close closing date day days exactly exceed exceeded exceeds fewer first greater highest index last launch least less lower lowest market median minimum more month months most next one only open over price ratio reach reached reaches second threshold under valuation value week weeks within year years january february march april may june july august september october november december".split(
+    " ",
+  ),
+);
+const identityWords = (s: string) =>
+  rawTokens(s).flatMap((raw) => {
+    const word = raw.toLowerCase();
+    if (
+      word.length <= 1 ||
+      grammar.has(word) ||
+      quantityScaffolding.has(word) ||
+      quantity(word)
+    )
+      return [];
+    // Mixed-case names and alphanumeric model IDs carry more scope than
+    // capitalized measurement acronyms or formatting words such as Above.
+    const strength = /\d/u.test(raw)
+      ? 2
+      : /\p{Lu}/u.test(raw) && /\p{Ll}/u.test(raw)
+        ? 1
+        : 0;
+    return [{ word, strength }];
+  });
+const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
+
+// Cosine proposes neighbours. The ranking prefers evidence about the exact
+// contract over broad topic similarity without a domain/entity allowlist.
+export function moonFactRanker(news: FactScope[]) {
+  const frequency = new Map<string, number>();
+  const documents = new Map(
+    news.map((f) => {
+      const headline = tokens(f.headline);
+      const parts = [
+        headline,
+        ...Array.from(sentences.segment(f.summary), (s) => tokens(s.segment)),
+      ].filter((part) => part.length);
+      const all = new Set(parts.flat());
+      for (const w of all) frequency.set(w, (frequency.get(w) ?? 0) + 1);
+      return [
+        f.key,
+        {
+          headline: new Set(headline),
+          parts: parts.map((part) => ({
+            terms: new Set(part),
+            phrase: ` ${part.join(" ")} `,
+          })),
+        },
+      ];
+    }),
+  );
+  const weight = (w: string) =>
+    1 + Math.log1p(news.length / (1 + (frequency.get(w) ?? 0)));
+  const prepare = (market: Base["market"]) => {
+    const family = new Set(tokens(market.eventTitle));
+    const title = tokens(market.title);
+    const discriminators = [...new Set(title.filter((w) => !family.has(w)))];
+    const total = [...new Set([...family, ...title])];
+    const weighted = (qs: Iterable<string>) => {
+      const entries = Array.from(
+        qs,
+        (w) => [w, weight(w), quantity(w)] as const,
+      );
+      const maximum = entries.reduce((sum, [, w]) => sum + w, 0);
+      return (terms: Set<string>, quantityStrength = 1) =>
+        maximum
+          ? entries.reduce(
+              (sum, [w, n, numeric]) =>
+                sum + (terms.has(w) ? n * (numeric ? quantityStrength : 1) : 0),
+              0,
+            ) / maximum
+          : 0;
+    };
+    const wholeMatch = weighted(total),
+      familyMatch = weighted(family),
+      subjectMatch = weighted(discriminators);
+    const titleScope = identityWords(market.title).filter(
+      (term) => term.strength && !family.has(term.word),
+    );
+    const scope = titleScope.length
+      ? titleScope
+      : identityWords(market.eventTitle + " " + market.title);
+    const strongest = scope.reduce(
+      (best, term) => Math.max(best, term.strength),
+      0,
+    );
+    const anchorMatch = weighted(
+      new Set(
+        scope
+          .filter((term) => term.strength === strongest)
+          .map((term) => term.word),
+      ),
+    );
+    const namedPhrase =
+      discriminators.length >= 2 && discriminators.length <= 6
+        ? ` ${discriminators.join(" ")} `
+        : null;
+    return {
+      wholeMatch,
+      familyMatch,
+      subjectMatch,
+      anchorMatch,
+      namedPhrase,
+      phraseContainsQuantity: discriminators.some(quantity),
+      family,
+    };
+  };
+  const prepared = new WeakMap<Base["market"], ReturnType<typeof prepare>>();
+  const sideTerms = new WeakMap<Base["selection"], string[]>();
+  return (card: Base, fact: FactScope, cosine: number) => {
+    const doc = documents.get(fact.key);
+    if (!doc) return { score: cosine * 0.42, specificity: 0 };
+    const market = card.market;
+    let m = prepared.get(market);
+    if (!m) {
+      m = prepare(market);
+      prepared.set(market, m);
+    }
+    const {
+      wholeMatch,
+      familyMatch,
+      subjectMatch,
+      anchorMatch,
+      namedPhrase,
+      phraseContainsQuantity,
+      family,
+    } = m;
+    let side = sideTerms.get(card.selection);
+    if (!side) {
+      const shared = new Set([...family, ...tokens(market.title)]);
+      side = [...new Set(tokens(card.selection.outcomeLabel))].filter(
+        (w) => !shared.has(w),
+      );
+      sideTerms.set(card.selection, side);
+    }
+    // Don't assemble a supposed exact match out of separate sections of a
+    // roundup. Real paraphrases can still enter on cosine and event scope.
+    const specificity = doc.parts.reduce((best, part, index) => {
+      // Matching only a dollar amount or a year is not evidence that this
+      // sentence concerns the instrument. Keep the semantic lane unchanged.
+      const quantityStrength = Math.min(1, anchorMatch(part.terms) * 2) ** 2;
+      const namedSubject = subjectMatch(part.terms, 0);
+      const matchedQuantity =
+        subjectMatch(part.terms, quantityStrength) - namedSubject;
+      const scope = family.size
+        ? familyMatch(part.terms, quantityStrength)
+        : wholeMatch(part.terms, quantityStrength);
+      const contextWeight = 0.2 + 0.8 * Math.min(1, scope * 2);
+      const exact = namedPhrase !== null && part.phrase.includes(namedPhrase);
+      const label = side.length
+        ? side.reduce(
+            (sum, w) =>
+              sum +
+              (part.terms.has(w) ? (quantity(w) ? quantityStrength : 1) : 0),
+            0,
+          ) / side.length
+        : 0;
+      const match =
+        wholeMatch(part.terms, quantityStrength) * 0.52 +
+        (namedSubject * 0.34 + label * 0.24) * contextWeight +
+        // An anchored number need not be accompanied by every generic phrase
+        // from the contract ("one day after launch", "average rental price").
+        matchedQuantity * 0.34 +
+        Number(exact) *
+          0.18 *
+          (phraseContainsQuantity ? quantityStrength : contextWeight);
+      return Math.max(best, match * (index ? 0.92 : 1));
+    }, 0);
+    const scope = Number(fact.eventScope?.has(market.eventId) ?? false);
+    const source = Number(fact.tier === "official" || fact.tier === "wire");
+    // A named subject in the headline is stronger than an incidental mention
+    // in the body of a competitor's story. Do not require the name for the
+    // semantic alternative, or boost generic all-caps words as named subjects.
+    const headlineSubject = anchorMatch(doc.headline);
+    return {
+      score:
+        cosine * 0.42 +
+        specificity * 0.62 +
+        headlineSubject * 0.14 +
+        scope * 0.055 +
+        source * 0.02,
+      specificity,
+    };
+  };
+}
+
+// A reprint must not occupy another slot for the same instrument. Different
+// facts about that instrument, or the same fact for other sides, can survive.
+export function moonNewsStories(news: FactScope[]) {
+  return storiesFor(news.map((f) => ({ digest: f.key, facts: [f] })));
+}
+export function dedupeMoonPairs(
+  ideas: Idea[],
+  preferred = new Set<string>(),
+  pinned = new Set<string>(),
+) {
+  const seen = new Set<string>();
+  const ranked = [...ideas].sort(
+    (a, b) =>
+      Number(pinned.has(b.digest)) - Number(pinned.has(a.digest)) ||
+      Number(preferred.has(b.digest)) - Number(preferred.has(a.digest)) ||
+      priority(a, b),
+  );
+  return ranked.filter((idea) => {
+    const side = identity(idea.card);
+    const keys = leadKeys(idea).map((key) => JSON.stringify([side, key]));
+    if (keys.some((key) => seen.has(key))) return false;
+    for (const key of keys) seen.add(key);
+    return true;
+  });
+}
+
+export type MoonNewsCursor = {
+  generation: string;
+  visited: string[];
+  archiveAfter?: string;
+  retry?: { key: string; revision: string }[];
+};
+
+export function planMoonTopRefresh(
+  stale: Idea[],
+  depth: ReadonlySet<string>,
+  cap: number,
+  previous: { top?: string; urgentTop?: string },
+) {
+  const stories = storiesFor(stale);
+  const unique = [
+    ...new Set(
+      diverseEditorialOrder(
+        stale,
+        (idea) => stories.get(idea.digest) ?? idea.digest,
+      ).flatMap((i) => i.card.selection.instrument?.tokenId ?? []),
+    ),
+  ].filter((token) => !depth.has(token));
+  const resume = (xs: string[], at?: string) => {
+    const n = at ? xs.indexOf(at) + 1 : 0;
+    return [...xs.slice(n), ...xs.slice(0, n)];
+  };
+  const urgent = resume(unique, previous.urgentTop).slice(0, Math.min(4, cap));
+  const urgentSet = new Set(urgent);
+  const normal = resume(
+    unique.filter((token) => !urgentSet.has(token)),
+    previous.top,
+  ).slice(0, cap - urgent.length);
+  return {
+    urgent,
+    normal,
+    urgentTop: urgent.at(-1) ?? previous.urgentTop,
+    top: normal.at(-1) ?? previous.top,
+  };
+}
+
+export function selectMoonReverseNews<T extends FactScope>(
+  news: T[],
+  generation: string,
+  previous: MoonNewsCursor | null,
+  stories?: ReadonlyMap<string, string>,
+) {
+  // Source IDs alone do not identify a revision: ingestion can correct the
+  // summary under the same ID. Keep compact revision keys across archive pages.
+  const prior = previous?.generation === generation ? previous : null;
+  const revisions = new Map(
+    news.map((f) => [
+      f.key,
+      createHash("sha256")
+        .update(
+          JSON.stringify([f.key, f.url, f.headline, f.summary, f.publishedAt]),
+        )
+        .digest("hex")
+        .slice(0, 24),
+    ]),
+  );
+  const visited = new Set(prior?.visited.slice(-4096) ?? []);
+  const done = (f: T) => visited.has(revisions.get(f.key) ?? "");
+  const storyOf = (f: T) => stories?.get(f.key) ?? f.key;
+  const seenStories = new Set(news.filter(done).map(storyOf));
+  const replay = prior?.retry?.[0];
+  const retry =
+    replay &&
+    news.find(
+      (f) => f.key === replay.key && revisions.get(f.key) === replay.revision,
+    );
+  const unseen = news.filter((f) => !done(f) && f.key !== retry?.key);
+  const picked = new Set<string>();
+  const take = (rows: T[], count: number) => {
+    const batch: T[] = [];
+    const add = (f: T) => {
+      batch.push(f);
+      picked.add(f.key);
+      seenStories.add(storyOf(f));
+    };
+    for (const f of rows) {
+      if (batch.length >= count) break;
+      if (!picked.has(f.key) && !seenStories.has(storyOf(f))) add(f);
+    }
+    for (const f of rows) {
+      if (batch.length >= count) break;
+      if (!picked.has(f.key)) add(f);
+    }
+    return batch;
+  };
+  const recent = take(unseen, 2);
+  // Reserve at least one archive slot. A recovered source can rerun once
+  // without increasing queries or holding the entire sweep open.
+  const remaining = take([...unseen].reverse(), retry ? 1 : 2);
+  return {
+    selected: [...recent, ...remaining, ...(retry ? [retry] : [])],
+    advance: (
+      completed: string[],
+      recover: ReadonlySet<string> = new Set(),
+      watch: ReadonlySet<string> = new Set(),
+    ): MoonNewsCursor => {
+      const current = completed.filter((id) => revisions.has(id));
+      const queue = prior?.retry?.slice(1) ?? [];
+      const pending = new Map(queue.map((entry) => [entry.key, entry]));
+      for (const key of current) {
+        const revision = revisions.get(key);
+        if (
+          key !== retry?.key &&
+          (recover.has(key) || watch.has(key)) &&
+          revision
+        )
+          pending.set(key, { key, revision });
+      }
+      // Put a persistent replay after new discoveries so a saturated retry
+      // ring cannot discard every new fact while retaining the same entries.
+      if (
+        retry &&
+        replay &&
+        (!current.includes(retry.key) || watch.has(retry.key))
+      )
+        pending.set(replay.key, replay);
+      const retries = [...pending.values()],
+        kept = retries.slice(0, 24);
+      const deferred = new Set(
+        retries.slice(kept.length).map((entry) => entry.revision),
+      );
+      return {
+        generation,
+        visited: [
+          ...new Set([
+            ...visited,
+            ...current.flatMap((id) => revisions.get(id) ?? []),
+          ]),
+        ]
+          .filter((revision) => !deferred.has(revision))
+          .slice(-4096),
+        retry: kept,
+      };
+    },
+  };
+}
