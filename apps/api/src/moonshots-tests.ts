@@ -925,38 +925,64 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
 {
   const cutoff = "2027-04-04T00:00:00.000Z";
   const row = (n: number) => ({ volume_cursor: "3.25", market_id: "m" + n });
-  const calls: unknown[][] = [];
-  const read = async (_sql: string, a: unknown[], timeout?: number) => {
-    calls.push(a);
-    assert.equal(timeout, 1800);
-    if (calls.length === 2)
+  const calls: { params: unknown[]; limit: number }[] = [];
+  const emit = (sql: string, a: unknown[], timeout?: number) => {
+    assert.equal(timeout, 15_000);
+    const limit = Number(/LIMIT (30|120)\b/.exec(sql)?.[1]);
+    assert.ok(limit === 30 || limit === 120);
+    calls.push({ params: a, limit });
+    const previous = typeof a[1] === "string" ? Number(a[1].slice(1)) : 0;
+    return Array.from({ length: limit }, (_, n) => row(previous + n + 1));
+  };
+  const normal = await readMoonMarketPage(
+    { query: async (sql, a, timeout) => emit(sql, a, timeout) },
+    null,
+    cutoff,
+  );
+  assert.deepEqual(normal, {
+    rows: Array.from({ length: 360 }, (_, n) => row(n + 1)),
+    cursor: { volume: "3.25", id: "m360" },
+    timedOut: false,
+  });
+  assert.deepEqual(
+    calls.map((x) => x.limit),
+    [120, 120, 120],
+  );
+  calls.length = 0;
+  const read = async (sql: string, a: unknown[], timeout?: number) => {
+    const result = emit(sql, a, timeout);
+    if (calls.length === 2 || calls.length === 4)
       throw Object.assign(Error("timeout"), { code: "57014" });
-    return Array.from({ length: 120 }, (_, n) => row(n + 1));
+    return result;
   };
   const page = await readMoonMarketPage({ query: read }, null, cutoff);
   assert.deepEqual(calls, [
-    [null, null, cutoff],
-    ["3.25", "m120", cutoff],
+    { params: [null, null, cutoff], limit: 120 },
+    { params: ["3.25", "m120", cutoff], limit: 120 },
+    { params: ["3.25", "m120", cutoff], limit: 30 },
+    { params: ["3.25", "m150", cutoff], limit: 30 },
   ]);
   assert.deepEqual(page, {
-    rows: Array.from({ length: 120 }, (_, n) => row(n + 1)),
-    cursor: { volume: "3.25", id: "m120" },
+    rows: Array.from({ length: 150 }, (_, n) => row(n + 1)),
+    cursor: { volume: "3.25", id: "m150" },
     timedOut: true,
   });
   const next = await readMoonMarketPage(
     {
       query: async (_sql, a) => {
-        assert.deepEqual(a, ["3.25", "m120", cutoff]);
-        return [row(121)];
+        assert.deepEqual(a, ["3.25", "m150", cutoff]);
+        return [row(151)];
       },
     },
     page.cursor,
     cutoff,
   );
-  assert.deepEqual(next, { rows: [row(121)], cursor: null, timedOut: false });
+  assert.deepEqual(next, { rows: [row(151)], cursor: null, timedOut: false });
+  let attempts = 0;
   const neverRead = await readMoonMarketPage(
     {
       query: async () => {
+        attempts++;
         throw Object.assign(Error("timeout"), { code: "57014" });
       },
     },
@@ -968,6 +994,7 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     cursor: page.cursor,
     timedOut: true,
   });
+  assert.equal(attempts, 2);
 }
 {
   const news = (headline: string, slug: string, summary = "") => ({
