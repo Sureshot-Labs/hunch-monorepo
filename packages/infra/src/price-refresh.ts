@@ -34,6 +34,7 @@ export type EnqueuePriceRefreshInputs = {
   maxQueueSize?: number;
   maxTokens?: number;
   priority?: PriceRefreshPriority;
+  urgentPreference?: { key: string; ttlSeconds: number };
 };
 
 export type EnqueuePriceRefreshResult = {
@@ -129,10 +130,43 @@ end
 return tokens
 `;
 
+// Hints are not jobs. Only claim entries present and due in the primary ZSET.
+// Keep a hint for a moment if the underlying work is temporarily in flight.
+const CLAIM_URGENT_WITH_PREFERENCE = `
+local cutoff = ARGV[1]
+local limit = tonumber(ARGV[2])
+local preferredLimit = tonumber(ARGV[3])
+local now = ARGV[4]
+local hasHints = redis.call('TYPE', KEYS[2]).ok == 'zset'
+local claimed = {}
+local preferred = 0
+if hasHints and preferredLimit > 0 then
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[5])
+  for _,token in ipairs(redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', now, 'LIMIT', 0, 32)) do
+    local score = redis.call('ZSCORE', KEYS[1], token)
+    if score and tonumber(score) <= tonumber(cutoff) then
+      redis.call('ZREM', KEYS[1], token)
+      redis.call('ZREM', KEYS[2], token)
+      table.insert(claimed, token)
+      preferred = preferred + 1
+      if preferred >= preferredLimit then break end
+    end
+  end
+end
+local regular = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', cutoff, 'LIMIT', 0, limit - preferred)
+if #regular > 0 then
+  redis.call('ZREM', KEYS[1], unpack(regular))
+  if hasHints then redis.call('ZREM', KEYS[2], unpack(regular)) end
+  for _,token in ipairs(regular) do table.insert(claimed, token) end
+end
+return {claimed, preferred}
+`;
+
 const ENQUEUE_PRICE_REFRESH_TOKENS_SCRIPT = `
 local score = tonumber(ARGV[1])
 local added = 0
-for i = 2, #ARGV do
+local firstToken = #KEYS == 2 and 4 or 2
+for i = firstToken, #ARGV do
   local token = ARGV[i]
   local existing = redis.call('ZSCORE', KEYS[1], token)
   if not existing then
@@ -140,6 +174,16 @@ for i = 2, #ARGV do
     added = added + 1
   elseif score < tonumber(existing) then
     redis.call('ZADD', KEYS[1], score, token)
+  end
+end
+if #KEYS == 2 then
+  local kind = redis.call('TYPE', KEYS[2]).ok
+  if kind == 'none' or kind == 'zset' then
+    local now = tonumber(ARGV[2])
+    local ttl = tonumber(ARGV[3])
+    redis.pcall('ZREMRANGEBYSCORE', KEYS[2], '-inf', now - ttl * 1000)
+    for i = firstToken, #ARGV do redis.pcall('ZADD', KEYS[2], 'GT', now, ARGV[i]) end
+    redis.pcall('EXPIRE', KEYS[2], ttl)
   end
 end
 return added
@@ -225,10 +269,18 @@ async function enqueueTokensPreservingEarliestScore(
   key: string,
   tokenIds: string[],
   score: number,
+  preference?: { key: string; nowMs: number; ttlSeconds: number },
 ): Promise<number> {
   const result = await redis.eval(ENQUEUE_PRICE_REFRESH_TOKENS_SCRIPT, {
-    keys: [key],
-    arguments: [String(score), ...tokenIds],
+    keys: preference ? [key, preference.key] : [key],
+    arguments: preference
+      ? [
+          String(score),
+          String(preference.nowMs),
+          String(preference.ttlSeconds),
+          ...tokenIds,
+        ]
+      : [String(score), ...tokenIds],
   });
   return typeof result === "number" && Number.isFinite(result) ? result : 0;
 }
@@ -357,7 +409,8 @@ export async function enqueuePriceRefreshTokens(
 
   const priorityBiasMs =
     inputs.priority === "high" ? HIGH_PRIORITY_SCORE_BIAS_MS : 0;
-  const dueAtMs = (inputs.nowMs ?? Date.now()) + (inputs.delayMs ?? 0);
+  const nowMs = inputs.nowMs ?? Date.now();
+  const dueAtMs = nowMs + (inputs.delayMs ?? 0);
   const queueScore = dueAtMs - priorityBiasMs;
   for (const [venue, tokenSet] of byVenue.entries()) {
     const tokens = Array.from(tokenSet);
@@ -368,6 +421,11 @@ export async function enqueuePriceRefreshTokens(
       key,
       tokens,
       queueScore,
+      venue === "polymarket" &&
+        inputs.priority === "high" &&
+        inputs.urgentPreference
+        ? { ...inputs.urgentPreference, nowMs }
+        : undefined,
     );
     await trimQueue(redis, key, inputs.maxQueueSize);
     result.byVenue[venue] += added;
@@ -390,6 +448,44 @@ export async function claimDuePriceRefreshTokens(
     limit: inputs.limit,
     side: inputs.side,
   });
+}
+
+export async function claimDueUrgentPriceRefreshWithPreference(
+  redis: PriceRefreshRedis,
+  inputs: {
+    venue: PriceRefreshVenue;
+    limit: number;
+    preferenceKey: string;
+    preferenceLimit: number;
+    preferenceMaxAgeMs: number;
+    nowMs?: number;
+  },
+): Promise<{ tokenIds: string[]; preferredClaimed: number }> {
+  const limit = Math.max(0, Math.trunc(inputs.limit));
+  if (!limit) return { tokenIds: [], preferredClaimed: 0 };
+  const nowMs = inputs.nowMs ?? Date.now();
+  const preferredLimit = Math.min(
+    Math.floor(limit / 2),
+    Math.max(0, Math.trunc(inputs.preferenceLimit)),
+  );
+  const result = await redis.eval(CLAIM_URGENT_WITH_PREFERENCE, {
+    keys: [getPriceRefreshQueueKey(inputs.venue), inputs.preferenceKey],
+    arguments: [
+      String(nowMs - HIGH_PRIORITY_SCORE_BIAS_MS),
+      String(limit),
+      String(preferredLimit),
+      String(nowMs),
+      String(nowMs - inputs.preferenceMaxAgeMs),
+    ],
+  });
+  if (!Array.isArray(result) || !Array.isArray(result[0]))
+    throw Error("unexpected price refresh claim result");
+  return {
+    tokenIds: result[0].filter(
+      (value): value is string => typeof value === "string",
+    ),
+    preferredClaimed: Number(result[1]),
+  };
 }
 
 export async function requeuePriceRefreshTokens(

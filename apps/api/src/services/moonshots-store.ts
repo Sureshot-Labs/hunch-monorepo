@@ -4,6 +4,8 @@ import {
   moonDemandKey,
   moonTopDemandKey,
   moonUrgentDemandKey,
+  MOON_URGENT_DEPTH_HINTS_KEY,
+  MOON_URGENT_DEPTH_SEC,
 } from "@hunch/shared";
 import { RESP_TYPES } from "redis";
 import {
@@ -178,16 +180,20 @@ export async function moonStore(lane: string) {
       maxQueueSize: number,
       priority: "normal" | "high" = "normal",
     ) => {
-      const tokens = [...new Set(ids)].slice(0, cap);
+      const tokens = [...new Set(ids)]
+        .filter((id) => /^\d+$/.test(id))
+        .slice(0, cap);
       if (!tokens.length) return;
       // Register demand before enqueuing. Both expire/retry safely if the other
       // process dies in between. The existing sorted set deduplicates all producers.
       const tx = r.multi(),
-        now = String(Date.now());
+        now = Date.now();
       for (const token of tokens) {
-        tx.set(moonDemandKey(token), now, { EX: 180 });
+        tx.set(moonDemandKey(token), String(now), { EX: 180 });
         if (priority === "high")
-          tx.set(moonUrgentDemandKey(token), "1", { EX: 60 });
+          tx.set(moonUrgentDemandKey(token), "1", {
+            EX: MOON_URGENT_DEPTH_SEC,
+          });
       }
       await op(() => tx.exec());
       await op(() =>
@@ -195,6 +201,14 @@ export async function moonStore(lane: string) {
           tokenIds: tokens,
           venue: "polymarket",
           priority,
+          nowMs: now,
+          urgentPreference:
+            priority === "high"
+              ? {
+                  key: MOON_URGENT_DEPTH_HINTS_KEY,
+                  ttlSeconds: MOON_URGENT_DEPTH_SEC,
+                }
+              : undefined,
           maxQueueSize,
           maxTokens: cap,
         }),

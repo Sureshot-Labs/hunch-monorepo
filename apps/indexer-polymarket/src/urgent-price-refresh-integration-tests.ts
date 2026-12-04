@@ -5,6 +5,7 @@ import {
   createPgPool,
   enqueuePriceRefreshTokens,
   claimDuePriceRefreshTokens,
+  claimDueUrgentPriceRefreshWithPreference,
   requeuePriceRefreshTokens,
   type PriceRefreshRedis,
 } from "@hunch/infra";
@@ -31,6 +32,7 @@ const pool = createPgPool({
 const client = await pool.connect();
 const redis = createClient({ url: redisUrl });
 const key = "price-refresh:tokens:polymarket";
+const hints = "test:urgent-price-refresh:preferred-depth";
 try {
   assert.equal(
     (await client.query("select current_database()")).rows[0].current_database,
@@ -153,15 +155,144 @@ try {
     }),
     ["1"],
   );
+  assert.equal(await redis.exists(hints), 0);
+  const background = Array.from({ length: 6500 }, (_, i) => String(10_000 + i));
+  const depth = Array.from({ length: 6 }, (_, i) => String(100 + i));
+  for (let i = 0; i < background.length; i += 500) {
+    await enqueuePriceRefreshTokens(queue, {
+      venue: "polymarket",
+      priority: "high",
+      tokenIds: background.slice(i, i + 500),
+      nowMs: now + 100,
+    });
+  }
+  const next = now + 61_000;
+  await redis.zAdd(hints, [
+    { value: "69", score: now }, // expired
+    { value: "70", score: next - 20 }, // marker before enqueue
+    { value: "71", score: next - 19 }, // normal queue only
+    { value: "72", score: next - 18 }, // high priority, but not due
+  ]);
+  await enqueuePriceRefreshTokens(queue, {
+    venue: "polymarket",
+    tokenIds: ["71", ...depth],
+    nowMs: next - 1,
+  });
+  await enqueuePriceRefreshTokens(queue, {
+    venue: "polymarket",
+    priority: "high",
+    tokenIds: ["72"],
+    nowMs: next,
+    delayMs: 1000,
+  });
+  await enqueuePriceRefreshTokens(queue, {
+    venue: "polymarket",
+    priority: "high",
+    tokenIds: depth,
+    nowMs: next,
+    urgentPreference: { key: hints, ttlSeconds: 60 },
+  });
+  assert.ok((await redis.ttl(hints)) > 0);
+  const claimPreferred = (nowMs: number, limit = 20) =>
+    claimDueUrgentPriceRefreshWithPreference(queue, {
+      venue: "polymarket",
+      limit,
+      preferenceKey: hints,
+      preferenceLimit: 4,
+      preferenceMaxAgeMs: 60_000,
+      nowMs,
+    });
+  const waves = await Promise.all([
+    claimPreferred(next + 10),
+    claimPreferred(next + 10),
+  ]);
+  assert.deepEqual(waves, [
+    {
+      tokenIds: [...depth.slice(0, 4), ...background.slice(0, 16)],
+      preferredClaimed: 4,
+    },
+    {
+      tokenIds: [...depth.slice(4), ...background.slice(16, 34)],
+      preferredClaimed: 2,
+    },
+  ]);
+  assert.deepEqual(await redis.zRange(hints, 0, -1), ["70", "71", "72"]);
+  assert.equal(await redis.zCard(key), 6468);
+
+  // An orphaned hint can be picked when its real queue job arrives, and a
+  // timed-out hint never drops the underlying ordinary job.
+  await enqueuePriceRefreshTokens(queue, {
+    venue: "polymarket",
+    priority: "high",
+    tokenIds: ["70"],
+    nowMs: next + 20,
+  });
+  assert.deepEqual(await claimPreferred(next + 21, 1), {
+    tokenIds: [background[34]],
+    preferredClaimed: 0,
+  });
+  assert.deepEqual(await claimPreferred(next + 22, 2), {
+    tokenIds: ["70", background[35]],
+    preferredClaimed: 1,
+  });
+  assert.deepEqual(await claimPreferred(next + 60_000, 2), {
+    tokenIds: background.slice(36, 38),
+    preferredClaimed: 0,
+  });
+  assert.equal(await redis.zCard(hints), 0);
+  assert.notEqual(await redis.zScore(key, "71"), null);
+  assert.notEqual(await redis.zScore(key, "72"), null);
+  await redis.set(hints, "wrong-type", { EX: 60 });
+  await enqueuePriceRefreshTokens(queue, {
+    venue: "polymarket",
+    priority: "high",
+    tokenIds: ["73"],
+    nowMs: next + 60_001,
+    urgentPreference: { key: hints, ttlSeconds: 60 },
+  });
+  assert.deepEqual(await claimPreferred(next + 60_001, 4), {
+    tokenIds: background.slice(38, 42),
+    preferredClaimed: 0,
+  });
+  assert.notEqual(await redis.zScore(key, "73"), null);
+  assert.equal(await redis.get(hints), "wrong-type");
+
+  // Mixed rollout: a legacy claimant and preferred claimant on separate
+  // connections must never take the same shared job, whichever acts first.
+  await redis.del([key, hints]);
+  await enqueuePriceRefreshTokens(queue, {
+    venue: "polymarket",
+    priority: "high",
+    tokenIds: ["80"],
+    nowMs: next + 60_010,
+    urgentPreference: { key: hints, ttlSeconds: 60 },
+  });
+  const legacyRedis = redis.duplicate();
+  await legacyRedis.connect();
+  try {
+    const [preferred, legacy] = await Promise.all([
+      claimPreferred(next + 60_011, 4),
+      claimDuePriceRefreshTokens(legacyRedis as unknown as PriceRefreshRedis, {
+        venue: "polymarket",
+        priority: "high",
+        limit: 4,
+        nowMs: next + 60_011,
+      }),
+    ]);
+    assert.deepEqual([...preferred.tokenIds, ...legacy], ["80"]);
+    assert.equal(await redis.zCard(key), 0);
+  } finally {
+    await legacyRedis.quit();
+  }
   console.log(
-    "[urgent-price-refresh-integration-tests] PG16 canonical/legacy/closed/empty SQL + real Redis Lua partition/repair/rollback passed",
+    "[urgent-price-refresh-integration-tests] PG16 canonical SQL and Redis atomic priority, 6500-item backlog, ordinary capacity, expiry and recovery passed",
   );
 } finally {
   await client.query("rollback");
   client.release();
   await pool.end();
   if (redis.isOpen) {
-    await redis.del(key);
+    await redis.del([key, hints]);
     await redis.quit();
   }
 }
