@@ -19,11 +19,11 @@ export const MOON_LINK_CHOICES = [
   "insufficient_evidence",
 ] as const;
 export type MoonLink = (typeof MOON_LINK_CHOICES)[number];
-const MAX_BYTES = 16_000;
+const MAX_BYTES = 24_000;
 export const MAX_LINKS = 12;
 // Pinned TypeSafe provider tariff: $0.042/M input, output free. Even
-// charging the entire 16 KB input plus 1024 framing tokens separately for
-// each of the 12 questions would cost < $0.009, below the common $0.04 reserve.
+// charging the entire 24 KB input plus 1024 framing tokens separately for
+// each of the 12 questions would cost < $0.013, below the common $0.04 reserve.
 // The provider filter also refuses a higher tariff instead of routing there.
 // https://openrouter.ai/typesafe/jev-1.14-20261014
 export function moonLinkAccepted(link: unknown) {
@@ -126,6 +126,7 @@ export function packMoonLinks(
   ranked: Idea[],
   now: number,
   storyOf = (idea: Idea) => idea.digest,
+  overflow: Idea[] = [],
 ) {
   const intake: Idea[] = [];
   const stories = new Map<string, number>();
@@ -135,32 +136,35 @@ export function packMoonLinks(
   const takenPairs = new Set<string>();
   // Exhaust the diverse representatives first. In the spare slots allow
   // alternates: two genuinely different facts for the same side shouldn't
-  // make the second impossible to assess. An unsendable pair occupies no slot.
-  for (const limit of [1, 2, MAX_LINKS]) {
-    for (const i of ranked) {
-      if (intake.length >= MAX_LINKS) return intake;
-      if (taken.has(i.digest)) continue;
-      const story = storyOf(i),
-        event = i.card.market.eventId,
-        side = identity(i.card),
-        pair = JSON.stringify([side, story]);
-      const storyCount = stories.get(story) ?? 0;
-      const eventCount = events.get(event) ?? 0;
-      const sideCount = sides.get(side) ?? 0;
-      if (
-        takenPairs.has(pair) ||
-        storyCount >= Math.min(limit, 2) ||
-        eventCount >= limit ||
-        sideCount >= limit ||
-        !linkRequest([...intake, i], now)
-      )
-        continue;
-      intake.push(i);
-      taken.add(i.digest);
-      takenPairs.add(pair);
-      stories.set(story, storyCount + 1);
-      events.set(event, eventCount + 1);
-      sides.set(side, sideCount + 1);
+  // make the second impossible to assess. Overflow may use space only after
+  // all sendable higher-priority pairs have been considered.
+  for (const group of [ranked, overflow]) {
+    for (const limit of [1, 2, MAX_LINKS]) {
+      for (const i of group) {
+        if (intake.length >= MAX_LINKS) return intake;
+        if (taken.has(i.digest)) continue;
+        const story = storyOf(i),
+          event = i.card.market.eventId,
+          side = identity(i.card),
+          pair = JSON.stringify([side, story]);
+        const storyCount = stories.get(story) ?? 0;
+        const eventCount = events.get(event) ?? 0;
+        const sideCount = sides.get(side) ?? 0;
+        if (
+          takenPairs.has(pair) ||
+          storyCount >= Math.min(limit, 2) ||
+          eventCount >= limit ||
+          sideCount >= limit ||
+          !linkRequest([...intake, i], now)
+        )
+          continue;
+        intake.push(i);
+        taken.add(i.digest);
+        takenPairs.add(pair);
+        stories.set(story, storyCount + 1);
+        events.set(event, eventCount + 1);
+        sides.set(side, sideCount + 1);
+      }
     }
   }
   return intake;
