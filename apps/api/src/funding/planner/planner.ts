@@ -1034,10 +1034,30 @@ export class FundingPlanner {
     const convertibleUsd =
       convertibleRaw === "0" ? "0" : shortfallValuation.estimatedUsd;
     const preparationNeedsWork = selected.option.preparationStatus !== "ready";
+    const shortfallWithoutRoute =
+      needsFunding && !sourceEvidenceUnavailable && !recommended;
+    // Setup can unlock a wallet, not make already-quoted routes deliver more.
+    // Do not infer this from an empty/failed route discovery.
+    const routesCannotCoverTrade =
+      input.request.purpose === "trade_shortfall" &&
+      shortfallWithoutRoute &&
+      sourceOptions.length > 0 &&
+      sourceOptions.every(
+        (source) =>
+          source.reasonCodes.includes("minimum_output_not_met") &&
+          Date.parse(source.expiresAt) > now.getTime() &&
+          source.minimumDestination !== null &&
+          sameAsset(
+            source.minimumDestination.asset,
+            fundingRequirement.asset,
+          ) &&
+          rawAmount(source.minimumDestination.raw) <
+            rawAmount(fundingRequirement.raw),
+      );
     const mode: IntentLiquidityProjection["mode"] =
       input.policy.creationMode === "off"
         ? "unavailable"
-        : !planningFactsUsable
+        : !planningFactsUsable || routesCannotCoverTrade
           ? "unavailable"
           : !needsFunding && !preparationNeedsWork
             ? "instant"
@@ -1059,11 +1079,7 @@ export class FundingPlanner {
         : []),
       ...valuationReasons,
       ...applicableSourceBlockers,
-      ...(needsFunding &&
-      !sourceEvidenceUnavailable &&
-      !sourceOptions.some((source) => source.selectable)
-        ? (["insufficient_liquidity"] as const)
-        : []),
+      ...(shortfallWithoutRoute ? (["insufficient_liquidity"] as const) : []),
     ];
     const requiredActions = [
       ...selected.preparationActions,

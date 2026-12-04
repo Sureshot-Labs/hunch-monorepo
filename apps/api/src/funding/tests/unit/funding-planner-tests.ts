@@ -2392,6 +2392,78 @@ await test("unresolved trade market context fails before destination inspection"
   assert.equal(destinationCalls, 0);
 });
 
+await test("MAR34: a quoted shortfall is not an executable wallet setup", async () => {
+  const policy = mutablePolicy();
+  policy.creationMode = "on";
+  const destination = candidate({
+    option: destinationOption({
+      preparationStatus: "setup_required",
+      preparationPurpose: "buy",
+    }),
+    bindingOption: bindingOption({ preparationPurpose: "buy" }),
+  });
+  const request = intent("trade_shortfall", "1010000");
+  for (const [raw, mode] of [
+    ["882419", "unavailable"],
+    ["1010000", "prepare_first"],
+  ] as const) {
+    const projection = await new FundingPlanner({
+      listDestinations: async () => [destination],
+      resolveMarketContext: async ({ marketContextId }) => ({
+        marketContextId,
+        venueId: "polymarket",
+        marketId: "polymarket:market_12345678",
+        side: "yes",
+        executionProfileId: "profile_polymarket",
+        marketPriceRevision: "marketprice_12345678",
+        collateralAsset: POLYGON_PUSD,
+        requestedCollateralRaw: "1010000",
+        compatibleVenueBindingOptionIds: [
+          destination.bindingOption.venueBindingOptionId,
+        ],
+        expiresAt: "2026-07-24T12:01:00.000Z",
+      }),
+      listSources: async ({ requiredAmount }) => {
+        if (mode === "prepare_first")
+          return [plannedSource(requiredAmount.raw)];
+        const source = plannedSource(raw);
+        return [
+          {
+            ...source,
+            option: {
+              ...source.option,
+              selectable: false,
+              experienceMode: "unavailable",
+              reasonCodes: ["minimum_output_not_met"],
+            },
+          },
+        ];
+      },
+      store: new MemoryPlanningStore(),
+      now: () => NOW,
+    }).discover({
+      accountId: USER_ID,
+      request,
+      policy,
+      policyRevision: "policy_revision_12345678",
+      ownershipRevision: "ownership_revision_12345678",
+    });
+    assert.equal(projection.mode, mode);
+    assert.equal(
+      projection.reasonCodes.includes("destination_setup_required"),
+      true,
+    );
+    assert.equal(
+      projection.reasonCodes.includes("insufficient_liquidity"),
+      mode === "unavailable",
+    );
+    assert.equal(
+      projection.sourceOptions[0]?.selectable,
+      mode === "prepare_first",
+    );
+  }
+});
+
 await test("single destination values exact liquidity without inventing consent", async () => {
   const policy = mutablePolicy();
   policy.creationMode = "on";

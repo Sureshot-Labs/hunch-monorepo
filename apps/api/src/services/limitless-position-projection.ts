@@ -2,7 +2,11 @@ import type { Pool } from "@hunch/infra";
 import { Interface } from "ethers";
 import { normalizeLimitlessRawTokenId } from "../lib/limitless-token.js";
 import { isRecord } from "../lib/type-guards.js";
-import { markOrderPositionDeltaApplied } from "../repos/orders-repo.js";
+import {
+  markOrderPositionDeltaApplied,
+  retainLimitlessFeeReceiptLocators,
+  updateOrderFromHistory,
+} from "../repos/orders-repo.js";
 import {
   advanceLimitlessPositionWatermark,
   enqueueLimitlessPositionProjection,
@@ -15,13 +19,24 @@ import { recomputePositionMetricsForWalletInTx } from "./positions-metrics.js";
 import {
   limitlessClobFrozenContext,
   limitlessClobSubmittedOrder,
+  limitlessClobSubmittedPayloads,
   normalizeLimitlessReceiptLocatorHashes,
   readLimitlessHistoryTxHashes,
   readRetainedLimitlessClobSubmission,
   type RetainedLimitlessClobSubmission,
 } from "./limitless-clob-evidence-identity.js";
 import { readExactLimitlessExchangeFill } from "./limitless-collateral-history-proof.js";
-import { readCanonicalRecentBuyReceipt } from "./verified-buy-evm-receipt.js";
+import {
+  readCanonicalRecentBuyReceipt,
+  readCopyExecutionReceipt,
+} from "./verified-buy-evm-receipt.js";
+import {
+  canonicalLimitlessTransactionHash,
+  isLimitlessPendingOrderStatus,
+  isLimitlessTerminalRejectedStatus,
+  parseLimitlessOrderResult,
+} from "./limitless-order-result.js";
+import { buildOrderNotification } from "./notifications.js";
 
 const abi = new Interface([
   "function balanceOf(address owner, uint256 tokenId) view returns (uint256)",
@@ -36,12 +51,20 @@ export type LimitlessProjectionEvidence = {
   hashes: string[];
   side: "BUY" | "SELL";
   frozen: RetainedLimitlessClobSubmission;
+  requireSafeReceipt?: boolean;
 };
 
 export type ReadLimitlessPositionEvidence = (
   input: LimitlessProjectionEvidence,
 ) => Promise<
-  | { balance: bigint; block: number; fill: bigint; price?: number }
+  | {
+      balance: bigint;
+      block: number;
+      fill: bigint;
+      price?: number;
+      txHash?: string;
+      filledAt?: Date;
+    }
   | "retry"
   | "inconsistent"
 >;
@@ -112,7 +135,14 @@ export function createLimitlessPositionEvidenceReader(
     disableReadCache: true,
   }),
 ): ReadLimitlessPositionEvidence {
-  return async ({ wallet, token, hashes, side, frozen }) => {
+  return async ({
+    wallet,
+    token,
+    hashes,
+    side,
+    frozen,
+    requireSafeReceipt,
+  }) => {
     // A bounded read budget per job. A missing/orphaned receipt is not
     // evidence of failure; later locators can still prove the exact order.
     let remainingReads = 12;
@@ -123,12 +153,16 @@ export function createLimitlessPositionEvidenceReader(
     let unsettled = false;
     for (const hash of hashes.slice(0, 3)) {
       if (remainingReads < 6) break;
-      const observed = await readCanonicalRecentBuyReceipt(
-        provider,
-        hash,
-        countRead,
+      const observed = await (
+        requireSafeReceipt
+          ? readCopyExecutionReceipt(provider, hash, countRead)
+          : readCanonicalRecentBuyReceipt(provider, hash, countRead)
       ).catch(() => null);
       if (!observed) {
+        unsettled = true;
+        continue;
+      }
+      if ("safe" in observed && !observed.safe) {
         unsettled = true;
         continue;
       }
@@ -166,12 +200,16 @@ export function createLimitlessPositionEvidenceReader(
       if (fill <= 0n || fill > BigInt(exchangeFill.shares)) continue;
       // Positions, unlike settlement, may reflect the current canonical head.
       // Verify the same head again after balanceOf so a reorg can't mix chains.
+      if (!("head" in observed)) countRead();
+      const head =
+        "head" in observed ? observed.head : await provider.getBlock("latest");
+      if (!head || head.number < observed.canonicalBlock.number) return "retry";
       const snapshot = await readCanonicalBalanceAt(
         provider,
         input.contract,
         wallet,
         token,
-        observed.head,
+        head,
         countRead,
       );
       if (!snapshot) return "retry";
@@ -179,6 +217,8 @@ export function createLimitlessPositionEvidenceReader(
         ...snapshot,
         fill,
         price: exchangeFill.usd / exchangeFill.shares,
+        txHash: hash,
+        filledAt: new Date(observed.timestamp),
       };
     }
     return unsettled ? "retry" : "inconsistent";
@@ -191,6 +231,10 @@ type Source = {
   token_id: string;
   order_hash: string | null;
   status: string;
+  venue_order_id: string;
+  order_type: string | null;
+  incomplete_fill: boolean;
+  posted_at: Date;
   side: "BUY" | "SELL";
   order_payload: unknown;
   position_version: string | null;
@@ -200,7 +244,8 @@ function loadSource(db: Pick<Pool, "query">, orderId: string) {
   return db
     .query<Source>(
       `select src.user_id, lower(src.wallet_address) as wallet, src.token_id,
-       src.order_hash, src.status, src.side,
+       src.order_hash, src.status, src.side, src.venue_order_id,src.order_type,src.posted_at,
+       (coalesce(src.filled_size,0)<=0 or coalesce(src.average_fill_price,0)<=0) as incomplete_fill,
        src.order_payload,
        current_position.version_text as position_version
      from orders src
@@ -317,6 +362,79 @@ function projectionHashes(source: Source) {
   ]);
 }
 
+type DelayedSellScope = {
+  ownerId: number;
+  clientOrderId: string;
+  providerOrderId: string;
+  postedAt: Date;
+  marketSlug: string;
+  tokenId: string;
+  side: "SELL";
+  ackTxHash: string | null;
+};
+type ReadDelayedSellHashes = (
+  scope: DelayedSellScope,
+) => Promise<readonly string[]>;
+type DelayedSellObserver = {
+  readHashes: ReadDelayedSellHashes;
+  notifyFill?: (
+    notification: ReturnType<typeof buildOrderNotification>,
+  ) => void;
+};
+const DELAYED_SELL_FAST_ATTEMPTS = 7;
+
+function delayedSellScope(
+  source: Source,
+  frozen: RetainedLimitlessClobSubmission | null,
+): DelayedSellScope | null {
+  if (
+    (!isLimitlessPendingOrderStatus(source.status) &&
+      source.status !== "expired" &&
+      !(isFilledStatus(source.status) && source.incomplete_fill)) ||
+    source.side !== "SELL" ||
+    source.order_type !== "FOK" ||
+    !frozen ||
+    frozen.context.collateralFeeModule ||
+    frozen.order.takerAmount !== "1" ||
+    !isRecord(source.order_payload) ||
+    !/^[\w-]{1,256}$/.test(source.venue_order_id)
+  )
+    return null;
+  const submitted = limitlessClobSubmittedPayloads(source.order_payload).find(
+    (record) => isRecord(record._hunchUpstream),
+  );
+  if (
+    !submitted ||
+    typeof submitted.ownerId !== "number" ||
+    !Number.isSafeInteger(submitted.ownerId) ||
+    submitted.ownerId <= 0 ||
+    typeof submitted.marketSlug !== "string" ||
+    !submitted.marketSlug ||
+    typeof submitted.clientOrderId !== "string" ||
+    !submitted.clientOrderId
+  )
+    return null;
+  const ack = parseLimitlessOrderResult(submitted._hunchUpstream);
+  if (
+    ack.settlementStatus !== "delayed" ||
+    ack.venueOrderId !== source.venue_order_id ||
+    ack.hasConflictingMatch ||
+    ack.explicitNoFill ||
+    isLimitlessTerminalRejectedStatus(ack.status)
+  )
+    return null;
+  return {
+    ownerId: submitted.ownerId,
+    clientOrderId: submitted.clientOrderId,
+    providerOrderId: source.venue_order_id,
+    postedAt: source.posted_at,
+    marketSlug: submitted.marketSlug,
+    tokenId: source.token_id,
+    side: "SELL",
+    ackTxHash: canonicalLimitlessTransactionHash(ack.txHash),
+  };
+}
+
 /** The manual path requires exact receipt proof. Automatic holdings refresh
  * can still project Base custody without classifying any order as executed. */
 export async function projectLimitlessPositionForOrder(
@@ -329,6 +447,7 @@ export async function projectLimitlessPositionForOrder(
     expectedUserId?: string;
     expectedShares?: number;
     readBalance?: ReadLimitlessPositionBalance;
+    delayedSellObserver?: DelayedSellObserver;
     attempt?: number;
     wakeGeneration?: string;
   } = {},
@@ -339,20 +458,6 @@ export async function projectLimitlessPositionForOrder(
     (options.expectedUserId && source.user_id !== options.expectedUserId)
   )
     return { status: "skipped", reason: "ownership" };
-  if (!isFilledStatus(source.status))
-    return {
-      status: [
-        "no_fill",
-        "failed",
-        "cancelled",
-        "canceled",
-        "expired",
-        "rejected",
-        "unmatched",
-      ].includes(source.status)
-        ? "skipped"
-        : "retry",
-    };
   const token = normalizeLimitlessRawTokenId(source.token_id);
   if (!token || source.token_id !== `limitless:${token}`)
     return { status: "skipped" };
@@ -366,7 +471,33 @@ export async function projectLimitlessPositionForOrder(
         { walletAddress: source.wallet, tokenId: token, side: source.side },
       )
     : null;
-  const hashes = projectionHashes(source);
+  const pendingSell =
+    options.leaseToken && options.delayedSellObserver
+      ? delayedSellScope(source, frozen)
+      : null;
+  if (!isFilledStatus(source.status) && !pendingSell)
+    return {
+      status: [
+        "no_fill",
+        "failed",
+        "cancelled",
+        "canceled",
+        "expired",
+        "rejected",
+        "unmatched",
+      ].includes(source.status)
+        ? "skipped"
+        : "retry",
+    };
+  const existingHashes = projectionHashes(source);
+  const discovered = pendingSell
+    ? await options.delayedSellObserver!.readHashes(pendingSell).catch(() => [])
+    : [];
+  const hashes = normalizeLimitlessReceiptLocatorHashes([
+    ...existingHashes,
+    pendingSell?.ackTxHash,
+    ...discovered,
+  ]);
   // The persisted primary hash always gets a chance; rotate bounded windows
   // of additional history locators across leased attempts.
   const [primary, ...otherHashes] = hashes;
@@ -382,15 +513,52 @@ export async function projectLimitlessPositionForOrder(
           token,
           side: source.side,
           frozen,
+          ...(pendingSell ? { requireSafeReceipt: true } : {}),
           hashes: [
             primary,
             ...otherHashes.slice(offset),
             ...otherHashes.slice(0, offset),
           ],
+        }).catch((error: unknown) => {
+          if (!pendingSell) throw error;
+          return "retry" as const;
         })
       : "retry";
   const exact =
     typeof evidence !== "string" && evidence.fill > 0n ? evidence : null;
+  const recoveredSell =
+    pendingSell &&
+    exact?.fill === BigInt(frozen!.order.makerAmount) &&
+    exact.txHash &&
+    hashes.includes(exact.txHash) &&
+    exact.filledAt &&
+    Number.isFinite(exact.filledAt.getTime()) &&
+    exact.price != null &&
+    Number.isFinite(exact.price) &&
+    exact.price > 0 &&
+    exact.price <= 1
+      ? {
+          txHash: exact.txHash,
+          filledAt: exact.filledAt,
+          price: exact.price,
+          shares: Number(exact.fill) / 1_000_000,
+        }
+      : null;
+  if (pendingSell && !recoveredSell) {
+    if (discovered.some((hash) => !existingHashes.includes(hash)))
+      await retainLimitlessFeeReceiptLocators(pool, {
+        orderId,
+        userId: source.user_id,
+        venueOrderId: pendingSell.providerOrderId,
+        hashes: discovered,
+        legacyDelayedSell: true,
+      });
+    // A known receipt can reach safe later; give it two slower bounded reads.
+    const attempts = DELAYED_SELL_FAST_ATTEMPTS + (hashes.length ? 2 : 0);
+    return (options.attempt ?? 1) >= attempts
+      ? { status: "skipped", reason: "legacy_sell_waiting_for_history" }
+      : { status: "retry", reason: "legacy_sell_receipt_pending" };
+  }
   const snapshot = exact ?? (await options.readBalance?.(source.wallet, token));
   if (!snapshot)
     return { status: "retry", reason: "position_evidence_pending" };
@@ -405,7 +573,7 @@ export async function projectLimitlessPositionForOrder(
   if (options.expectedShares !== undefined && options.expectedShares !== shares)
     return { status: "retry", reason: "balance_changed" };
   if (options.dryRun) return { status: "dry_run", shares };
-  return withPositionMutationLock(
+  const result = await withPositionMutationLock(
     pool,
     { userId: source.user_id, venue: "limitless" },
     async (client): Promise<ProjectionResult> => {
@@ -448,14 +616,19 @@ export async function projectLimitlessPositionForOrder(
         current.token_id !== source.token_id ||
         (exact &&
           (JSON.stringify(projectionHashes(current)) !==
-            JSON.stringify(hashes) ||
+            JSON.stringify(existingHashes) ||
             !isRecord(current.order_payload) ||
             (
               limitlessClobFrozenContext(current.order_payload) as {
                 orderHash?: string;
               } | null
             )?.orderHash !== frozen?.context.orderHash)) ||
-        !isFilledStatus(current.status) ||
+        (recoveredSell
+          ? current.venue_order_id !== pendingSell?.providerOrderId ||
+            current.status !== source.status ||
+            current.order_type !== source.order_type ||
+            current.incomplete_fill !== source.incomplete_fill
+          : !isFilledStatus(current.status)) ||
         current.side !== source.side ||
         current.position_version !== source.position_version
       )
@@ -467,6 +640,36 @@ export async function projectLimitlessPositionForOrder(
       });
       if (previous && Number(previous.observed_block) > snapshot.block)
         return { status: "retry", reason: "rpc_head_lagging" };
+      if (recoveredSell) {
+        // History may already have published this fill under a synthetic ID.
+        // Let its normal merge own that case; don't count two SELLs in P&L.
+        const alias = await client.query(
+          `select 1 from orders where user_id=$1 and venue='limitless' and token_id=$2
+             and side='SELL' and lower(wallet_address)=$3 and lower(order_hash)=$4
+             and venue_order_id like 'history:%' and status='filled' limit 1`,
+          [
+            current.user_id,
+            current.token_id,
+            current.wallet,
+            recoveredSell.txHash,
+          ],
+        );
+        if (alias.rowCount)
+          return {
+            status: "skipped",
+            reason: "legacy_sell_waiting_for_history",
+          };
+        await updateOrderFromHistory(client, {
+          id: orderId,
+          status: "filled",
+          size: recoveredSell.shares,
+          price: recoveredSell.price,
+          filledAt: recoveredSell.filledAt,
+          lastUpdate: new Date(),
+          orderHash: recoveredSell.txHash,
+          exactLegacySellReceipt: true,
+        });
+      }
       const seedAverage =
         current.side === "BUY" && exact && snapshot.balance === exact.fill
           ? (exact.price ?? null)
@@ -511,12 +714,34 @@ export async function projectLimitlessPositionForOrder(
       return { status: "applied", shares };
     },
   );
+  if (
+    result.status === "applied" &&
+    recoveredSell &&
+    pendingSell &&
+    !isFilledStatus(source.status)
+  ) {
+    options.delayedSellObserver?.notifyFill?.(
+      buildOrderNotification({
+        userId: source.user_id,
+        venue: "limitless",
+        status: "filled",
+        action: "SELL",
+        size: recoveredSell.shares,
+        price: recoveredSell.price,
+        orderId: pendingSell.providerOrderId,
+        tokenId: source.token_id,
+        walletAddress: source.wallet,
+      }),
+    );
+  }
+  return result;
 }
 
 export async function runLimitlessPositionProjectionBatch(
   pool: Pool,
   readEvidence: ReadLimitlessPositionEvidence,
   readBalance?: ReadLimitlessPositionBalance,
+  delayedSellObserver?: DelayedSellObserver,
 ): Promise<{
   claimed: number;
   applied: number;
@@ -549,6 +774,7 @@ export async function runLimitlessPositionProjectionBatch(
         {
           leaseToken: row.lease_token,
           readBalance,
+          delayedSellObserver,
           attempt: row.attempts,
           wakeGeneration: row.wake_generation,
         },

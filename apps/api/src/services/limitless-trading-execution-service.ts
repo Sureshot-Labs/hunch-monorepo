@@ -193,6 +193,7 @@ import {
   hasLimitlessSettlementSignals,
   extractLimitlessExecutionFill,
   isLimitlessFokUnmatchedMessage,
+  isLimitlessPendingOrderStatus,
   isLimitlessTerminalRejectedStatus,
   parseLimitlessOrderResult,
 } from "./limitless-order-result.js";
@@ -5461,6 +5462,16 @@ export async function submitLimitlessClientSignedOrder(input: {
     fundingTradeAttemptId,
     fundingTradeReconciliationClaimToken,
     repairLimitlessPosition: reconciledExactStatus,
+    observeLimitlessDelayedSell:
+      acceptedDelayed &&
+      side === "SELL" &&
+      isLimitlessPendingOrderStatus(status) &&
+      /^[\w-]{1,256}$/.test(venueOrderId) &&
+      input.body.orderType === "FOK" &&
+      Boolean(legacySubmissionContext) &&
+      !isFrozenCollateralFok &&
+      !fundingReservation &&
+      !directHandoffBinding,
     telegramAppHandoffV2DirectTrade:
       directHandoffBinding && directHandoffSubmission && !fundingReservation
         ? { ...directHandoffBinding, ...directHandoffSubmission }

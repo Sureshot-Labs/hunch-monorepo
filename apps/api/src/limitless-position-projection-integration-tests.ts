@@ -17,11 +17,19 @@ import {
 } from "./repos/positions-repo.js";
 import { applyOptimisticPositionTradeOnce } from "./services/positions-optimistic.js";
 import { buildLimitlessClobSubmissionContext } from "./services/limitless-clob-evidence-identity.js";
+import {
+  expireStaleLimitlessFokOrders,
+  findLimitlessHistoryMatch,
+  storeOrder,
+  updateOrderFromHistory,
+} from "./repos/orders-repo.js";
+import { resolveLimitlessSellHistoryAlias } from "./services/limitless-history.js";
 
 const pool = await createIntegrationTestPool({ max: 3 });
 const userId = randomUUID();
-const wallet = `0x${"a".repeat(40)}`;
-const token = "limitless:7425";
+const wallet = `0x${userId.replaceAll("-", "")}${"a".repeat(8)}`;
+const tokenRaw = BigInt("0x" + userId.replaceAll("-", "")).toString();
+const token = `limitless:${tokenRaw}`;
 const market = `limitless:position-projection-${userId}`;
 const hash = `0x${"b".repeat(64)}`;
 const buy = randomUUID();
@@ -32,7 +40,7 @@ const insertOrder = (id: string, side: "BUY" | "SELL", status = "filled") => {
     maker: wallet,
     signer: wallet,
     taker: `0x${"0".repeat(40)}`,
-    tokenId: "7425",
+    tokenId: tokenRaw,
     makerAmount: side === "BUY" ? "9000000" : "100000000",
     takerAmount: "1",
     expiration: "0",
@@ -113,7 +121,7 @@ try {
   }) => {
     assert.deepEqual(
       [input.wallet, input.token, input.side],
-      [wallet, "7425", "BUY"],
+      [wallet, tokenRaw, "BUY"],
     );
     return balance;
   };
@@ -367,6 +375,229 @@ try {
     { claimed: 1, applied: 0, retried: 1, skipped: 0 },
   );
   assert.equal((await openPositions()).length, 0);
+  const providerOrderId = randomUUID();
+  const legacyHash = `0x${"d".repeat(64)}`;
+  const alreadySeen = randomUUID();
+  await pool.query(
+    `insert into orders (id,user_id,venue,venue_order_id,token_id,wallet_address,side,order_type,status,posted_at,order_payload)
+       values ($1,$2,'limitless',$3,null,$4,null,'GTC','pending',now()-interval '3 minutes','{"from":"user-orders"}')`,
+    [alreadySeen, userId, providerOrderId, wallet],
+  );
+  const legacyOrder = {
+    salt: "9475163",
+    maker: wallet,
+    signer: wallet,
+    taker: `0x${"0".repeat(40)}`,
+    tokenId: tokenRaw,
+    makerAmount: "8430000",
+    takerAmount: "1",
+    expiration: "0",
+    nonce: "0",
+    feeRateBps: "300",
+    side: "1",
+    signatureType: "0",
+  };
+  const owned = await storeOrder(pool, {
+    userId,
+    walletAddress: wallet,
+    venue: "limitless",
+    venueOrderId: providerOrderId,
+    tokenId: token,
+    side: "SELL",
+    orderType: "FOK",
+    price: null,
+    size: 8.43,
+    status: "submitted",
+    rawError: null,
+    errorMessage: null,
+    observeLimitlessDelayedSell: true,
+    orderPayload: {
+      order: legacyOrder,
+      marketSlug: "minnesota-wild",
+      ownerId: 7,
+      clientOrderId: "original-sell",
+      _hunchUpstream: {
+        order: { id: providerOrderId },
+        execution: { settlementStatus: "DELAYED", matched: false },
+      },
+    },
+    limitlessClobSubmissionContext: buildLimitlessClobSubmissionContext(
+      `0x${"c".repeat(40)}`,
+      legacyOrder,
+    ),
+  });
+  assert.equal(owned.order.id, alreadySeen);
+  assert.equal(
+    await expireStaleLimitlessFokOrders(pool, {
+      userId,
+      walletAddress: wallet,
+      marketSlug: "minnesota-wild",
+      activeVenueOrderIds: [],
+    }),
+    0,
+    "an accepted DELAYED order with an active job is not expired by open-order absence",
+  );
+  const readStoredSell = async () =>
+    (
+      await pool.query(
+        "select status,filled_size::text,order_hash from orders where id=$1",
+        [owned.order.id],
+      )
+    ).rows[0];
+  let historyHasLocator = true;
+  const locate: NonNullable<
+    Parameters<typeof runLimitlessPositionProjectionBatch>[3]
+  >["readHashes"] = async (scope) => {
+    assert.equal(scope.providerOrderId, providerOrderId);
+    assert.equal(scope.clientOrderId, "original-sell");
+    assert.equal(scope.ownerId, 7);
+    assert.equal(scope.tokenId, token);
+    return historyHasLocator ? [legacyHash] : [];
+  };
+  const sellProof = {
+    balance: 0n,
+    block: 110,
+    fill: 8_430_000n,
+    txHash: legacyHash,
+    filledAt: new Date(),
+    price: 0.09,
+  };
+  const step = (partial: boolean) =>
+    runLimitlessPositionProjectionBatch(
+      pool,
+      async (scope) => {
+        assert.equal(scope.requireSafeReceipt, true);
+        assert.ok(scope.hashes.includes(legacyHash));
+        return partial ? { ...sellProof, fill: 1n } : sellProof;
+      },
+      undefined,
+      { readHashes: locate },
+    );
+  await pool.query(
+    "update limitless_position_projection_jobs set due_at=null where order_id<>$1 and order_id=any($2::uuid[])",
+    [owned.order.id, [buy, sell]],
+  );
+  assert.equal((await step(true)).retried, 1);
+  assert.equal((await readStoredSell()).status, "pending");
+  historyHasLocator = false;
+  await wakeLimitlessPositionProjection(pool, [owned.order.id]);
+  assert.equal((await step(false)).applied, 1);
+  assert.deepEqual(await readStoredSell(), {
+    status: "filled",
+    filled_size: "8.43",
+    order_hash: legacyHash,
+  });
+  assert.equal((await step(false)).claimed, 0, "don't replay a settled sell");
+  const lateHistory = {
+    userId,
+    walletAddress: wallet,
+    tokenId: token,
+    orderHash: legacyHash.toUpperCase(),
+    side: "SELL" as const,
+    orderType: "FOK" as const,
+    postedAt: new Date(),
+  };
+  const noDuplicate = await resolveLimitlessSellHistoryAlias(
+    pool,
+    lateHistory,
+    {
+      ...lateHistory,
+      venue: "limitless",
+      venueOrderId: `history:${legacyHash}`,
+      status: "filled",
+      price: 0.09,
+      size: 8.43,
+      errorMessage: null,
+      rawError: null,
+    },
+  );
+  assert.equal(noDuplicate.stored, null);
+  assert.equal(noDuplicate.match?.id, owned.order.id);
+  assert.equal(
+    await findLimitlessHistoryMatch(pool, {
+      ...lateHistory,
+      venueOrderId: randomUUID(),
+      exactOnly: true,
+    }),
+    null,
+  );
+  await updateOrderFromHistory(pool, {
+    id: owned.order.id,
+    status: "filled",
+    size: 9,
+    price: 0.13,
+    lastUpdate: new Date(),
+    filledAt: new Date(),
+    orderHash: legacyHash,
+  });
+  assert.equal(
+    (await readStoredSell()).filled_size,
+    "8.43",
+    "later history cannot overwrite the exact receipt",
+  );
+  // Real history arrives during the final observation, with no price or size.
+  await pool.query(
+    "update orders set status='pending',order_hash=null,filled_size=0,average_fill_price=null,order_payload=order_payload - '_hunchLimitlessReceiptLocatorHashes' - '_hunchLimitlessLegacySellReceipt' where id=$1",
+    [owned.order.id],
+  );
+  await pool.query(
+    "update limitless_position_projection_jobs set attempts=6,due_at=now() where order_id=$1",
+    [owned.order.id],
+  );
+  const concurrent = await runLimitlessPositionProjectionBatch(
+    pool,
+    async () => "retry",
+    undefined,
+    {
+      readHashes: async () => {
+        await updateOrderFromHistory(pool, {
+          id: owned.order.id,
+          status: "filled",
+          price: null,
+          size: null,
+          filledAt: null,
+          lastUpdate: new Date(),
+          orderHash: legacyHash,
+          orderPayload: {
+            orderId: providerOrderId,
+            clientOrderId: "original-sell",
+          },
+        });
+        await wakeLimitlessPositionProjection(pool, [owned.order.id], {
+          historyEvidence: true,
+        });
+        return [];
+      },
+    },
+  );
+  assert.equal(concurrent.skipped, 1);
+  const {
+    rows: [job],
+  } = await pool.query(
+    "select due_at<=now() as due from limitless_position_projection_jobs where order_id=$1",
+    [owned.order.id],
+  );
+  assert.equal(
+    job.due,
+    true,
+    "new history wins over parking the previous lease",
+  );
+  assert.equal(
+    (await step(false)).applied,
+    1,
+    "the next lease repairs a history-first fill without size",
+  );
+  assert.equal((await readStoredSell()).filled_size, "8.43");
+  assert.equal(
+    (
+      await findLimitlessHistoryMatch(pool, {
+        ...lateHistory,
+        venueOrderId: providerOrderId,
+        clientOrderId: "original-sell",
+      })
+    )?.id,
+    owned.order.id,
+  );
   assert.deepEqual(
     await projectLimitlessPositionForOrder(pool, buy, async () => {
       await pool.query(

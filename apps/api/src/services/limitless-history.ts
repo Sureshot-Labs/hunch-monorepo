@@ -3,8 +3,11 @@ import {
   deleteHistoryOrder,
   findLimitlessHistoryMatch,
   storeOrder,
+  storeOrderInTransaction,
   updateOrderFromHistory,
+  type StoreOrderInput,
 } from "../repos/orders-repo.js";
+import { withPositionMutationLock } from "../repos/positions-repo.js";
 import {
   normalizeLimitlessRawTokenId,
   normalizeLimitlessScopedTokenId,
@@ -29,6 +32,7 @@ import {
   createNotificationSafe,
 } from "./notifications.js";
 import { applyOptimisticPositionTradeOnce } from "./positions-optimistic.js";
+import { wakeLimitlessPositionProjection } from "../repos/limitless-position-projection-repo.js";
 import { recordLimitlessVolumeEvent } from "./limitless-volume-events.js";
 
 export type LimitlessHistorySyncStats = {
@@ -47,6 +51,28 @@ export type LimitlessHistorySyncStats = {
   skippedNoToken: number;
   sampleVenueOrderIds: string[];
 };
+
+/** Recheck after taking the same lock as the receipt worker. Otherwise a
+ * history row without IDs can become a second filled order after promotion. */
+export async function resolveLimitlessSellHistoryAlias(
+  pool: Pool,
+  identity: Parameters<typeof findLimitlessHistoryMatch>[1],
+  alias: StoreOrderInput,
+) {
+  return withPositionMutationLock(
+    pool,
+    { userId: identity.userId, venue: "limitless" },
+    async (client) => {
+      const match = await findLimitlessHistoryMatch(client, {
+        ...identity,
+        exactOnly: true,
+      });
+      return match
+        ? { match, stored: null }
+        : { match: null, stored: await storeOrderInTransaction(client, alias) };
+    },
+  );
+}
 
 function parseNumberish(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -599,8 +625,29 @@ export async function syncLimitlessHistoryForWallet(
 
     const submittedOrderId = extractHistorySubmittedOrderId(entry);
     const clientOrderId = extractHistoryClientOrderId(entry);
+    const historyOrder: StoreOrderInput = {
+      userId: inputs.userId,
+      walletAddress: inputs.walletAddress,
+      signerAddress: inputs.walletAddress,
+      venue: "limitless",
+      venueOrderId,
+      tokenId,
+      side,
+      orderType: orderType ?? null,
+      price,
+      size,
+      status: "filled",
+      errorMessage: null,
+      rawError: null,
+      orderPayload: clientOrderId ? { ...entry, clientOrderId } : entry,
+      orderHash,
+      postedAt: timestamp,
+      lastUpdate: timestamp,
+      filledAt: timestamp,
+    };
+    let preStored: Awaited<ReturnType<typeof storeOrder>> | null = null;
     if (timestamp || submittedOrderId || clientOrderId || orderHash) {
-      const match = await findLimitlessHistoryMatch(pool, {
+      const identity = {
         clientOrderId,
         orderHash,
         userId: inputs.userId,
@@ -610,7 +657,17 @@ export async function syncLimitlessHistoryForWallet(
         side,
         orderType: orderType ?? null,
         postedAt: timestamp ?? new Date(),
-      });
+      };
+      let match = await findLimitlessHistoryMatch(pool, identity);
+      if (!match && side === "SELL" && orderHash) {
+        const resolved = await resolveLimitlessSellHistoryAlias(
+          pool,
+          identity,
+          historyOrder,
+        );
+        match = resolved.match;
+        preStored = resolved.stored;
+      }
       if (match) {
         const shouldNotifyFill = shouldNotifyHistoryFill(match.status);
         const shouldApplyPositionFill = !match.positionDeltaApplied;
@@ -624,6 +681,10 @@ export async function syncLimitlessHistoryForWallet(
           orderHash,
           orderPayload: entry,
         });
+        if (side === "SELL" && orderHash && !match.positionDeltaApplied)
+          await wakeLimitlessPositionProjection(pool, [match.id], {
+            historyEvidence: true,
+          });
         if (shouldNotifyFill) {
           void createNotificationSafe(
             pool,
@@ -678,26 +739,7 @@ export async function syncLimitlessHistoryForWallet(
       }
     }
 
-    const result = await storeOrder(pool, {
-      userId: inputs.userId,
-      walletAddress: inputs.walletAddress,
-      signerAddress: inputs.walletAddress,
-      venue: "limitless",
-      venueOrderId,
-      tokenId,
-      side,
-      orderType: orderType ?? null,
-      price,
-      size,
-      status: "filled",
-      errorMessage: null,
-      rawError: null,
-      orderPayload: clientOrderId ? { ...entry, clientOrderId } : entry,
-      orderHash,
-      postedAt: timestamp,
-      lastUpdate: timestamp,
-      filledAt: timestamp,
-    });
+    const result = preStored ?? (await storeOrder(pool, historyOrder));
 
     if (result.kind === "stored") storedNew += 1;
     if (result.kind === "exists") alreadyKnown += 1;

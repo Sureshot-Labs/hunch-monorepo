@@ -92,6 +92,7 @@ let canonical = true;
 let canonicalHead = true;
 let balance = 100_000_000n;
 let balanceReads = 0;
+let safeHeight = 99;
 const read = createLimitlessPositionEvidenceReader(
   {
     contract,
@@ -102,7 +103,8 @@ const read = createLimitlessPositionEvidenceReader(
     getTransactionReceipt: async (lookup) => (lookup === hash ? receipt : null),
     getBlock: async (block) =>
       ({
-        number: block === "latest" ? head : block,
+        number:
+          block === "latest" ? head : block === "safe" ? safeHeight : block,
         hash:
           block === 100
             ? canonical
@@ -153,6 +155,8 @@ assert.deepEqual(await read({ ...buy, hashes: [wrongHash, hash] }), {
   block: head,
   fill: 100_000_000n,
   price: 0.09,
+  txHash: hash,
+  filledAt: new Date(1_790_000_000_000),
 });
 setReceipt([fill(sell), batch]);
 balance = 0n;
@@ -161,7 +165,15 @@ assert.deepEqual(await read(sell), {
   block: head,
   fill: 9_000_000n,
   price: 0.12,
+  txHash: hash,
+  filledAt: new Date(1_790_000_000_000),
 });
+assert.equal(await read({ ...sell, requireSafeReceipt: true }), "retry");
+safeHeight = 101;
+assert.equal(
+  typeof (await read({ ...sell, requireSafeReceipt: true })),
+  "object",
+);
 assert.equal(await read(buy), "inconsistent");
 console.log(
   "ok - exact Base exchange fill, token/owner/direction, canonical receipt and balance, fallback locators",
