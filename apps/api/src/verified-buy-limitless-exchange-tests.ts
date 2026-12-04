@@ -10,6 +10,7 @@ import {
   type VerifiedBuyObserverDependencies,
   type VerifiedBuySourceRow,
 } from "./services/verified-buy-observer.js";
+import { verifiedBuyRetrySeconds } from "./services/verified-buy-retry.js";
 
 const owner = `0x${"1".repeat(40)}`;
 const defaultExchange = `0x${"2".repeat(40)}`;
@@ -65,6 +66,8 @@ async function observe(
     logToken?: string;
     providerOrderId?: string;
     providerClientOrderId?: string;
+    frozenCollateralFok?: boolean;
+    receiptPending?: boolean;
   } = {},
 ) {
   let providerReads = 0;
@@ -78,6 +81,7 @@ async function observe(
     venue_order_id: "venue-order",
     token_id: "limitless:123",
     side: "BUY",
+    order_type: input.frozenCollateralFok ? "FOK" : undefined,
     order_payload: input.payload ?? {},
     client_order_id: "client-order",
     tx_signature: null,
@@ -98,6 +102,7 @@ async function observe(
       receiptReads++;
       assert.equal(chainId, 8453);
       assert.equal(hash, txHash);
+      if (input.receiptPending) return null;
       return {
         timestamp: "2026-10-08T00:00:00.000Z",
         receipt: {
@@ -160,7 +165,9 @@ async function observe(
       );
     },
   } as unknown as Pick<Pool, "query">;
-  const observation = await observeVerifiedBuySource(db, deps, row);
+  const observation = await observeVerifiedBuySource(db, deps, row, {
+    verifyOnlyKnownLimitlessLocator: input.frozenCollateralFok,
+  });
   return { observation, providerReads, receiptReads };
 }
 
@@ -217,6 +224,46 @@ await test("frozen server signing domain survives metadata drift and missing pro
     if (observation.state === "verified")
       assert.deepEqual(observation.facts.instrument, expectedInstrument);
   }
+});
+
+await test("frozen collateral FOK retries an unfinalized receipt promptly but still requires the exact finalized fill", async () => {
+  const input = {
+    frozenCollateralFok: true,
+    payload: {
+      ...signedOrder,
+      _hunchLimitlessClob: buildLimitlessClobSubmissionContext(
+        alternateExchange,
+        signedOrder,
+        `0x${"5".repeat(40)}`,
+      ),
+    },
+  };
+  const { observation, receiptReads } = await observe({
+    ...input,
+    receiptPending: true,
+  });
+  assert.equal(receiptReads, 1);
+  assert.equal(observation.state, "pending");
+  if (observation.state !== "pending") throw new Error("Expected pending");
+  assert.equal(observation.reason, "receipt_pending");
+  assert.equal(
+    verifiedBuyRetrySeconds({
+      state: observation.state,
+      reason: observation.reason,
+      attempts: 40,
+      retrySeconds: 30,
+      verifiedRecheckSeconds: 3_600,
+    }),
+    30,
+  );
+  assert.deepEqual(
+    (await observe({ ...input, logHash: unrelatedHash })).observation,
+    {
+      state: "pending",
+      reason: "receipt_exact_fill_unavailable",
+    },
+  );
+  assert.equal((await observe(input)).observation.state, "verified");
 });
 
 await test("legacy local signed order is preferred to sparse provider payload", async () => {

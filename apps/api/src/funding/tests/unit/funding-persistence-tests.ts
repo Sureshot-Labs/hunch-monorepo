@@ -19,6 +19,7 @@ import {
   fundingReconciliationPollDelayMs,
   fundingReconciliationTerminalTimeoutReached,
 } from "../../reconciliation/funding-reducer.js";
+import { nextFundedLimitlessDelayedObservationAt } from "../../reconciliation/limitless-trade-attempt-reconciler.js";
 
 type Test = Readonly<{ name: string; run: () => void }>;
 
@@ -729,6 +730,46 @@ const tests: readonly Test[] = [
       assert.ok(consumeIntent < consumeOperation);
       assert.ok(consumeOperation < consumeReservation);
       assert.ok(consumeReservation < consumeAttempt);
+    },
+  },
+  {
+    name: "Fresh exact Limitless DELAYED gets a 3s retry, unbound/conflicting/older results do not",
+    run: () => {
+      const resolvedAt = new Date("2026-12-04T16:20:35Z");
+      const now = new Date(resolvedAt.getTime() + 4_000);
+      const observation = {
+        resolvedAt,
+        now,
+        status: "delayed" as const,
+        providerOrderId: "venue-order-id",
+        acknowledgedBySubmit: false,
+        conflicting: false,
+      };
+      assert.equal(
+        nextFundedLimitlessDelayedObservationAt(observation)?.getTime(),
+        now.getTime() + 3_000,
+      );
+      for (const patch of [
+        { providerOrderId: null },
+        { conflicting: true },
+        { resolvedAt: null },
+        { status: "inconclusive" },
+        { status: "other", acknowledgedBySubmit: true },
+        { now: new Date(resolvedAt.getTime() - 1) },
+        { now: new Date(resolvedAt.getTime() + 30_000) },
+      ] as const)
+        assert.equal(
+          nextFundedLimitlessDelayedObservationAt({ ...observation, ...patch }),
+          null,
+        );
+      assert.equal(
+        nextFundedLimitlessDelayedObservationAt({
+          ...observation,
+          status: "inconclusive",
+          acknowledgedBySubmit: true,
+        })?.getTime(),
+        now.getTime() + 3_000,
+      );
     },
   },
   {
