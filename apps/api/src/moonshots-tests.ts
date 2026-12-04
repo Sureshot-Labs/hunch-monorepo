@@ -84,6 +84,8 @@ import {
   moonReverseLookup,
   moonTopEligible,
   readMoonMarketPage,
+  readMoonPriorityPage,
+  selectMoonCatalogPage,
   retrievalIdeas,
 } from "./services/moonshots-retrieval.js";
 import { DEFAULT_JEV_MODEL } from "./lib/jev-model-identity.js";
@@ -1073,6 +1075,78 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     timedOut: true,
   });
   assert.equal(attempts, 2);
+}
+{
+  const row = (id: string) => ({
+    market_id: id,
+    event_id: "event-" + id,
+    cheap_yes: true,
+    volume_cursor: "100",
+  });
+  const catalog = Array.from({ length: 72 }, (_, n) => row(`m${n + 1}`));
+  const priority = [
+    catalog[0],
+    ...Array.from({ length: 39 }, (_, n) => row(`p${n + 1}`)),
+  ];
+  const page = {
+    rows: catalog,
+    cursor: { volume: "100", id: "m72" },
+    timedOut: false,
+  };
+  const ordinary = selectMoonCatalogPage(page, []);
+  assert.equal(ordinary.picked.length, 64);
+  assert.deepEqual(ordinary.cursor, { volume: "100", id: "m64" });
+  assert.equal(ordinary.priorityCount, 0);
+  const combined = selectMoonCatalogPage(page, priority);
+  assert.equal(combined.priorityCount, 32);
+  assert.equal(combined.picked.length, 64);
+  assert.equal(new Set(combined.picked.map((r) => r.market_id)).size, 64);
+  assert.ok(combined.walkedIds.has("m1"));
+  assert.ok(combined.walkedIds.has("m33"));
+  assert.ok(!combined.walkedIds.has("p1"));
+  assert.ok(!combined.walkedIds.has("m34"));
+  assert.deepEqual(combined.cursor, { volume: "100", id: "m33" });
+  assert.equal(combined.picked.at(-1)?.market_id, combined.cursor.id);
+  assert.ok(combined.picked.every((r) => r.market_id !== "m34"));
+  assert.deepEqual(
+    selectMoonCatalogPage(
+      { rows: [], cursor: page.cursor, timedOut: true },
+      priority,
+    ).cursor,
+    page.cursor,
+  );
+  const cutoff = "2027-04-04T00:00:00.000Z";
+  let queries = 0;
+  const repo = {
+    query: async (sql: string, args: unknown[], timeout = 0) => {
+      queries++;
+      assert.match(sql, /LIMIT 240\b/);
+      assert.deepEqual(args, [null, null, cutoff]);
+      assert.equal(timeout, 15_000);
+      return priority;
+    },
+  };
+  assert.deepEqual(await readMoonPriorityPage(repo, null, cutoff), {
+    rows: [],
+    failed: false,
+  });
+  assert.equal(queries, 0);
+  assert.deepEqual(await readMoonPriorityPage(repo, page.cursor, cutoff), {
+    rows: priority,
+    failed: false,
+  });
+  assert.equal(queries, 1);
+  const failed = await readMoonPriorityPage(
+    {
+      query: async () => {
+        throw Object.assign(Error("timeout"), { code: "57014" });
+      },
+    },
+    page.cursor,
+    cutoff,
+  );
+  assert.deepEqual(failed, { rows: [], failed: true });
+  assert.deepEqual(selectMoonCatalogPage(page, failed.rows), ordinary);
 }
 {
   const generation = LEGACY_EMBEDDING_GENERATION;
