@@ -200,7 +200,7 @@ export function readableSnapshot(
     throw Error("snapshot_stale");
   const fresh = s.items.filter((i) => {
     const at = Date.parse(i.liquidity.observedAt);
-    return at <= now && now - at < SNAP_TTL;
+    return at <= now && now - at < BOOK_MS;
   });
   if (fresh.length < s.items.length)
     s.diagnostics.book_unavailable =

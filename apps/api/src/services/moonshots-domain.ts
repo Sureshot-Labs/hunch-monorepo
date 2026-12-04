@@ -71,6 +71,18 @@ export const snapshotSchema = z.object({
   diagnostics: z.record(z.string(), z.number().int().nonnegative()),
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
+export function moonFactContentKey(f: Fact) {
+  const normalize = (s: string) =>
+    s
+      .normalize("NFKD")
+      .replace(/\p{M}/gu, "")
+      .toLowerCase()
+      .match(/[\p{L}\p{N}\p{Sc}%+-]+/gu)
+      ?.join(" ") ?? "";
+  return createHash("sha256")
+    .update(JSON.stringify([normalize(f.headline), normalize(f.summary)]))
+    .digest("hex");
+}
 export function cleanFacts(rows: Fact[], now: number) {
   const seen = new Set<string>();
   return rows
@@ -100,13 +112,15 @@ export function cleanFacts(rows: Fact[], now: number) {
         a.url.localeCompare(b.url),
     )
     .filter((x) => {
-      const headline = x.headline
-        .toLowerCase()
-        .replace(/[^\p{L}\p{N}]+/gu, " ")
-        .trim();
-      const url = x.url.split("#")[0];
-      if (!headline || seen.has(headline) || seen.has(url)) return false;
-      seen.add(headline);
+      const signature = moonFactContentKey(x),
+        url = x.url.split("#")[0];
+      if (
+        !/[\p{L}\p{N}]/u.test(x.headline) ||
+        seen.has(signature) ||
+        seen.has(url)
+      )
+        return false;
+      seen.add(signature);
       seen.add(url);
       return true;
     });

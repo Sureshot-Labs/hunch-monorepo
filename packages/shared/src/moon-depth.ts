@@ -13,6 +13,10 @@ export const liquiditySchema = z.object({
 });
 // Integer fixed point. Thresholds use the unrounded midpoint; no displayed rounding in gates.
 const U = 100_000_000n;
+export const MOON_MIN_ASK = 0.005;
+export const MOON_MAX_ASK = 0.05;
+const MIN_ASK_UNITS = BigInt(MOON_MIN_ASK * Number(U));
+const MAX_ASK_UNITS = BigInt(MOON_MAX_ASK * Number(U));
 function units(s: unknown) {
   if (typeof s !== "string" || !/^\d{1,15}(?:\.\d{1,8})?$/.test(s))
     throw Error("invalid_level");
@@ -38,7 +42,7 @@ function levels(rows: unknown, asc: boolean) {
 }
 function topRejection(bid: bigint, ask: bigint) {
   if (bid <= 0n || ask >= U || bid >= ask) return "invalid_book";
-  if (ask < U / 200n || ask > U / 20n) return "price";
+  if (ask < MIN_ASK_UNITS || ask > MAX_ASK_UNITS) return "price";
   if ((ask - bid) * 8n > bid + ask) return "spread";
   return null;
 }
@@ -115,6 +119,11 @@ export const moonDemandKey = (token: string) =>
   "discovery:moon-depth:want:v1:" + token;
 export const moonUrgentDemandKey = (token: string) =>
   "discovery:moon-depth:urgent:v1:" + token;
+export const moonTopDemandKey = (token: string) =>
+  "discovery:moon-top:want:v1:" + token;
+export const ACK_MOON_TOP = `local wanted=tonumber(redis.call('GET',KEYS[1]) or '0')
+if wanted and wanted<=tonumber(ARGV[1]) then return redis.call('DEL',KEYS[1]) end
+return 0`;
 export const MOON_DEPTH_TTL_SEC = 32 * 60;
 const evidenceSchema = z.object({
   token: z.string(),

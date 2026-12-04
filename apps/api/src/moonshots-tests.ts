@@ -59,7 +59,14 @@ import {
 import {
   scoreReadyBooks,
   dispatchMoonEditorial,
+  moonLinkRound,
 } from "./services/moonshots-editorial.js";
+import {
+  dedupeMoonPairs,
+  moonFactRanker,
+  planMoonTopRefresh,
+  selectMoonReverseNews,
+} from "./services/moonshots-ranking.js";
 import { selectMoonshot, selectionKey } from "./services/moonshots-selector.js";
 import {
   linkMoonshots,
@@ -73,6 +80,7 @@ import {
   confirmedPreviousMoonIdeas,
   moonLinkKey,
   moonTopEligible,
+  readMoonMarketPage,
   retrievalIdeas,
 } from "./services/moonshots-retrieval.js";
 import { DEFAULT_JEV_MODEL } from "./lib/jev-model-identity.js";
@@ -170,6 +178,561 @@ const facts = [
 ];
 const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
 {
+  const label = {
+    ...card,
+    market: {
+      ...card.market,
+      eventTitle: "French presidential election",
+      title: "Xavier Bertrand",
+    },
+  };
+  const close = {
+    ...facts[0],
+    key: "close",
+    headline: "Xavier Bertrand announces bid for French presidency",
+    summary:
+      "The French presidential election gained a candidate when Xavier Bertrand filed.",
+  };
+  const noisy = {
+    ...facts[0],
+    key: "noisy",
+    headline: "PSG match preview in France",
+    summary: "A football match in France.",
+    eventScope: new Set([card.market.eventId]),
+  };
+  const rank = moonFactRanker([close, noisy]);
+  assert.ok(rank(label, close, 0.43).score > rank(label, noisy, 0.61).score);
+  const roundup = {
+    ...close,
+    key: "roundup",
+    headline: "Xavier Bertrand opens a business conference",
+    summary:
+      "Meanwhile, a French presidential election briefing discussed other candidates.",
+  };
+  const together = moonFactRanker([close, roundup]);
+  assert.ok(
+    together(label, close, 0.43).specificity >
+      together(label, roundup, 0.63).specificity,
+  );
+  // Not an exact-text filter: a plausible transformed or indirect account
+  // remains eligible for semantic ranking and model judgment.
+  assert.ok(together(label, roundup, 0.63).score >= 0.63 * 0.42);
+  const bitcoin = {
+    ...card,
+    market: {
+      ...card.market,
+      title: "Will Bitcoin reach $100,000?",
+      eventTitle: "Bitcoin threshold",
+    },
+  };
+  const right = {
+    ...facts[0],
+    key: "right",
+    headline: "Bitcoin forecast reaches $100,000",
+  };
+  const wrong = {
+    ...facts[0],
+    key: "wrong",
+    headline: "Bitcoin forecast reaches $150,000",
+  };
+  const priceRank = moonFactRanker([right, wrong]);
+  assert.ok(
+    priceRank(bitcoin, right, 0.51).score >
+      priceRank(bitcoin, wrong, 0.52).score,
+  );
+  const valuation = {
+    ...card,
+    market: {
+      ...card.market,
+      eventTitle: "Variational FDV above ___ one day after launch?",
+      title: "$200M",
+    },
+  };
+  const boxOffice = {
+    ...facts[0],
+    key: "movie",
+    headline: "Film grosses $200M in theaters",
+    summary: "Box office sales passed $200M.",
+  };
+  const company = {
+    ...facts[0],
+    key: "asset",
+    headline: "Variational discloses a $200M FDV target for the launch",
+    summary: "Variational said that $200M was its target FDV.",
+  };
+  const valuationRank = moonFactRanker([boxOffice, company]);
+  assert.equal(valuationRank(valuation, boxOffice, 0.6).specificity, 0);
+  assert.equal(valuationRank(valuation, boxOffice, 0.6).score, 0.6 * 0.42);
+  assert.ok(
+    valuationRank(valuation, company, 0.4).score >
+      valuationRank(valuation, boxOffice, 0.6).score,
+  );
+  const impostor = {
+    ...boxOffice,
+    key: "polaris",
+    headline: "Polaris reaches a $200M FDV one day after launch",
+  };
+  const otherAmount = {
+    ...impostor,
+    key: "other-amount",
+    headline: impostor.headline.replace("$200M", "$150M"),
+  };
+  const namesTitle = {
+    ...valuation,
+    market: {
+      ...valuation.market,
+      eventTitle: "Crypto token launch FDV threshold",
+      title: "Will Variational exceed $200M?",
+    },
+  };
+  const namedCompany = {
+    ...company,
+    key: "named",
+    headline: "Variational disclosed a $200M fair value",
+    summary: "The company filed its valuation.",
+  };
+  const namedOtherAmount = {
+    ...namedCompany,
+    key: "named-other-amount",
+    headline: namedCompany.headline.replace("$200M", "$150M"),
+  };
+  const anchorRank = moonFactRanker([
+    impostor,
+    otherAmount,
+    namedCompany,
+    namedOtherAmount,
+  ]);
+  assert.equal(
+    anchorRank(valuation, impostor, 0.56).score,
+    anchorRank(valuation, otherAmount, 0.56).score,
+  );
+  assert.ok(
+    anchorRank(namesTitle, namedCompany, 0.5).score >
+      anchorRank(namesTitle, namedOtherAmount, 0.5).score,
+  );
+  assert.ok(
+    anchorRank(valuation, namedCompany, 0.46).score >
+      anchorRank(valuation, impostor, 0.56).score,
+  );
+  const semanticOnly = {
+    ...company,
+    key: "paraphrase",
+    url: "https://wire.example.com/paraphrase",
+    headline: "A derivatives protocol advances towards public trading",
+    summary:
+      "Existing participants receive the circulation schedule from the founders.",
+  };
+  const semanticNews = [
+    [namedCompany, 0.46],
+    [{ ...impostor, url: "https://wire.example.com/polaris" }, 0.56],
+    [{ ...otherAmount, url: "https://wire.example.com/polaris-update" }, 0.56],
+    [semanticOnly, 0.95],
+  ] as const;
+  const finalists = retrievalIdeas(
+    [{ card: valuation }],
+    new Map([[valuation.market.marketId, [1, 0]]]),
+    semanticNews.map(([f, x]) => ({ ...f, vector: [x, Math.sqrt(1 - x * x)] })),
+  );
+  assert.equal(finalists.length, 3);
+  assert.equal(finalists[0]?.evidenceKey, "named");
+  assert.ok(finalists.some((i) => i.evidenceKey === "paraphrase"));
+  const ipoCard = {
+    ...valuation,
+    market: {
+      ...valuation.market,
+      eventTitle: "OpenAI IPO Closing Market Cap",
+      title: "750B–1T",
+    },
+  };
+  const namedIpo = {
+    ...namedCompany,
+    key: "named-ipo",
+    headline:
+      "OpenAI extends subscriptions after lowering private funding target and delaying IPO",
+    summary: "The IPO timing is still uncertain.",
+  };
+  const competitorIpo = {
+    ...namedIpo,
+    key: "competitor-ipo",
+    headline: "Anthropic reaches a record market cap after IPO",
+    summary: "OpenAI is also considering an IPO.",
+  };
+  const ipoRank = moonFactRanker([namedIpo, competitorIpo]);
+  assert.ok(
+    ipoRank(ipoCard, namedIpo, 0.68).score >
+      ipoRank(ipoCard, competitorIpo, 0.8).score,
+  );
+  const rental = {
+    ...valuation,
+    market: {
+      ...valuation.market,
+      eventTitle: "B300 average rental price in September 2027?",
+      title: "Above $28.00",
+    },
+  };
+  const b300 = {
+    ...company,
+    key: "b300",
+    headline: "B300 rent reaches $28.00 in September",
+    summary: "An independent provider posted prices.",
+  };
+  const b200 = {
+    ...b300,
+    key: "b200",
+    headline: b300.headline.replace("B300", "B200"),
+  };
+  const b200OtherAmount = {
+    ...b200,
+    key: "b200-other",
+    headline: b200.headline.replace("$28.00", "$24.00"),
+  };
+  const hardwareRank = moonFactRanker([b300, b200, b200OtherAmount]);
+  assert.equal(
+    hardwareRank(rental, b200, 0.5).score,
+    hardwareRank(rental, b200OtherAmount, 0.5).score,
+  );
+  assert.ok(
+    hardwareRank(rental, b300, 0.5).score >
+      hardwareRank(rental, b200, 0.5).score,
+  );
+  const clone = {
+    ...idea,
+    digest: "another-url",
+    facts: [{ ...facts[0], url: "https://wire.example.com/reprint" }],
+    score: 0.1,
+  };
+  assert.deepEqual(dedupeMoonPairs([clone, idea]), [idea]);
+  const approvalPair = (verb: string, snippet: string, t: number) => ({
+    ...idea,
+    digest: verb,
+    facts: [
+      {
+        ...facts[0],
+        headline: `Regulator ${verb} Acme launch license`,
+        summary: `The federal regulator announced that the Acme launch project ${snippet} proceed under its application.`,
+        url: "https://wire.example.com/" + verb,
+        publishedAt: iso(now - t),
+      },
+    ],
+  });
+  const denial = approvalPair("rejects", "cannot", 120000);
+  const approval = approvalPair("approves", "can", 60000);
+  assert.equal(
+    dedupeMoonPairs([denial, approval], new Set([denial.digest])).length,
+    2,
+  );
+  const alternativeNews = [denial, approval].map((x) => ({
+    ...x.facts[0],
+    key: x.digest,
+    vector: [1, 0],
+  }));
+  assert.equal(
+    retrievalIdeas(
+      [{ card }],
+      new Map([[card.market.marketId, [1, 0]]]),
+      alternativeNews,
+    ).length,
+    2,
+  );
+  const news = Array.from({ length: 10 }, (_, i) => ({
+    ...facts[0],
+    key: String(i),
+  }));
+  const first = selectMoonReverseNews(news, "G", null);
+  assert.deepEqual(
+    first.selected.map((n) => n.key),
+    ["0", "1", "9", "8"],
+  );
+  const second = selectMoonReverseNews(
+    [{ ...close, key: "new" }, ...news],
+    "G",
+    first.advance(["0", "1", "9"]),
+  );
+  assert.deepEqual(
+    second.selected.map((n) => n.key),
+    ["new", "2", "8", "7"],
+  );
+  assert.equal(
+    selectMoonReverseNews(news, "NEW", second.advance(["new", "2", "8", "7"]))
+      .selected[0].key,
+    "0",
+  );
+  const archiveFixture = (keys: string[]) =>
+    keys.map((key) => ({ ...facts[0], key }));
+  const pageA = archiveFixture(["a", "b", "c", "d", "e"]),
+    pageB = archiveFixture(["f", "g", "i", "j", "k"]);
+  const a = selectMoonReverseNews(pageA, "scope", null);
+  const b = selectMoonReverseNews(
+    pageB,
+    "scope",
+    a.advance(a.selected.map((i) => i.key)),
+  );
+  const resumed = selectMoonReverseNews(
+    pageA,
+    "scope",
+    b.advance(b.selected.map((i) => i.key)),
+  );
+  assert.deepEqual(
+    resumed.selected.map((i) => i.key),
+    ["c"],
+  );
+  const storyKeys = new Map([
+    ["0", "story-a"],
+    ["1", "story-a"],
+    ["9", "story-a"],
+  ]);
+  const diverseFacts = selectMoonReverseNews(news, "G", null, storyKeys);
+  assert.deepEqual(
+    diverseFacts.selected.map((i) => i.key),
+    ["0", "2", "8", "7"],
+  );
+  const duplicateOnly = selectMoonReverseNews(
+    news.slice(0, 2),
+    "G",
+    diverseFacts.advance(["0"]),
+    storyKeys,
+  );
+  assert.deepEqual(
+    duplicateOnly.selected.map((i) => i.key),
+    ["1"],
+  );
+  const recovering = selectMoonReverseNews(news, "G", null);
+  const scheduled = recovering.advance(["0", "1"], new Set(["0"]));
+  assert.equal(scheduled.retry?.[0]?.key, "0");
+  const retryRun = selectMoonReverseNews(news, "G", scheduled);
+  assert.equal(retryRun.selected.at(-1)?.key, "0");
+  assert.equal(retryRun.selected.length, 4);
+  assert.equal(retryRun.advance(["0"], new Set(["0"])).retry?.length, 0);
+  assert.equal(retryRun.advance([]).retry?.[0]?.key, "0");
+  const outsideBand = retryRun.advance(["0"], new Set(), new Set(["0"]));
+  const priceMoved = selectMoonReverseNews(news, "G", outsideBand);
+  assert.equal(priceMoved.selected.at(-1)?.key, "0");
+  assert.equal(priceMoved.advance(["0"]).retry?.length, 0);
+  const revised = {
+    ...news[0],
+    summary: "A previously announced meeting was cancelled.",
+  };
+  const correction = selectMoonReverseNews(
+    [revised, ...news.slice(1)],
+    "G",
+    scheduled,
+  );
+  assert.equal(correction.selected.filter((f) => f.key === "0").length, 1);
+  assert.equal(correction.selected[0]?.summary, revised.summary);
+  const crowded = Array.from({ length: 26 }, (_, i) => ({
+    ...facts[0],
+    key: String(i),
+  }));
+  const already = crowded.slice(0, 24),
+    oldIds = already.map((f) => f.key);
+  const full = selectMoonReverseNews(already, "G", null).advance(
+    oldIds,
+    new Set(),
+    new Set(oldIds),
+  );
+  const newestFirst = [...crowded.slice(24), ...already];
+  const fromFull = selectMoonReverseNews(newestFirst, "G", full);
+  const withNew = fromFull.advance(
+    ["24", "25", "0"],
+    new Set(),
+    new Set(["24", "25", "0"]),
+  );
+  assert.equal(withNew.retry?.length, 24);
+  assert.ok(withNew.retry?.some((entry) => entry.key === "24"));
+  assert.ok(
+    selectMoonReverseNews(newestFirst, "G", withNew).selected.some(
+      (f) => f.key === "25",
+    ),
+  );
+  const topIdeas = Array.from({ length: 10 }, (_, i) => ({
+    ...idea,
+    digest: String(i),
+    score: 20 - i,
+    card: {
+      ...card,
+      selection: {
+        ...card.selection,
+        instrument: card.selection.instrument
+          ? { ...card.selection.instrument, tokenId: String(i) }
+          : null,
+      },
+    },
+  }));
+  const r1 = planMoonTopRefresh(
+    [...topIdeas, topIdeas[0]],
+    new Set(["0"]),
+    7,
+    {},
+  );
+  assert.deepEqual(r1.urgent, ["1", "2", "3", "4"]);
+  assert.equal(r1.normal.length, 3);
+  const r2 = planMoonTopRefresh(topIdeas, new Set(["0"]), 7, r1);
+  assert.deepEqual(r2.urgent, ["5", "6", "7", "8"]);
+  assert.ok(!r2.normal.some((x) => r2.urgent.includes(x)));
+  assert.equal(
+    moonLinkRound(new Set(["moon-link-v1", "moon-link-v1-late"])),
+    null,
+  );
+  assert.equal(
+    packMoonLinks(
+      [idea, clone, { ...idea, digest: "three" }],
+      now,
+      () => "same",
+    ).length,
+    1,
+  );
+  const sibling = {
+    ...clone,
+    card: { ...card, market: { ...card.market, marketId: "sibling" } },
+  };
+  assert.deepEqual(
+    packMoonLinks([idea, clone, sibling], now, () => "same"),
+    [idea, sibling],
+  );
+  const distinct = {
+    ...clone,
+    digest: "distinct",
+    card: {
+      ...card,
+      market: { ...card.market, marketId: "distinct", eventId: "different" },
+    },
+  };
+  assert.deepEqual(
+    packMoonLinks([idea, sibling, distinct], now).map((i) => i.digest),
+    [idea.digest, distinct.digest, sibling.digest],
+  );
+  // Quoting a sibling must not push an unrelated event behind the urgent cap.
+  const quoteDistinct = {
+    ...topIdeas[9],
+    facts: [
+      {
+        ...facts[0],
+        url: "https://wire.example.com/new",
+        headline: "Foundry opens new chip facility",
+        summary: "The factory opens next month.",
+      },
+    ],
+    card: {
+      ...topIdeas[9].card,
+      market: { ...topIdeas[9].card.market, eventId: "different" },
+    },
+  };
+  assert.deepEqual(
+    planMoonTopRefresh(
+      [...topIdeas.slice(0, 9), quoteDistinct],
+      new Set(),
+      4,
+      {},
+    ).urgent.slice(0, 2),
+    ["0", "9"],
+  );
+}
+{
+  const at = Date.now();
+  const pass = { owner: "sweep", started: at - 1000 };
+  const queue = new Map<string, string>();
+  const used: string[] = [];
+  const asked: string[][] = [];
+  let lease = "";
+  const store = {
+    claim: async (owner: string) => {
+      lease = owner;
+      return true;
+    },
+    get: async (k: string) => queue.get(k) ?? null,
+    mGet: async (_keys: string[]) => ["pid", pass.owner, lease],
+    release: async () => true,
+    admit: async () => true,
+    settle: async () => true,
+    put: async (_owner: string, k: string, v: string) => {
+      queue.set("discovery:moonshots:v1:" + k, v);
+      return true;
+    },
+  };
+  const deps = {
+    store: async () => store,
+    admit: async (
+      _db: unknown,
+      _at: number,
+      _digest: string,
+      _budget: number,
+      _pass: number,
+      _calls: number,
+      story: string,
+    ) => {
+      used.push(story);
+      return "admitted";
+    },
+    cancel: async () => {
+      throw Error("no cancellation expected");
+    },
+    settleCost: async () => {},
+    link: async (i: Idea[]) => {
+      asked.push(i.map((x) => x.digest));
+      return { links: i.map(() => null), costMicros: 10 };
+    },
+    judge: async () => {
+      throw Error("no book should reach editor");
+    },
+  };
+  const pair = (digest: string) => ({
+    ...idea,
+    digest,
+    card: {
+      ...card,
+      market: { ...card.market, marketId: `polymarket:${digest}` },
+    },
+    quote: { bid: "0.028", ask: "0.03", asOf: iso(Date.now()) },
+  });
+  const early = pair("early"),
+    earlyTwo = pair("early-two"),
+    overflow = pair("overflow"),
+    late = pair("late"),
+    after = pair("after");
+  const dispatch = (intake: Idea[], refreshIntake?: () => Promise<Idea[]>) =>
+    dispatchMoonEditorial(
+      {
+        poolId: "pid",
+        pass,
+        ideas: intake,
+        intake,
+        refreshIntake,
+        ready: [],
+        db: {
+          query: async () => ({
+            rows: [
+              {
+                pass_ms: pass.started,
+                pass_calls: used.length,
+                pass_stories: [...used],
+                charged_micros: used.length * 10,
+              },
+            ],
+          }),
+        } as never,
+        signal: new AbortController().signal,
+        key: "fixture",
+        enabled: async () => true,
+        confirm: async () => true,
+        policy: async () => ({
+          effective: DEFAULT_MOONSHOTS_POLICY,
+          invalidOverride: false,
+        }),
+      },
+      deps as never,
+    );
+  await dispatch([early, earlyTwo, overflow]);
+  // The cheap overflow was seen but did not fit the story limit; only the
+  // quote returned by the urgent consumer in the same tick is newly ready.
+  await dispatch(
+    [early, earlyTwo, overflow, { ...late, quote: undefined }],
+    async () => [late],
+  );
+  await dispatch([early, late, after]);
+  assert.deepEqual(asked, [[early.digest, earlyTwo.digest], [late.digest]]);
+  assert.deepEqual(used, ["moon-link-v1", "moon-link-v1-late"]);
+}
+{
   const news = [
     { ...facts[0], key: "concrete", vector: [1, 0] },
     {
@@ -190,6 +753,22 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
   assert.notEqual(moonLinkKey(ideas[0]), moonLinkKey(ideas[1]));
   assert.ok(moonTopEligible(ideas[0], now));
   assert.ok(!moonTopEligible(ideas[0], now + 60_000));
+  const atMax = {
+    ...ideas[0],
+    quote: { bid: "0.049", ask: "0.05", asOf: iso(now) },
+  };
+  assert.ok(moonTopEligible(atMax, now));
+  assert.ok(
+    !moonTopEligible(
+      { ...atMax, quote: { ...atMax.quote, ask: "0.050001" } },
+      now,
+    ),
+  );
+  assert.deepEqual(
+    classifyMoonSides([atMax], new Map(), now).byEvent[card.market.eventId]
+      .depth,
+    [card.selection.instrument?.tokenId],
+  );
   assert.deepEqual(retrievalIdeas([{ card }], new Map(), news), []);
   const cached = JSON.stringify({
     headline: facts[0].headline,
@@ -231,6 +810,39 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
   );
   const request = linkRequest(ideas, now);
   assert.ok(request);
+  const labeled = ["Oslo", "Stockholm"].map((city, i) => ({
+    ...card,
+    market: {
+      ...card.market,
+      eventTitle: "Nordic peace summit",
+      title: "Which city will host the summit?",
+    },
+    selection: {
+      ...card.selection,
+      side: i ? ("NO" as const) : ("YES" as const),
+      outcomeLabel: city,
+    },
+  }));
+  const venues = ["Oslo", "Stockholm"].map((city) => ({
+    ...facts[0],
+    key: city,
+    url: `https://wire.example.com/${city}`,
+    headline: `${city} bids to host the Nordic peace summit`,
+    vector: [1, 0],
+  }));
+  const sideIdeas = retrievalIdeas(
+    labeled.map((card) => ({ card })),
+    new Map([[card.market.marketId, [1, 0]]]),
+    venues,
+  );
+  assert.equal(
+    sideIdeas.find((i) => i.card.selection.side === "YES")?.evidenceKey,
+    "Oslo",
+  );
+  assert.equal(
+    sideIdeas.find((i) => i.card.selection.side === "NO")?.evidenceKey,
+    "Stockholm",
+  );
   const question = JSON.parse(request);
   assert.equal(question.state.pairs.p0.side, "YES");
   assert.equal(
@@ -306,6 +918,53 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
   );
   assert.equal(failed.costMicros, RESERVE_MICROS);
   assert.deepEqual(failed.links, [null, null]);
+}
+{
+  const cutoff = "2027-04-04T00:00:00.000Z";
+  const row = (n: number) => ({ volume_cursor: "3.25", market_id: "m" + n });
+  const calls: unknown[][] = [];
+  const read = async (_sql: string, a: unknown[], timeout?: number) => {
+    calls.push(a);
+    assert.equal(timeout, 1800);
+    if (calls.length === 2)
+      throw Object.assign(Error("timeout"), { code: "57014" });
+    return Array.from({ length: 120 }, (_, n) => row(n + 1));
+  };
+  const page = await readMoonMarketPage({ query: read }, null, cutoff);
+  assert.deepEqual(calls, [
+    [null, null, cutoff],
+    ["3.25", "m120", cutoff],
+  ]);
+  assert.deepEqual(page, {
+    rows: Array.from({ length: 120 }, (_, n) => row(n + 1)),
+    cursor: { volume: "3.25", id: "m120" },
+    timedOut: true,
+  });
+  const next = await readMoonMarketPage(
+    {
+      query: async (_sql, a) => {
+        assert.deepEqual(a, ["3.25", "m120", cutoff]);
+        return [row(121)];
+      },
+    },
+    page.cursor,
+    cutoff,
+  );
+  assert.deepEqual(next, { rows: [row(121)], cursor: null, timedOut: false });
+  const neverRead = await readMoonMarketPage(
+    {
+      query: async () => {
+        throw Object.assign(Error("timeout"), { code: "57014" });
+      },
+    },
+    page.cursor,
+    cutoff,
+  );
+  assert.deepEqual(neverRead, {
+    rows: [],
+    cursor: page.cursor,
+    timedOut: true,
+  });
 }
 {
   const news = (headline: string, slug: string, summary = "") => ({
@@ -964,6 +1623,92 @@ const evidence = (id: string, value: unknown, at = now) =>
   assert.deepEqual(weak.byEvent.E.price, []);
 }
 const good = evidence("123", bk);
+{
+  const at = Date.now();
+  const pass = { started: at - 2000, owner: "pass" };
+  const sink: string[] = [];
+  const used = ["moon-link-v1", "previous-editorial"];
+  const sol = {
+    ...idea,
+    digest: "ready-after-recheck",
+    link: "direct" as const,
+    quote: { bid: "0.028", ask: "0.03", asOf: iso(at) },
+  };
+  const late = { ...sol, digest: "late-jevs", link: undefined };
+  let lease = "";
+  const live = { ...good, at, result: bookCheck(bk, "123", at) };
+  await dispatchMoonEditorial(
+    {
+      poolId: "pool",
+      pass,
+      ideas: [sol, late],
+      ready: [],
+      pending: [sol],
+      intake: [late],
+      key: "fixture",
+      db: {
+        query: async () => ({
+          rows: [
+            {
+              pass_ms: pass.started,
+              pass_calls: used.length,
+              pass_stories: [...used],
+              charged_micros: 3000,
+            },
+          ],
+        }),
+      } as never,
+      policy: async () => ({
+        effective: DEFAULT_MOONSHOTS_POLICY,
+        invalidOverride: false,
+      }),
+      enabled: async () => true,
+      confirm: async () => true,
+      signal: new AbortController().signal,
+    },
+    {
+      store: async () => ({
+        claim: async (o: string) => {
+          lease = o;
+          return true;
+        },
+        get: async () => JSON.stringify(["already-ready-at-first"]),
+        mGet: async (ks: string[]) =>
+          ks[0]?.endsWith("pool-id")
+            ? ["pool", "pass", lease]
+            : ks.map(() => JSON.stringify(live)),
+        admit: async () => true,
+        settle: async () => true,
+        release: async () => true,
+        put: async () => true,
+      }),
+      admit: async (
+        _db: unknown,
+        _at: number,
+        _digest: string,
+        _budget: number,
+        _pass: number,
+        _calls: number,
+        story: string,
+      ) => {
+        if (used.length >= 3) return "blocked";
+        used.push(story);
+        return "admitted";
+      },
+      cancel: async () => {},
+      settleCost: async () => {},
+      judge: async () => {
+        sink.push("Sol");
+        return { decision: null, error: "fixture", costMicros: 10 };
+      },
+      link: async () => {
+        sink.push("Jev");
+        return { links: [null], costMicros: 10 };
+      },
+    } as never,
+  );
+  assert.deepEqual(sink, ["Sol"]);
+}
 assert.ok(good);
 {
   const withToken = (tokenId: string): Idea => ({
@@ -1118,7 +1863,54 @@ assert.ok(good);
     facts: [{ ...c.facts[0], headline: alias.facts[0].headline }],
   };
   const chain = storiesFor([wire, a, alias]);
-  assert.equal(new Set(chain.values()).size, 1);
+  assert.equal(new Set(chain.values()).size, 2);
+  const repeatHeadline = make(
+    "repeat",
+    a.facts[0].headline,
+    "An endorsement in Illinois changes the contest after the prior survey was withdrawn.",
+  );
+  repeatHeadline.facts[0].publishedAt = iso(now - 2 * DAY);
+  assert.equal(
+    cleanFacts([a.facts[0], repeatHeadline.facts[0]], now).length,
+    2,
+  );
+  assert.equal(new Set(storiesFor([a, repeatHeadline]).values()).size, 2);
+  const prices = ["$95,000", "$100,000"].map((price) =>
+    make(
+      price,
+      `Bitcoin breaks ${price} as markets rally`,
+      `Market benchmarks put Bitcoin above ${price} following a broad rally with strong investor demand and reported trading volume.`,
+    ),
+  );
+  assert.equal(new Set(storiesFor(prices).values()).size, 2);
+  const extraDetail = make(
+    "more-detail",
+    prices[0].facts[0].headline,
+    `${prices[0].facts[0].summary} Traders cited the previous $90,000 level.`,
+  );
+  assert.equal(new Set(storiesFor([prices[0], extraDetail]).values()).size, 1);
+  const night = {
+    ...prices[0],
+    facts: [{ ...prices[0].facts[0], publishedAt: "2026-12-01T22:00:00.000Z" }],
+  };
+  const nextDay = {
+    ...extraDetail,
+    facts: [
+      { ...extraDetail.facts[0], publishedAt: "2026-12-02T03:00:00.000Z" },
+    ],
+  };
+  assert.equal(new Set(storiesFor([night, nextDay]).values()).size, 2);
+  assert.equal(new Set(storiesFor([night, nextDay], true).values()).size, 1);
+  const newThreshold = {
+    ...prices[1],
+    facts: [
+      { ...prices[1].facts[0], publishedAt: nextDay.facts[0].publishedAt },
+    ],
+  };
+  assert.equal(
+    new Set(storiesFor([night, newThreshold], true).values()).size,
+    2,
+  );
   assert.notEqual(selectionKey([a, b], "old"), selectionKey([a, b], "new"));
   const bad = await selectMoonshot(
     [a, b],
@@ -1324,7 +2116,7 @@ assert.equal(res.liquidity.immediateExitUsd, "91.00000000");
 assert.equal(res.liquidity.buy100Average, "0.03076923");
 for (const [b, r] of [
   [raw("0.0048", "0.0049"), "price"],
-  [raw("0.049", "0.051"), "price"],
+  [raw("0.049", "0.05000001"), "price"],
   [raw("0.018", "0.03"), "spread"],
   [raw("0.03", "0.02"), "invalid_book"],
   [{ ...bk, bids: [] }, "one_sided"],
@@ -1554,6 +2346,14 @@ assert.equal(
   "no_qualifying_picks",
 );
 assert.throws(() => readableSnapshot(JSON.stringify(snap), now + 90000));
+assert.equal(
+  readableSnapshot(JSON.stringify(snap), now + 59000).items.length,
+  1,
+);
+assert.equal(
+  readableSnapshot(JSON.stringify(snap), now + 61000).items.length,
+  0,
+);
 assert.equal(readableSnapshot(null, now, now + 1).status, "checking");
 assert.throws(() => readableSnapshot(null, now, now), /snapshot_unavailable/);
 const short = structuredClone(snap);
@@ -1670,6 +2470,16 @@ for (const sourceIndexes of [[0], []]) {
     assert.equal(result.items[0].reason.driver, "speculation");
     assert.equal(result.items[0].reason.sources[0].url, facts[0].url);
   }
+}
+{
+  const attention = { ...idea, link: "attention" as const };
+  const run = (d: Decision) =>
+    evaluateMoonshot(attention, now, "fake", abort, MODEL, mock(d));
+  assert.equal(
+    (await run({ ...dec, driver: "outcome" })).decision?.action,
+    "skip",
+  );
+  assert.equal((await run(speculation)).decision?.action, "publish");
 }
 assert.equal(
   (await evaluateMoonshot(idea, now, "fake", abort, MODEL, mock(dec)))

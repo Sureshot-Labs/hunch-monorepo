@@ -1,6 +1,10 @@
 import { traderRedisCommand } from "./trader-collection-service.js";
 import { RESERVE_MICROS } from "./moonshots-policy.js";
-import { moonDemandKey, moonUrgentDemandKey } from "@hunch/shared";
+import {
+  moonDemandKey,
+  moonTopDemandKey,
+  moonUrgentDemandKey,
+} from "@hunch/shared";
 import { RESP_TYPES } from "redis";
 import {
   embeddingIndex,
@@ -13,6 +17,19 @@ import {
   type PriceRefreshRedis,
 } from "@hunch/infra";
 export const PREFIX = "discovery:moonshots:v1:";
+// Compute both windows against one ZSET revision. No claims, writes or keys
+// outside the existing evidence index; the exact command works in EVAL_RO.
+export const READ_MOON_NEWS_PAGE = `
+local hot=redis.call('ZREVRANGEBYSCORE',KEYS[1],ARGV[1],'-inf','LIMIT','0',ARGV[2]);
+local archive={};
+if #hot==tonumber(ARGV[2]) then
+  local edge=redis.call('ZREVRANK',KEYS[1],hot[#hot]);
+  local resume=nil;
+  if ARGV[4]~='' then resume=redis.call('ZREVRANK',KEYS[1],ARGV[4]); end;
+  local start=math.max(edge,resume or edge)+1;
+  archive=redis.call('ZREVRANGE',KEYS[1],start,start+tonumber(ARGV[3])-1);
+end;
+return {hot,archive};`;
 export const ADMIT = `if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('EXISTS',KEYS[3])==1 then return 0 end
 if redis.call('GET',KEYS[4])~=ARGV[4] or redis.call('GET',KEYS[5])~=ARGV[5] then return 0 end
 -- budget is enforced in PostgreSQL; this is only an observability counter
@@ -51,7 +68,25 @@ export async function moonStore(lane: string) {
     get: (k: string) => op(() => r.get(k)),
     mGet: (k: string[]) =>
       k.length ? op(() => r.mGet(k)) : Promise.resolve([]),
-    recent: (key: string, limit: number) => op(() => r.zRange(key, -limit, -1)),
+    newsPage: (
+      key: string,
+      asOf: number,
+      hot: number,
+      archive: number,
+      after?: string,
+    ) =>
+      op(() =>
+        r.sendCommand<[string[], string[]]>([
+          "EVAL_RO",
+          READ_MOON_NEWS_PAGE,
+          "1",
+          key,
+          String(asOf),
+          String(hot),
+          String(archive),
+          after ?? "",
+        ]),
+      ),
     marketVectors: (keys: string[]) => {
       const binary = r.withTypeMapping({ [RESP_TYPES.BLOB_STRING]: Buffer });
       return op(() =>
@@ -92,18 +127,33 @@ export async function moonStore(lane: string) {
             .slice(0, 8)
         : [];
     },
-    requestPrice: (ids: string[], cap: number, maxQueueSize: number) =>
-      ids.length
-        ? op(() =>
-            enqueuePriceRefreshTokens(r as unknown as PriceRefreshRedis, {
-              tokenIds: ids,
-              venue: "polymarket",
-              priority: "normal",
-              maxQueueSize,
-              maxTokens: cap,
-            }),
-          )
-        : Promise.resolve(),
+    requestPrice: async (
+      ids: string[],
+      cap: number,
+      maxQueueSize: number,
+      priority: "normal" | "high" = "normal",
+    ) => {
+      const tokens = [...new Set(ids)]
+        .filter((id) => /^\d+$/.test(id))
+        .slice(0, cap);
+      if (!tokens.length) return;
+      const tx = r.multi(),
+        now = String(Date.now());
+      // The generic consumer considers a fresh one-sided top usable. Mark the
+      // bounded Moonshots request without accidentally requesting depth.
+      for (const token of tokens)
+        tx.set(moonTopDemandKey(token), now, { EX: 60 });
+      await op(() => tx.exec());
+      await op(() =>
+        enqueuePriceRefreshTokens(r as unknown as PriceRefreshRedis, {
+          tokenIds: tokens,
+          venue: "polymarket",
+          priority,
+          maxQueueSize,
+          maxTokens: cap,
+        }),
+      );
+    },
     requestDepth: async (
       ids: string[],
       cap: number,

@@ -6,14 +6,24 @@ import {
   readActiveGeneration,
   type EmbeddingGeneration,
 } from "@hunch/embeddings";
+import { MOON_MAX_ASK, MOON_MIN_ASK } from "@hunch/shared";
 import { canonicalMarketTokenPairSql } from "../repos/canonical-market-token-sql.js";
 import { mapEvidenceUrlKey } from "../lib/map-search-evidence-url.js";
+import { marketMapRunNodeEventsKey } from "./market-map.js";
+import { leadKeys } from "./moonshots-catalyst.js";
+import {
+  moonFactRanker,
+  moonNewsStories,
+  selectMoonReverseNews,
+  type MoonNewsCursor,
+} from "./moonshots-ranking.js";
 import type { DiscoveryRepository } from "../repos/discovery.js";
 import {
   baseCard,
   cleanFacts,
   eligibleCard,
   factSchema,
+  identity,
   ideaDigest,
   type Fact,
   type Idea,
@@ -22,7 +32,9 @@ import { mapSearchGaps, moonCandidate, moonQuote } from "./moonshots-source.js";
 
 const RECENT_NEWS = "ai:map_search:v1:recent_evidence";
 export const MOON_QUOTE_PAGE = 360;
+const MOON_QUOTE_SQL_PAGE = 120;
 export const MOON_NEWS_LIMIT = 300;
+const HOT_NEWS_LIMIT = 180;
 const MAX_HYDRATE = 64;
 const MAX_FACTS_PER_SIDE = 3;
 const EVIDENCE_PREFIX = "ai:map_search:v1:evidence:";
@@ -33,12 +45,12 @@ export const MOON_PAGE_SQL = `WITH volume_page AS MATERIALIZED (
  FROM unified_market_activity_metrics_24h metric
  WHERE metric.volume_valid AND metric.volume_last_24h>0
  AND (metric.volume_last_24h,metric.market_id)<(coalesce($1::numeric,'Infinity'::numeric),coalesce($2::text,''))
- ORDER BY metric.volume_last_24h DESC,metric.market_id DESC LIMIT ${MOON_QUOTE_PAGE}
+ ORDER BY metric.volume_last_24h DESC,metric.market_id DESC LIMIT ${MOON_QUOTE_SQL_PAGE}
 ), candidates AS MATERIALIZED (
  SELECT p.market_id,p.volume_last_24h, m.event_id,
- (q_yes.best_ask BETWEEN 0.005 AND 0.05 AND q_yes.best_bid>0 AND q_yes.best_bid<q_yes.best_ask
+ (q_yes.best_ask BETWEEN ${MOON_MIN_ASK} AND ${MOON_MAX_ASK} AND q_yes.best_bid>0 AND q_yes.best_bid<q_yes.best_ask
  AND (q_yes.best_ask-q_yes.best_bid)*8<=q_yes.best_bid+q_yes.best_ask) AS cheap_yes,
- (q_no.best_ask BETWEEN 0.005 AND 0.05 AND q_no.best_bid>0 AND q_no.best_bid<q_no.best_ask
+ (q_no.best_ask BETWEEN ${MOON_MIN_ASK} AND ${MOON_MAX_ASK} AND q_no.best_bid>0 AND q_no.best_bid<q_no.best_ask
  AND (q_no.best_ask-q_no.best_bid)*8<=q_no.best_bid+q_no.best_ask) AS cheap_no
  FROM volume_page p JOIN unified_markets m ON m.id=p.market_id
  JOIN polymarket_markets pm ON m.venue='polymarket' AND pm.id=m.venue_market_id
@@ -56,11 +68,60 @@ export const MOON_PAGE_SQL = `WITH volume_page AS MATERIALIZED (
  ORDER BY p.volume_last_24h DESC,p.market_id DESC`;
 
 export type MoonCursor = { volume: string; id: string };
-export type MoonNews = Fact & { key: string; vector: number[] };
+const cursorFor = (r: Record<string, unknown>): MoonCursor => ({
+  volume: String(r.volume_cursor),
+  id: String(r.market_id),
+});
+export async function readMoonMarketPage(
+  repo: Pick<DiscoveryRepository, "query">,
+  start: MoonCursor | null,
+  cutoff: string,
+) {
+  const rows: Awaited<ReturnType<DiscoveryRepository["query"]>> = [];
+  let cursor = start;
+  for (let n = 0; n < MOON_QUOTE_PAGE / MOON_QUOTE_SQL_PAGE; n++) {
+    let page: typeof rows;
+    try {
+      page = await repo.query(
+        MOON_PAGE_SQL,
+        [cursor?.volume ?? null, cursor?.id ?? null, cutoff],
+        1800,
+      );
+    } catch (error) {
+      // One cold catalog slice must not stop cached evidence from routing in
+      // reverse. Retry the unread cursor on the next sweep, never skip it.
+      if (
+        typeof error !== "object" ||
+        !error ||
+        !("code" in error) ||
+        error.code !== "57014"
+      )
+        throw error;
+      return { rows, cursor, timedOut: true };
+    }
+    rows.push(...page);
+    if (page.length < MOON_QUOTE_SQL_PAGE)
+      return { rows, cursor: null, timedOut: false };
+    cursor = cursorFor(page[page.length - 1]);
+  }
+  return { rows, cursor, timedOut: false };
+}
+export type MoonNews = Fact & {
+  key: string;
+  vector: number[];
+  tier?: string;
+  eventScope?: ReadonlySet<string>;
+};
 type Cache = {
   get(key: string): Promise<string | null>;
   mGet(keys: string[]): Promise<(string | null)[]>;
-  recent(key: string, limit: number): Promise<string[]>;
+  newsPage(
+    key: string,
+    asOf: number,
+    hot: number,
+    archive: number,
+    after?: string,
+  ): Promise<[string[], string[]]>;
   marketVectors(keys: string[]): Promise<(Buffer | null)[]>;
   relatedPolymarket(g: EmbeddingGeneration, v: number[]): Promise<string[]>;
 };
@@ -139,7 +200,11 @@ function quoteRange(bid: unknown, ask: unknown) {
   const b = Number(bid),
     a = Number(ask);
   return (
-    b > 0 && b < a && a >= 0.005 && a <= 0.05 && (a - b) * 8 <= a + b + 1e-12
+    b > 0 &&
+    b < a &&
+    a >= MOON_MIN_ASK &&
+    a <= MOON_MAX_ASK &&
+    (a - b) * 8 <= a + b + 1e-12
   );
 }
 export function moonTopEligible(i: Idea, now: number) {
@@ -176,20 +241,32 @@ export function retrievalIdeas(
   cards: Pick<Idea, "card" | "quote">[],
   vectors: ReadonlyMap<string, number[]>,
   news: MoonNews[],
+  rank = moonFactRanker(news),
+  stories = moonNewsStories(news),
 ) {
   const docs = news.map((n) => ({ n, len: norm(n.vector) }));
-  const rankings = new Map<string, { f: Fact; key: string; score: number }[]>();
+  type Match = { f: Fact; key: string; score: number; cosine: number };
+  const rankings = new Map<string, Match[]>();
   return cards.flatMap((card) => {
     const id = card.card.market.marketId;
     const v = vectors.get(id);
     if (!v) return [];
-    let ranked = rankings.get(id);
+    const side = identity(card.card);
+    let ranked = rankings.get(side);
     if (!ranked) {
       const length = norm(v);
+      const seen = new Set<string>();
       ranked = docs
         .map(({ n, len }) => {
-          const { vector: _vector, key, ...f } = n;
-          return { f, key, score: cosineMoon(v, n.vector, length, len) };
+          const { headline, summary, url, publishedAt, key } = n;
+          const cosine = cosineMoon(v, n.vector, length, len);
+          const score = rank(card.card, n, cosine).score;
+          return {
+            f: { headline, summary, url, publishedAt },
+            key,
+            score,
+            cosine,
+          };
         })
         .sort(
           (a, b) =>
@@ -197,8 +274,43 @@ export function retrievalIdeas(
             b.f.publishedAt.localeCompare(a.f.publishedAt) ||
             a.f.url.localeCompare(b.f.url),
         )
-        .slice(0, MAX_FACTS_PER_SIDE);
-      rankings.set(id, ranked);
+        .filter(({ f }) => {
+          const keys = leadKeys({ facts: [f] });
+          if (keys.some((key) => seen.has(key))) return false;
+          for (const key of keys) seen.add(key);
+          return true;
+        });
+      // Similar reports can share a scheduling bucket, but a denial or a
+      // later approval must survive as a distinct alternative.
+      const groups = new Set<string>();
+      const representatives = ranked.filter(({ key }) => {
+        const group = stories.get(key) ?? key;
+        if (groups.has(group)) return false;
+        groups.add(group);
+        return true;
+      });
+      const leading = (
+        representatives.length > 1 ? representatives : ranked
+      ).slice(0, MAX_FACTS_PER_SIDE - 1);
+      const remaining = ranked.filter((m) => !leading.includes(m));
+      // When both leading pairs were elevated by lexical wording, reserve
+      // the alternate for a stronger semantic neighbour. Otherwise keep a
+      // recent independent development instead of a near duplicate.
+      const leadingCosine = Math.max(...leading.map((m) => m.cosine));
+      const semantic = remaining.reduce<Match | undefined>(
+        (best, row) =>
+          row.cosine > (best?.cosine ?? leadingCosine) ? row : best,
+        undefined,
+      );
+      const contemporaneous = remaining
+        .slice(0, MAX_FACTS_PER_SIDE)
+        .sort(
+          (a, b) =>
+            b.f.publishedAt.localeCompare(a.f.publishedAt) || b.score - a.score,
+        )[0];
+      const alternate = semantic ?? contemporaneous;
+      ranked = alternate ? [...leading, alternate] : leading;
+      rankings.set(side, ranked);
     }
     return ranked.map(({ f, key, score }) => ({
       ...card,
@@ -214,28 +326,35 @@ export async function collectMoonRetrieval(
   repo: Pick<DiscoveryRepository, "query" | "marketCards">,
   cursor: MoonCursor | null,
   now: number,
+  newsCursor: MoonNewsCursor | null = null,
 ) {
   const nextAfter = new Date(now + 90 * 86_400_000).toISOString();
-  const getPage = (start: MoonCursor | null) =>
-    repo.query(
-      MOON_PAGE_SQL,
-      [start?.volume ?? null, start?.id ?? null, nextAfter],
-      1800,
-    );
-  const [generation, ids, page, run] = await Promise.all([
-    readActiveGeneration(reader),
-    reader.recent(RECENT_NEWS, MOON_NEWS_LIMIT),
-    getPage(cursor),
-    reader.get("ai:map_search:v1:latest"),
-  ]);
+  const archiveLimit = MOON_NEWS_LIMIT - HOT_NEWS_LIMIT;
+  const [generation, [newestIds, archive], marketPage, run] = await Promise.all(
+    [
+      readActiveGeneration(reader),
+      reader.newsPage(
+        RECENT_NEWS,
+        now,
+        HOT_NEWS_LIMIT,
+        archiveLimit,
+        newsCursor?.archiveAfter,
+      ),
+      readMoonMarketPage(repo, cursor, nextAfter),
+      reader.get("ai:map_search:v1:latest"),
+    ],
+  );
+  const retry =
+    newsCursor?.generation === generation.id ? newsCursor.retry?.[0] : null;
+  const ids = [
+    ...new Set([...newestIds, ...archive, ...(retry ? [retry.key] : [])]),
+  ];
+  const page = marketPage.rows;
   const overflow = page.filter((r) => r.cheap_yes || r.cheap_no)[MAX_HYDRATE];
   const consumed = overflow ? page.slice(0, page.indexOf(overflow)) : page;
   const picked = diversePage(consumed);
   const tail = consumed.at(-1);
-  const next: MoonCursor | null =
-    tail && (overflow || page.length >= MOON_QUOTE_PAGE)
-      ? { volume: String(tail.volume_cursor), id: String(tail.market_id) }
-      : null;
+  const next = tail && overflow ? cursorFor(tail) : marketPage.cursor;
   const [rawDocs, rawVectors, mapRaw] = await Promise.all([
     reader.mGet(ids.map((id) => EVIDENCE_PREFIX + id)),
     reader.mGet(
@@ -243,7 +362,16 @@ export async function collectMoonRetrieval(
     ),
     run ? reader.get("ai:map_search:v1:run:" + run + ":artifact") : null,
   ]);
-  const keys = new Map<Fact, { key: string; vector: number[] }>();
+  const keys = new Map<
+    Fact,
+    {
+      key: string;
+      vector: number[];
+      tier?: string;
+      eventScope?: ReadonlySet<string>;
+      mapKey?: string;
+    }
+  >();
   const confirmed = rawDocs.map((raw) => sourceFact(raw, now));
   const revisions = await reader.mGet(
     confirmed.flatMap((fact) => (fact ? [mapEvidenceUrlKey(fact.url)] : [])),
@@ -257,22 +385,73 @@ export async function collectMoonRetrieval(
     } catch {
       /* malformed derived cache */
     }
-    if (v && norm(v)) keys.set(fact, { key: ids[i], vector: v });
+    if (v && norm(v)) {
+      const doc = json(rawDocs[i]);
+      const node = doc.assignedNodeId ?? doc.nodeId;
+      const mapKey =
+        typeof doc.runId === "string" && typeof node === "string"
+          ? marketMapRunNodeEventsKey(doc.runId, node)
+          : undefined;
+      keys.set(fact, {
+        key: ids[i],
+        vector: v,
+        tier: typeof doc.sourceTier === "string" ? doc.sourceTier : undefined,
+        mapKey,
+      });
+    }
   });
+  // Soft prior only. A missing map or evidence routed to a different topic
+  // cannot block the vector route, and the number of large scopes is bounded.
+  const scopes = new Map<string, ReadonlySet<string>>();
+  const mapKeys = [
+    ...new Set([...keys.values()].flatMap((x) => x.mapKey ?? [])),
+  ].slice(0, 48);
+  for (let offset = 0; offset < mapKeys.length; offset += 12) {
+    const batch = mapKeys.slice(offset, offset + 12);
+    const values = await reader.mGet(batch).catch(() => []);
+    values.forEach((v, i) => {
+      try {
+        const parsed: unknown = JSON.parse(v ?? "null");
+        if (Array.isArray(parsed))
+          scopes.set(
+            batch[i],
+            new Set(
+              parsed
+                .slice(0, 400)
+                .flatMap((x) =>
+                  typeof x?.eventId === "string" ? [x.eventId] : [],
+                ),
+            ),
+          );
+      } catch {
+        /* Treat unavailable data as no ranking bonus. */
+      }
+    });
+  }
   const news = cleanFacts([...keys.keys()], now).flatMap((f) => {
     const stored = keys.get(f);
-    return stored ? [{ ...f, ...stored }] : [];
+    return stored
+      ? [
+          {
+            ...f,
+            key: stored.key,
+            vector: stored.vector,
+            tier: stored.tier,
+            eventScope: scopes.get(stored.mapKey ?? ""),
+          },
+        ]
+      : [];
   });
   // Reverse route current facts to already listed markets, even without
   // a positive-volume projection or a cached qualifying top.
-  const tailNews = news.slice(2);
-  const rotate = tailNews.length
-    ? Math.floor(now / 900_000) % tailNews.length
-    : 0;
-  const searchNews = [
-    ...news.slice(0, 2),
-    ...[...tailNews.slice(rotate), ...tailNews.slice(0, rotate)].slice(0, 2),
-  ];
+  const stories = moonNewsStories(news);
+  const newsBatch = selectMoonReverseNews(
+    news,
+    generation.id,
+    newsCursor,
+    stories,
+  );
+  const searchNews = newsBatch.selected;
   const matches = await Promise.allSettled(
     searchNews.map((f) => reader.relatedPolymarket(generation, f.vector)),
   );
@@ -301,31 +480,74 @@ export async function collectMoonRetrieval(
     const v = parseEmbeddingVector(b, generation);
     if (v && norm(v)) markets.set(pickedIds[i], v);
   });
+  const ordinaryIds = new Set(picked.map((r) => String(r.market_id)));
+  const watching = new Set<string>();
   const cards = rawCards.flatMap((r) => {
     const c = moonCandidate(r, now);
-    if (!c || c.acceptanceUnknown || !eligibleCard(c.card, now)) return [];
+    if (!c || !eligibleCard(c.card, now)) return [];
+    const id = c.card.market.marketId;
     const quote = moonQuote(r, c.card.quote.asOf);
-    return quoteRange(quote.bid, quote.ask) ||
-      (routed.has(c.card.market.marketId) &&
-        moonTopNeedsRefresh({ quote }, now))
+    const quoted = quoteRange(quote.bid, quote.ask);
+    if (
+      !ordinaryIds.has(id) &&
+      (c.acceptanceUnknown || !quoted || !markets.has(id))
+    )
+      for (const fact of routed.get(id) ?? []) watching.add(fact);
+    if (c.acceptanceUnknown) return [];
+    return quoted || (routed.has(id) && moonTopNeedsRefresh({ quote }, now))
       ? [{ card: baseCard.parse(c.card), quote }]
       : [];
   });
-  const forward = retrievalIdeas(cards, markets, news);
+  const rank = moonFactRanker(news);
+  const forward = retrievalIdeas(cards, markets, news, rank, stories);
   const reverse = cards.flatMap((c) =>
     retrievalIdeas(
       [c],
       markets,
       news.filter((f) => routed.get(c.card.market.marketId)?.has(f.key)),
+      rank,
+      stories,
     ),
   );
+  const recover = new Set(
+    reverse.flatMap((i) =>
+      i.evidenceKey && !ordinaryIds.has(i.card.market.marketId)
+        ? [i.evidenceKey]
+        : [],
+    ),
+  );
+  const foundReverse = new Set(reverse.map((i) => i.evidenceKey));
+  // An indexed article can precede its market vector or surface only
+  // unsuitable neighbors. Give an empty route one bounded second look.
+  matches.forEach((result, j) => {
+    const key = searchNews[j].key;
+    if (result.status === "fulfilled" && !foundReverse.has(key))
+      recover.add(key);
+  });
+  // The vector can become visible ahead of the catalog row. Retry once,
+  // without keeping a permanently deleted market in the quote watch.
+  const hydrated = new Set(rawCards.map((row) => row.id));
+  for (const [id, facts] of routed)
+    if (!hydrated.has(id)) for (const fact of facts) recover.add(fact);
   return {
     cursor: next,
+    newsCursor: {
+      ...newsBatch.advance(
+        matches.flatMap((m, j) =>
+          m.status === "fulfilled" ? [searchNews[j].key] : [],
+        ),
+        recover,
+        watching,
+      ),
+      archiveAfter: archive.length >= archiveLimit ? archive.at(-1) : undefined,
+    },
+    archivedNews: archive.length,
     news,
     ideas: [
       ...new Map([...forward, ...reverse].map((i) => [i.digest, i])).values(),
     ],
     scanned: page.length,
+    marketPageTimedOut: marketPage.timedOut,
     cards: cards.length,
     marketsWithVectors: markets.size,
     generation: generation.id,

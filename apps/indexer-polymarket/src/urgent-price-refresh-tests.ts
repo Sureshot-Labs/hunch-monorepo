@@ -29,6 +29,32 @@ assert.deepEqual(
   ),
   { snapshotScope: ["cold", "fresh"], normalHandoff: [], freshSkipped: 1 },
 );
+assert.deepEqual(
+  planDepthRefresh(
+    ["one-sided", "fresh", "ordinary"],
+    ["cold"],
+    wants,
+    true,
+    new Set(),
+    new Set(["one-sided"]),
+  ),
+  {
+    snapshotScope: ["cold", "one-sided"],
+    normalHandoff: ["fresh"],
+    freshSkipped: 2,
+  },
+);
+assert.deepEqual(
+  planDepthRefresh(
+    ["fresh", "ordinary"],
+    ["cold"],
+    wants,
+    true,
+    new Set(),
+    new Set(["fresh"]),
+  ),
+  { snapshotScope: ["cold", "fresh"], normalHandoff: [], freshSkipped: 1 },
+);
 let queryCount = 0;
 const db = {
   query: async (sql: string, params: unknown[]) => {

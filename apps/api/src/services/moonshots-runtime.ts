@@ -47,12 +47,18 @@ import {
 } from "./moonshots-retrieval.js";
 import { readMoonLink, moonLinkAccepted } from "./moonshots-link.js";
 import { diverseEditorialOrder, leadKeys } from "./moonshots-catalyst.js";
+import {
+  dedupeMoonPairs,
+  planMoonTopRefresh,
+  type MoonNewsCursor,
+} from "./moonshots-ranking.js";
 import { moonStore, PREFIX } from "./moonshots-store.js";
 type Store = Awaited<ReturnType<typeof moonStore>>;
-const SCAN_VERSION = 5;
+const SCAN_VERSION = 6;
 type PoolState = {
   scanVersion: typeof SCAN_VERSION;
   cursor: MoonCursor | null;
+  newsCursor?: MoonNewsCursor;
   id: string;
   pass?: { started: number; owner: string };
   written: number;
@@ -100,10 +106,11 @@ async function warmPending(
   published: Set<string>,
   pending: Idea[],
 ) {
-  if (!env.priceRefreshQueueEnabled) return;
+  if (!env.priceRefreshQueueEnabled) return [];
   const c = JSON.parse((await s.get(PREFIX + "refresh-v5")) ?? "{}") as {
     depth?: string;
     top?: string;
+    urgentTop?: string;
     fixedTurn?: boolean;
   };
   const spin = (xs: Idea[], last?: string) => {
@@ -142,31 +149,33 @@ async function warmPending(
     [...ids].filter((token) => !urgentTokens.has(token)),
   );
   // Price-only discovery must not reserve full-book work before Jev links it.
-  const stale = spin(
-    [
-      ...new Map(
-        pending
-          .filter((i) => moonTopNeedsRefresh(i, now))
-          .flatMap((i) => {
-            const token = i.card.selection.instrument?.tokenId;
-            return token && !ids.has(token) ? [[token, i] as const] : [];
-          }),
-      ).values(),
-    ],
-    c.top,
-  ).slice(0, cap);
-  const top = stale.flatMap((i) => i.card.selection.instrument?.tokenId ?? []);
-  await s.requestPrice(top, cap, env.priceRefreshQueueMax);
+  const top = planMoonTopRefresh(
+    pending.filter((i) => moonTopNeedsRefresh(i, now)),
+    ids,
+    cap,
+    c,
+  );
+  // The existing urgent consumer reads /books without fetching metadata.
+  // No depth-demand marker: unlinked tokens receive top prices only.
+  await s.requestPrice(
+    top.urgent,
+    top.urgent.length,
+    env.priceRefreshQueueMax,
+    "high",
+  );
+  await s.requestPrice(top.normal, top.normal.length, env.priceRefreshQueueMax);
   await s.put(
     owner,
     "refresh-v5",
     JSON.stringify({
       depth: rotating.at(-1)?.digest ?? c.depth,
-      top: stale.at(-1)?.digest ?? c.top,
+      top: top.top,
+      urgentTop: top.urgentTop,
       fixedTurn: !c.fixedTurn,
     }),
     2 * DAY,
   );
+  return top.urgent;
 }
 function editorialKind(
   i: Idea,
@@ -190,18 +199,37 @@ function editorialKind(
 async function slow(s: Store, owner: string, signal: AbortSignal) {
   if (!(await enabled())) return;
   const prevRaw = await s.get(PREFIX + "pool"),
-    parsed = prevRaw ? (JSON.parse(prevRaw) as PoolState) : null,
-    prev = parsed?.scanVersion === SCAN_VERSION ? parsed : null;
+    parsed = prevRaw
+      ? (JSON.parse(prevRaw) as Omit<PoolState, "scanVersion"> & {
+          scanVersion: number;
+        })
+      : null,
+    prev =
+      parsed && [5, SCAN_VERSION].includes(parsed.scanVersion) ? parsed : null;
   const now = Date.now();
   // Preserve already linked ideas while we rotate the indexed market page. A
   // late crawl must never replace a currently publishable exact-side decision.
   const [next, previousLive] = await Promise.all([
-    collectMoonRetrieval(s, repo, prev?.cursor ?? null, now),
+    collectMoonRetrieval(
+      s,
+      repo,
+      prev?.cursor ?? null,
+      now,
+      prev?.newsCursor ?? null,
+    ),
     confirmLiveMoonIdeas(s, prev?.ideas ?? [], false),
   ]);
   const prior = (prev?.ideas ?? []).flatMap((i) => {
     const live = previousLive.get(i.digest);
-    return live ? [{ ...i, quote: live.quote }] : [];
+    return live
+      ? [
+          {
+            ...i,
+            score: prev?.scanVersion === 5 ? i.score * 0.42 : i.score,
+            quote: live.quote,
+          },
+        ]
+      : [];
   });
   const candidates = [
     ...new Map([...prior, ...next.ideas].map((i) => [i.digest, i])).values(),
@@ -245,8 +273,20 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
   const rank = (ideas: Idea[]) => {
     return diverseEditorialOrder(ideas, (i) => leadKeys(i)[0] ?? i.digest);
   };
-  const books = await readDepth(s, yes, now, 2 * IDEAS_MS);
-  const rankedYes = rank(yes);
+  const preferred = new Set(yes.map((i) => i.digest));
+  const pinnedDigests = new Set(pinned.map((i) => i.digest));
+  // In each lifecycle class rank objective facts first. Retain active publish
+  // proofs when the same development is syndicated by another URL.
+  const deduped = new Set(
+    dedupeMoonPairs(
+      [...yes, ...overflow, ...newPairs],
+      preferred,
+      pinnedDigests,
+    ).map((i) => i.digest),
+  );
+  const keep = (i: Idea) => deduped.has(i.digest);
+  const books = await readDepth(s, yes.filter(keep), now, 2 * IDEAS_MS);
+  const rankedYes = rank(yes.filter(keep));
   const isUnchecked = (i: Idea) =>
     !books.has(i.card.selection.instrument?.tokenId ?? "");
   const linked = [
@@ -256,20 +296,24 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
   const backlog = [
     ...new Map(
       [
-        ...rank(overflow).slice(0, 8),
-        ...rank(newPairs).slice(0, 18),
-        ...rank(newPairs),
+        ...rank(overflow.filter(keep)).slice(0, 8),
+        ...rank(newPairs.filter(keep)).slice(0, 18),
+        ...rank(newPairs.filter(keep)),
       ].map((i) => [i.digest, i]),
     ).values(),
   ];
   const ideas = [
     ...new Map(
-      [...pinned.slice(0, 12), ...linked, ...backlog].map((i) => [i.digest, i]),
+      [...pinned.filter(keep).slice(0, 12), ...linked, ...backlog].map((i) => [
+        i.digest,
+        i,
+      ]),
     ).values(),
   ].slice(0, 48);
   const state: PoolState = {
     scanVersion: SCAN_VERSION,
     cursor: next.cursor,
+    newsCursor: next.newsCursor,
     id: randomUUID(),
     pass: { started: now, owner },
     sourceAt: next.sourceAt,
@@ -279,17 +323,24 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     diagnostic: {
       market_page: next.scanned,
       news_with_vectors: next.news.length,
+      news_archive_page: next.archivedNews,
       market_vectors: next.marketsWithVectors,
       retrieved_pairs: next.ideas.length,
+      same_story_deduped:
+        yes.length + newPairs.length + overflow.length - deduped.size,
+      source_reverse_processed: next.reverseLookups,
       link_rejected: linkRejected,
       screen_editorial_skip: editorRejected,
       ...(next.news.length ? {} : { news_unavailable: 1 }),
       source_search_gaps: next.searchGaps,
       source_reverse_failed: next.reverseFailures,
+      ...(next.marketPageTimedOut ? { source_market_page_timeout: 1 } : {}),
       ...(!next.mapSourceAt || now - next.mapSourceAt > DAY
         ? { source_map_stale: 1 }
         : {}),
-      ...(next.cursor && !ideas.length ? { market_scan_pending: 1 } : {}),
+      ...((next.cursor || next.marketPageTimedOut) && !ideas.length
+        ? { market_scan_pending: 1 }
+        : {}),
     },
     searchGaps: 0,
   };
@@ -434,7 +485,34 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
   const intake = awaiting.filter(
     (i) => !approvedIdentity.has(identity(i.card)),
   );
-  await warmPending(s, owner, approved, published, intake);
+  const urgentTops = new Set(
+    await warmPending(s, owner, approved, published, intake),
+  );
+  const reread = intake.filter((i) =>
+    urgentTops.has(i.card.selection.instrument?.tokenId ?? ""),
+  );
+  // The urgent indexer claims at one-second cadence. Consume its result
+  // in this minute, before the next 60-second tick would age it out.
+  const refreshIntake = reread.length
+    ? async () => {
+        const fresh = new Map<string, Idea>();
+        for (const wait of [1200, 1700]) {
+          await delay(wait, undefined, { signal });
+          const needs = reread.filter((i) => !fresh.has(i.digest));
+          const live = await confirmLiveMoonIdeas(s, needs, false);
+          for (const i of needs) {
+            const updated = live.get(i.digest);
+            if (
+              updated &&
+              !moonTopNeedsRefresh({ quote: updated.quote }, Date.now())
+            )
+              fresh.set(i.digest, { ...i, quote: updated.quote });
+          }
+          if (fresh.size === reread.length) break;
+        }
+        return [...fresh.values()];
+      }
+    : undefined;
   const cached = await minuteEvidence(
     () => readDepth(s, approved, Date.now()),
     (cached) => {
@@ -463,15 +541,19 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
         if (
           ready.length ||
           pending.length ||
+          refreshIntake ||
           intake.some((i) => moonTopEligible(i, Date.now()))
         )
           void dispatchMoonEditorial({
             poolId: p.id,
             pass: p.pass,
-            ideas: [...approved, ...intake],
+            // A stable group key survives individual results dropping out
+            // of intake during the same sweep's spend window.
+            ideas: p.ideas,
             ready,
             pending,
             intake,
+            refreshIntake,
             confirm: async (ideas, mustBeLinked) => {
               const results = await confirmLiveMoonIdeas(
                 s,

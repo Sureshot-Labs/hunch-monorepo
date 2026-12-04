@@ -69,6 +69,7 @@ type Context = {
   ready: Idea[];
   pending?: Idea[];
   intake?: Idea[];
+  refreshIntake?: () => Promise<Idea[]>;
   confirm?: (ideas: Idea[], mustBeLinked: boolean) => Promise<boolean>;
   signal: AbortSignal;
   db: Pick<Pool, "query">;
@@ -88,6 +89,14 @@ const runtime = {
   link: linkMoonshots,
 };
 const LINK_STORY = "moon-link-v1";
+const LATE_LINK_STORY = "moon-link-v1-late";
+export function moonLinkRound(used: ReadonlySet<string>) {
+  return !used.has(LINK_STORY)
+    ? LINK_STORY
+    : !used.has(LATE_LINK_STORY)
+      ? LATE_LINK_STORY
+      : null;
+}
 export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
   const { pass, signal, db, key } = ctx;
   if (!key || signal.aborted) return;
@@ -95,7 +104,9 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
     owner = randomUUID();
   if (!(await s.claim(owner, 150000, 1))) return;
   try {
-    const stories = storiesFor(ctx.ideas),
+    // Group strong cross-midnight syndication only for spend, not for deleting
+    // either source from retrieval. An added detail is still available later.
+    const stories = storiesFor(ctx.ideas, true),
       now = Date.now();
     const storyOf = (i: Idea) => stories.get(i.digest) ?? i.digest;
     const row = (
@@ -119,19 +130,48 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
     const selectable = (i: Idea) => !used.has(storyOf(i));
     // Fit complete rules without letting an oversized pair displace a later
     // sendable one. Input is bounded by the current shortlist.
-    const intake = used.has(LINK_STORY)
-      ? []
-      : packMoonLinks(
-          diverseEditorialOrder(ctx.intake ?? [], storyOf).filter((i) =>
-            moonTopEligible(i, now),
-          ),
-          now,
-        );
+    const round = moonLinkRound(used);
+    const sentKey = "link-sent:" + pass.started;
+    const sentRaw =
+      round === LATE_LINK_STORY ? await s.get(PREFIX + sentKey) : null;
+    const observed = sentRaw ? (JSON.parse(sentRaw) as unknown) : [];
+    const firstEligible = new Set(
+      Array.isArray(observed)
+        ? observed.filter((v): v is string => typeof v === "string")
+        : [],
+    );
+    const pool = new Map((ctx.intake ?? []).map((i) => [i.digest, i]));
+    const allEligible = () =>
+      [...pool.values()].filter((i) => moonTopEligible(i, Date.now()));
+    const earlyEligible = new Set(allEligible().map(moonLinkKey));
+    const canLink =
+      !!round && (round !== LATE_LINK_STORY || firstEligible.size > 0);
+    const pack = () =>
+      canLink
+        ? packMoonLinks(
+            diverseEditorialOrder(
+              allEligible().filter((i) => !firstEligible.has(moonLinkKey(i))),
+              storyOf,
+            ),
+            Date.now(),
+            storyOf,
+          )
+        : [];
+    let intake = pack(),
+      reloadedTop = false;
+    const refresh = async () => {
+      if (!canLink || reloadedTop || !ctx.refreshIntake) return;
+      reloadedTop = true;
+      for (const i of await ctx.refreshIntake())
+        if (pool.has(i.digest)) pool.set(i.digest, i);
+      intake = pack();
+    };
     let executable = ctx.ready.filter(selectable);
     const waiting = (ctx.pending ?? []).filter(selectable);
+    if (!executable.length) await refresh();
     while (
       !executable.length &&
-      !intake.length &&
+      (!intake.length || round === LATE_LINK_STORY) &&
       waiting.length &&
       !signal.aborted &&
       Date.now() - now < 12000 &&
@@ -149,7 +189,7 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
     }
     const ready = diverseEditorialOrder(executable, storyOf);
     if (
-      (!ready.length && !intake.length) ||
+      (!ready.length && !intake.length && (!canLink || !ctx.refreshIntake)) ||
       now - pass.started >= IDEAS_MS ||
       !(await ctx.enabled())
     )
@@ -234,29 +274,22 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
     // Finish viable linked candidates first. With one slot left, a new link
     // batch can't delay a ready editor. No lane gets a separate budget.
     let judged = 0;
-    for (const i of ready) {
-      if (
-        intake.length &&
-        !used.has(LINK_STORY) &&
-        judged >= Math.max(0, pol.effective.maxCallsPerPass - 1) &&
-        pol.effective.maxCallsPerPass > 1
-      )
-        break;
+    const judgeOne = async (i: Idea) => {
       const story = storyOf(i);
-      if (used.has(story)) continue;
+      if (used.has(story)) return true;
       const ticket = await reserve(i.digest, story, async () => {
         if (ctx.confirm && !(await ctx.confirm([i], true))) return false;
         const books = await readDepth(s, [i], Date.now());
         return editorialBook(i, books, Date.now()) === "ready";
       });
-      if (ticket === "blocked") break;
-      if (ticket === "duplicate") continue;
+      if (ticket === "blocked") return false;
+      if (ticket === "duplicate") return true;
       // The final fresh-book and fencing reads can cross UTC midnight.
       // Nothing is sent under yesterday's reservation on the new day.
       const dispatchAt = Date.now();
       if (new Date(dispatchAt).toISOString().slice(0, 10) !== ticket.day) {
         await ticket.cancel();
-        break;
+        return false;
       }
       used.add(story);
       judged++;
@@ -270,28 +303,80 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
         result: result.decision?.action ?? result.error,
         windowAgeSec: Math.floor((Date.now() - pass.started) / 1000),
       });
-      if (result.error) break;
+      return !result.error;
+    };
+    for (const i of ready) {
+      if (
+        intake.length &&
+        round === LINK_STORY &&
+        judged >= Math.max(0, pol.effective.maxCallsPerPass - 1) &&
+        pol.effective.maxCallsPerPass > 1
+      )
+        break;
+      if (!(await judgeOne(i))) {
+        if (round === LATE_LINK_STORY) return;
+        break;
+      }
     }
-    if (intake.length && !used.has(LINK_STORY)) {
+    await refresh();
+    if (
+      intake.length &&
+      round === LATE_LINK_STORY &&
+      waiting.some(selectable)
+    ) {
+      const recent = waiting.filter(selectable);
+      const books = await readDepth(s, recent, Date.now());
+      for (const i of diverseEditorialOrder(
+        recent.filter((i) => editorialBook(i, books, Date.now()) === "ready"),
+        storyOf,
+      )) {
+        if (!(await judgeOne(i))) return;
+      }
+    }
+    if (intake.length && round) {
       const current = intake.filter((i) => moonTopEligible(i, Date.now()));
       if (!current.length) return;
       const digest = createHash("sha256")
-        .update(JSON.stringify([LINK_STORY, ...current.map(moonLinkKey)]))
+        .update(JSON.stringify([round, ...current.map(moonLinkKey)]))
         .digest("hex");
       const ticket = await reserve(
         digest,
-        LINK_STORY,
+        round,
         async () =>
           (!ctx.confirm || (await ctx.confirm(current, false))) &&
           current.every((i) => moonTopEligible(i, Date.now())),
       );
       if (typeof ticket !== "object") return;
-      const at = Date.now();
-      if (new Date(at).toISOString().slice(0, 10) !== ticket.day) {
-        await ticket.cancel();
-        return;
+      let dispatchAt: number | null = null;
+      try {
+        if (
+          round === LINK_STORY &&
+          !(await s.put(
+            owner,
+            sentKey,
+            JSON.stringify([
+              ...new Set([
+                ...earlyEligible,
+                ...allEligible().map(moonLinkKey),
+                ...current.map(moonLinkKey),
+              ]),
+            ]),
+            2 * IDEAS_MS,
+          ))
+        )
+          return;
+        if (!(await active())) return;
+        const at = Date.now();
+        if (
+          new Date(at).toISOString().slice(0, 10) === ticket.day &&
+          current.every((i) => moonTopEligible(i, at))
+        )
+          dispatchAt = at;
+      } finally {
+        if (dispatchAt === null) await ticket.cancel();
       }
-      const result = await deps.link(current, at, key, signal);
+      if (dispatchAt === null) return;
+      const result = await deps.link(current, dispatchAt, key, signal);
       await ticket.settle(
         result.costMicros,
         { linked: result.links.filter(Boolean).length, error: result.error },
@@ -309,6 +394,7 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
           );
       }
       console.info("[moonshots] linking", {
+        round: round === LINK_STORY ? 1 : 2,
         pairs: current.length,
         direct: result.links.filter((x) => x === "direct").length,
         attention: result.links.filter((x) => x === "attention").length,
