@@ -37,8 +37,9 @@ export const MOON_QUOTE_PAGE = 360;
 const MOON_QUOTE_SQL_PAGE = 120;
 const MOON_QUOTE_REPAIR_PAGE = 30;
 const MOON_QUOTE_TIMEOUT_MS = 15_000;
-export const MOON_NEWS_LIMIT = 300;
-const HOT_NEWS_LIMIT = 180;
+const HOT_NEWS_LIMIT = 400;
+const ARCHIVE_NEWS_LIMIT = 120;
+export const MOON_NEWS_LIMIT = HOT_NEWS_LIMIT + ARCHIVE_NEWS_LIMIT;
 const MAX_HYDRATE = 64;
 const MAX_FACTS_PER_SIDE = 3;
 const REVERSE_MARKETS_PER_FACT = 8;
@@ -76,6 +77,7 @@ const moonPageSql = (pageSize: number) => `WITH volume_page AS MATERIALIZED (
  ORDER BY p.volume_last_24h DESC,p.market_id DESC`;
 export const MOON_PAGE_SQL = moonPageSql(MOON_QUOTE_SQL_PAGE);
 export const MOON_REPAIR_PAGE_SQL = moonPageSql(MOON_QUOTE_REPAIR_PAGE);
+export const MOON_PRIORITY_PAGE_SQL = moonPageSql(2 * MOON_QUOTE_SQL_PAGE);
 
 // Nearest events are cheaper to diversify than dozens of sibling contracts.
 // The indexed expansion considers exact binary sides only after the family
@@ -158,6 +160,25 @@ export async function readMoonMarketPage(
     cursor = cursorFor(page[page.length - 1]);
   }
   return { rows, cursor, timedOut };
+}
+export async function readMoonPriorityPage(
+  repo: Pick<DiscoveryRepository, "query">,
+  cursor: MoonCursor | null,
+  cutoff: string,
+) {
+  if (!cursor) return { rows: [], failed: false };
+  try {
+    const rows = await repo.query(
+      MOON_PRIORITY_PAGE_SQL,
+      [null, null, cutoff],
+      MOON_QUOTE_TIMEOUT_MS,
+    );
+    return { rows, failed: false };
+  } catch {
+    // This lane supplements the walk. Its failure is visible but never
+    // prevents the ordinary cursor or the retrieved news from advancing.
+    return { rows: [], failed: true };
+  }
 }
 export type MoonNews = Fact & {
   key: string;
@@ -324,7 +345,7 @@ export function moonTopNeedsRefresh(i: Pick<Idea, "quote">, now: number) {
     i.quote?.bid == null
   );
 }
-function diversePage(rows: readonly Record<string, unknown>[]) {
+function diversePage(rows: readonly Record<string, unknown>[], limit: number) {
   const seen = new Set<unknown>();
   const good = rows.filter((r) => r.cheap_yes || r.cheap_no);
   const first: typeof good = [],
@@ -336,7 +357,38 @@ function diversePage(rows: readonly Record<string, unknown>[]) {
       first.push(r);
     }
   }
-  return [...first, ...rest].slice(0, MAX_HYDRATE);
+  return [...first, ...rest].slice(0, limit);
+}
+export function selectMoonCatalogPage(
+  marketPage: Awaited<ReturnType<typeof readMoonMarketPage>>,
+  priorityRows: readonly Record<string, unknown>[],
+) {
+  // Give liquid events one bounded lane while keeping at least half the
+  // batch for the walking cursor. This page never moves the walking cursor.
+  const priority = diversePage(priorityRows, MAX_HYDRATE / 2);
+  const covered = new Set(priority.map((r) => r.market_id));
+  const remaining = MAX_HYDRATE - priority.length;
+  const overflow = marketPage.rows.filter(
+    (r) => !covered.has(r.market_id) && (r.cheap_yes || r.cheap_no),
+  )[remaining];
+  const consumed = overflow
+    ? marketPage.rows.slice(0, marketPage.rows.indexOf(overflow))
+    : marketPage.rows;
+  const tail = consumed.at(-1);
+  const ordinary = diversePage(
+    consumed.filter((r) => !covered.has(r.market_id)),
+    remaining,
+  );
+  return {
+    picked: [...priority, ...ordinary],
+    walkedIds: new Set(
+      consumed
+        .filter((r) => r.cheap_yes || r.cheap_no)
+        .map((r) => String(r.market_id)),
+    ),
+    priorityCount: priority.length,
+    cursor: tail && overflow ? cursorFor(tail) : marketPage.cursor,
+  };
 }
 export function retrievalIdeas(
   cards: Pick<Idea, "card" | "quote">[],
@@ -430,32 +482,28 @@ export async function collectMoonRetrieval(
   newsCursor: MoonNewsCursor | null = null,
 ) {
   const nextAfter = new Date(now + MOON_MIN_HORIZON_DAYS * DAY).toISOString();
-  const archiveLimit = MOON_NEWS_LIMIT - HOT_NEWS_LIMIT;
-  const [generation, [newestIds, archive], marketPage, run] = await Promise.all(
-    [
+  const [generation, [newestIds, archive], marketPage, run, priorityPage] =
+    await Promise.all([
       readActiveGeneration(reader),
       reader.newsPage(
         RECENT_NEWS,
         now,
         HOT_NEWS_LIMIT,
-        archiveLimit,
+        ARCHIVE_NEWS_LIMIT,
         newsCursor?.archiveAfter,
       ),
       readMoonMarketPage(repo, cursor, nextAfter),
       reader.get("ai:map_search:v1:latest"),
-    ],
-  );
+      readMoonPriorityPage(repo, cursor, nextAfter),
+    ]);
   const retry =
     newsCursor?.generation === generation.id ? newsCursor.retry?.[0] : null;
   const ids = [
     ...new Set([...newestIds, ...archive, ...(retry ? [retry.key] : [])]),
   ];
   const page = marketPage.rows;
-  const overflow = page.filter((r) => r.cheap_yes || r.cheap_no)[MAX_HYDRATE];
-  const consumed = overflow ? page.slice(0, page.indexOf(overflow)) : page;
-  const picked = diversePage(consumed);
-  const tail = consumed.at(-1);
-  const next = tail && overflow ? cursorFor(tail) : marketPage.cursor;
+  const selected = selectMoonCatalogPage(marketPage, priorityPage.rows);
+  const picked = selected.picked;
   const [rawDocs, rawVectors, mapRaw] = await Promise.all([
     reader.mGet(ids.map((id) => EVIDENCE_PREFIX + id)),
     reader.mGet(
@@ -583,7 +631,7 @@ export async function collectMoonRetrieval(
     const v = parseEmbeddingVector(b, generation);
     if (v && norm(v)) markets.set(pickedIds[i], v);
   });
-  const ordinaryIds = new Set(picked.map((r) => String(r.market_id)));
+  const ordinaryIds = selected.walkedIds;
   const watching = new Set<string>();
   const cards = rawCards.flatMap((r) => {
     const c = moonCandidate(r, now);
@@ -636,7 +684,7 @@ export async function collectMoonRetrieval(
   for (const [id, facts] of routed)
     if (!hydrated.has(id)) for (const fact of facts) recover.add(fact);
   return {
-    cursor: next,
+    cursor: selected.cursor,
     newsCursor: {
       ...newsBatch.advance(
         matches.flatMap((m, j) =>
@@ -645,7 +693,8 @@ export async function collectMoonRetrieval(
         recover,
         watching,
       ),
-      archiveAfter: archive.length >= archiveLimit ? archive.at(-1) : undefined,
+      archiveAfter:
+        archive.length >= ARCHIVE_NEWS_LIMIT ? archive.at(-1) : undefined,
     },
     archivedNews: archive.length,
     news,
@@ -654,6 +703,9 @@ export async function collectMoonRetrieval(
     ],
     scanned: page.length,
     marketPageTimedOut: marketPage.timedOut,
+    priorityScanned: priorityPage.rows.length,
+    priorityMarkets: selected.priorityCount,
+    priorityFailed: priorityPage.failed,
     cards: cards.length,
     marketsWithVectors: markets.size,
     generation: generation.id,

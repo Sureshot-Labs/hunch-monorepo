@@ -322,6 +322,9 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     total: next.cards,
     diagnostic: {
       market_page: next.scanned,
+      priority_market_page: next.priorityScanned,
+      priority_market_candidates: next.priorityMarkets,
+      ...(next.priorityFailed ? { source_priority_page_failed: 1 } : {}),
       news_with_vectors: next.news.length,
       news_archive_page: next.archivedNews,
       market_vectors: next.marketsWithVectors,
