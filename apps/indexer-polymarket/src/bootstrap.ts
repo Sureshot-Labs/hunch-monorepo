@@ -8,6 +8,9 @@ import {
   ACK_MOON_TOP,
   WRITE_MOON_DEPTH,
   MOON_DEPTH_TTL_SEC,
+  MOON_URGENT_DEPTH_HINTS_KEY,
+  MOON_URGENT_DEPTH_SEC,
+  MOON_URGENT_DEPTH_SLOTS,
   readPolymarketIndexedAssets,
   type GammaVersion,
 } from "@hunch/shared";
@@ -48,6 +51,7 @@ import {
 import {
   buildEmbeddingEventTitles,
   claimDuePriceRefreshTokens,
+  claimDueUrgentPriceRefreshWithPreference,
   clampHotTokenProbeLimit,
   enqueueEmbedItems,
   filterStalePriceRefreshTokens,
@@ -1616,6 +1620,7 @@ export async function processPriceRefreshQueue(
   topRefreshed?: number;
   httpFallback?: number;
   durationMs?: number;
+  preferredDepthClaimed?: number;
 }> {
   const side = options.side ?? "oldest";
   if (!env.priceRefreshQueueEnabled) {
@@ -1624,15 +1629,29 @@ export async function processPriceRefreshQueue(
 
   await ensureRedis();
   const redisClient = redis as unknown as PriceRefreshRedis;
-  const tokenIds = await claimDuePriceRefreshTokens(redisClient, {
-    venue: "polymarket",
+  const claim = {
+    venue: "polymarket" as const,
     limit: Math.min(
       options.limit ?? env.priceRefreshQueueBatch,
       env.priceRefreshQueueBatch,
     ),
-    side,
-    priority: options.priority,
-  });
+  };
+  const { tokenIds, preferredClaimed: preferredDepthClaimed } =
+    options.topOnly && options.priority === "high" && side === "oldest"
+      ? await claimDueUrgentPriceRefreshWithPreference(redisClient, {
+          ...claim,
+          preferenceKey: MOON_URGENT_DEPTH_HINTS_KEY,
+          preferenceLimit: MOON_URGENT_DEPTH_SLOTS,
+          preferenceMaxAgeMs: MOON_URGENT_DEPTH_SEC * 1000,
+        })
+      : {
+          tokenIds: await claimDuePriceRefreshTokens(redisClient, {
+            ...claim,
+            side,
+            priority: options.priority,
+          }),
+          preferredClaimed: 0,
+        };
   if (!tokenIds.length) {
     return { claimed: 0, refreshed: 0, failed: 0, backlog: 0, side };
   }
@@ -1726,6 +1745,7 @@ export async function processPriceRefreshQueue(
       }
       return {
         claimed: tokenIds.length,
+        preferredDepthClaimed,
         refreshed: 0,
         failed: 0,
         backlog,
@@ -1848,6 +1868,7 @@ export async function processPriceRefreshQueue(
   }
   return {
     claimed: tokenIds.length,
+    preferredDepthClaimed,
     refreshed,
     failed,
     backlog,

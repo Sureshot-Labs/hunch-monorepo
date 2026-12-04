@@ -119,6 +119,9 @@ export const moonDemandKey = (token: string) =>
   "discovery:moon-depth:want:v1:" + token;
 export const moonUrgentDemandKey = (token: string) =>
   "discovery:moon-depth:urgent:v1:" + token;
+export const MOON_URGENT_DEPTH_HINTS_KEY = "discovery:moon-depth:hints:v1";
+export const MOON_URGENT_DEPTH_SEC = 60;
+export const MOON_URGENT_DEPTH_SLOTS = 4;
 export const moonTopDemandKey = (token: string) =>
   "discovery:moon-top:want:v1:" + token;
 export const ACK_MOON_TOP = `local wanted=tonumber(redis.call('GET',KEYS[1]) or '0')
