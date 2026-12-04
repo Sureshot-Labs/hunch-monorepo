@@ -45,8 +45,12 @@ redis.call('SET',KEYS[3],ARGV[4],'EX',ARGV[5]);return 1`;
 // A new owner (or process restart) may never publish an older snapshot or pool.
 export const PUT = `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
 redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[3]);return 1`;
+export const FACTUAL_LINK_PUT = `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[3]);
+redis.call('RPUSH',KEYS[3],ARGV[4]);redis.call('LTRIM',KEYS[3],-32,-1);redis.call('EXPIRE',KEYS[3],86400);return 1`;
 export const POOL_PUT = `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
-redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[3]);redis.call('SET',KEYS[3],ARGV[4],'PX',ARGV[3]);return 1`;
+redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[3]);redis.call('SET',KEYS[3],ARGV[4],'PX',ARGV[3]);
+for i=5,#ARGV do redis.call('LREM',KEYS[4],1,ARGV[i]) end;return 1`;
 export const SNAP_PUT = `if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('GET',KEYS[3])~=ARGV[4] then return 0 end
 redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[3]);return 1`;
 export const ACQUIRE = `if redis.call('EXISTS',KEYS[1])==1 or redis.call('EXISTS',KEYS[2])==1 then return 0 end
@@ -232,11 +236,35 @@ export async function moonStore(lane: string) {
         [PREFIX + lane + ":lock", PREFIX + key],
         [token, value, String(ttl)],
       ),
-    pool: (token: string, id: string, value: string, ttl: number) =>
+    factualLink: (
+      token: string,
+      key: string,
+      value: string,
+      ttl: number,
+      hint: string,
+    ) =>
+      script(
+        FACTUAL_LINK_PUT,
+        [PREFIX + lane + ":lock", PREFIX + key, PREFIX + "factual-links"],
+        [token, value, String(ttl), hint],
+      ),
+    factualHints: () => op(() => r.lRange(PREFIX + "factual-links", 0, 31)),
+    pool: (
+      token: string,
+      id: string,
+      value: string,
+      ttl: number,
+      hints: string[] = [],
+    ) =>
       script(
         POOL_PUT,
-        [PREFIX + lane + ":lock", PREFIX + "pool", PREFIX + "pool-id"],
-        [token, value, String(ttl), id],
+        [
+          PREFIX + lane + ":lock",
+          PREFIX + "pool",
+          PREFIX + "pool-id",
+          PREFIX + "factual-links",
+        ],
+        [token, value, String(ttl), id, ...hints],
       ),
     snapshot: (token: string, id: string, value: string, ttl: number) =>
       script(

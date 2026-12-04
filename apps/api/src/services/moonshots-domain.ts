@@ -28,6 +28,7 @@ export type Idea = {
   score: number;
   digest: string;
   evidenceKey?: string;
+  rerouted?: boolean;
   link?: "direct" | "attention";
   acceptanceUnknown?: boolean;
   quote?: { bid: string | null; ask: string | null; asOf: string | null };
