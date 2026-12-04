@@ -703,7 +703,14 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     overflow = pair("overflow"),
     late = pair("late"),
     after = pair("after");
-  const dispatch = (intake: Idea[], refreshIntake?: () => Promise<Idea[]>) =>
+  const dispatch = (
+    intake: Idea[],
+    refreshIntake?: () => Promise<Idea[]>,
+    overrides: {
+      enabled?: () => Promise<boolean>;
+      confirm?: (i: Idea[]) => Promise<boolean>;
+    } = {},
+  ) =>
     dispatchMoonEditorial(
       {
         poolId: "pid",
@@ -726,8 +733,8 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
         } as never,
         signal: new AbortController().signal,
         key: "fixture",
-        enabled: async () => true,
-        confirm: async () => true,
+        enabled: overrides.enabled ?? (async () => true),
+        confirm: overrides.confirm ?? (async () => true),
         policy: async () => ({
           effective: DEFAULT_MOONSHOTS_POLICY,
           invalidOverride: false,
@@ -736,15 +743,47 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
       deps as never,
     );
   await dispatch([early, earlyTwo, overflow]);
-  // The cheap overflow was seen but did not fit the story limit; only the
-  // quote returned by the urgent consumer in the same tick is newly ready.
+  // The cheap overflow was eligible but not sent. Do not spend the reserved
+  // second round until a late candidate arrives; then use spare capacity.
+  await dispatch([early, earlyTwo, overflow]);
+  assert.equal(asked.length, 1);
+  const tooLarge = pair("oversized-late");
+  tooLarge.card.market.resolutionCondition = "A".repeat(24_000);
+  await dispatch([overflow, tooLarge]);
+  assert.equal(asked.length, 1);
+  const fades = pair("fades-before-reserve");
+  await dispatch([overflow, fades], undefined, {
+    enabled: async () => {
+      fades.quote.asOf = iso(Date.now() - 65_000);
+      return true;
+    },
+  });
+  assert.equal(asked.length, 1);
   await dispatch(
     [early, earlyTwo, overflow, { ...late, quote: undefined }],
     async () => [late],
   );
   await dispatch([early, late, after]);
-  assert.deepEqual(asked, [[early.digest, earlyTwo.digest], [late.digest]]);
+  assert.deepEqual(asked, [
+    [early.digest, earlyTwo.digest],
+    [late.digest, overflow.digest],
+  ]);
   assert.deepEqual(used, ["moon-link-v1", "moon-link-v1-late"]);
+  // An optional pair whose confirmation changed cannot block the late pair.
+  used.length = 1;
+  await dispatch([overflow, late], undefined, {
+    confirm: async (batch) => !batch.includes(overflow),
+  });
+  assert.deepEqual(asked.at(-1), [late.digest]);
+  assert.equal(used.length, 2);
+  // During a rolling upgrade the old marker can't prove who was actually sent.
+  queue.set(
+    "discovery:moonshots:v1:link-sent:" + pass.started,
+    JSON.stringify([early, earlyTwo, overflow].map(moonLinkKey)),
+  );
+  used.length = 1;
+  await dispatch([early, earlyTwo, overflow, late]);
+  assert.deepEqual(asked.at(-1), [late.digest]);
 }
 {
   const news = [
@@ -874,7 +913,7 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     ...ideas[0],
     card: {
       ...card,
-      market: { ...card.market, resolutionCondition: "A".repeat(16_000) },
+      market: { ...card.market, resolutionCondition: "A".repeat(24_000) },
     },
   };
   assert.deepEqual(
@@ -884,6 +923,33 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     ),
     [ideas[0]],
   );
+  const broadRules = Array.from({ length: 10 }, (_, n) => ({
+    ...ideas[0],
+    digest: `long-rule-${n}`,
+    card: {
+      ...card,
+      market: {
+        ...card.market,
+        marketId: `contract-${n}`,
+        eventId: `event-${n}`,
+        resolutionCondition: `Rule ${n}: ${"a".repeat(1_100)}`,
+      },
+    },
+  }));
+  const wide = packMoonLinks(broadRules, now);
+  assert.equal(wide.length, 10);
+  assert.ok(Buffer.byteLength(linkRequest(wide, now) ?? "") > 16_000);
+  const withRules = (resolutionCondition: string) => ({
+    ...ideas[0],
+    card: { ...card, market: { ...card.market, resolutionCondition } },
+  });
+  const framing = Buffer.byteLength(linkRequest([withRules("")], now) ?? "");
+  const boundary = "é" + "a".repeat(24_000 - framing - 2);
+  assert.equal(
+    Buffer.byteLength(linkRequest([withRules(boundary)], now) ?? ""),
+    24_000,
+  );
+  assert.equal(linkRequest([withRules(boundary + "a")], now), null);
   const answer = (choice: string) => ({
     type: "choice",
     choice,

@@ -97,6 +97,23 @@ export function moonLinkRound(used: ReadonlySet<string>) {
       ? LATE_LINK_STORY
       : null;
 }
+function linkCheckpoint(raw: string | null) {
+  const keys = (value: unknown) =>
+    new Set(
+      Array.isArray(value)
+        ? value.filter((v): v is string => typeof v === "string")
+        : [],
+    );
+  const value = JSON.parse(raw ?? "null") as
+    | { eligible?: unknown; sent?: unknown }
+    | unknown[]
+    | null;
+  // An old checkpoint recorded only the full eligible set. Do not retry its
+  // possibly sent pairs; overflow is safe only with the new exact sent set.
+  return Array.isArray(value)
+    ? { eligible: keys(value), sent: keys(value) }
+    : { eligible: keys(value?.eligible), sent: keys(value?.sent) };
+}
 export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
   const { pass, signal, db, key } = ctx;
   if (!key || signal.aborted) return;
@@ -134,29 +151,36 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
     const sentKey = "link-sent:" + pass.started;
     const sentRaw =
       round === LATE_LINK_STORY ? await s.get(PREFIX + sentKey) : null;
-    const observed = sentRaw ? (JSON.parse(sentRaw) as unknown) : [];
-    const firstEligible = new Set(
-      Array.isArray(observed)
-        ? observed.filter((v): v is string => typeof v === "string")
-        : [],
-    );
+    const first = linkCheckpoint(sentRaw);
     const pool = new Map((ctx.intake ?? []).map((i) => [i.digest, i]));
     const allEligible = () =>
       [...pool.values()].filter((i) => moonTopEligible(i, Date.now()));
     const earlyEligible = new Set(allEligible().map(moonLinkKey));
     const canLink =
-      !!round && (round !== LATE_LINK_STORY || firstEligible.size > 0);
-    const pack = () =>
-      canLink
-        ? packMoonLinks(
-            diverseEditorialOrder(
-              allEligible().filter((i) => !firstEligible.has(moonLinkKey(i))),
-              storyOf,
-            ),
-            Date.now(),
-            storyOf,
-          )
-        : [];
+      !!round && (round !== LATE_LINK_STORY || first.eligible.size > 0);
+    const isLate = (i: Idea) => !first.eligible.has(moonLinkKey(i));
+    const pack = () => {
+      if (!canLink) return [];
+      const eligible = allEligible();
+      const rank = (ideas: Idea[]) => diverseEditorialOrder(ideas, storyOf);
+      if (round !== LATE_LINK_STORY)
+        return packMoonLinks(rank(eligible), Date.now(), storyOf);
+      const late = eligible.filter(isLate);
+      if (!late.length) return [];
+      // Prioritize newly executable pairs. Pairs that were ready but did not
+      // fit the first request can use any remaining space, without a new call.
+      const overflow = eligible.filter((i) => {
+        const key = moonLinkKey(i);
+        return first.eligible.has(key) && !first.sent.has(key);
+      });
+      const batch = packMoonLinks(
+        rank(late),
+        Date.now(),
+        storyOf,
+        rank(overflow),
+      );
+      return batch.some(isLate) ? batch : [];
+    };
     let intake = pack(),
       reloadedTop = false;
     const refresh = async () => {
@@ -336,75 +360,94 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
       }
     }
     if (intake.length && round) {
-      const current = intake.filter((i) => moonTopEligible(i, Date.now()));
-      if (!current.length) return;
-      const digest = createHash("sha256")
-        .update(JSON.stringify([round, ...current.map(moonLinkKey)]))
-        .digest("hex");
-      const ticket = await reserve(
-        digest,
-        round,
-        async () =>
-          (!ctx.confirm || (await ctx.confirm(current, false))) &&
-          current.every((i) => moonTopEligible(i, Date.now())),
-      );
-      if (typeof ticket !== "object") return;
-      let dispatchAt: number | null = null;
-      try {
+      const lateOnly = round === LATE_LINK_STORY ? intake.filter(isLate) : [];
+      // Optional overflow must not block a viable late batch. The second
+      // attempt below is only reachable on a known no-send; every attempted
+      // request still reserves the same round in the durable ledger.
+      const batches =
+        lateOnly.length && lateOnly.length < intake.length
+          ? [intake, lateOnly]
+          : [intake];
+      for (const batch of batches) {
+        const current = batch.filter((i) => moonTopEligible(i, Date.now()));
         if (
-          round === LINK_STORY &&
-          !(await s.put(
-            owner,
-            sentKey,
-            JSON.stringify([
-              ...new Set([
-                ...earlyEligible,
-                ...allEligible().map(moonLinkKey),
-                ...current.map(moonLinkKey),
-              ]),
-            ]),
-            2 * IDEAS_MS,
-          ))
+          !current.length ||
+          (round === LATE_LINK_STORY && !current.some(isLate))
         )
           return;
-        if (!(await active())) return;
-        const at = Date.now();
-        if (
-          new Date(at).toISOString().slice(0, 10) === ticket.day &&
-          current.every(
-            (i) => moonTopEligible(i, at) && eligibleCard(i.card, at),
+        const digest = createHash("sha256")
+          .update(JSON.stringify([round, ...current.map(moonLinkKey)]))
+          .digest("hex");
+        const ticket = await reserve(
+          digest,
+          round,
+          async () =>
+            (!ctx.confirm || (await ctx.confirm(current, false))) &&
+            current.every((i) => moonTopEligible(i, Date.now())),
+        );
+        if (ticket === "duplicate") continue;
+        if (ticket === "blocked") return;
+        let dispatchAt: number | null = null;
+        try {
+          if (
+            round === LINK_STORY &&
+            !(await s.put(
+              owner,
+              sentKey,
+              JSON.stringify({
+                eligible: [
+                  ...new Set([
+                    ...earlyEligible,
+                    ...allEligible().map(moonLinkKey),
+                    ...current.map(moonLinkKey),
+                  ]),
+                ],
+                sent: current.map(moonLinkKey),
+              }),
+              2 * IDEAS_MS,
+            ))
           )
-        )
-          dispatchAt = at;
-      } finally {
-        if (dispatchAt === null) await ticket.cancel();
+            return;
+          if (!(await active())) return;
+          const at = Date.now();
+          if (
+            new Date(at).toISOString().slice(0, 10) === ticket.day &&
+            current.every(
+              (i) => moonTopEligible(i, at) && eligibleCard(i.card, at),
+            )
+          )
+            dispatchAt = at;
+        } finally {
+          if (dispatchAt === null) await ticket.cancel();
+        }
+        if (dispatchAt === null) continue;
+        const result = await deps.link(current, dispatchAt, key, signal);
+        await ticket.settle(
+          result.costMicros,
+          { linked: result.links.filter(Boolean).length, error: result.error },
+          900,
+        );
+        // Pair results are content-addressed, never tied to a changing pool id.
+        // A stale lease may not write either old votes or editorial decisions.
+        for (const [j, link] of result.links.entries()) {
+          if (link && !signal.aborted)
+            await s.put(
+              owner,
+              "j:" + moonLinkKey(current[j]),
+              JSON.stringify({ link }),
+              14 * DAY,
+            );
+        }
+        console.info("[moonshots] linking", {
+          round: round === LINK_STORY ? 1 : 2,
+          pairs: current.length,
+          direct: result.links.filter((x) => x === "direct").length,
+          attention: result.links.filter((x) => x === "attention").length,
+          result: result.error ?? "ok",
+          costMicros: result.costMicros,
+        });
+        return;
       }
-      if (dispatchAt === null) return;
-      const result = await deps.link(current, dispatchAt, key, signal);
-      await ticket.settle(
-        result.costMicros,
-        { linked: result.links.filter(Boolean).length, error: result.error },
-        900,
-      );
-      // Pair results are content-addressed, never tied to a changing pool id.
-      // A stale lease may not write either old votes or editorial decisions.
-      for (const [j, link] of result.links.entries()) {
-        if (link && !signal.aborted)
-          await s.put(
-            owner,
-            "j:" + moonLinkKey(current[j]),
-            JSON.stringify({ link }),
-            14 * DAY,
-          );
-      }
-      console.info("[moonshots] linking", {
-        round: round === LINK_STORY ? 1 : 2,
-        pairs: current.length,
-        direct: result.links.filter((x) => x === "direct").length,
-        attention: result.links.filter((x) => x === "attention").length,
-        result: result.error ?? "ok",
-        costMicros: result.costMicros,
-      });
     }
   } finally {
     await s.release(owner);
