@@ -364,6 +364,7 @@ export async function repairVerifiedBuys(
           from stored_purchase
           where thesis_row.author_id=$6 and (thesis_row.${referenceColumn}=stored_purchase.id
             or thesis_row.canonical_purchase_key=stored_purchase.verified_buy_facts->>'canonicalPurchaseKey')
+            and (thesis_row.buy_snapshot->>'basis') is distinct from 'filled_order'
             and (stored_purchase.verified_buy_state in ('revoked','verified') or cardinality($8::text[])>0)
           returning thesis_row.id
         ), projected_copies as (

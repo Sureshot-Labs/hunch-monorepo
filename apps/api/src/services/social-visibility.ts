@@ -3,6 +3,7 @@ import {
   thesisBuySnapshotSchema,
   type SocialSourceRef,
   type SocialBuySnapshot,
+  type FilledOrderThesisSnapshot,
 } from "../schemas/social-trade.js";
 import { SocialError } from "./social-primitives.js";
 
@@ -22,7 +23,12 @@ export const SOCIAL_VALID_ROOT_JOIN = `left join ai_notes valid_root on valid_ro
   and valid_root.lineage->>'thesis_key'=n.lineage->>'thesis_key'`;
 
 export type VisibleSocialSource =
-  | { kind: "thesis"; id: string; authorId: string; facts: SocialBuySnapshot }
+  | {
+      kind: "thesis";
+      id: string;
+      authorId: string;
+      facts: SocialBuySnapshot | FilledOrderThesisSnapshot;
+    }
   | {
       kind: "hunch";
       id: string;

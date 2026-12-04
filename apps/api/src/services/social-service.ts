@@ -38,8 +38,10 @@ import {
 } from "./social-visibility.js";
 import { meetsPublicationMinimum } from "./social-publication-minimum.js";
 import { buildSocialInstrument } from "./social-instrument.js";
+import { readFilledOrderThesisSnapshot } from "./social-thesis-purchase.js";
 import {
   verifiedBuyFactsSchema,
+  filledOrderThesisSnapshotSchema,
   paperBuySnapshotSchema,
   type SocialBuySnapshot,
 } from "../schemas/social-trade.js";
@@ -275,7 +277,7 @@ export class SocialService {
 
   private async purchaseMarket(
     db: DbQuery,
-    facts: VerifiedBuyFacts,
+    facts: Pick<SocialBuySnapshot, "instrument">,
     lock = false,
   ) {
     const selected = await market(db, facts.instrument.marketId, lock);
@@ -834,40 +836,107 @@ export class SocialService {
     };
   }
 
-  async eligibility(userId: string, purchaseRef: PurchaseRef) {
-    const resolved = await resolveSocialPolicy(this.db);
-    const result = await readVerifiedBuy(this.db, { userId, purchaseRef });
-    const facts = result.facts;
+  private async publicationDecision(
+    db: DbQuery,
+    userId: string,
+    purchaseRef: PurchaseRef,
+    policy: SocialPolicy,
+    lock = false,
+  ) {
+    const filledOrder = await this.filledOrderPublication(
+      db,
+      userId,
+      purchaseRef,
+      lock,
+    );
+    const verified = filledOrder
+      ? null
+      : await readVerifiedBuy(db, { userId, purchaseRef, lock });
+    const snapshot = filledOrder?.snapshot ?? verified?.facts ?? null;
     let existingThesisId: string | null = null;
-    if (facts) {
-      const existing = await this.db.query(
-        `select id from user_theses where canonical_purchase_key=$1 and author_id=$2`,
-        [facts.canonicalPurchaseKey, userId],
+    if (snapshot) {
+      const existing = await db.query<{ id: string }>(
+        `select id from user_theses
+         where (canonical_purchase_key=$1 or (order_id=$3 and author_id=$2))
+           and ($4::boolean or author_id=$2) limit 1`,
+        [
+          snapshot.canonicalPurchaseKey,
+          userId,
+          purchaseRef.kind === "order" ? purchaseRef.id : null,
+          lock,
+        ],
       );
       existingThesisId = existing.rows[0]?.id ?? null;
     }
     let reason: string | null = null;
+    let eventId = filledOrder?.eventId ?? null;
     if (existingThesisId) reason = "already_published";
-    else if (result.state !== "verified" || !facts)
-      reason = result.reason ?? result.state;
-    else if (!resolved.policy.enabled || !resolved.policy.publicationsEnabled)
+    else if (!snapshot || (!filledOrder && verified?.state !== "verified"))
+      reason = verified?.reason ?? verified?.state ?? "buy_not_verified";
+    else if (!policy.enabled || !policy.publicationsEnabled)
       reason = "publications_disabled";
     else if (
+      !filledOrder &&
+      verified?.facts &&
       !meetsPublicationMinimum(
-        facts.grossNotionalUsd,
-        resolved.policy.minimumNotionalUsd,
+        verified.facts.grossNotionalUsd,
+        policy.minimumNotionalUsd,
       )
     )
       reason = "below_minimum";
-    else if (!accepting(await this.purchaseMarket(this.db, facts)))
-      reason = "market_closed_or_instrument_changed";
+    else if (!filledOrder) {
+      const selectedMarket = await this.purchaseMarket(db, snapshot, lock);
+      if (!selectedMarket || !accepting(selectedMarket))
+        reason = "market_closed_or_instrument_changed";
+      else eventId = selectedMarket.event_id;
+    }
     return {
-      eligible: reason === null,
+      snapshot,
+      eventId,
+      existingThesisId,
       reason,
+      // Released clients treat `pending` as disabling the editor even when eligible=true.
+      // This is the publication decision, not a write to verified_buy_state.
+      state: filledOrder
+        ? ("verified" as const)
+        : (verified?.state ?? ("missing" as const)),
+      grossNotionalUsd:
+        filledOrder?.notionalHint ?? verified?.facts?.grossNotionalUsd ?? null,
+      qualifyingNotional: verified?.facts?.grossNotionalUsd ?? null,
+    };
+  }
+
+  private filledOrderPublication(
+    db: DbQuery,
+    userId: string,
+    purchaseRef: PurchaseRef,
+    lock = false,
+  ) {
+    return purchaseRef.kind === "order"
+      ? readFilledOrderThesisSnapshot(db, {
+          orderId: purchaseRef.id,
+          userId,
+          lock,
+          limitlessPositionContract: this.options.limitlessPositionContract,
+        })
+      : null;
+  }
+
+  async eligibility(userId: string, purchaseRef: PurchaseRef) {
+    const resolved = await resolveSocialPolicy(this.db);
+    const result = await this.publicationDecision(
+      this.db,
+      userId,
+      purchaseRef,
+      resolved.policy,
+    );
+    return {
+      eligible: result.reason === null,
+      reason: result.reason,
       state: result.state,
       minimumNotionalUsd: resolved.policy.minimumNotionalUsd,
-      grossNotionalUsd: facts?.grossNotionalUsd ?? null,
-      existingThesisId,
+      grossNotionalUsd: result.grossNotionalUsd,
+      existingThesisId: result.existingThesisId,
       policyRevision: resolved.revision,
     };
   }
@@ -875,6 +944,9 @@ export class SocialService {
   async refreshEligibility(userId: string, purchaseRef: PurchaseRef) {
     const { policy } = await resolveSocialPolicy(this.db);
     await this.checkWrite(userId, policy, "write");
+    // Older clients refresh on opening the editor even when already eligible.
+    if (await this.filledOrderPublication(this.db, userId, purchaseRef))
+      return { ok: true as const };
     if (!(await requestVerifiedBuyRefresh(this.db, { userId, purchaseRef })))
       throw new SocialError("purchase_not_found", 404);
     return { ok: true as const };
@@ -907,30 +979,21 @@ export class SocialService {
       const body = requireAllowedSocialText(
         socialText(input.body, policy.thesisMaxGraphemes),
       );
-      const buy = await readVerifiedBuy(db, {
+      const decision = await this.publicationDecision(
+        db,
         userId,
-        purchaseRef: input.purchaseRef,
-        lock: true,
-      });
-      if (buy.state !== "verified" || !buy.facts)
-        throw new SocialError(buy.reason ?? "buy_not_verified", 409);
-      const facts = buy.facts;
-      const existing = await db.query(
-        `select id from user_theses where canonical_purchase_key=$1`,
-        [facts.canonicalPurchaseKey],
+        input.purchaseRef,
+        policy,
+        true,
       );
-      if (existing.rows[0])
-        throw new SocialError("purchase_already_published", 409);
-      if (
-        !meetsPublicationMinimum(
-          facts.grossNotionalUsd,
-          policy.minimumNotionalUsd,
-        )
-      )
-        throw new SocialError("below_minimum", 409);
-      const selectedMarket = await this.purchaseMarket(db, facts, true);
-      if (!selectedMarket || !accepting(selectedMarket))
-        throw new SocialError("market_closed_or_instrument_changed", 409);
+      const { snapshot: facts, eventId } = decision;
+      if (decision.reason || !facts)
+        throw new SocialError(
+          decision.reason === "already_published"
+            ? "purchase_already_published"
+            : (decision.reason ?? "buy_not_verified"),
+          409,
+        );
       const created = await db.query(
         `insert into user_theses(author_id,canonical_purchase_key,market_id,event_id,token_id,outcome,instrument_generation,body,buy_snapshot,policy_revision,qualifying_notional,idempotency_key,payload_hash,order_id,execution_id,expiry)
         values($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11::numeric,$12,$13,$14,$15,$16) returning id`,
@@ -938,14 +1001,14 @@ export class SocialService {
           userId,
           facts.canonicalPurchaseKey,
           facts.instrument.marketId,
-          selectedMarket.event_id,
+          eventId,
           facts.instrument.tokenId,
           facts.instrument.outcome,
           facts.instrument.generation,
           body,
           JSON.stringify(facts),
           revision,
-          facts.grossNotionalUsd,
+          decision.qualifyingNotional,
           input.idempotencyKey,
           payloadHash,
           input.purchaseRef.kind === "order" ? input.purchaseRef.id : null,
@@ -1019,7 +1082,11 @@ export class SocialService {
       [viewerId, ids, includeOwnHidden, policy?.markMaxAgeSeconds ?? null],
     );
     return rows.map((row) => {
-      const facts = row.buy_snapshot as SocialBuySnapshot;
+      const filledOrder =
+        row.buy_snapshot?.basis === "filled_order"
+          ? filledOrderThesisSnapshotSchema.parse(row.buy_snapshot)
+          : null;
+      const facts = filledOrder ?? (row.buy_snapshot as SocialBuySnapshot);
       const paper =
         row.purchase_mode === "paper"
           ? paperBuySnapshotSchema.safeParse(row.buy_snapshot)
@@ -1074,9 +1141,11 @@ export class SocialService {
           grossShares: facts.grossShares,
           netShares: facts.netShares,
           outcome: facts.instrument.outcome,
-          resolvedOutcome: matching ? row.resolved_outcome : null,
-          resolvedOutcomePct: matching ? row.resolved_outcome_pct : null,
-          active: canTrade,
+          resolvedOutcome:
+            matching && !filledOrder ? row.resolved_outcome : null,
+          resolvedOutcomePct:
+            matching && !filledOrder ? row.resolved_outcome_pct : null,
+          active: canTrade && !filledOrder,
           mark: row.mark,
         }),
         commentCount: row.comment_count,
