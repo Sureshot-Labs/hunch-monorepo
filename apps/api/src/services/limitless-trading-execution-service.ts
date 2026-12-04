@@ -51,6 +51,7 @@ import {
   expireStaleLimitlessFokOrders,
   fetchLimitlessFokExecutionRepairCandidates,
   fetchStoredOrderWalletContext,
+  readLimitlessLegacySellReceiptEvidence,
   markLimitlessFokFilledFromStoredExecution,
   normalizeLimitlessFokOrderSizesForMarket,
   storeOrder,
@@ -198,6 +199,11 @@ import {
   parseLimitlessOrderResult,
 } from "./limitless-order-result.js";
 import {
+  hasVerifiedLimitlessSellReceipt,
+  legacySellPlacementNeedsObservation,
+  readExactLimitlessSellState,
+} from "./limitless-legacy-sell-status.js";
+import {
   fetchLimitlessExactClientOrderStatus,
   isLimitlessExactStatusAbsenceMature,
 } from "./limitless-order-status.js";
@@ -210,6 +216,7 @@ import {
   buildLimitlessClobSubmissionContext,
   directLimitlessClobClientOrderId,
   limitlessClobOrderStructHash,
+  limitlessClobSubmittedOrder,
   readRetainedLimitlessClobSubmission,
   withoutLimitlessRecoverySignatures,
   type LimitlessClobSubmissionContext,
@@ -306,6 +313,7 @@ type LimitlessRouteLogger = {
 
 type LimitlessClientOrderBody = {
   pendingResponseVersion?: 1;
+  legacySellRecoveryVersion?: 1;
   copyExecutionResponseVersion?: 1;
   sourceRef?: SocialSourceRef;
   copyIdempotencyKey?: string;
@@ -2542,6 +2550,76 @@ export async function fetchLimitlessOrderRoute(input: {
   };
 }
 
+/** Read-only view for legacy delayed SELL. Leave the original GET payload intact. */
+export async function fetchLimitlessLegacySellStatusRoute(input: {
+  pool: Pool;
+  orderId: string;
+  rawTokenId: string;
+  expectedMakerAmount?: string;
+  signer: string;
+  userId: string;
+}) {
+  const { orderId, rawTokenId, signer, userId, expectedMakerAmount } = input;
+  const byClientId = /^hunch-legacy-sell-[a-f0-9]{32}$/.test(orderId);
+  const response = (
+    recoveryState: "pending" | "filled" | "no_fill",
+    providerOrderId?: string,
+  ) => ({
+    ok: true as const,
+    lookupId: orderId,
+    ...(providerOrderId ? { orderId: providerOrderId } : {}),
+    recoveryState,
+  });
+  if (!/^[\w-]{1,256}$/.test(orderId)) return response("pending");
+  const readEvidence = (providerOrderId: string) =>
+    readLimitlessLegacySellReceiptEvidence(input.pool, {
+      userId,
+      wallet: signer,
+      orderId: providerOrderId,
+      tokenId: `limitless:${rawTokenId}`,
+    });
+  const evidence = byClientId ? null : await readEvidence(orderId);
+  if (!byClientId && !evidence) return response("pending");
+  if (evidence && hasVerifiedLimitlessSellReceipt(evidence))
+    return response("filled", orderId);
+  const retained = isRecord(evidence?.order_payload)
+    ? limitlessClobSubmittedOrder(evidence.order_payload)
+    : null;
+
+  const routeAuth = await resolveLimitlessRouteAuth({
+    userId,
+    walletAddress: signer,
+  });
+  if (!routeAuth.ok) return response("pending");
+  const upstream = await limitlessRequest({
+    ...routeAuth.requestAuth,
+    method: "POST",
+    requestPath: "/orders/status/batch",
+    body: { items: [byClientId ? { clientOrderId: orderId } : { orderId }] },
+    headers: buildLimitlessOnBehalfHeaders(routeAuth.profile),
+    allowRetry: false,
+    timeoutMs: 4_000,
+  });
+  if (!upstream.ok) return response("pending");
+  const exact = readExactLimitlessSellState(upstream.payload, {
+    orderId,
+    byClientId,
+    tokenId: rawTokenId,
+    wallet: signer,
+    makerAmount:
+      retained?.makerAmount != null
+        ? String(retained.makerAmount)
+        : expectedMakerAmount,
+  });
+  if (!exact.providerOrderId) return response("pending");
+  if (byClientId && exact.state === "pending") {
+    const stored = await readEvidence(exact.providerOrderId);
+    if (stored && hasVerifiedLimitlessSellReceipt(stored))
+      return response("filled", exact.providerOrderId);
+  }
+  return response(exact.state, exact.providerOrderId);
+}
+
 export async function fetchLimitlessOpenOrdersRoute(input: {
   query: LimitlessOpenOrdersQuery;
   signer: string;
@@ -4069,13 +4147,37 @@ export async function submitLimitlessClientSignedOrder(input: {
   }
   // The generic v2 funding continuation is single-flight. Reuse its provider
   // id across two browser tabs instead of duplicating its final venue trade.
-  let clientOrderId = directHandoffBinding
-    ? deterministicLimitlessDirectHandoffClientOrderId(
-        directHandoffBinding.handoffId,
-      )
-    : directJournalClientOrderId && retainedCollateralSubmission
-      ? directJournalClientOrderId
-      : `hunch-${crypto.randomUUID()}`;
+  const legacyRecoveryId =
+    input.body.legacySellRecoveryVersion === 1 &&
+    input.body.orderType === "FOK" &&
+    side === "SELL" &&
+    !directHandoffBinding &&
+    !fundingReservation &&
+    !input.body.sourceRef &&
+    !collateralFeeSubmissionContext
+      ? directLimitlessClobClientOrderId(orderForUpstream)?.replace(
+          "hunch-direct-",
+          "hunch-legacy-sell-",
+        )
+      : undefined;
+  if (input.body.legacySellRecoveryVersion === 1 && !legacyRecoveryId)
+    return {
+      ok: false,
+      statusCode: 400,
+      payload: {
+        code: "limitless_trade_validation_rejected",
+        error: "Refresh the market and review this sale again.",
+      },
+    };
+  let clientOrderId =
+    legacyRecoveryId ??
+    (directHandoffBinding
+      ? deterministicLimitlessDirectHandoffClientOrderId(
+          directHandoffBinding.handoffId,
+        )
+      : directJournalClientOrderId && retainedCollateralSubmission
+        ? directJournalClientOrderId
+        : `hunch-${crypto.randomUUID()}`);
   let orderPayload = {
     order: orderForUpstream,
     orderType: input.body.orderType,
@@ -4918,6 +5020,9 @@ export async function submitLimitlessClientSignedOrder(input: {
   }
 
   const parsedResult = parseLimitlessOrderResult(upstream.payload);
+  const legacyPlacementPending = Boolean(
+    legacyRecoveryId && legacySellPlacementNeedsObservation(parsedResult),
+  );
   const responseTxHash = canonicalLimitlessTransactionHash(parsedResult.txHash);
   const frozenFokResult = classifyFrozenLimitlessFokResult(parsedResult);
   const acceptedDelayed =
@@ -5090,6 +5195,16 @@ export async function submitLimitlessClientSignedOrder(input: {
   }
 
   if (!upstream.ok) {
+    if (
+      legacyRecoveryId &&
+      (legacyPlacementPending ||
+        responseTxHash ||
+        hasLimitlessSettlementSignals(parsedResult))
+    )
+      return {
+        ok: true,
+        payload: { ok: true, status: "pending", payload: null },
+      };
     const evidence = parseLimitlessOrderRejection({
       status: upstream.status,
       payload: upstream.payload,
@@ -5261,6 +5376,7 @@ export async function submitLimitlessClientSignedOrder(input: {
 
   if (
     isLimitlessTerminalRejectedStatus(parsedResult.status) &&
+    !legacyPlacementPending &&
     !(isFrozenCollateralFok && parsedResult.explicitNoFill)
   ) {
     const errorCode = `limitless_exact_status_${parsedResult.status}`;
@@ -5340,7 +5456,11 @@ export async function submitLimitlessClientSignedOrder(input: {
     };
   }
 
-  if (input.body.orderType === "FOK" && parsedResult.explicitNoFill) {
+  if (
+    input.body.orderType === "FOK" &&
+    parsedResult.explicitNoFill &&
+    !legacyPlacementPending
+  ) {
     if (!(await closeDirectJournal("no_fill"))) return pendingOrder();
     if (copyAttempt) {
       const saved = await markCopyDefinitiveProviderRejection(
@@ -5391,7 +5511,9 @@ export async function submitLimitlessClientSignedOrder(input: {
     };
   }
 
-  const status = submittedOrder.status ?? "submitted";
+  const status = legacyPlacementPending
+    ? "submitted"
+    : (submittedOrder.status ?? "submitted");
   const immediateFill =
     input.body.orderType === "FOK"
       ? extractLimitlessImmediateFill(upstream.payload, side, { price, size })
