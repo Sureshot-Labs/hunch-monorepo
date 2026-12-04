@@ -2204,3 +2204,32 @@ export async function fetchStoredOrderWalletContext(
     signerAddress: rows[0].signer_address,
   };
 }
+
+/** Only the receipt verifier writes this marker; history may infer filled rows. */
+export async function readLimitlessLegacySellReceiptEvidence(
+  pool: Pick<Pool, "query">,
+  scope: { userId: string; wallet: string; orderId: string; tokenId: string },
+) {
+  const { rows } = await pool.query<{
+    status: string | null;
+    receipt_hash: string | null;
+    order_hash: string | null;
+    filled_size: string | null;
+    average_fill_price: string | null;
+    order_payload: unknown;
+  }>(
+    `select status, order_hash, filled_size, average_fill_price, order_payload,
+            order_payload->>'${LIMITLESS_LEGACY_SELL_RECEIPT_KEY}' as receipt_hash
+       from orders
+      where venue = 'limitless' and venue_order_id = $1 and user_id = $2
+        and wallet_address = $3 and token_id = $4 and side = 'SELL' and order_type = 'FOK'
+      limit 2`,
+    [
+      scope.orderId,
+      scope.userId,
+      normalizeWalletForStorage(scope.wallet),
+      scope.tokenId,
+    ],
+  );
+  return rows.length === 1 ? rows[0] : null;
+}

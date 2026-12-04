@@ -123,6 +123,7 @@ export const limitlessEmbeddedSignOrderExecuteBodySchema = z.object({
 export const limitlessOrderBodySchema = z
   .object({
     pendingResponseVersion: z.literal(1).optional(),
+    legacySellRecoveryVersion: z.literal(1).optional(),
     copyExecutionResponseVersion: z.literal(1).optional(),
     sourceRef: socialSourceRefSchema.optional(),
     copyIdempotencyKey: z.string().uuid().optional(),
@@ -171,6 +172,17 @@ export const limitlessOrderBodySchema = z
 
 export const limitlessOrderIdParamsSchema = z.object({
   orderId: zRequiredString("orderId is required"),
+});
+
+export const limitlessOrderStatusQuerySchema = z.object({
+  legacySellTokenId: z
+    .string()
+    .regex(/^\d{1,78}$/)
+    .optional(),
+  legacySellMakerAmount: z
+    .string()
+    .regex(/^[1-9]\d{0,15}$/)
+    .optional(),
 });
 
 export const limitlessFundedRecoveryParamsSchema = z.object({

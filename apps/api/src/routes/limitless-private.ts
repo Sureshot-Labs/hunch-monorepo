@@ -32,6 +32,7 @@ import {
   claimLimitlessAmmFundingTrade,
   fetchLimitlessAccountRoute,
   fetchLimitlessMarketExchangeRoute,
+  fetchLimitlessLegacySellStatusRoute,
   fetchLimitlessOpenOrdersRoute,
   fetchLimitlessOrderRoute,
   fetchLimitlessRedemptionStatusRoute,
@@ -96,6 +97,7 @@ import {
   limitlessOpenOrdersQuerySchema,
   limitlessOrderBodySchema,
   limitlessOrderIdParamsSchema,
+  limitlessOrderStatusQuerySchema,
   limitlessRedemptionPlanQuerySchema,
   limitlessRedemptionQuerySchema,
   limitlessSlugParamsSchema,
@@ -1492,7 +1494,10 @@ export const limitlessPrivateRoutes: FastifyPluginAsync = async (app) => {
     "/orders/:orderId",
     {
       preHandler: createAuthMiddleware(),
-      schema: { params: limitlessOrderIdParamsSchema },
+      schema: {
+        params: limitlessOrderIdParamsSchema,
+        querystring: limitlessOrderStatusQuerySchema,
+      },
     },
     async (request, reply) => {
       const user = request.user;
@@ -1503,6 +1508,17 @@ export const limitlessPrivateRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const { orderId } = request.params;
+      if (request.query.legacySellTokenId) {
+        const status = await fetchLimitlessLegacySellStatusRoute({
+          pool,
+          userId: user.id,
+          signer,
+          orderId,
+          rawTokenId: request.query.legacySellTokenId,
+          expectedMakerAmount: request.query.legacySellMakerAmount,
+        });
+        return reply.header("Cache-Control", "private, no-store").send(status);
+      }
       const fundedAttempt =
         /^hunch-funded-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(
           orderId,
