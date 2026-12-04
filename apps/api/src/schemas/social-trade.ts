@@ -52,6 +52,20 @@ export const verifiedBuyFactsSchema = socialBuySnapshotSchema
 export type VerifiedBuyFacts = z.infer<typeof verifiedBuyFactsSchema>;
 export type SocialBuySnapshot = z.infer<typeof socialBuySnapshotSchema>;
 
+/** An editorial anchor, not a financial snapshot or proof of token delivery. */
+export const filledOrderThesisSnapshotSchema = socialBuySnapshotSchema
+  .extend({
+    basis: z.literal("filled_order"),
+    instrument: socialBuySnapshotSchema.shape.instrument.extend({
+      venue: z.enum(["polymarket", "limitless"]),
+    }),
+    hasReportedFill: z.boolean(),
+  })
+  .strict();
+export type FilledOrderThesisSnapshot = z.infer<
+  typeof filledOrderThesisSnapshotSchema
+>;
+
 export const thesisSourceSchema = z
   .object({
     id: z.string().min(1),
@@ -124,4 +138,5 @@ export type PaperBuySnapshot = z.infer<typeof paperBuySnapshotSchema>;
 export const thesisBuySnapshotSchema = z.union([
   verifiedBuyFactsSchema,
   paperBuySnapshotSchema,
+  filledOrderThesisSnapshotSchema,
 ]);
