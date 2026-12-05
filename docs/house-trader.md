@@ -8,6 +8,26 @@ maximum exposure if its raw key is compromised.
 
 ## Local checks
 
+For AI decisions the API and worker share a bounded portfolio and recent-action
+projection. The editable common strategy precedes step instructions. The
+default memory is eight decisions; clearing it moves a cutoff, not the ledger.
+Signal polling is configurable (1–15 minutes, default 1); reconciliation is
+independent. Prompt prefixes are stable where possible, not a cache guarantee.
+Optionally add `HUNCH_HOUSE_TRADER_OPENROUTER_API_KEY` to `/hunch/prod/ai`
+and reload the API and House Trader worker. Only House Trader inference uses
+this override. The superadmin billing endpoint reads provider credit/usage
+figures (cached 60 seconds); a provider error is unavailable, never zero.
+
+Optional operator Telegram reporting uses the existing API bot credential
+(`HUNCH_TELEGRAM_BOT_TOKEN`). No environment chat list or incoming bot commands.
+Only explicitly verified destinations receive future changes. A separate
+sender drains the journal; no Telegram call runs in a trade transaction.
+Known rejections retry with backoff; uncertain deliveries are not replayed.
+Sent entries are discarded, unconfirmed/pending journal rows expire after
+48 hours. Removing a destination drops its queue, not its trading audit.
+The transient journal references no market/token for retention and does not
+protect any market from cleanup; titles are looked up at delivery time.
+
 - `node --import tsx apps/api/src/house-trader-tests.ts` and the same script
   under Bun verify policy, signatures and receipt parsing without network.
 - `HOUSE_FIXTURE_URL=postgresql://…@127.0.0.1:PORT/house_fixture node --import tsx apps/api/src/house-trader-pg-fixture.ts`

@@ -6,6 +6,8 @@ const positiveMoney = money.pipe(
 );
 const bps = z.number().int().min(1).max(10_000);
 const instruction = z.string().trim().max(2000);
+const sharedInstruction =
+  "Preserve pilot capital. Consider existing exposure, recent decisions and available cash. Do not treat repeated signals as independent evidence.";
 
 export function usdRaw(value: string): bigint {
   const [whole, fraction = ""] = value.split(".");
@@ -33,6 +35,9 @@ export const houseTraderPolicy = z
     takeProfitBps: bps.nullable(),
     stopLossBps: bps.nullable(),
     aiEntry: z.boolean(),
+    aiSharedInstruction: instruction.default(sharedInstruction),
+    aiHistoryLimit: z.number().int().min(0).max(20).default(8),
+    signalScanMinutes: z.number().int().min(1).max(15).default(1),
     aiExit: z.boolean(),
     aiModel: z.literal("openai/gpt-6.2-sol"),
     aiEntryInstruction: instruction,
@@ -57,6 +62,7 @@ export const houseTraderPolicy = z
       return;
     const invalid =
       policy.minCloseMinutes >= policy.maxCloseMinutes ||
+      policy.signalScanMinutes > policy.signalAgeMinutes ||
       usdRaw(policy.maxOrderUsd) > usdRaw(policy.eventExposureUsd) ||
       usdRaw(policy.eventExposureUsd) > usdRaw(policy.capitalUsd) ||
       usdRaw(policy.maxOrderUsd) > usdRaw(policy.dailyBuyUsd) ||
@@ -119,6 +125,9 @@ export const houseTraderDefault: HouseTraderPolicy = {
   takeProfitBps: null,
   stopLossBps: null,
   aiEntry: false,
+  aiSharedInstruction: sharedInstruction,
+  aiHistoryLimit: 8,
+  signalScanMinutes: 1,
   aiExit: false,
   aiModel: "openai/gpt-6.2-sol",
   aiEntryInstruction:

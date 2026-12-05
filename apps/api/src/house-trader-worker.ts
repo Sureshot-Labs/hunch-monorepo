@@ -51,6 +51,33 @@ try {
     ]);
     close = () => pool.end();
     const wallet = new HouseWallet(privateKey);
+    const [{ TelegramBotApiClient }, { deliverHouseJournal }, { env }] =
+      await Promise.all([
+        import("./services/signal-bot-telegram-client.js"),
+        import("./services/house-trader-telegram.js"),
+        import("./env.js"),
+      ]);
+    const messenger = env.telegramBotToken
+      ? new TelegramBotApiClient(env.telegramBotToken)
+      : null;
+    let delivery: Promise<void> | null = null;
+    let cleanupAt = 0;
+    const journal = setInterval(() => {
+      if (stopping || delivery) return;
+      const cleanup = Date.now() >= cleanupAt;
+      if (cleanup) cleanupAt = Date.now() + 3600_000;
+      delivery = deliverHouseJournal(pool, messenger, cleanup)
+        .catch(() => console.warn("house_telegram_delivery_unavailable"))
+        .finally(() => {
+          delivery = null;
+        });
+    }, 5000);
+    journal.unref();
+    close = async () => {
+      clearInterval(journal);
+      await delivery;
+      await pool.end();
+    };
     console.info("house_trader_started");
     while (!stopping) {
       try {

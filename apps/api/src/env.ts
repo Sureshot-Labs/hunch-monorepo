@@ -1008,6 +1008,8 @@ export const env = {
     200,
   ),
   openRouterKey: process.env.OPENROUTER_API_KEY?.trim() || "",
+  houseOpenRouterKey:
+    process.env.HUNCH_HOUSE_TRADER_OPENROUTER_API_KEY?.trim() || "",
   aiWhaleProfileAutoRun,
   aiWhaleProfileLimit,
   aiWhaleProfileMarketLimit,

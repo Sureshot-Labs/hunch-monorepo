@@ -20,6 +20,17 @@ import {
   type Action,
 } from "./services/house-trader-store.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
+import { recordHouseModelUsage } from "./services/house-trader-ai-usage.js";
+import {
+  addHouseChats,
+  deliverHouseJournal,
+  listHouseChats,
+} from "./services/house-trader-telegram.js";
+import {
+  houseDecisionWindowSql,
+  houseSaveSettingsSql,
+  readHouseContext,
+} from "./services/house-trader-context.js";
 import {
   buildPolymarketAssetContext,
   resolvePolymarketMarketAssets,
@@ -503,6 +514,37 @@ try {
     "an older pending withdrawal remains visible",
   );
   assert.ok(activity.length <= 80);
+  const before = await account(db);
+  assert.ok(before);
+  await db.query(
+    `insert into house_trader_actions(account_user_id,action_key,kind,state,revision)
+    select $1,'not-a-decision:' || fixture_row.row_num,'buy','queued',$2
+    from generate_series(1,81) as fixture_row(row_num)`,
+    [user, before.revision],
+  );
+  assert.equal((await readHouseContext(db, before)).memory.decisions.length, 8);
+  const clearedAt = (
+    await db.query("select clock_timestamp() as cleared_at")
+  ).rows[0].cleared_at.toISOString();
+  await db.query(houseSaveSettingsSql, [
+    { ...before.settings, memoryClearedAt: clearedAt },
+    0,
+  ]);
+  const after = await account(db);
+  assert.ok(after);
+  assert.equal(after.revision, before.revision);
+  assert.equal((await readHouseContext(db, after)).memory.decisions.length, 0);
+  assert.equal(
+    (
+      await db.query(
+        "select count(*)::int as n from house_trader_actions where account_user_id=$1 and revision=$2 and state='queued' and action_key like 'not-a-decision:%'",
+        [user, after.revision],
+      )
+    ).rows[0].n,
+    81,
+  );
+  await db.query(houseSaveSettingsSql, [before.settings, 1]);
+  assert.equal((await account(db))?.revision, before.revision + 1);
   const eligibilityBind = [
     firstNote,
     first.market_id,
@@ -534,6 +576,11 @@ try {
   console.info("PG16 local EXPLAIN", {
     eligibility: await readPlan(houseBuyEligibilitySql, eligibilityBind),
     adminActivity: await readPlan(houseAdminActivitySql, [user]),
+    decisionMemory: await readPlan(houseDecisionWindowSql, [
+      user,
+      "-infinity",
+      8,
+    ]),
   });
   await db.query(
     "insert into unified_markets(id) values ('polymarket:retention-fixture')",
@@ -777,6 +824,143 @@ try {
   );
   console.info(
     "PG16 migration, native signal admission/dedup, edits before submit, trade caps, pause fencing, confirmation fencing, portfolio and sweep recovery passed",
+  );
+  await db.query("alter table unified_markets add column title text");
+  await db.query(await migration("0310_house_trader_telegram.sql"));
+  const chat = { id: "-100012345", title: "Fixture ops", type: "supergroup" };
+  assert.equal((await listHouseChats(db)).rowCount, 0);
+  assert.equal(await addHouseChats(db, [chat, chat]), true);
+  assert.equal((await listHouseChats(db)).rowCount, 1);
+  assert.equal(
+    (await db.query("select journal_id from house_telegram_events")).rowCount,
+    0,
+  );
+  const newAction = (
+    await db.query(
+      "insert into house_trader_actions(account_user_id,action_key,kind,state,revision) values($1,'tg-test','buy','queued',1) returning id",
+      [user],
+    )
+  ).rows[0].id;
+  await db.query(
+    "update house_trader_actions set state='working',reason=null where id=$1",
+    [newAction],
+  );
+  await recordHouseModelUsage(
+    db,
+    newAction,
+    {
+      cost: 0.000125,
+      prompt_tokens: 1234,
+      prompt_tokens_details: { cached_tokens: 1024 },
+    },
+    { action: "buy", reason: "supports_signal" },
+  );
+  const usageRow = (
+    await db.query("select result from house_trader_actions where id=$1", [
+      newAction,
+    ])
+  ).rows[0].result;
+  assert.equal(usageRow.aiCachedTokens, 1024);
+  assert.equal(usageRow.aiChargedRaw, "125");
+  await db.query(
+    "update house_trader_actions set result=result,updated_at=now() where id=$1",
+    [newAction],
+  );
+  await db.query(
+    "update house_trader_account set revision=revision+1 where singleton",
+  );
+  assert.equal(
+    (await db.query("select journal_id from house_telegram_events")).rowCount,
+    4,
+  );
+  await deliverHouseJournal(
+    db,
+    {
+      sendMessage: async () => ({
+        ok: false,
+        error: "other",
+        message: "rate-limited",
+        retryAfterSec: 10,
+      }),
+    },
+    true,
+  );
+  assert.equal((await listHouseChats(db)).rows[0].status, "rate_limited");
+  assert.equal(
+    (
+      await db.query(
+        "select journal_id from house_telegram_events where delivery_attempt is null",
+      )
+    ).rowCount,
+    4,
+  );
+  await db.query(
+    "update house_telegram_destinations set next_attempt_at=now()",
+  );
+  const notices: string[] = [];
+  const sender = {
+    sendMessage: async (x: { text: string; chat_id: string }) => {
+      assert.equal(x.chat_id, chat.id);
+      notices.push(x.text);
+      return { ok: true as const, messageId: 1 };
+    },
+  };
+  await Promise.all([
+    deliverHouseJournal(db, sender),
+    deliverHouseJournal(db, sender),
+  ]);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /charged \$0\.000125/);
+  assert.match(notices[0], /strategy · saved/);
+  await db.query(
+    "update house_trader_actions set state='filled',result=result || jsonb_build_object('cashDeltaRaw','-1000001','fillSharesRaw','2000000') where id=$1",
+    [newAction],
+  );
+  await deliverHouseJournal(db, {
+    sendMessage: async () => ({
+      ok: false,
+      error: "ambiguous",
+      message: "lost reply",
+    }),
+  });
+  assert.equal((await listHouseChats(db)).rows[0].uncertain_count, 1);
+  await db.query(
+    "update house_telegram_destinations set next_attempt_at=now()",
+  );
+  await deliverHouseJournal(db, sender);
+  assert.equal(notices.length, 1);
+  await db.query("update house_trader_actions set state='done' where id=$1", [
+    newAction,
+  ]);
+  assert.equal(
+    (
+      await db.query(
+        "select details from house_telegram_events where action_id=$1",
+        [newAction],
+      )
+    ).rows[0].details.cash,
+    undefined,
+  );
+  await db.query(
+    "update house_telegram_events set recorded_at=now()-interval '3 days'",
+  );
+  await deliverHouseJournal(db, null, true);
+  assert.equal(
+    (await db.query("select journal_id from house_telegram_events")).rowCount,
+    0,
+  );
+  await db.query(
+    "update house_trader_account set revision=revision+1 where singleton",
+  );
+  await db.query("delete from house_telegram_destinations where chat_id=$1", [
+    chat.id,
+  ]);
+  assert.equal(
+    (await db.query("select journal_id from house_telegram_events")).rowCount,
+    0,
+  );
+  console.info(
+    "PG16 Telegram opt-in, no backfill, journal transitions/cost, concurrent claim, retry, uncertain send and unsubscribe passed",
   );
 } finally {
   await db.end();
