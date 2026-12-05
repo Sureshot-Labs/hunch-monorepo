@@ -6,6 +6,7 @@ import {
 } from "./signal-publication-contract.js";
 import {
   houseConfirmationIsFresh,
+  houseTraderDefault,
   usdRaw,
   type HouseTraderPolicy,
 } from "./house-trader-policy.js";
@@ -16,7 +17,7 @@ export type Account = {
   deposit_wallet: string | null;
   active: boolean;
   revision: number;
-  settings: HouseTraderPolicy | null;
+  settings: (HouseTraderPolicy & { memoryClearedAt?: string }) | null;
   cursor_at: string;
   cursor_id: string;
   snapshot: Record<string, unknown> | null;
@@ -49,13 +50,14 @@ export async function account(
   db: DbQuery,
   lock = false,
 ): Promise<Account | null> {
-  return (
+  const row =
     (
       await db.query<Account>(
         `select *, cursor_at::text from house_trader_account where singleton ${lock ? "for update" : ""}`,
       )
-    ).rows[0] ?? null
-  );
+    ).rows[0] ?? null;
+  if (row?.settings) row.settings = { ...houseTraderDefault, ...row.settings };
+  return row;
 }
 
 export async function houseSellPosition(db: DbQuery, job: Action) {

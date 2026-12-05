@@ -5,6 +5,12 @@ import { createAdminMiddleware } from "../auth.js";
 import { DEFAULT_CATEGORY_NAMES } from "../repos/meta-categories.js";
 import { houseWithdrawalRecipient } from "../services/house-trader-withdrawal.js";
 import {
+  readHouseContext,
+  houseSaveSettingsSql,
+} from "../services/house-trader-context.js";
+import { billingReader } from "../services/openrouter-billing.js";
+import { env } from "../env.js";
+import {
   account,
   confirmHousePreview,
   enqueue,
@@ -19,6 +25,12 @@ import {
 } from "../services/house-trader-policy.js";
 
 const operation = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("clear_ai_memory"),
+      revision: z.number().int().nonnegative(),
+    })
+    .strict(),
   z.object({ kind: z.literal("create") }).strict(),
   z
     .object({
@@ -62,6 +74,24 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
     requiredAdminPermission: "admin:manage",
   });
   const path = "/admin/house-trader";
+  const billing = billingReader();
+  app.get(
+    "/admin/openrouter/balances",
+    { preHandler: adminOnly },
+    async (_request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      const dedicated = Boolean(env.houseOpenRouterKey);
+      const [shared, house] = await Promise.all([
+        billing("shared", env.openRouterKey),
+        dedicated ? billing("dedicated", env.houseOpenRouterKey) : null,
+      ]);
+      return {
+        shared,
+        house: house ?? shared,
+        houseKeySource: dedicated ? "dedicated" : "shared",
+      };
+    },
+  );
   app.get(path, { preHandler: adminOnly }, async (_request, reply) => {
     reply.header("Cache-Control", "no-store");
     const data = await account(pool);
@@ -69,7 +99,17 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
       ? (await pool.query(houseAdminActivitySql, [data.user_id])).rows
       : [];
     return {
-      account: data,
+      account: data && {
+        ...data,
+        settings: data.settings
+          ? Object.fromEntries(
+              Object.entries(data.settings).filter(
+                ([key]) => key !== "memoryClearedAt",
+              ),
+            )
+          : null,
+      },
+      aiContext: data ? await readHouseContext(pool, data) : null,
       defaults: houseTraderDefault,
       categoryOptions: DEFAULT_CATEGORY_NAMES,
       actions,
@@ -108,14 +148,23 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
       const current = await account(db, true);
       if (!current) return { error: "create_trader_first" };
       switch (input.kind) {
-        case "save":
+        case "clear_ai_memory":
+        case "save": {
           if (current.revision !== input.revision)
             return { error: "refresh_strategy" };
-          await db.query(
-            "update house_trader_account set settings=$1,revision=revision+1 where singleton",
-            [input.policy],
-          );
+          const settings =
+            input.kind === "save" ? input.policy : current.settings;
+          if (!settings) return { error: "save_strategy_first" };
+          const memoryClearedAt =
+            input.kind === "clear_ai_memory"
+              ? new Date().toISOString()
+              : current.settings?.memoryClearedAt;
+          await db.query(houseSaveSettingsSql, [
+            { ...settings, ...(memoryClearedAt ? { memoryClearedAt } : {}) },
+            input.kind === "save" ? 1 : 0,
+          ]);
           return { ok: true };
+        }
         case "start":
           if (
             !current.deposit_wallet ||

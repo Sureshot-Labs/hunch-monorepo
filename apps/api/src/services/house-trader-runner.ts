@@ -45,6 +45,7 @@ import { venueLifecycleAllowsTradingAction } from "./venue-lifecycle.js";
 import { PolymarketQuoteError } from "./polymarket-quote.js";
 import { EvidenceBudgetExhausted } from "./verified-buy.js";
 import { safePolymarketRelayerDiagnostic } from "./polymarket-deposit-wallet-relayer.js";
+import { scanHouseSignals } from "./house-trader-scan.js";
 
 const safePreflightReasons = new Set([
   "strategy_changed_or_paused",
@@ -264,6 +265,9 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
       const positionValue = {
         id: pos.id,
         market: pos.market_id,
+        event: pos.event_id,
+        entryReason:
+          pos.result.decisionReason ?? pos.request.trigger ?? "signal",
         title: market?.title ?? pos.market_id,
         side: pos.outcome,
         sharesRaw: available.toString(),
@@ -582,7 +586,7 @@ export async function houseTick(pool: Pool, wallet: HouseWallet) {
       }
     }
     stage = "signals";
-    const signals = await pollSignals(pool);
+    const scan = await scanHouseSignals(a, Date.now(), () => pollSignals(pool));
     stage = "actions";
     const jobs = (
       await pool.query<Action>(
@@ -687,7 +691,7 @@ export async function houseTick(pool: Pool, wallet: HouseWallet) {
       status: "completed",
       completedAt: new Date().toISOString(),
       clobReady,
-      signals,
+      ...scan,
       observed,
       pendingExamined: pending.length,
       observationErrors,

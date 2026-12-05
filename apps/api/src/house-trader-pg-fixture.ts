@@ -21,6 +21,11 @@ import {
 } from "./services/house-trader-store.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
 import {
+  houseDecisionWindowSql,
+  houseSaveSettingsSql,
+  readHouseContext,
+} from "./services/house-trader-context.js";
+import {
   buildPolymarketAssetContext,
   resolvePolymarketMarketAssets,
 } from "@hunch/shared";
@@ -503,6 +508,37 @@ try {
     "an older pending withdrawal remains visible",
   );
   assert.ok(activity.length <= 80);
+  const before = await account(db);
+  assert.ok(before);
+  await db.query(
+    `insert into house_trader_actions(account_user_id,action_key,kind,state,revision)
+    select $1,'not-a-decision:' || fixture_row.row_num,'buy','queued',$2
+    from generate_series(1,81) as fixture_row(row_num)`,
+    [user, before.revision],
+  );
+  assert.equal((await readHouseContext(db, before)).memory.decisions.length, 8);
+  const clearedAt = (
+    await db.query("select clock_timestamp() as cleared_at")
+  ).rows[0].cleared_at.toISOString();
+  await db.query(houseSaveSettingsSql, [
+    { ...before.settings, memoryClearedAt: clearedAt },
+    0,
+  ]);
+  const after = await account(db);
+  assert.ok(after);
+  assert.equal(after.revision, before.revision);
+  assert.equal((await readHouseContext(db, after)).memory.decisions.length, 0);
+  assert.equal(
+    (
+      await db.query(
+        "select count(*)::int as n from house_trader_actions where account_user_id=$1 and revision=$2 and state='queued' and action_key like 'not-a-decision:%'",
+        [user, after.revision],
+      )
+    ).rows[0].n,
+    81,
+  );
+  await db.query(houseSaveSettingsSql, [before.settings, 1]);
+  assert.equal((await account(db))?.revision, before.revision + 1);
   const eligibilityBind = [
     firstNote,
     first.market_id,
@@ -534,6 +570,11 @@ try {
   console.info("PG16 local EXPLAIN", {
     eligibility: await readPlan(houseBuyEligibilitySql, eligibilityBind),
     adminActivity: await readPlan(houseAdminActivitySql, [user]),
+    decisionMemory: await readPlan(houseDecisionWindowSql, [
+      user,
+      "-infinity",
+      8,
+    ]),
   });
   await db.query(
     "insert into unified_markets(id) values ('polymarket:retention-fixture')",

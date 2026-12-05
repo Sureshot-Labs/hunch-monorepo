@@ -49,6 +49,19 @@ import {
 } from "./services/polymarket-deposit-wallet-relayer.js";
 
 const pilotDefaults = houseTraderPolicy.parse(houseTraderDefault);
+assert.equal(pilotDefaults.aiHistoryLimit, 8);
+assert.equal(
+  houseTraderPolicy.safeParse({
+    ...pilotDefaults,
+    signalScanMinutes: 15,
+    signalAgeMinutes: 5,
+  }).success,
+  false,
+);
+assert.equal(
+  houseTraderPolicy.safeParse({ ...pilotDefaults, aiHistoryLimit: 21 }).success,
+  false,
+);
 assert.equal(pilotDefaults.dailyBuyUsd, "1.50");
 assert.ok(!pilotDefaults.aiEntry && !pilotDefaults.aiExit);
 assert.match(pilotDefaults.aiEntryInstruction, /SKIP/);
@@ -780,3 +793,4 @@ assert.equal(
 console.info(
   "house-trader policy, four signature cases and receipt proofs passed",
 );
+await import("./house-trader-context-tests.js");
