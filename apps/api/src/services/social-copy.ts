@@ -1,7 +1,10 @@
 import { tx, type Pool } from "@hunch/infra";
 import { parsePolymarketAssetContext } from "@hunch/shared";
 import { canonicalJsonHash } from "../funding/persistence/canonical.js";
-import { readLimitlessFundedCopyTerminalStatus } from "../funding/persistence/funding-trade-attempt-repository.js";
+import {
+  readLimitlessFundedCopyTerminalStatus,
+  wasLimitlessLegacyFundedCopyProvenAbsent,
+} from "../funding/persistence/funding-trade-attempt-repository.js";
 import {
   verifiedBuyFactsSchema,
   type SocialSourceRef,
@@ -226,6 +229,7 @@ export async function getCopyAttributionStatus(
     confirmed_at: Date | null;
     updated_at: Date;
     frozen_limitless: boolean;
+    legacy_limitless_fok: boolean;
     submission_started_at: Date | null;
     provider_reference: string;
     token_id: string | null;
@@ -242,6 +246,8 @@ export async function getCopyAttributionStatus(
     select id,state,source_thesis_id,source_ai_note_id,order_id,execution_id,created_at,confirmed_at,updated_at,
       provider_reference like 'limitless:clob:8453:%'
         and coalesce((${frozenLimitlessFokCopySql}),false) as frozen_limitless,
+      source_snapshot #>> '{submission,orderType}'='FOK'
+        and not coalesce((${frozenLimitlessFokCopySql}),false) as legacy_limitless_fok,
       submission_started_at, provider_reference,
       source_snapshot #>> '{submission,limitlessClob,order,tokenId}' as token_id,
       source_snapshot #>> '{submission,limitlessClob,order,maker}' as wallet_address,
@@ -263,6 +269,7 @@ export async function getCopyAttributionStatus(
       ? { kind: "hunch", id: row.source_ai_note_id }
       : null;
   if (!sourceRef) return null;
+  let state = row.state;
   let executionStatus: CopyAttributionStatus["executionStatus"];
   if (row.frozen_limitless) {
     executionStatus =
@@ -371,10 +378,41 @@ export async function getCopyAttributionStatus(
       !row.execution_id
     )
       executionStatus = "filled";
+  } else if (
+    row.state === "pending" &&
+    row.legacy_limitless_fok &&
+    row.submission_started_at &&
+    row.frozen_order_hash &&
+    !row.order_id &&
+    !row.execution_id
+  ) {
+    const clientOrderId = row.provider_reference.match(
+      /^limitless:clob:8453:(hunch-[a-f0-9]{32})$/u,
+    )?.[1];
+    const tokenId = row.token_id && normalizeLimitlessRawTokenId(row.token_id);
+    const instrument = verifiedBuyFactsSchema.shape.instrument.safeParse(
+      row.instrument,
+    );
+    if (
+      clientOrderId &&
+      tokenId &&
+      instrument.success &&
+      instrument.data.venue === "limitless" &&
+      normalizeLimitlessRawTokenId(instrument.data.tokenId) === tokenId &&
+      (await wasLimitlessLegacyFundedCopyProvenAbsent(db, {
+        userId,
+        clientOrderId,
+        marketId: instrument.data.marketId,
+        tokenId,
+      }))
+    ) {
+      state = "failed";
+      executionStatus = "failed";
+    }
   }
   return {
     id: row.id,
-    state: row.state,
+    state,
     sourceRef,
     ...(executionStatus ? { executionStatus } : {}),
     purchaseRef: row.order_id

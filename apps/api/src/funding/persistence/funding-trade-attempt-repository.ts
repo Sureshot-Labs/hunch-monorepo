@@ -445,6 +445,40 @@ function limitlessSubmissionKey(attemptId: string): string {
   return `limitlessClobSubmissionV1:${attemptId}`;
 }
 
+// Recovery identity alone does not give a legacy order collateral-fill semantics.
+function limitlessLegacyRecoveryKey(attemptId: string): string {
+  return `limitlessLegacyClobRecoveryV1:${attemptId}`;
+}
+
+export async function wasLimitlessLegacyFundedCopyProvenAbsent(
+  db: Pick<Pool, "query">,
+  input: {
+    userId: string;
+    clientOrderId: string;
+    marketId: string;
+    tokenId: string;
+  },
+): Promise<boolean> {
+  const { rows } = await db.query(
+    `select attempt_row.id
+       from funding_trade_attempts attempt_row
+       join funding_operations operation_row
+         on operation_row.id=attempt_row.operation_id and operation_row.user_id=attempt_row.user_id
+       where attempt_row.user_id=$1 and attempt_row.venue_id='limitless'
+         and attempt_row.execution_path='limitless_clob' and attempt_row.external_reference=$2
+         and attempt_row.market_id=$3 and attempt_row.consumer_intent->>'marketContextId'=$4
+         and attempt_row.consumer_intent->>'side'='BUY'
+         and attempt_row.state='definitive_failure' and attempt_row.broadcast_may_have_occurred
+         and attempt_row.error_code='limitless_exact_status_not_found'
+         and operation_row.support_metadata #>> '{limitlessTradeAbsenceProof,clientOrderId}'=$2
+         and operation_row.support_metadata #>> '{limitlessTradeAbsenceProof,providerStatus}'='not_found'
+         and operation_row.support_metadata -> concat('limitlessClobSubmissionV1:',attempt_row.id) is null
+       limit 2`,
+    [input.userId, input.clientOrderId, input.marketId, input.tokenId],
+  );
+  return rows.length === 1;
+}
+
 /** A Copy can surface the funding worker's terminal observation without
  * independently polling the venue. The retained economic identity must match. */
 export async function readLimitlessFundedCopyTerminalStatus(
@@ -489,25 +523,32 @@ export async function findLimitlessFundedRecoveryId(
     orderStructHash: string;
   },
 ): Promise<string | null> {
-  const { rows } = await db.query<{ id: string; signed_fields: unknown }>(
-    `select attempt_row.id, evidence_row.saved #> '{submission,order}' as signed_fields
+  const { rows } = await db.query<{
+    id: string;
+    signed_fields: unknown;
+    legacy_struct_hash: string | null;
+  }>(
+    `select attempt_row.id, evidence_row.saved #> '{submission,order}' as signed_fields,
+         case when evidence_row.saved is null then evidence_row.legacy->>'orderStructHash' end as legacy_struct_hash
        from funding_trade_attempts attempt_row
        join funding_operations operation_row
          on operation_row.id=attempt_row.operation_id and operation_row.user_id=attempt_row.user_id
        cross join lateral (select operation_row.support_metadata
-         -> concat('limitlessClobSubmissionV1:',attempt_row.id) as saved) evidence_row
+         -> concat('limitlessClobSubmissionV1:',attempt_row.id) as saved,
+         operation_row.support_metadata -> concat('limitlessLegacyClobRecoveryV1:',attempt_row.id) as legacy) evidence_row
        where attempt_row.reservation_id=$1 and attempt_row.user_id=$2
          and attempt_row.venue_id='limitless'
          and attempt_row.execution_path='limitless_clob'
          and attempt_row.broadcast_may_have_occurred
-         and lower(evidence_row.saved #>> '{submission,order,signer}')=lower($3::text)`,
+         and lower(case when evidence_row.saved is null then evidence_row.legacy->>'signer'
+                   else evidence_row.saved #>> '{submission,order,signer}' end)=lower($3::text)`,
     [input.reservationId, input.userId, input.signer],
   );
   const matches = rows.filter(
     (row) =>
-      isRecord(row.signed_fields) &&
-      limitlessClobOrderStructHash(row.signed_fields) ===
-        input.orderStructHash.toLowerCase(),
+      (isRecord(row.signed_fields)
+        ? limitlessClobOrderStructHash(row.signed_fields)
+        : row.legacy_struct_hash) === input.orderStructHash.toLowerCase(),
   );
   return matches.length === 1 ? `hunch-funded-${matches[0]!.id}` : null;
 }
@@ -532,13 +573,17 @@ export async function readLimitlessFundedOrderStatus(
        left join orders order_row on order_row.funding_trade_attempt_id=attempt_row.id
          and order_row.user_id=attempt_row.user_id and order_row.venue='limitless' and order_row.status='filled'
        where attempt_row.id=$1 and attempt_row.user_id=$2 and attempt_row.execution_path='limitless_clob'
-         and lower(operation_row.support_metadata #>> array[$3::text,'submission','order','signer'])=lower($4::text)
+         and lower(case when operation_row.support_metadata -> $3::text is null
+           then operation_row.support_metadata #>> array[$5::text,'signer']
+           else operation_row.support_metadata #>> array[$3::text,'submission','order','signer']
+         end)=lower($4::text)
        limit 2`,
     [
       input.attemptId,
       input.userId,
       limitlessSubmissionKey(input.attemptId),
       input.signer,
+      limitlessLegacyRecoveryKey(input.attemptId),
     ],
   );
   const [row] = rows;
@@ -896,6 +941,7 @@ export async function markFundingTradeAttemptSubmissionStartedInTransaction(
     attemptId: string;
     claimToken: string;
     limitlessClobSubmission?: RetainedLimitlessClobSubmission;
+    limitlessLegacyRecovery?: { signer: string; orderStructHash: string };
     now?: Date;
   }>,
 ): Promise<FundingTradeAttempt> {
@@ -967,12 +1013,19 @@ export async function markFundingTradeAttemptSubmissionStartedInTransaction(
       "trade submission claim was cancelled, superseded, or is no longer ready",
     );
   }
+  if (!input.limitlessClobSubmission && !input.limitlessLegacyRecovery)
+    return mapAttempt(row);
+  const clientOrderId = row.external_reference;
+  if (
+    row.execution_path !== "limitless_clob" ||
+    !clientOrderId ||
+    (input.limitlessClobSubmission && input.limitlessLegacyRecovery)
+  )
+    throw new FundingTradeAttemptError(
+      "invalid_state",
+      "Limitless submission identity is unavailable",
+    );
   if (input.limitlessClobSubmission) {
-    if (row.execution_path !== "limitless_clob" || !row.external_reference)
-      throw new FundingTradeAttemptError(
-        "invalid_state",
-        "Limitless submission identity is unavailable",
-      );
     if (
       input.limitlessClobSubmission.context.collateralFeeModule &&
       input.limitlessClobSubmission.order.takerAmount === "1"
@@ -982,7 +1035,7 @@ export async function markFundingTradeAttemptSubmissionStartedInTransaction(
         walletAddress: input.limitlessClobSubmission.order.maker,
         tokenId: input.limitlessClobSubmission.order.tokenId,
         side: "BUY" as const,
-        clientOrderId: row.external_reference,
+        clientOrderId,
       };
       await lockLimitlessFokScope(client, scope);
       if (await readOtherPendingLimitlessFok(client, scope))
@@ -996,9 +1049,17 @@ export async function markFundingTradeAttemptSubmissionStartedInTransaction(
       userId: input.userId,
       supportMetadataPatch: {
         [limitlessSubmissionKey(row.id)]: {
-          clientOrderId: row.external_reference,
+          clientOrderId,
           submission: input.limitlessClobSubmission,
         },
+      },
+    });
+  } else if (input.limitlessLegacyRecovery) {
+    await appendFundingOperationEvidenceInTransaction(client, {
+      operationId: input.operationId,
+      userId: input.userId,
+      supportMetadataPatch: {
+        [limitlessLegacyRecoveryKey(row.id)]: input.limitlessLegacyRecovery,
       },
     });
   }
