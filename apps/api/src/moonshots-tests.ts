@@ -15,6 +15,7 @@ import {
   explicitOutcomeCutoff,
   identity,
   ideaDigest,
+  IDEAS_MS,
   MOON_MIN_HORIZON_DAYS,
   type Decision,
   type Idea,
@@ -91,7 +92,12 @@ import {
 } from "./services/moonshots-retrieval.js";
 import {
   collectMoonReroutes,
+  moonRerouteParkingReason,
+  moonRerouteQuoteProbe,
+  moonRerouteShortlist,
   readMoonRerouteHint,
+  retainMoonRerouteParked,
+  selectMoonRerouteWake,
 } from "./services/moonshots-reroute.js";
 import { DEFAULT_JEV_MODEL } from "./lib/jev-model-identity.js";
 import { LEGACY_EMBEDDING_GENERATION } from "@hunch/embeddings";
@@ -1599,7 +1605,7 @@ for (const flag of [null, undefined])
                   ? '{"link":"attention"}'
                   : null,
             ),
-      relatedPolymarket: async () => ["polymarket:128"],
+      relatedPolymarket: async () => [],
       relatedPolymarketEvents: async () => ["polymarket:neighbors"],
     },
     repo: {
@@ -1666,17 +1672,47 @@ for (const flag of [null, undefined])
   });
   assert.deepEqual(missingVector.pending, [{ seed, retried: true }]);
   assert.equal(missingVector.receipts.length, 0);
-  const atCapacity = await collectMoonReroutes({
+  const noCapacity = await collectMoonReroutes({
     ...args,
-    alternateCapacity: 2,
+    alternateCapacity: 0,
   });
-  assert.deepEqual(atCapacity.pending, [{ seed, retried: false }]);
-  assert.equal(atCapacity.attempted, 0);
+  assert.deepEqual(noCapacity.pending, [{ seed, retried: false }]);
+  assert.equal(noCapacity.attempted, 0);
   assert.equal(
     (await collectMoonReroutes({ ...args, seeds: [out.ideas[0]] })).attempted,
     0,
   );
   assert.equal(queries, 1);
+  for (const alternateCapacity of [1, 2]) {
+    const partialCapacity = await collectMoonReroutes({
+      ...args,
+      alternateCapacity,
+    });
+    assert.equal(partialCapacity.attempted, 1);
+    assert.equal(partialCapacity.ideas.length, alternateCapacity);
+    assert.equal(partialCapacity.receipts.length, 0);
+    assert.equal(partialCapacity.pending[0].issued?.length, alternateCapacity);
+    const tail = await collectMoonReroutes({
+      ...args,
+      seeds: [],
+      pending: partialCapacity.pending,
+      alternateCapacity: 3,
+    });
+    assert.equal(tail.receipts.length, 1);
+    assert.equal(tail.ideas.length, 3 - alternateCapacity);
+    assert.ok(
+      tail.ideas.every(
+        (i) => !partialCapacity.pending[0].issued?.includes(i.digest),
+      ),
+    );
+  }
+  const known = await collectMoonReroutes({
+    ...args,
+    alternateCapacity: 1,
+    excludedAlternates: new Set([out.ideas[0].digest]),
+  });
+  assert.equal(known.ideas.length, 1);
+  assert.notEqual(known.ideas[0].digest, out.ideas[0].digest);
   const temporary = await collectMoonReroutes({
     ...args,
     repo: {
@@ -1759,6 +1795,138 @@ for (const flag of [null, undefined])
   assert.equal(rotated.attempted, 1);
   assert.equal(rotated.pending.length, 0);
   assert.equal(rotated.receipts.length, 3);
+  const tight = await collectMoonReroutes({
+    ...args,
+    seeds: [seed, ...extras],
+    alternateCapacity: 2,
+  });
+  assert.equal(tight.attempted, 2);
+  assert.equal(tight.ideas.length, 2);
+  assert.equal(new Set(tight.ideas.map((i) => i.evidenceKey)).size, 2);
+  assert.equal(tight.pending.length, 3);
+
+  const incident = {
+    ...f,
+    headline: "Iran reopens airspace after temporary closure",
+    summary:
+      "Iran's aviation authority reopened the airspace after a five-hour suspension.",
+  };
+  evidence.set(seed.evidenceKey, incident);
+  const maritime = {
+    ...row("123", "NO", "0.02"),
+    event_title: "Iran Strait of Hormuz shipping blockade",
+    title: "US ends Iranian shipping blockade",
+  };
+  const aviation = {
+    ...row("124", "YES", "0.02"),
+    event_title: "Iran airspace closure",
+    title: "Iran closes airspace again",
+  };
+  const scoped = await collectMoonReroutes({
+    ...args,
+    seeds: [
+      { ...seed, facts: [incident], digest: ideaDigest(seed.card, [incident]) },
+    ],
+    alternateCapacity: 1,
+    reader: {
+      ...args.reader,
+      relatedPolymarket: async () => ["polymarket:123"],
+    },
+    repo: { ...args.repo, marketCards: async () => [maritime, aviation] },
+  });
+  // The cheap opposite side and direct KNN hit don't outrank the same activity.
+  assert.equal(scoped.ideas[0].card.market.marketId, "polymarket:124");
+  const bothSides = [row("124", "YES"), row("124", "NO")];
+  const firstSide = await collectMoonReroutes({
+    ...args,
+    alternateCapacity: 1,
+    seeds: [
+      { ...seed, facts: [incident], digest: ideaDigest(seed.card, [incident]) },
+    ],
+    repo: { ...args.repo, marketCards: async () => bothSides },
+  });
+  const secondSide = await collectMoonReroutes({
+    ...args,
+    alternateCapacity: 1,
+    seeds: [],
+    pending: firstSide.pending,
+    repo: { ...args.repo, marketCards: async () => bothSides },
+  });
+  assert.notEqual(
+    firstSide.ideas[0].card.selection.side,
+    secondSide.ideas[0].card.selection.side,
+  );
+  assert.equal(firstSide.receipts.length, 0);
+  assert.equal(secondSide.receipts.length, 1);
+
+  const active = out.ideas[0];
+  assert.equal(moonRerouteParkingReason(active, now), null);
+  const watched = {
+    ...active,
+    rerouteWarmAt: now - IDEAS_MS,
+    quote: undefined,
+  };
+  assert.equal(moonRerouteParkingReason(watched, now), "quote_unavailable");
+  assert.equal(
+    moonRerouteParkingReason(
+      { ...watched, rerouteWarmAt: now - IDEAS_MS + 1 },
+      now,
+    ),
+    null,
+  );
+  const expensive = {
+    ...active,
+    quote: { bid: "0.98", ask: "0.99", asOf: iso(now - 120_000) },
+  };
+  assert.equal(moonRerouteParkingReason(expensive, now), null);
+  assert.equal(
+    moonRerouteParkingReason(
+      { ...expensive, rerouteWarmAt: now - 180_000 },
+      now,
+    ),
+    "price",
+  );
+  const cold = {
+    idea: watched,
+    at: now - 3 * IDEAS_MS,
+    reason: "quote_unavailable" as const,
+  };
+  const ready = { idea: active, at: now - IDEAS_MS, reason: "price" as const };
+  assert.deepEqual(selectMoonRerouteWake([cold, ready], now, 1), [ready]);
+  assert.deepEqual(selectMoonRerouteWake([cold, ready], now, 2), [ready, cold]);
+  assert.deepEqual(
+    selectMoonRerouteWake([cold, { ...cold, at: cold.at - 1 }], now, 2),
+    [{ ...cold, at: cold.at - 1 }],
+  );
+  const deferred = Array.from({ length: 29 }, (_, n) => ({
+    ...active,
+    digest: "deferred-" + n,
+  }));
+  const probes = Array.from({ length: 5 }, (_, n) =>
+    moonRerouteQuoteProbe(deferred, now, now + n * 60_000),
+  );
+  assert.ok(probes.every((p) => p.length <= 6));
+  assert.equal(new Set(probes.flat()).size, 29);
+  const staleNew = {
+    ...watched,
+    digest: "untouched",
+    rerouteWarmAt: undefined,
+  };
+  assert.ok(
+    moonRerouteShortlist(
+      [...deferred, staleNew],
+      new Map([[staleNew.digest, 0]]),
+      now,
+    ).includes(staleNew),
+  );
+  const oldestReady = { ...ready, at: 0 };
+  const parkedFull = Array.from({ length: 36 }, (_, n) => ({
+    ...cold,
+    at: cold.at + n,
+  }));
+  const retained = retainMoonRerouteParked([...parkedFull, oldestReady], now);
+  assert.equal(retained.length, 36);
+  assert.ok(retained.includes(oldestReady));
 }
 for (const [usd, max] of [
   [0, 0],
