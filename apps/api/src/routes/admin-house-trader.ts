@@ -9,6 +9,13 @@ import {
   houseSaveSettingsSql,
 } from "../services/house-trader-context.js";
 import { billingReader } from "../services/openrouter-billing.js";
+import {
+  addHouseChats,
+  houseChatRef,
+  listHouseChats,
+  resolveHouseChat,
+} from "../services/house-trader-telegram.js";
+import { TelegramBotApiClient } from "../services/signal-bot-telegram-client.js";
 import { env } from "../env.js";
 import {
   account,
@@ -75,6 +82,97 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
   });
   const path = "/admin/house-trader";
   const billing = billingReader();
+  const tgPath = path + "/telegram";
+  let botName: { until: number; name: Promise<string | null> } | undefined;
+  app.get(tgPath, { preHandler: adminOnly }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (request.adminActor?.kind !== "admin_account")
+      return reply.code(403).send({ error: "interactive_admin_required" });
+    if (env.telegramBotToken && (!botName || botName.until < Date.now()))
+      botName = {
+        until: Date.now() + 60_000,
+        name: new TelegramBotApiClient(env.telegramBotToken).getMe().then(
+          (b) => b.username ?? null,
+          () => null,
+        ),
+      };
+    return {
+      configured: Boolean(env.telegramBotToken),
+      botUsername: (await botName?.name) ?? null,
+      destinations: (await listHouseChats(pool)).rows,
+    };
+  });
+  const tgOp = z.discriminatedUnion("kind", [
+    z
+      .object({
+        kind: z.literal("preview"),
+        refs: z.array(z.string().trim().min(1).max(200)).min(1).max(12),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("add"),
+        refs: z.array(z.string().trim().min(1).max(200)).min(1).max(12),
+        confirmedIds: z
+          .array(z.string().regex(/^-?[1-9]\d{0,15}$/))
+          .min(1)
+          .max(12),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal("remove"),
+        id: z.string().regex(/^-?[1-9]\d{0,15}$/),
+      })
+      .strict(),
+  ]);
+  app.post(tgPath, { preHandler: adminOnly }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (request.adminActor?.kind !== "admin_account")
+      return reply.code(403).send({ error: "interactive_admin_required" });
+    const parsed = tgOp.safeParse(request.body);
+    if (!parsed.success)
+      return reply.code(400).send({ error: "invalid_destinations" });
+    const op = parsed.data;
+    if (op.kind === "remove") {
+      await pool.query(
+        "delete from house_telegram_destinations where chat_id=$1",
+        [op.id],
+      );
+      return { ok: true };
+    }
+    if (!env.telegramBotToken)
+      return reply.code(503).send({ error: "telegram_bot_not_configured" });
+    if (
+      !(await pool.query("select 1 from house_trader_account where singleton"))
+        .rowCount
+    )
+      return reply.code(409).send({ error: "create_trader_first" });
+    if (op.refs.some((x) => !houseChatRef(x)))
+      return reply
+        .code(400)
+        .send({ error: "use_group_username_link_or_numeric_chat_id" });
+    const chats = await Promise.all(
+      op.refs.map((x) => resolveHouseChat(env.telegramBotToken, x)),
+    );
+    if (chats.some((x) => !x))
+      return reply.code(422).send({
+        error: "chat_not_accessible",
+        unresolved: op.refs.filter((_, i) => !chats[i]),
+      });
+    const resolved = chats.flatMap((x) => (x ? [x] : []));
+    if (op.kind === "preview") return { chats: resolved };
+    if (
+      op.confirmedIds.length !== resolved.length ||
+      resolved.some((x, i) => x.id !== op.confirmedIds[i])
+    )
+      return reply
+        .code(409)
+        .send({ error: "destination_changed_preview_again" });
+    if (!(await addHouseChats(pool, resolved)))
+      return reply.code(400).send({ error: "maximum_12_destinations" });
+    return { ok: true };
+  });
   app.get(
     "/admin/openrouter/balances",
     { preHandler: adminOnly },

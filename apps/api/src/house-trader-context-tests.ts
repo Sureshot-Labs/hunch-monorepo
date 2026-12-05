@@ -7,6 +7,12 @@ import {
 } from "./services/openrouter-billing.js";
 import type { Account } from "./services/house-trader-store.js";
 import { scanHouseSignals } from "./services/house-trader-scan.js";
+import { recordHouseModelUsage } from "./services/house-trader-ai-usage.js";
+import {
+  houseChatRef,
+  renderHouseDigest,
+  resolveHouseChat,
+} from "./services/house-trader-telegram.js";
 
 const wallet = {
   settings: { ...houseTraderDefault, aiHistoryLimit: 1 },
@@ -133,6 +139,91 @@ const failed = await scanHouseSignals(scanAccount, clock + 60_000, async () => {
 });
 assert.equal(failed.signalScanStatus, "failed");
 assert.equal(failed.lastSignalScanAt, undefined);
+for (const input of [
+  "ExampleGroup",
+  "@examplegroup",
+  "https://t.me/ExampleGroup/",
+  "t.me/examplegroup",
+])
+  assert.equal(houseChatRef(input), "@examplegroup");
+for (const input of [
+  "https://t.me/+invite",
+  "https://evil.test/group",
+  "https://t.me/abcgroup/42",
+  "9007199254740992",
+  "0",
+])
+  assert.equal(houseChatRef(input), null);
+assert.equal(houseChatRef("-100123456789"), "-100123456789");
+assert.deepEqual(
+  await resolveHouseChat("fixture", "@examplegroup", async () =>
+    Response.json({
+      ok: true,
+      result: {
+        id: -1001,
+        title: "Example",
+        type: "supergroup",
+        invite_link: "sensitive",
+      },
+    }),
+  ),
+  { id: "-1001", title: "Example", type: "supergroup" },
+);
+assert.equal(
+  await resolveHouseChat("fixture", "123", async () =>
+    Response.json({ ok: true, result: { id: 42, type: "private" } }),
+  ),
+  null,
+);
+assert.equal(
+  await resolveHouseChat("fixture", "@personal", async () =>
+    Response.json({ ok: true, result: { id: 42, type: "private" } }),
+  ),
+  null,
+);
+const digest = renderHouseDigest(
+  [
+    {
+      recorded_at: new Date(),
+      action_id: "action-1",
+      title: "Example",
+      details: {
+        kind: "buy",
+        state: "filled",
+        side: "YES",
+        choice: "buy",
+        cost: "12",
+      },
+    },
+  ],
+  {
+    asOf: "2026-12-01",
+    pusdRaw: "1000000",
+    pnlUsd: "-0.25",
+    valuation: { openPositions: 2, pnlRaw: "495000", validUntil: "2020-01-01" },
+    aiChargedRaw: "12",
+    secret: "do-not-leak",
+  },
+  true,
+);
+assert.match(digest, /charged \$0\.000012/);
+assert.match(digest, /open P&L: n\/a/);
+assert(!digest.includes("do-not-leak"));
+const failingDb = {
+  query: async () => {
+    throw new Error("offline");
+  },
+};
+await recordHouseModelUsage(
+  failingDb,
+  "fixture",
+  {},
+  { action: "buy", reason: "supports_signal" },
+);
+await assert.rejects(
+  recordHouseModelUsage(failingDb, "fixture", { cost: 0.005 }, null),
+  /offline/,
+);
 console.log(
   "House context, memory cutoff, billing redaction and key selection passed",
 );

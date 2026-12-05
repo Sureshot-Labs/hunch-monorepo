@@ -195,7 +195,10 @@ export class TelegramBotApiClient implements SignalBotTelegramClient {
   }
 
   async getMe(): Promise<TelegramBotUser> {
-    const response = await fetch(`${this.baseUrl}/getMe`);
+    const response = await fetch(`${this.baseUrl}/getMe`, {
+      signal: AbortSignal.timeout(4500),
+      redirect: "error",
+    });
     const payload = (await response.json().catch(() => null)) as {
       ok?: boolean;
       result?: TelegramBotUser;

@@ -13,6 +13,7 @@ import {
 } from "./house-trader-store.js";
 import { readHouseContext } from "./house-trader-context.js";
 import { traderOpenRouterKey } from "./openrouter-billing.js";
+import { recordHouseModelUsage } from "./house-trader-ai-usage.js";
 
 const response = z
   .object({
@@ -146,18 +147,24 @@ export async function houseModel(
       );
     const body = (await request.json()) as {
       choices?: { message?: { content?: string } }[];
-      usage?: { cost?: number };
+      usage?: {
+        cost?: number;
+        prompt_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      };
     };
-    const cost = body.usage?.cost;
-    if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0)
-      await db.query(
-        `update house_trader_actions set result=result || jsonb_build_object('aiChargedRaw',$2::text) where id=$1`,
-        [job.id, Math.ceil(cost * 1e6).toString()],
-      );
-    return {
-      decision: response.parse(
+    let decision = null;
+    try {
+      decision = response.parse(
         JSON.parse(body.choices?.[0]?.message?.content ?? "null"),
-      ),
+      );
+    } catch {
+      /* Still account for a billed malformed response. */
+    }
+    await recordHouseModelUsage(db, job.id, body.usage, decision);
+    if (!decision) return unavailable("ai_response_unavailable");
+    return {
+      decision,
       reason: null,
     };
   } catch {
