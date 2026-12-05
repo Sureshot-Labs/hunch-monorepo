@@ -21,6 +21,7 @@ import {
 } from "../../../admin-merge-user-core.js";
 import { pool } from "../../../db.js";
 import { AuthService } from "../../../auth.js";
+import { getCopyAttributionStatus } from "../../../services/social-copy.js";
 import { storeExecutionInTransaction } from "../../../repos/executions-repo.js";
 import { storeOrderInTransaction } from "../../../repos/orders-repo.js";
 import {
@@ -8270,7 +8271,7 @@ async function testTransactionalPersistenceContracts(): Promise<void> {
 }
 
 async function testFundedLimitlessReconciliation(
-  scenario: "race" | "delayed",
+  scenario: "race" | "delayed" | "legacy-timeout",
 ): Promise<void> {
   const setup = await pool.connect();
   let userId = "";
@@ -8285,7 +8286,7 @@ async function testFundedLimitlessReconciliation(
   let eventId = "";
   let marketId = "";
   let tokenId = "";
-  const clientOrderId = opaque("limitless-client-order");
+  const clientOrderId = `hunch-${crypto.randomUUID().replaceAll("-", "")}`;
   let retainedSubmission: RetainedLimitlessClobSubmission | undefined;
   try {
     try {
@@ -8465,7 +8466,7 @@ async function testFundedLimitlessReconciliation(
         takerAmount: "1",
         expiration: "0",
         nonce: "0",
-        feeRateBps: "0",
+        feeRateBps: scenario === "legacy-timeout" ? "300" : "0",
         side: "0",
         signatureType: "0",
       };
@@ -8474,7 +8475,7 @@ async function testFundedLimitlessReconciliation(
         context: buildLimitlessClobSubmissionContext(
           `0x${"2".repeat(40)}`,
           signedFields,
-          `0x${"3".repeat(40)}`,
+          scenario === "legacy-timeout" ? undefined : `0x${"3".repeat(40)}`,
         ),
       };
       assert.equal(
@@ -8500,7 +8501,14 @@ async function testFundedLimitlessReconciliation(
         reservationId,
         attemptId,
         claimToken: claim.attempt.claimToken,
-        limitlessClobSubmission: retainedSubmission,
+        ...(scenario === "legacy-timeout"
+          ? {
+              limitlessLegacyRecovery: {
+                signer: signedFields.signer,
+                orderStructHash,
+              },
+            }
+          : { limitlessClobSubmission: retainedSubmission }),
       });
       const replay = await claimFundingTradeAttemptInTransaction(setup, {
         ...claimInput,
@@ -8544,6 +8552,96 @@ async function testFundedLimitlessReconciliation(
         }),
         { recoveryState: "missing" },
       );
+      if (scenario === "legacy-timeout") {
+        const noteId = crypto.randomUUID();
+        const copyId = crypto.randomUUID();
+        const instrument = {
+          venue: "limitless",
+          marketId,
+          tokenId,
+          outcome: "YES",
+          generation: "fixture-legacy",
+          expiry: null,
+        };
+        await setup.query(
+          `insert into ai_notes(id,note_key,note_type,title,description,producer_type,producer_run_id,source_kind,source_id,metrics,lineage)
+           values($1::uuid,$1::text,'signal','Copy','Fixture','holder_research','fixture','market',$2,'{}','{}')`,
+          [noteId, marketId],
+        );
+        await setup.query(
+          `insert into copy_attributions(copier_user_id,source_ai_note_id,idempotency_key,
+             payload_hash,prepared_fingerprint,provider_reference,source_snapshot,instrument,submission_started_at)
+           values($1,$2,$3,$3,$3,$4,$5,$6,clock_timestamp())`,
+          [
+            userId,
+            noteId,
+            copyId,
+            `limitless:clob:8453:${clientOrderId}`,
+            {
+              submission: {
+                orderType: "FOK",
+                limitlessClob: retainedSubmission,
+              },
+            },
+            instrument,
+          ],
+        );
+        const status = () => getCopyAttributionStatus(setup, userId, copyId);
+        assert.equal((await status())?.state, "pending");
+        const ambiguous = await recordFundingTradeAttemptOutcomeInTransaction(
+          setup,
+          {
+            userId,
+            attemptId,
+            outcome: "ambiguous",
+            broadcastMayHaveOccurred: true,
+            externalReference: clientOrderId,
+            errorCode: "limitless_submit_state_unknown",
+            now: new Date(Date.now() - 6 * 60_000),
+          },
+        );
+        assert.equal(
+          await fetchFundingLimitlessClobSubmission(setup, ambiguous),
+          undefined,
+        );
+        assert.equal((await status())?.state, "pending");
+        await proveAmbiguousLimitlessTradeAttemptAbsentInTransaction(setup, {
+          userId,
+          attemptId,
+          clientOrderId,
+          expectedClaimToken: ambiguous.claimToken,
+          minimumAgeMs: 5 * 60_000,
+          operationSupportMetadataPatch: {
+            limitlessTradeAbsenceProof: {
+              clientOrderId,
+              providerStatus: "not_found",
+            },
+          },
+        });
+        assert.deepEqual(
+          await readLimitlessFundedOrderStatus(setup, {
+            userId,
+            attemptId,
+            signer: signedFields.signer,
+          }),
+          { recoveryState: "failed" },
+        );
+        // Historical attempts did not save the new recovery marker.
+        await setup.query(
+          "update funding_operations set support_metadata=support_metadata-$2::text, version=version+1 where id=$1",
+          [operationId, `limitlessLegacyClobRecoveryV1:${attemptId}`],
+        );
+        const recovered = await status();
+        assert.equal(recovered?.state, "failed");
+        assert.equal(recovered?.executionStatus, "failed");
+        assert.equal(recovered?.purchaseRef, null);
+        await setup.query(
+          "update copy_attributions set instrument=$2 where idempotency_key=$1",
+          [copyId, { ...instrument, marketId: "limitless:other-market" }],
+        );
+        assert.equal((await status())?.state, "pending");
+        return;
+      }
       assert.equal(
         await recoverFundingTradeAttemptForOrderInTransaction(setup, {
           userId,
@@ -10151,6 +10249,10 @@ console.log(
 await testFundedLimitlessReconciliation("delayed");
 console.log(
   "[funding-persistence-integration-tests] ok accepted Limitless DELAYED accelerates the exact read without releasing funding",
+);
+await testFundedLimitlessReconciliation("legacy-timeout");
+console.log(
+  "[funding-persistence-integration-tests] ok funded legacy timeout recovery and historical Copy status",
 );
 await testFundedLimitlessReconciliation("race");
 console.log(

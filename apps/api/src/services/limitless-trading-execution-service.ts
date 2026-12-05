@@ -4319,11 +4319,26 @@ export async function submitLimitlessClientSignedOrder(input: {
     attempt: Awaited<
       ReturnType<typeof claimCurrentFundingTradeAttempt>
     >["attempt"],
-  ) =>
-    (await fetchFundingLimitlessClobSubmission(input.pool, attempt)) !==
-    undefined
+  ) => {
+    if (
+      (await fetchFundingLimitlessClobSubmission(input.pool, attempt)) !==
+      undefined
+    )
+      return fundedPending(attempt.id);
+    if (input.body.orderType !== "FOK" || !attempt.broadcastMayHaveOccurred)
+      return null;
+    const orderStructHash = limitlessClobOrderStructHash(orderForUpstream);
+    if (!orderStructHash) return null;
+    const recoveryId = await findLimitlessFundedRecoveryId(input.pool, {
+      userId: input.userId,
+      signer,
+      reservationId: attempt.reservationId,
+      orderStructHash,
+    });
+    return recoveryId === `hunch-funded-${attempt.id}`
       ? fundedPending(attempt.id)
       : null;
+  };
 
   let collateralBuy: LimitlessCollateralBuyCheck | null = null;
   if (
@@ -4731,10 +4746,12 @@ export async function submitLimitlessClientSignedOrder(input: {
   );
   // Only advertise status for a Copy that crossed its durable submit fence.
   // The key may be server-generated when the client did not supply one.
-  const copyRecovery = () =>
-    copyKey && isFrozenCollateralFok ? { copyIdempotencyKey: copyKey } : {};
   let journalId: string | null = null;
   let recoverableFundedAttemptId: string | null = null;
+  const copyRecovery = () =>
+    copyKey && (isFrozenCollateralFok || recoverableFundedAttemptId)
+      ? { copyIdempotencyKey: copyKey }
+      : {};
   const pendingOrder = (): LimitlessClientSignedOrderResult => {
     if (recoverableFundedAttemptId) {
       const result = fundedPending(recoverableFundedAttemptId);
@@ -4873,6 +4890,10 @@ export async function submitLimitlessClientSignedOrder(input: {
     }
   }
   if (fundingReservation && fundingTradeAttemptId && fundingTradeClaimToken) {
+    const legacyOrderStructHash =
+      input.body.orderType === "FOK" && !retainedCollateralSubmission
+        ? limitlessClobOrderStructHash(orderForUpstream)
+        : null;
     try {
       await markFundingTradeAttemptSubmissionStarted(input.pool, {
         userId: input.userId,
@@ -4884,8 +4905,14 @@ export async function submitLimitlessClientSignedOrder(input: {
           input.body.orderType === "FOK"
             ? retainedCollateralSubmission
             : undefined,
+        limitlessLegacyRecovery: legacyOrderStructHash
+          ? { signer, orderStructHash: legacyOrderStructHash }
+          : undefined,
       });
-      if (isFrozenCollateralFok && retainedCollateralSubmission)
+      if (
+        (isFrozenCollateralFok && retainedCollateralSubmission) ||
+        legacyOrderStructHash
+      )
         recoverableFundedAttemptId = fundingTradeAttemptId;
     } catch (error) {
       // The Copy fence was persisted, but no provider placement was attempted.
