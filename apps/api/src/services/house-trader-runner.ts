@@ -442,8 +442,14 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
         shown.set(pos.id, { ...old, balanceUnavailable: true });
     }
   }
-  const balance = await wallet.balance(a.deposit_wallet);
-  const controllerBalance = await wallet.balance(wallet.key.address);
+  const [balance, controllerBalance, controllerPolRaw] = await Promise.all([
+    wallet.balance(a.deposit_wallet),
+    wallet.balance(wallet.key.address),
+    wallet.provider.getBalance(wallet.key.address).then(
+      (n) => n.toString(),
+      () => null,
+    ),
+  ]);
   const {
     rows: [totals],
   } = await pool.query(
@@ -489,6 +495,7 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
         collateral: wallet.collateral,
         chainId: 137,
         controllerPusdRaw: controllerBalance.toString(),
+        controllerPolRaw,
         positions: [...shown]
           .filter(([id]) => trackedIds.has(id))
           .map(([, value]) => value),

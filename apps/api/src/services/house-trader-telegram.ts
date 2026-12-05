@@ -88,16 +88,15 @@ const txt = (x: unknown, n = 70) =>
     : "";
 const obj = (x: unknown): Record<string, unknown> =>
   x && typeof x === "object" ? (x as Record<string, unknown>) : {};
-const raw = (x: unknown) => {
-  if (typeof x !== "string" || !/^[-]?\d{1,40}$/.test(x)) return "n/a";
+const raw = (x: unknown, decimals = 6) => {
+  if (typeof x !== "string" || !/^[-]?\d{1,78}$/.test(x)) return "n/a";
   const v = BigInt(x),
     abs = v < 0n ? -v : v;
-  const frac = String(abs % 1000000n)
-    .padStart(6, "0")
+  const divisor = 10n ** BigInt(decimals);
+  const frac = String(abs % divisor)
+    .padStart(decimals, "0")
     .replace(/0+$/, "");
-  return (
-    (v < 0n ? "-" : "") + String(abs / 1000000n) + (frac ? "." + frac : "")
-  );
+  return (v < 0n ? "-" : "") + String(abs / divisor) + (frac ? "." + frac : "");
 };
 type Entry = {
   recorded_at: Date;
@@ -146,6 +145,7 @@ export function renderHouseDigest(
       " pUSD · Committed risk budget: " +
       raw(s.reservedRaw) +
       " pUSD",
+    "Withdrawal gas (controller): " + raw(s.controllerPolRaw, 18) + " POL",
     "Realized P&L: " +
       (txt(s.pnlUsd) || "n/a") +
       " pUSD · Est. open P&L: " +
