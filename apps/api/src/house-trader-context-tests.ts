@@ -209,6 +209,11 @@ const digest = renderHouseDigest(
 assert.match(digest, /charged \$0\.000012/);
 assert.match(digest, /open P&L: n\/a/);
 assert(!digest.includes("do-not-leak"));
+assert.match(digest, /controller\): n\/a POL/);
+assert.match(
+  renderHouseDigest([], { controllerPolRaw: "12345000000000001" }, false),
+  /controller\): 0\.012345000000000001 POL/,
+);
 const failingDb = {
   query: async () => {
     throw new Error("offline");
