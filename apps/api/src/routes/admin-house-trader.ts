@@ -20,6 +20,7 @@ import { env } from "../env.js";
 import {
   account,
   confirmHousePreview,
+  requestHouseSetupCheck,
   enqueue,
   houseAdminActivitySql,
   type Action,
@@ -270,11 +271,14 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
             input.revision !== current.revision
           )
             return { error: "trader_not_ready" };
-          if (!current.active)
+          if (!current.active) {
+            if (!(await requestHouseSetupCheck(db, current, adminId)))
+              return { error: "wallet_setup_retry_not_available" };
             await db.query(
               `update house_trader_account set active=true,revision=revision+1,
                cursor_at=clock_timestamp(),cursor_id='ffffffff-ffff-ffff-ffff-ffffffffffff' where singleton`,
             );
+          }
           return { ok: true };
         case "pause":
           if (current.active)
@@ -283,15 +287,7 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
             );
           return { ok: true };
         case "retry_wallet_setup": {
-          if (current.deposit_wallet) return { error: "wallet_already_ready" };
-          const retried = await db.query(
-            `update house_trader_actions set state='queued',claim_token=null,reference=null,result='{}',
-              reason='wallet_setup_retry',updated_at=now()
-              where account_user_id=$1 and action_key='setup' and state='review'
-                and reason in ('wallet_creation_retry_required','wallet_approvals_retry_required')`,
-            [current.user_id],
-          );
-          return retried.rowCount === 1
+          return (await requestHouseSetupCheck(db, current, adminId))
             ? { ok: true }
             : { error: "wallet_setup_retry_not_available" };
         }

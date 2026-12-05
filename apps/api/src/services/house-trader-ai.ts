@@ -35,6 +35,7 @@ export async function houseModel(
   position: "entry" | "exit",
   facts: Record<string, unknown>,
   exitBasis?: HouseExitBasis,
+  bookExpiresAt?: string,
 ) {
   const unavailable = (reason: string) => ({ decision: null, reason });
   const key = traderOpenRouterKey(env.openRouterKey, env.houseOpenRouterKey);
@@ -43,10 +44,17 @@ export async function houseModel(
   if (!a?.active || !a.settings || a.revision !== job.revision)
     return unavailable("ai_strategy_changed");
   const shared = await readHouseContext(db, a);
+  const bookFresh = () => Date.parse(bookExpiresAt ?? "") > Date.now();
+  if (!bookFresh()) return unavailable("stale_orderbook");
   // Keep the reservation after ambiguous failures; the request may be billed.
   const allowance = 25_000n;
   const failed = await reserveHouseModelCost(db, job, allowance, exitBasis);
   if (failed) return unavailable(failed);
+  if (!bookFresh()) {
+    // No HTTP request was made: release precisely this job's reservation.
+    await recordHouseModelUsage(db, job.id, { cost: 0 }, null);
+    return unavailable("stale_orderbook");
+  }
   try {
     const request = await fetch(
       "https://openrouter.ai/api/v1/chat/completions",

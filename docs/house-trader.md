@@ -160,3 +160,7 @@ funding → one minimal entry → reconcile the order and finalize fills → exa
 exit or redemption → withdraw pUSD to the confirmed destination. Inspect both wallet
 balances and actual transaction receipts. Do not scale up based on gross
 historical signal results.
+
+Start queues an on-chain permission check for the existing wallet. An operator can also use **Check & repair wallet permissions**; a missing finalized approval may require an allowlisted relayer batch. An ambiguous submitted setup is observed, not sent again. No-chase (0 adverse entry bps) limits the signed per-share BUY price to the original signal ask; it cannot guarantee a fill.
+
+Closed or expired markets without a catalog winner are checked against the finalized Polygon oracle. V2 redemption specifies the tracked number of shares. V1 adapters redeem a whole condition: the worker requires exactly its recorded inventory and no sibling at preflight. It cannot atomically prevent somebody sending extra shares between that read and the relayer transaction. Any payout stays in the same dedicated wallet; inconsistent tracked burn or proceeds require reconciliation. A losing V1 position is only written off on a finalized zero numerator, not on a rounded estimate. Never mix third-party assets into this wallet.

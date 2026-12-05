@@ -3,6 +3,7 @@ import type { Pool } from "@hunch/infra";
 import { ethers } from "ethers";
 import {
   adverseEntry,
+  houseBuySlippage,
   costBasisForShares,
   priceExit,
   usdRaw,
@@ -31,6 +32,7 @@ import type { HouseWallet } from "./house-trader-wallet.js";
 import { signHouseOrder } from "./polymarket-order-signature.js";
 import {
   assertPolymarketFokDepth,
+  exactPolymarketBook,
   signedFokFeeStillCovered,
   calculatePolymarketQuote,
   findMaxPolymarketMarketBuyUsdDetailed,
@@ -102,6 +104,15 @@ export async function contextFor(
     freshBook: true,
   });
   const instrument = context.assetContext;
+  if (
+    instrument &&
+    !exactPolymarketBook(context.bookSnapshot?.payload, instrument)
+  )
+    throw new PolymarketQuoteError(
+      502,
+      "Book does not identify this asset",
+      "invalid_orderbook",
+    );
   if (
     !instrument ||
     instrument.marketId !== job.market_id ||
@@ -337,7 +348,7 @@ export async function assertHouseFokBeforeSubmit(
     return Number.isFinite(expires) && expires > Date.now();
   };
   const current = isFresh(context) ? context : await refresh();
-  if (!isFresh(current))
+  if (!current.bookSnapshot || !isFresh(current))
     throw new PolymarketQuoteError(
       502,
       "Orderbook expired before submission",
@@ -357,6 +368,7 @@ export async function assertHouseFokBeforeSubmit(
       "fee_unavailable",
     );
   assertPolymarketFokDepth(current.orderbook, quote);
+  return current.bookSnapshot.expiresAt;
 }
 
 export async function doTrade(
@@ -407,17 +419,26 @@ export async function doTrade(
     : "manual_sell";
   if (side === "BUY") {
     const balance = await wallet.balance(a.deposit_wallet);
+    const policyForBook = (book: typeof context) => ({
+      ...policy,
+      slippageBps: houseBuySlippage(
+        book.orderbook.asks,
+        Number(job.request.entry),
+        policy,
+      ),
+    });
     let size = usdRaw(policy.fixedBuyUsd);
     let buyAtDecision: ReturnType<typeof decisionBuyTerms> | null = null;
     if (policy.aiEntry) {
       const oldBook = context;
+      const decisionPolicy = policyForBook(oldBook);
       const atBudget = (budget: bigint) =>
         quotePolymarketMarketBuyWithinBudget({
           context: oldBook,
           tokenId: token,
           budgetRaw: budget,
           executableFundsRaw: budget,
-          slippageBps: policy.slippageBps,
+          slippageBps: decisionPolicy.slippageBps,
           minimumNominalRaw: 1_000_000n,
         });
       const min = usdRaw(policy.minAiBuyUsd);
@@ -441,7 +462,7 @@ export async function doTrade(
           const sample = atBudget(budget);
           if (
             adverseEntry(
-              sample.price,
+              Number(sample.makerAmount) / Number(sample.takerAmount),
               Number(job.request.entry),
               policy.maxAdverseBps,
             )
@@ -466,7 +487,13 @@ export async function doTrade(
         ceiling > min &&
         buyExamples.some((e) => e.reason === "no_liquidity")
       ) {
-        const funded = thinHouseBuyBudget(oldBook, token, ceiling, min, policy);
+        const funded = thinHouseBuyBudget(
+          oldBook,
+          token,
+          ceiling,
+          min,
+          decisionPolicy,
+        );
         if (funded !== null && !budgets.includes(funded))
           buyExamples.push(evaluate(funded));
       }
@@ -505,6 +532,8 @@ export async function doTrade(
           closesAt: job.request.closesAt,
           evidence: await evidenceFor(pool, job.market_id, job.event_id),
         },
+        undefined,
+        context.bookSnapshot?.expiresAt,
       );
       if (!model || model.action !== "buy")
         return finish(pool, job, "skipped", model?.reason ?? unavailable);
@@ -517,7 +546,8 @@ export async function doTrade(
       const capacityReason = houseBuyCapReason(usage, size);
       if (capacityReason) return finish(pool, job, "skipped", capacityReason);
       buyAtDecision =
-        samples.get(size) ?? decisionBuyTerms(oldBook, token, size, policy);
+        samples.get(size) ??
+        decisionBuyTerms(oldBook, token, size, decisionPolicy);
       decisionReason = model.reason;
       ({ context, instrument } = await contextFor(pool, job));
     }
@@ -526,7 +556,7 @@ export async function doTrade(
       tokenId: token,
       budgetRaw: size,
       executableFundsRaw: size < balance ? size : balance,
-      slippageBps: policy.slippageBps,
+      slippageBps: policyForBook(context).slippageBps,
       minimumNominalRaw: 1_000_000n,
     });
     const signedPrice = Number(quote.makerAmount) / Number(quote.takerAmount);
@@ -624,6 +654,7 @@ export async function doTrade(
           evidence,
         },
         houseExitBasis(evidence, Number((sellNet(full) * 10000n) / available)),
+        context.bookSnapshot?.expiresAt,
       );
       if (!model || model.action !== "sell")
         return finish(pool, job, "skipped", model?.reason ?? unavailable);
@@ -732,12 +763,13 @@ export async function doTrade(
         }))
       )
         throw new Error("venue_disabled");
-      await assertHouseFokBeforeSubmit(
+      const bookExpiresAt = await assertHouseFokBeforeSubmit(
         context,
         quote,
         async () => (await contextFor(pool, job, instrument)).context,
       );
       await boundary(pool, job, hash, {
+        bookExpiresAt,
         decisionReason,
         quotePrice: quote.price,
         makerRaw: quote.makerAmount,

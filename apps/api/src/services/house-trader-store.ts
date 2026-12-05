@@ -1,4 +1,5 @@
 import { tx, type Pool } from "@hunch/infra";
+import { randomUUID } from "node:crypto";
 import type { DbQuery } from "../db.js";
 import type {
   HouseAiExitAttempt,
@@ -125,6 +126,50 @@ export async function enqueue(
   );
 }
 
+export async function latestHouseSetup(db: DbQuery, userId: string) {
+  return (
+    await db.query<Pick<Action, "id" | "state" | "reason">>(
+      "select id,state,reason from house_trader_actions where account_user_id=$1 and kind='setup' order by created_at desc,id desc limit 1",
+      [userId],
+    )
+  ).rows[0];
+}
+
+/** Call with the singleton account locked. Never clear or replace an uncertain submission. */
+export async function requestHouseSetupCheck(
+  db: DbQuery,
+  a: Account,
+  adminId: string,
+) {
+  const last = await latestHouseSetup(db, a.user_id);
+  if (
+    last &&
+    ["queued", "working", "submitting", "submitted"].includes(last.state)
+  )
+    return true;
+  if (last?.state === "review") {
+    if (
+      ![
+        "wallet_creation_retry_required",
+        "wallet_approvals_retry_required",
+      ].includes(last.reason ?? "")
+    )
+      return false;
+    await db.query(
+      "update house_trader_actions set state='queued',claim_token=null,reference=null,result='{}',reason='wallet_setup_retry',updated_at=now() where id=$1 and state='review'",
+      [last.id],
+    );
+    return true;
+  }
+  if (!a.deposit_wallet) return false;
+  await enqueue(db, a, {
+    key: `wallet-check:${randomUUID()}`,
+    kind: "setup",
+    request: { adminId, verifyExisting: true },
+  });
+  return true;
+}
+
 export async function finish(
   db: DbQuery,
   job: Action,
@@ -158,6 +203,11 @@ export async function boundary(
       const reason = await houseBuyEligibility(db, a, job);
       if (reason) throw new Error(reason);
     }
+    if (job.kind === "buy" || job.kind === "sell") {
+      const setup = await latestHouseSetup(db, a.user_id);
+      if (setup && setup.state !== "done")
+        throw new Error("wallet_setup_pending");
+    }
     if (
       (job.kind === "withdraw" ||
         (job.kind === "sell" && job.request.automatic !== true)) &&
@@ -168,9 +218,16 @@ export async function boundary(
       `update house_trader_actions set state='submitting',reference=$2,committed_at=now(),
         result=result || $3::jsonb,updated_at=now() where id=$1 and state='working'
           and reference is null and claim_token=$4::uuid
+          and ($5::timestamptz is null or clock_timestamp()<$5)
           and (kind<>'buy' or budget_raw>0)`,
-      [job.id, reference, extra, job.claim_token],
+      [job.id, reference, extra, job.claim_token, extra.bookExpiresAt ?? null],
     );
+    if (
+      rowCount !== 1 &&
+      typeof extra.bookExpiresAt === "string" &&
+      Date.parse(extra.bookExpiresAt) <= Date.now()
+    )
+      throw new Error("stale_orderbook");
     if (rowCount !== 1) throw new Error("submission_already_claimed");
   });
 }

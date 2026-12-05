@@ -363,6 +363,26 @@ export function extractOrderbookSummary(
   return { bids, asks, tickSize, minOrderSize, negRisk };
 }
 
+/** House orders require the CLOB's own asset identity, not only the requested URL. */
+export function exactPolymarketBook(
+  payload: unknown,
+  asset: PolymarketAssetContext,
+) {
+  if (!isRecord(payload)) return false;
+  const raw = isRecord(payload.data) ? payload.data : payload;
+  if (raw.asset_id !== asset.assetId) return false;
+  if (raw.market == null) return true;
+  if (typeof raw.market !== "string") return false;
+  const condition = asset.conditionId.toLowerCase(),
+    reported = raw.market.toLowerCase();
+  return (
+    reported === condition ||
+    (asset.protocolVersion === "v2" &&
+      /^0x[0-9a-f]{62}$/.test(reported) &&
+      reported + "00" === condition)
+  );
+}
+
 function findBestBid(bids: Array<{ price: number }>): number | null {
   let best: number | null = null;
   for (const bid of bids) {
@@ -1610,14 +1630,21 @@ export function quotePolymarketMarketBuyWithinBudget(inputs: {
     (inputs.minimumNominalRaw == null ||
       BigInt(nominal.makerAmount) >= inputs.minimumNominalRaw)
   ) {
-    if (!hasAvailableAskDepthForBuy(inputs.context.orderbook, nominal, true)) {
+    if (hasAvailableAskDepthForBuy(inputs.context.orderbook, nominal, true))
+      return nominal;
+    // At zero slippage, rounding the shares can put the signed limit just
+    // below the ask. Retry the exact representable notional step, never a worse price.
+    if (
+      inputs.slippageBps !== 0 ||
+      Number(nominal.makerAmount) / Number(nominal.takerAmount) >=
+        (findBestAsk(inputs.context.orderbook.asks) ?? 0)
+    ) {
       throw new PolymarketQuoteError(
         400,
         "Insufficient liquidity within the slippage limit",
         "no_liquidity",
       );
     }
-    return nominal;
   }
   const result = findMaxPolymarketMarketBuyUsdDetailed({
     ...inputs,

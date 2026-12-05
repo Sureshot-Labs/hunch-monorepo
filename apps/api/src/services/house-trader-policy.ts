@@ -30,7 +30,7 @@ export const houseTraderPolicy = z
     signalAgeMinutes: z.number().int().min(1).max(120),
     minCloseMinutes: z.number().int().min(0).max(10080),
     maxCloseMinutes: z.number().int().min(1).max(43200),
-    maxAdverseBps: bps,
+    maxAdverseBps: z.number().int().min(0).max(10_000),
     slippageBps: bps.max(500),
     takeProfitBps: bps.nullable(),
     stopLossBps: bps.nullable(),
@@ -120,7 +120,7 @@ export const houseTraderDefault: HouseTraderPolicy = {
   signalAgeMinutes: 30,
   minCloseMinutes: 5,
   maxCloseMinutes: 10080,
-  maxAdverseBps: 200,
+  maxAdverseBps: 0,
   slippageBps: 100,
   takeProfitBps: null,
   stopLossBps: null,
@@ -149,6 +149,26 @@ export function adverseEntry(ask: number, entry: number, bps: number): boolean {
     ask <= 0 ||
     ask >= 1 ||
     (ask - entry) * 10000 > bps + 1e-8
+  );
+}
+/** New no-chase pilot: don't widen a valid ask beyond the published price.
+ * The final maker/taker ratio is checked separately after sizing/rounding.
+ * Previously saved nonzero tolerances retain their existing quoting behavior. */
+export function houseBuySlippage(
+  asks: ReadonlyArray<{ price: number }>,
+  entry: number,
+  policy: Pick<HouseTraderPolicy, "slippageBps" | "maxAdverseBps">,
+) {
+  if (policy.maxAdverseBps !== 0) return policy.slippageBps;
+  const best = asks.reduce(
+    (n, x) => (x.price > 0 && x.price < n ? x.price : n),
+    Infinity,
+  );
+  if (!Number.isFinite(best) || !Number.isFinite(entry) || entry <= best)
+    return 0;
+  return Math.min(
+    policy.slippageBps,
+    Math.max(0, Math.floor((entry / best - 1) * 10000 + 1e-8)),
   );
 }
 

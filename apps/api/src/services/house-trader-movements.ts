@@ -94,6 +94,8 @@ export async function setupHouse(
 ) {
   await setController(pool, a, wallet);
   const dw = await wallet.inspect();
+  if (a.deposit_wallet && (!dw.deployed || a.deposit_wallet !== dw.address))
+    throw new Error("deposit_wallet_changed");
   if (!dw.deployed) {
     const tries =
       typeof job.result.deployTries === "number" ? job.result.deployTries : 0;
@@ -141,8 +143,6 @@ export async function setupHouse(
       relayerId: response.transactionID ?? null,
     });
   }
-  if (a.deposit_wallet && a.deposit_wallet !== dw.address)
-    throw new Error("deposit_wallet_changed");
   const finalized = await wallet.provider.getBlock("finalized");
   if (
     !finalized ||
@@ -157,9 +157,17 @@ export async function setupHouse(
     dw.address,
     finalized.number,
   );
-  const approvals = missingAtFinality.length
-    ? await wallet.approvals(dw.address)
-    : [];
+  const approvals = await wallet.approvals(dw.address);
+  if (
+    job.state === "working" &&
+    approvals.some(
+      (call) =>
+        !missingAtFinality.some(
+          (final) => final.target === call.target && final.data === call.data,
+        ),
+    )
+  )
+    return;
   // An approval seen at latest but not yet finalized must not be sent twice.
   if (missingAtFinality.length && !approvals.length) return;
   if (approvals.length) {

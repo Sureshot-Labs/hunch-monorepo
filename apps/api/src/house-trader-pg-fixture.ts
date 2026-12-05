@@ -4,6 +4,8 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import {
   account,
+  latestHouseSetup,
+  requestHouseSetupCheck,
   boundary,
   confirmHousePreview,
   enqueue,
@@ -23,6 +25,11 @@ import {
   type Action,
 } from "./services/house-trader-store.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
+import {
+  houseQueuedWorkSql,
+  housePositionMarketSql,
+  houseClaimConflictSql,
+} from "./services/house-trader-work-sql.js";
 import {
   originalHouseSignal,
   recentHouseEvidenceSql,
@@ -372,7 +379,15 @@ try {
     "update unified_markets set close_time=now()+interval '2 hours' where id=$1",
     [winner.market_id],
   );
-  await boundary(db, winner, "fixture-hash");
+  await assert.rejects(
+    boundary(db, winner, "expired-book", {
+      bookExpiresAt: "2000-01-01T00:00:00.000Z",
+    }),
+    /stale_orderbook/,
+  );
+  await boundary(db, winner, "fixture-hash", {
+    bookExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
   await assert.rejects(
     boundary(db, winner, "duplicate"),
     /submission_already_claimed/,
@@ -1068,6 +1083,47 @@ try {
       fixturePosition,
     ]),
   });
+  await db.query(
+    "alter table unified_markets add column resolved_outcome text",
+  );
+  assert.equal(
+    (await db.query(housePositionMarketSql, ["polymarket:1"])).rows.length,
+    1,
+  );
+  const readyAccount = await account(db);
+  assert.ok(readyAccount);
+  await requestHouseSetupCheck(db, readyAccount, "fixture");
+  const setupCheck = await latestHouseSetup(db, user);
+  assert.ok(setupCheck);
+  await requestHouseSetupCheck(db, readyAccount, "fixture");
+  assert.equal((await latestHouseSetup(db, user))?.id, setupCheck.id);
+  assert.equal(
+    (await db.query(houseQueuedWorkSql, [user, false])).rows.some(
+      (row) => row.kind === "buy" || row.kind === "sell",
+    ),
+    false,
+  );
+  await db.query(
+    "update house_trader_actions set state='submitted',reference='batch:4:5' where id=$1",
+    [setupCheck.id],
+  );
+  assert.equal(
+    (await db.query(houseClaimConflictSql, [user, "sell", "101"])).rowCount,
+    1,
+  );
+  await requestHouseSetupCheck(db, readyAccount, "fixture");
+  assert.equal((await latestHouseSetup(db, user))?.state, "submitted");
+  await db.query(
+    "update house_trader_actions set state='review',reason='wallet_approvals_retry_required' where id=$1",
+    [setupCheck.id],
+  );
+  assert.ok(await requestHouseSetupCheck(db, readyAccount, "fixture"));
+  assert.equal((await latestHouseSetup(db, user))?.state, "queued");
+  await db.query("update house_trader_actions set state='done' where id=$1", [
+    setupCheck.id,
+  ]);
+  assert.ok(await requestHouseSetupCheck(db, readyAccount, "fixture"));
+  assert.notEqual((await latestHouseSetup(db, user))?.id, setupCheck.id);
 } finally {
   await db.end();
 }

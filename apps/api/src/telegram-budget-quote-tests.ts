@@ -45,6 +45,16 @@ function context(
 }
 
 let count = 0;
+const exactBudget = quotePolymarketMarketBuyWithinBudget({
+  context: context(0.52, 0.01, 0),
+  tokenId: "token",
+  budgetRaw: 1500000n,
+  executableFundsRaw: 1500000n,
+  minimumNominalRaw: 1000000n,
+  slippageBps: 0,
+});
+assert.equal(exactBudget.makerAmount, "1430000");
+assert.equal(exactBudget.takerAmount, "2750000");
 for (const tick of [0.001, 0.01]) {
   for (const price of [tick, 0.1, 0.33, 0.5, 0.53, 1 - tick]) {
     for (const rate of [0, 0.05, 0.07]) {
