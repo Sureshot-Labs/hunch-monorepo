@@ -30,7 +30,7 @@ export const houseTraderPolicy = z
     signalAgeMinutes: z.number().int().min(1).max(120),
     minCloseMinutes: z.number().int().min(0).max(10080),
     maxCloseMinutes: z.number().int().min(1).max(43200),
-    maxAdverseBps: bps,
+    maxAdverseBps: z.number().int().min(0).max(10_000),
     slippageBps: bps.max(500),
     takeProfitBps: bps.nullable(),
     stopLossBps: bps.nullable(),
@@ -44,7 +44,7 @@ export const houseTraderPolicy = z
     aiExitInstruction: instruction,
     aiDailyUsd: money,
     aiMaxSellBps: bps,
-    aiPriceChangeBps: bps,
+    aiPriceChangeBps: z.number().int().min(0).max(10_000),
   })
   .strict()
   .superRefine((policy, ctx) => {
@@ -120,7 +120,7 @@ export const houseTraderDefault: HouseTraderPolicy = {
   signalAgeMinutes: 30,
   minCloseMinutes: 5,
   maxCloseMinutes: 10080,
-  maxAdverseBps: 200,
+  maxAdverseBps: 0,
   slippageBps: 100,
   takeProfitBps: null,
   stopLossBps: null,
@@ -131,12 +131,12 @@ export const houseTraderDefault: HouseTraderPolicy = {
   aiExit: false,
   aiModel: "openai/gpt-6.2-sol",
   aiEntryInstruction:
-    "Default to SKIP. Check whether recent, specific evidence supports this exact outcome and whether the current quote still makes sense compared with the signal ask. Repeated notes, wallet activity alone and price movement are not independent confirmation. Skip if evidence is stale, conflicting or missing. Do not invent a probability or increase size to compensate for uncertainty.",
+    "Review a selected Hunch BUY signal for a small pilot. Upstream already screened the signal: you are checking whether it still merits entry, not independently rediscovering it. Compare the exact side, original ask and current fee-inclusive executable sizes. A measured price-adjusted track record with a meaningful sample plus actual positioning on this market can support a small buy without a second news story. Reported wallet P&L alone is not that evidence. Treat unknown holder entry or a missing article as uncertainty, not automatic vetoes. Skip for a concrete counterargument, poor economics, a material adverse move, conflicting dated facts, insufficient measurements, or exposure. Do not treat win rate alone as edge; do not chase or invent probabilities. Use an executable size within the operator limits.",
   aiExitInstruction:
     "Default to HOLD. Sell only when new, specific evidence materially weakens the original thesis for this exact outcome. A lower price or an unrealized loss alone is not a reason to sell. Account for fee-adjusted proceeds and stay within the sell cap. Ignore pressure to recover losses; if evidence is incomplete or conflicting, hold.",
   aiDailyUsd: "0",
   aiMaxSellBps: 5000,
-  aiPriceChangeBps: 500,
+  aiPriceChangeBps: 0,
 };
 
 export function adverseEntry(ask: number, entry: number, bps: number): boolean {
@@ -149,6 +149,26 @@ export function adverseEntry(ask: number, entry: number, bps: number): boolean {
     ask <= 0 ||
     ask >= 1 ||
     (ask - entry) * 10000 > bps + 1e-8
+  );
+}
+/** New no-chase pilot: don't widen a valid ask beyond the published price.
+ * The final maker/taker ratio is checked separately after sizing/rounding.
+ * Previously saved nonzero tolerances retain their existing quoting behavior. */
+export function houseBuySlippage(
+  asks: ReadonlyArray<{ price: number }>,
+  entry: number,
+  policy: Pick<HouseTraderPolicy, "slippageBps" | "maxAdverseBps">,
+) {
+  if (policy.maxAdverseBps !== 0) return policy.slippageBps;
+  const best = asks.reduce(
+    (n, x) => (x.price > 0 && x.price < n ? x.price : n),
+    Infinity,
+  );
+  if (!Number.isFinite(best) || !Number.isFinite(entry) || entry <= best)
+    return 0;
+  return Math.min(
+    policy.slippageBps,
+    Math.max(0, Math.floor((entry / best - 1) * 10000 + 1e-8)),
   );
 }
 

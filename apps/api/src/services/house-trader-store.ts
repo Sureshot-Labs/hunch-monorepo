@@ -1,5 +1,10 @@
 import { tx, type Pool } from "@hunch/infra";
+import { randomUUID } from "node:crypto";
 import type { DbQuery } from "../db.js";
+import type {
+  HouseAiExitAttempt,
+  HouseExitBasis,
+} from "./house-trader-exit-retry.js";
 import {
   HOLDER_RESEARCH_PUBLICATION_DECISION_V1_METRICS_JSON,
   parseSignalPriceSnapshotV1,
@@ -121,6 +126,50 @@ export async function enqueue(
   );
 }
 
+export async function latestHouseSetup(db: DbQuery, userId: string) {
+  return (
+    await db.query<Pick<Action, "id" | "state" | "reason">>(
+      "select id,state,reason from house_trader_actions where account_user_id=$1 and kind='setup' order by created_at desc,id desc limit 1",
+      [userId],
+    )
+  ).rows[0];
+}
+
+/** Call with the singleton account locked. Never clear or replace an uncertain submission. */
+export async function requestHouseSetupCheck(
+  db: DbQuery,
+  a: Account,
+  adminId: string,
+) {
+  const last = await latestHouseSetup(db, a.user_id);
+  if (
+    last &&
+    ["queued", "working", "submitting", "submitted"].includes(last.state)
+  )
+    return true;
+  if (last?.state === "review") {
+    if (
+      ![
+        "wallet_creation_retry_required",
+        "wallet_approvals_retry_required",
+      ].includes(last.reason ?? "")
+    )
+      return false;
+    await db.query(
+      "update house_trader_actions set state='queued',claim_token=null,reference=null,result='{}',reason='wallet_setup_retry',updated_at=now() where id=$1 and state='review'",
+      [last.id],
+    );
+    return true;
+  }
+  if (!a.deposit_wallet) return false;
+  await enqueue(db, a, {
+    key: `wallet-check:${randomUUID()}`,
+    kind: "setup",
+    request: { adminId, verifyExisting: true },
+  });
+  return true;
+}
+
 export async function finish(
   db: DbQuery,
   job: Action,
@@ -154,6 +203,11 @@ export async function boundary(
       const reason = await houseBuyEligibility(db, a, job);
       if (reason) throw new Error(reason);
     }
+    if (job.kind === "buy" || job.kind === "sell") {
+      const setup = await latestHouseSetup(db, a.user_id);
+      if (setup && setup.state !== "done")
+        throw new Error("wallet_setup_pending");
+    }
     if (
       (job.kind === "withdraw" ||
         (job.kind === "sell" && job.request.automatic !== true)) &&
@@ -164,9 +218,16 @@ export async function boundary(
       `update house_trader_actions set state='submitting',reference=$2,committed_at=now(),
         result=result || $3::jsonb,updated_at=now() where id=$1 and state='working'
           and reference is null and claim_token=$4::uuid
+          and ($5::timestamptz is null or clock_timestamp()<$5)
           and (kind<>'buy' or budget_raw>0)`,
-      [job.id, reference, extra, job.claim_token],
+      [job.id, reference, extra, job.claim_token, extra.bookExpiresAt ?? null],
     );
+    if (
+      rowCount !== 1 &&
+      typeof extra.bookExpiresAt === "string" &&
+      Date.parse(extra.bookExpiresAt) <= Date.now()
+    )
+      throw new Error("stale_orderbook");
     if (rowCount !== 1) throw new Error("submission_already_claimed");
   });
 }
@@ -298,30 +359,55 @@ export async function houseBuyEligibility(
   return null;
 }
 
-export async function hasHouseExitInFlight(
-  db: DbQuery,
-  accountId: string,
-  positionId: string,
-  recentAutomaticSkip: boolean,
-  excludedActionId?: string,
-) {
-  const {
-    rows: [row],
-  } = await db.query<{ blocked: boolean }>(
-    `select exists(select 1 from house_trader_actions exit_row
+export const houseExitInFlightSql = `select exists(select 1 from house_trader_actions exit_row
        where exit_row.account_user_id=$1 and exit_row.kind in ('sell','redeem')
          and ($4::uuid is null or exit_row.id<>$4)
          and exit_row.request->>'positionId'=$2 and (
            exit_row.state in ('queued','working','submitting','submitted')
            or ($4::uuid is null and exit_row.state='review' and exit_row.reason='confirm_preview'
              and exit_row.updated_at>now()-interval '3 minutes')
-           or ($3 and exit_row.state='skipped' and
-             (exit_row.kind='redeem' or exit_row.request->>'automatic'='true')
+           or (exit_row.state='skipped' and
+             ((exit_row.kind='redeem' and $3::text='redeem') or
+              (exit_row.kind='sell' and exit_row.request->>'automatic'='true'
+                and exit_row.request->>'trigger'=$3::text))
              and exit_row.updated_at>now()-interval '5 minutes')
-         )) as blocked`,
-    [accountId, positionId, recentAutomaticSkip, excludedActionId ?? null],
-  );
+         )) as blocked`;
+
+export async function hasHouseExitInFlight(
+  db: DbQuery,
+  accountId: string,
+  positionId: string,
+  cooldownFor: "ai" | "price" | "redeem" | null,
+  excludedActionId?: string,
+) {
+  const {
+    rows: [row],
+  } = await db.query<{ blocked: boolean }>(houseExitInFlightSql, [
+    accountId,
+    positionId,
+    cooldownFor,
+    excludedActionId ?? null,
+  ]);
   return row.blocked;
+}
+
+export const houseAiExitAttemptSql = `select state,reason,reference,updated_at,result->'aiExitBasis' as evaluated from house_trader_actions
+        where id=$1 and account_user_id=$2 and kind='sell' and request->>'positionId'=$3
+          and request->>'automatic'='true' and request->>'trigger'='ai'`;
+
+export async function readHouseAiExitAttempt(
+  db: DbQuery,
+  accountId: string,
+  positionId: string,
+  actionId: string,
+) {
+  return (
+    await db.query<HouseAiExitAttempt>(houseAiExitAttemptSql, [
+      actionId,
+      accountId,
+      positionId,
+    ])
+  ).rows[0];
 }
 
 export async function recordHouseWorker(
@@ -359,7 +445,7 @@ export async function confirmHousePreview(
       db,
       userId,
       preview.request.positionId,
-      false,
+      null,
       actionId,
     ))
   )
@@ -392,6 +478,57 @@ export const houseAdminActivitySql = `with recent as materialized (
   join house_trader_actions action_row on action_row.id=visible.id
   order by action_row.created_at desc,action_row.id desc`;
 
+export async function houseBuyCapacity(
+  db: DbQuery,
+  job: Action,
+  aPolicy: HouseTraderPolicy,
+  balance: bigint,
+) {
+  const usage = (
+    await db.query<{
+      daily: string;
+      exposure: string;
+      event: string;
+      duplicate: boolean;
+      pending_cash: string;
+    }>(
+      `select
+        coalesce(sum(budget_raw) filter(where kind='buy' and
+          (state='working' or committed_at >=
+          date_trunc('day',now() at time zone 'UTC') at time zone 'UTC')),0)::text as daily,
+        coalesce(sum(budget_raw) filter(where kind='buy' and state in ('working','submitting','submitted','filled')),0)::text as exposure,
+        coalesce(sum(budget_raw) filter(where kind='buy' and event_id=$3 and state in ('working','submitting','submitted','filled')),0)::text as event,
+        coalesce(bool_or(kind='buy' and budget_raw>0 and market_id=$4 and state in ('working','submitting','submitted','filled')),false) as duplicate,
+        coalesce(sum(budget_raw) filter(where kind='buy' and state in ('submitting','submitted')),0)::text as pending_cash
+       from house_trader_actions where account_user_id=$1 and id<>$2 and kind='buy' and state<>'skipped'
+         and (state in ('working','submitting','submitted','filled') or committed_at >=
+              date_trunc('day',now() at time zone 'UTC') at time zone 'UTC')`,
+      [job.account_user_id, job.id, job.event_id, job.market_id],
+    )
+  ).rows[0];
+  const capacity = {
+    unreservedCash: balance - BigInt(usage.pending_cash),
+    perOrder: usdRaw(aPolicy.maxOrderUsd),
+    daily: usdRaw(aPolicy.dailyBuyUsd) - BigInt(usage.daily),
+    capital: usdRaw(aPolicy.capitalUsd) - BigInt(usage.exposure),
+    event: usdRaw(aPolicy.eventExposureUsd) - BigInt(usage.event),
+  };
+  return { duplicate: usage.duplicate, capacity };
+}
+export function houseBuyCapReason(
+  use: Awaited<ReturnType<typeof houseBuyCapacity>>,
+  spend: bigint,
+) {
+  if (use.duplicate) return "position_open";
+  if (spend > use.capacity.unreservedCash)
+    return "insufficient_unreserved_pusd";
+  if (spend > use.capacity.perOrder) return "order_limit";
+  if (spend > use.capacity.daily) return "daily_limit";
+  if (spend > use.capacity.capital) return "capital_limit";
+  if (spend > use.capacity.event) return "event_limit";
+  return null;
+}
+
 export async function reserveBuy(
   pool: Pool,
   job: Action,
@@ -404,38 +541,11 @@ export async function reserveBuy(
       return "strategy_changed_or_paused";
     if (spend <= 0n) return "invalid_order_amount";
     const aPolicy = a.settings;
-    const usage = (
-      await db.query<{
-        daily: string;
-        exposure: string;
-        event: string;
-        duplicate: boolean;
-        pending_cash: string;
-      }>(
-        `select
-        coalesce(sum(budget_raw) filter(where kind='buy' and
-          (state='working' or committed_at >=
-          date_trunc('day',now() at time zone 'UTC') at time zone 'UTC')),0)::text as daily,
-        coalesce(sum(budget_raw) filter(where kind='buy' and state in ('working','submitting','submitted','filled')),0)::text as exposure,
-        coalesce(sum(budget_raw) filter(where kind='buy' and event_id=$3 and state in ('working','submitting','submitted','filled')),0)::text as event,
-        coalesce(bool_or(kind='buy' and budget_raw>0 and market_id=$4 and state in ('working','submitting','submitted','filled')),false) as duplicate,
-        coalesce(sum(budget_raw) filter(where kind='buy' and state in ('submitting','submitted')),0)::text as pending_cash
-       from house_trader_actions where account_user_id=$1 and id<>$2 and kind='buy' and state<>'skipped'
-         and (state in ('working','submitting','submitted','filled') or committed_at >=
-              date_trunc('day',now() at time zone 'UTC') at time zone 'UTC')`,
-        [a.user_id, job.id, job.event_id, job.market_id],
-      )
-    ).rows[0];
-    if (usage.duplicate) return "position_open";
-    if (spend + BigInt(usage.pending_cash) > balance)
-      return "insufficient_unreserved_pusd";
-    if (spend > usdRaw(aPolicy.maxOrderUsd)) return "order_limit";
-    if (BigInt(usage.daily) + spend > usdRaw(aPolicy.dailyBuyUsd))
-      return "daily_limit";
-    if (BigInt(usage.exposure) + spend > usdRaw(aPolicy.capitalUsd))
-      return "capital_limit";
-    if (BigInt(usage.event) + spend > usdRaw(aPolicy.eventExposureUsd))
-      return "event_limit";
+    const why = houseBuyCapReason(
+      await houseBuyCapacity(db, job, aPolicy, balance),
+      spend,
+    );
+    if (why) return why;
     const changed = await db.query(
       "update house_trader_actions set budget_raw=$2 where id=$1 and state='working' and claim_token=$3::uuid and reference is null",
       [job.id, spend.toString(), job.claim_token],
@@ -448,6 +558,7 @@ export async function reserveHouseModelCost(
   pool: Pool,
   job: Action,
   allowance: bigint,
+  exitBasis?: HouseExitBasis,
 ) {
   return tx(pool, async (db) => {
     const current = await account(db, true);
@@ -459,7 +570,7 @@ export async function reserveHouseModelCost(
       return "ai_strategy_changed";
     const { rowCount } = await db.query(
       `update house_trader_actions set result=result || jsonb_build_object(
-         'aiReservedRaw',$2::text,'aiReservedAt',now())
+         'aiReservedRaw',$2::text,'aiReservedAt',now()) || $6::jsonb
         where id=$1 and account_user_id=$3 and state='working' and claim_token=$5::uuid
           and reference is null and not result ? 'aiReservedRaw' and
         coalesce((select sum(coalesce(result->>'aiChargedRaw',result->>'aiReservedRaw')::bigint)
@@ -473,6 +584,7 @@ export async function reserveHouseModelCost(
         current.user_id,
         usdRaw(current.settings.aiDailyUsd).toString(),
         job.claim_token,
+        exitBasis ? { aiExitBasis: exitBasis } : {},
       ],
     );
     return rowCount === 1 ? null : "ai_budget_or_claim_unavailable";

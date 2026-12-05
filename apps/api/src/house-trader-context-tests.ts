@@ -70,17 +70,37 @@ const ok = await readOpenRouterBilling("secret", async (url, init) => {
   return Response.json({
     data: String(url).endsWith("credits")
       ? { total_credits: 11, total_usage: 3 }
-      : { usage: 10, limit_remaining: 0, label: "sensitive" },
+      : {
+          usage: 10,
+          usage_daily: 0,
+          usage_weekly: 1,
+          usage_monthly: 4.5,
+          limit: 10,
+          limit_reset: "monthly",
+          limit_remaining: 0,
+          label: "sensitive",
+        },
   });
 });
 assert.equal(ok.accountRemainingUsd, 8);
 assert.equal(ok.keyRemainingUsd, 0);
+assert.deepEqual(
+  [
+    ok.keyDayUsd,
+    ok.keyWeekUsd,
+    ok.keyMonthUsd,
+    ok.keyLimitUsd,
+    ok.keyLimitReset,
+  ],
+  [0, 1, 4.5, 10, "monthly"],
+);
 assert(!JSON.stringify(ok).includes("sensitive"));
 const denied = await readOpenRouterBilling(
   "bad",
   async () => new Response(null, { status: 403 }),
 );
 assert.equal(denied.accountRemainingUsd, null);
+assert.equal(denied.keyDayUsd, null);
 assert.equal(denied.keyUncapped, false);
 const clock = Date.now();
 const scanAccount = {

@@ -32,6 +32,15 @@ export async function readOpenRouterBilling(
     keyRemainingUsd: money(k?.limit_remaining),
     keyUncapped: k?.limit === null && k?.limit_remaining === null,
     keyUsageUsd: money(k?.usage),
+    keyDayUsd: money(k?.usage_daily),
+    keyWeekUsd: money(k?.usage_weekly),
+    keyMonthUsd: money(k?.usage_monthly),
+    keyLimitUsd: money(k?.limit),
+    keyLimitReset: ["daily", "weekly", "monthly"].includes(
+      String(k?.limit_reset),
+    )
+      ? String(k?.limit_reset)
+      : null,
   };
 }
 export function billingReader() {

@@ -41,6 +41,8 @@ const legacyNegRiskIface = new Interface([
 type Inputs = {
   assetContext?: PolymarketAssetContext | null;
   positionSize?: string | null;
+  /** House V1 adapters burn the wallet's whole condition inventory. Never include a sibling or surplus. */
+  exactHouseInventory?: bigint;
   rpcUrl: string;
   timeoutMs: number;
   funder: string;
@@ -412,6 +414,28 @@ export async function buildPolymarketRedemptionPlan(
         reasonMessage: "No redeemable YES or NO balance was found.",
       });
     }
+    if (
+      inputs.exactHouseInventory !== undefined &&
+      (inputs.exactHouseInventory <= 0n ||
+        selected.conditionId.toLowerCase() !==
+          inputs.conditionId?.toLowerCase() ||
+        (inputs.outcome === "YES"
+          ? selected.yesTokenId
+          : selected.noTokenId) !== requestedTokenId ||
+        (inputs.outcome === "YES"
+          ? selected.yesBalance
+          : selected.noBalance) !== inputs.exactHouseInventory ||
+        (inputs.outcome === "YES"
+          ? selected.noBalance
+          : selected.yesBalance) !== 0n)
+    )
+      return buildUnavailableRedemptionPlan({
+        venue: "polymarket",
+        chainId: 137,
+        reason: "no_redeemable_balance",
+        reasonMessage:
+          "Wallet inventory differs from the tracked house position.",
+      });
     if (selected.denominator <= 0n) {
       return buildUnavailableRedemptionPlan({
         venue: "polymarket",

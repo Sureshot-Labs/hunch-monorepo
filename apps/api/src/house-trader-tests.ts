@@ -31,6 +31,7 @@ import {
 } from "./services/house-trader-receipts.js";
 import {
   adverseEntry,
+  houseBuySlippage,
   costBasisForShares,
   houseConfirmationIsFresh,
   houseDepositBatchDeadline,
@@ -49,6 +50,26 @@ import {
 } from "./services/polymarket-deposit-wallet-relayer.js";
 
 const pilotDefaults = houseTraderPolicy.parse(houseTraderDefault);
+assert.equal(pilotDefaults.maxAdverseBps, 0);
+assert.equal(
+  houseTraderPolicy.safeParse({ ...pilotDefaults, maxAdverseBps: -1 }).success,
+  false,
+);
+assert.equal(adverseEntry(0.5001, 0.5, 0), true);
+assert.equal(adverseEntry(0.5, 0.5, 0), false);
+assert.equal(houseBuySlippage([{ price: 0.5 }], 0.5, pilotDefaults), 0);
+assert.equal(
+  houseBuySlippage([{ price: 0.5 }, { price: 0.4999 }], 0.5, pilotDefaults),
+  2,
+);
+assert.equal(houseBuySlippage([], 0.5, pilotDefaults), 0);
+assert.equal(
+  houseBuySlippage([{ price: 0.5 }], 0.5, {
+    slippageBps: 100,
+    maxAdverseBps: 200,
+  }),
+  100,
+);
 assert.equal(pilotDefaults.aiHistoryLimit, 8);
 assert.equal(
   houseTraderPolicy.safeParse({
@@ -64,7 +85,11 @@ assert.equal(
 );
 assert.equal(pilotDefaults.dailyBuyUsd, "1.50");
 assert.ok(!pilotDefaults.aiEntry && !pilotDefaults.aiExit);
-assert.match(pilotDefaults.aiEntryInstruction, /SKIP/);
+assert.match(
+  pilotDefaults.aiEntryInstruction,
+  /Skip for a concrete counterargument/,
+);
+assert.equal(pilotDefaults.aiPriceChangeBps, 0);
 assert.match(pilotDefaults.aiExitInstruction, /HOLD/);
 const aiMessage = houseModelContextMessage({
   operatorInstruction: pilotDefaults.aiExitInstruction,
@@ -234,6 +259,61 @@ const noPosition = {
   outcome: "NO" as const,
   result: { assetContext: asset },
 };
+const { exactPolymarketBook } = await import("./services/polymarket-quote.js");
+assert.ok(
+  exactPolymarketBook(
+    { asset_id: asset.assetId, market: asset.conditionId },
+    asset,
+  ),
+);
+assert.ok(
+  !exactPolymarketBook({ asset_id: asset.assetId, market: "different" }, asset),
+);
+assert.ok(
+  !exactPolymarketBook(
+    { data: { asset_id: "100", market: asset.conditionId } },
+    asset,
+  ),
+);
+assert.ok(!exactPolymarketBook({ bids: [], asks: [] }, asset));
+const { houseRedeemUnits, finalizedHousePayout, houseClosedResolution } =
+  await import("./services/house-trader-resolution.js");
+assert.equal(houseRedeemUnits("v1", 81n, 80n), null);
+assert.equal(houseRedeemUnits("v2", 81n, 80n), 80n);
+assert.equal(houseRedeemUnits("v2", 79n, 80n), null);
+assert.equal(houseRedeemUnits("v1", 80n, 80n), 80n);
+const abi = new ethers.Interface([
+  "function payoutDenominator(bytes32) view returns(uint256)",
+  "function payoutNumerators(bytes32,uint256) view returns(uint256)",
+]);
+const mockPayout = (den: bigint, yes: bigint, no: bigint) => ({
+  getBlock: async (tag: unknown) => {
+    assert.equal(tag, "finalized");
+    return { number: 91 } as ethers.Block;
+  },
+  call: async (req: ethers.TransactionRequest) => {
+    assert.equal(req.blockTag, 91);
+    assert.equal(req.to, asset.positionContract);
+    const fn = abi.parseTransaction({ data: String(req.data) });
+    assert.ok(fn);
+    return abi.encodeFunctionResult(fn.name, [
+      fn.name === "payoutDenominator" ? den : fn.args[1] === 0n ? yes : no,
+    ]);
+  },
+});
+assert.equal(await finalizedHousePayout(asset, mockPayout(1n, 1n, 0n)), 0n);
+assert.equal(await finalizedHousePayout(asset, mockPayout(2n, 1n, 1n)), 1n);
+assert.equal(await finalizedHousePayout(asset, mockPayout(1n, 1n, 1n)), null);
+assert.equal(await finalizedHousePayout(asset, mockPayout(0n, 0n, 0n)), null);
+assert.equal(await houseClosedResolution("closed", 0, async () => null), false);
+assert.equal(
+  await houseClosedResolution("closed", 299999, async () => assert.fail()),
+  false,
+);
+assert.equal(
+  await houseClosedResolution("closed", 300000, async () => 0n),
+  true,
+);
 assert.deepEqual(houseValuationContext(noPosition), asset);
 assert.equal(houseValuationContext({ ...noPosition, outcome: "YES" }), null);
 const currentBid: PolymarketHoldingMarkRow = {

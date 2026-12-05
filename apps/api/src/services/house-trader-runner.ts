@@ -1,19 +1,31 @@
-import { createHash } from "node:crypto";
 import { ethers } from "ethers";
 import { tx, type Pool } from "@hunch/infra";
-import type { PolymarketAssetContext } from "@hunch/shared";
+import { parsePolymarketAssetContext } from "@hunch/shared";
+import {
+  finalizedHousePayout,
+  houseClosedResolution,
+  houseRedeemUnits,
+} from "./house-trader-resolution.js";
 import { env } from "../env.js";
 import { costBasisForShares, priceExit } from "./house-trader-policy.js";
 import {
   account,
+  latestHouseSetup,
   enqueue,
   finish,
   hasHouseExitInFlight,
+  readHouseAiExitAttempt,
   pollSignals,
   recordHouseWorker,
   type Account,
   type Action,
 } from "./house-trader-store.js";
+import {
+  nextHouseAiExitReview,
+  houseExitBasis,
+  legacyHouseExitBasis,
+  type HouseAiExitCheckpoint,
+} from "./house-trader-exit-retry.js";
 import { HouseWallet } from "./house-trader-wallet.js";
 import {
   houseMarkKey,
@@ -29,7 +41,6 @@ import {
   observeTrade,
   contextFor,
   sellNet,
-  sellQuote,
   indicativeSellQuote,
   trackedShares,
   repairHouseFillHistory,
@@ -42,10 +53,18 @@ import {
 } from "./house-trader-movements.js";
 import { buildPolymarketRedemptionPlan } from "./polymarket-redemption-plan.js";
 import { venueLifecycleAllowsTradingAction } from "./venue-lifecycle.js";
-import { PolymarketQuoteError } from "./polymarket-quote.js";
+import {
+  assertPolymarketFokDepth,
+  PolymarketQuoteError,
+} from "./polymarket-quote.js";
 import { EvidenceBudgetExhausted } from "./verified-buy.js";
 import { safePolymarketRelayerDiagnostic } from "./polymarket-deposit-wallet-relayer.js";
 import { scanHouseSignals } from "./house-trader-scan.js";
+import {
+  housePositionMarketSql,
+  houseQueuedWorkSql,
+  houseClaimConflictSql,
+} from "./house-trader-work-sql.js";
 
 const safePreflightReasons = new Set([
   "strategy_changed_or_paused",
@@ -60,6 +79,8 @@ const safePreflightReasons = new Set([
   "instrument_generation_changed",
   "position_binding_changed",
   "manual_confirmation_expired",
+  "stale_orderbook",
+  "wallet_setup_pending",
 ]);
 const safeQuoteReasons = new Set([
   "stale_orderbook",
@@ -77,7 +98,7 @@ async function redemption(
   a: Account,
   job: Action,
 ) {
-  const instrument = job.request.assetContext as PolymarketAssetContext;
+  const instrument = parsePolymarketAssetContext(job.request.assetContext);
   const funder = a.deposit_wallet;
   if (
     !funder ||
@@ -86,29 +107,34 @@ async function redemption(
     !instrument ||
     instrument.marketId !== job.market_id ||
     instrument.assetId !== job.token_id ||
+    instrument.outcomeIndex !== (job.outcome === "YES" ? 0 : 1) ||
     !(await venueLifecycleAllowsTradingAction(pool, "polymarket", "REDEEM"))
   )
     return finish(pool, job, "skipped", "redeem_unavailable");
-  const size = await wallet.position(
+  const observed = await wallet.position(
     funder,
     instrument.positionContract,
     instrument.assetId,
   );
-  if (size <= 0n) return finish(pool, job, "skipped", "nothing_to_redeem");
-  if (
-    typeof job.request.positionId !== "string" ||
-    size !==
-      (await trackedShares(
-        pool,
-        a.user_id,
-        job.request.positionId,
-        instrument.assetId,
-      ))
-  )
+  if (observed <= 0n) return finish(pool, job, "skipped", "nothing_to_redeem");
+  if (typeof job.request.positionId !== "string")
+    return finish(pool, job, "skipped", "redeem_unavailable");
+  const size = houseRedeemUnits(
+    instrument.protocolVersion,
+    observed,
+    await trackedShares(
+      pool,
+      a.user_id,
+      job.request.positionId,
+      instrument.assetId,
+    ),
+  );
+  if (size === null)
     return finish(pool, job, "skipped", "redeem_position_balance_differs");
   const plan = await buildPolymarketRedemptionPlan({
     assetContext: instrument,
     positionSize: ethers.formatUnits(size, 6),
+    exactHouseInventory: size,
     rpcUrl: env.polygonRpcUrl,
     timeoutMs: env.polygonRpcTimeoutMs,
     funder,
@@ -127,6 +153,11 @@ async function redemption(
     isNegRisk: instrument.negRisk,
   });
   if (plan.reason === "resolved_zero_payout") {
+    if (
+      instrument.protocolVersion !== "v1" ||
+      (await finalizedHousePayout(instrument, wallet.provider)) !== 0n
+    )
+      return finish(pool, job, "skipped", "redeem_zero_not_finalized");
     return tx(pool, async (db) => {
       const {
         rows: [currentRedeem],
@@ -173,6 +204,28 @@ async function redemption(
   );
 }
 
+// A price signal authorizes only the full FOK. A smaller sale needs an
+// independent AI decision, including its own cooldown, cap and executable quote.
+export async function shouldReviewHouseAiExit(
+  priceTriggered: boolean,
+  aiEnabled: boolean,
+  assertFullDepth: () => void,
+  handleFullPriceExit: () => Promise<"handled" | "price_cooldown">,
+) {
+  if (!priceTriggered) return aiEnabled;
+  try {
+    assertFullDepth();
+  } catch (error) {
+    if (
+      error instanceof PolymarketQuoteError &&
+      error.reason === "no_liquidity"
+    )
+      return aiEnabled;
+    throw error;
+  }
+  return (await handleFullPriceExit()) === "price_cooldown" && aiEnabled;
+}
+
 async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
   if (!a.deposit_wallet) return;
   const positions = (
@@ -214,7 +267,14 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
       !pos.result.assetContext
     )
       continue;
-    const instrument = pos.result.assetContext as PolymarketAssetContext;
+    const instrument = parsePolymarketAssetContext(pos.result.assetContext);
+    if (
+      !instrument ||
+      instrument.marketId !== pos.market_id ||
+      instrument.assetId !== pos.token_id ||
+      instrument.outcomeIndex !== (pos.outcome === "YES" ? 0 : 1)
+    )
+      continue;
     let positionRefreshed = false;
     try {
       const observed = await wallet.position(
@@ -250,10 +310,8 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
         title: string;
         status: string;
         resolved_outcome: string | null;
-      }>(
-        "select title,status,resolved_outcome from unified_markets where id=$1",
-        [pos.market_id],
-      );
+        past_close: boolean | null;
+      }>(housePositionMarketSql, [pos.market_id]);
       const purchased = Number(pos.result.fillSize);
       const fillPrice = Number(pos.result.fillPrice);
       const fullCost = costBasisForShares(
@@ -298,13 +356,17 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
       };
       if (
         market?.status?.toUpperCase() === "SETTLED" ||
-        market?.resolved_outcome
+        market?.resolved_outcome ||
+        ((!market || market.status !== "ACTIVE" || market.past_close) &&
+          (await houseClosedResolution(pos.id, Date.now(), () =>
+            finalizedHousePayout(instrument, wallet.provider),
+          )))
       ) {
         await tx(pool, async (db) => {
           const current = await account(db, true);
           if (
             !current ||
-            (await hasHouseExitInFlight(db, a.user_id, pos.id, true))
+            (await hasHouseExitInFlight(db, a.user_id, pos.id, "redeem"))
           )
             return;
           await enqueue(db, current, {
@@ -326,7 +388,7 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
           !policy.aiExit)
       )
         continue;
-      if (await hasHouseExitInFlight(pool, a.user_id, pos.id, true)) continue;
+      if (await hasHouseExitInFlight(pool, a.user_id, pos.id, null)) continue;
       if (
         !Number.isFinite(purchased) ||
         purchased <= 0 ||
@@ -355,40 +417,47 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
         BigInt(quote.makerAmount),
       );
       const priceCause = cost === null ? null : priceExit(net, cost, policy);
-      if (priceCause) {
-        sellQuote(context, pos.token_id, available, policy);
-        await tx(pool, async (db) => {
-          const current = await account(db, true);
-          if (
-            !current?.active ||
-            current.revision !== a.revision ||
-            (await hasHouseExitInFlight(db, a.user_id, pos.id, true))
-          )
-            return;
-          await enqueue(db, current, {
-            ...base,
-            kind: "sell",
-            key: `exit-price:${pos.id}:${available}:${Math.floor(Date.now() / 60_000)}`,
-            request: {
-              automatic: true,
-              positionId: pos.id,
-              assetContext: instrument,
-              trigger: "price",
-            },
-          });
-        });
-      } else if (policy.aiExit) {
+      const reviewAi = await shouldReviewHouseAiExit(
+        priceCause !== null,
+        policy.aiExit,
+        () => assertPolymarketFokDepth(context.orderbook, quote),
+        () =>
+          tx(pool, async (db) => {
+            const current = await account(db, true);
+            if (!current?.active || current.revision !== a.revision)
+              return "handled";
+            if (await hasHouseExitInFlight(db, a.user_id, pos.id, "price")) {
+              // Genuine pending work (including an unconfirmed manual preview)
+              // owns the position. Only a price-specific skip may yield to AI.
+              return (await hasHouseExitInFlight(db, a.user_id, pos.id, null))
+                ? "handled"
+                : "price_cooldown";
+            }
+            await enqueue(db, current, {
+              ...base,
+              kind: "sell",
+              key: `exit-price:${pos.id}:${available}:${Math.floor(Date.now() / 60_000)}`,
+              request: {
+                automatic: true,
+                positionId: pos.id,
+                assetContext: instrument,
+                trigger: "price",
+              },
+            });
+            return "handled";
+          }),
+      );
+      if (reviewAi) {
         const published = await evidenceFor(pool, pos.market_id, pos.event_id);
-        const fingerprint = createHash("sha256")
-          .update(JSON.stringify(published))
-          .digest("hex");
         const priceBps = Number((net * 10_000n) / available);
+        const basis = houseExitBasis(published, priceBps);
+        const fingerprint = "evidence-v2";
         await tx(pool, async (db) => {
           const current = await account(db, true);
           if (
             !current?.active ||
             current.revision !== a.revision ||
-            (await hasHouseExitInFlight(db, a.user_id, pos.id, true))
+            (await hasHouseExitInFlight(db, a.user_id, pos.id, "ai"))
           )
             return;
           const data = (
@@ -398,20 +467,35 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
             )
           ).rows[0];
           const old = data.result.lastExitReview as
-            | {
-                hash: string;
-                price: number;
-                sequence: number;
-                revision?: number;
-              }
+            | HouseAiExitCheckpoint
             | undefined;
-          if (
-            old?.revision === current.revision &&
-            old.hash === fingerprint &&
-            Math.abs(old.price - priceBps) < policy.aiPriceChangeBps
-          ) {
+          const seeded = legacyHouseExitBasis(old, current.revision, basis);
+          if (seeded) {
+            await finish(db, data, "filled", null, { lastExitReview: seeded });
             return;
           }
+          const previous =
+            old?.revision === current.revision && old.actionId
+              ? await readHouseAiExitAttempt(
+                  db,
+                  a.user_id,
+                  pos.id,
+                  old.actionId,
+                )
+              : undefined;
+          const retryCount = nextHouseAiExitReview(
+            old,
+            previous,
+            {
+              hash: fingerprint,
+              basis,
+              price: priceBps,
+              revision: current.revision,
+              priceChangeBps: policy.aiPriceChangeBps,
+            },
+            Date.now(),
+          );
+          if (retryCount === null) return;
           const sequence = (old?.sequence ?? 0) + 1;
           const job = await enqueue(db, current, {
             ...base,
@@ -427,7 +511,10 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
           if (job)
             await finish(db, data, "filled", null, {
               lastExitReview: {
+                actionId: job.id,
+                retryCount,
                 hash: fingerprint,
+                basis,
                 price: priceBps,
                 sequence,
                 revision: current.revision,
@@ -595,21 +682,10 @@ export async function houseTick(pool: Pool, wallet: HouseWallet) {
     stage = "signals";
     const scan = await scanHouseSignals(a, Date.now(), () => pollSignals(pool));
     stage = "actions";
+    const setup = await latestHouseSetup(pool, a.user_id);
+    const tradingReady = !setup || setup.state === "done";
     const jobs = (
-      await pool.query<Action>(
-        `select queued.* from house_trader_actions queued where queued.account_user_id=$1 and queued.state='queued'
-       and not exists (
-         select 1 from house_trader_actions pending_row
-         where pending_row.account_user_id=queued.account_user_id
-           and pending_row.state in ('submitting','submitted')
-           and (pending_row.kind='setup' or (pending_row.kind='withdraw'
-              and (queued.kind='withdraw' or coalesce(pending_row.result->>'phase','')<>'sweep')) or
-              (queued.kind='withdraw' and pending_row.kind='redeem') or
-              (queued.kind='redeem' and pending_row.kind='redeem') or pending_row.token_id=queued.token_id)
-       )
-       order by case when queued.kind='buy' then 1 else 0 end, queued.created_at,queued.id limit 6`,
-        [a.user_id],
-      )
+      await pool.query<Action>(houseQueuedWorkSql, [a.user_id, tradingReady])
     ).rows;
     for (const job of jobs) {
       const fresh = await account(pool);
@@ -621,13 +697,11 @@ export async function houseTick(pool: Pool, wallet: HouseWallet) {
         await finish(pool, job, "skipped", "strategy_changed_or_paused");
         continue;
       }
-      const blocked = await pool.query(
-        `select 1 from house_trader_actions where account_user_id=$1
-        and state in ('submitting','submitted') and
-        (kind='setup' or (kind='withdraw' and ($2='withdraw' or coalesce(result->>'phase','')<>'sweep')) or
-          (kind='redeem' and $2 in ('withdraw','redeem')) or token_id=$3) limit 1`,
-        [a.user_id, job.kind, job.token_id],
-      );
+      const blocked = await pool.query(houseClaimConflictSql, [
+        a.user_id,
+        job.kind,
+        job.token_id,
+      ]);
       if (blocked.rows.length) {
         if (job.kind === "buy")
           await finish(pool, job, "skipped", "outstanding_submission");

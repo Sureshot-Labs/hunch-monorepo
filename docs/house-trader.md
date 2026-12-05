@@ -105,15 +105,27 @@ normal deploy starts the worker again without changing the saved strategy.
   transaction references when the provider order is unavailable. A missing order
   or transaction without trustworthy evidence leaves the reserve pending and
   needs investigation; it is not proof of no execution. Automatic exits do not enqueue alongside another exit for the
-  position, and failed automatic exits wait five minutes before another try.
+  position. A genuine model HOLD is not an error and does not block a price
+  exit or redemption. Safe pre-submission model failures retry at 5, 15, then
+  60 minutes; daily budget exhaustion is checked again after UTC midnight.
+  This authorizes a fresh evaluation, never resubmission of an uncertain order.
 - Pilot defaults are 3 pUSD total exposure, 1.50/day UTC, 1.50/event and a
   fixed 1.50 budget per buy including fees; entry filters are signal age up to
   30 minutes and 5 minutes to seven days to market close. AI entry/exit,
-  take-profit and stop-loss default off. Example AI prompts are editable and
+  take-profit and stop-loss default off. See the [30-day replay and its
+  limitations](house-trader-replay-2026-12-05.md) for why. Example AI prompts are editable and
   are not used until AI is enabled with a positive daily budget. Loading pilot
   defaults is an edit, not a save or a trading command. The **Activity** section shows recent decisions and
   outstanding actions, including rejection, missing evidence, transaction
   finality, and the worker's last completed cycle.
+- With AI exit enabled, the default evaluates the open position once, then
+  when the selected recent Hunch evidence materially changes (or the operator
+  changes strategy). Expiring notes and database timestamp refreshes aren't
+  new facts. An opt-in price-only trigger of 500 means 5¢ per share, not 5%
+  of the original price. New entries/marks do not start a recurring Sol chat.
+  Original signal, executable size examples, fee estimates and available
+  budgets are separate from prose. After inference the worker checks the book
+  and fees again and cannot send a worse deal than the one the model saw.
 - The panel lists open positions by market and side, confirmed shares,
   average entry and remaining cost basis. A delayed or unavailable balance
   check is not reported as a closed position. Realized P&L is separate from
@@ -148,3 +160,7 @@ funding → one minimal entry → reconcile the order and finalize fills → exa
 exit or redemption → withdraw pUSD to the confirmed destination. Inspect both wallet
 balances and actual transaction receipts. Do not scale up based on gross
 historical signal results.
+
+Start queues an on-chain permission check for the existing wallet. An operator can also use **Check & repair wallet permissions**; a missing finalized approval may require an allowlisted relayer batch. An ambiguous submitted setup is observed, not sent again. No-chase (0 adverse entry bps) limits the signed per-share BUY price to the original signal ask; it cannot guarantee a fill.
+
+Closed or expired markets without a catalog winner are checked against the finalized Polygon oracle. V2 redemption specifies the tracked number of shares. V1 adapters redeem a whole condition: the worker requires exactly its recorded inventory and no sibling at preflight. It cannot atomically prevent somebody sending extra shares between that read and the relayer transaction. Any payout stays in the same dedicated wallet; inconsistent tracked burn or proceeds require reconciliation. A losing V1 position is only written off on a finalized zero numerator, not on a rounded estimate. Never mix third-party assets into this wallet.
