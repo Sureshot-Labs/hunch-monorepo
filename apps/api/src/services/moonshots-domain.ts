@@ -29,6 +29,7 @@ export type Idea = {
   digest: string;
   evidenceKey?: string;
   rerouted?: boolean;
+  rerouteWarmAt?: number;
   link?: "direct" | "attention";
   acceptanceUnknown?: boolean;
   quote?: { bid: string | null; ask: string | null; asOf: string | null };

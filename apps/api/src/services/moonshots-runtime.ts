@@ -57,7 +57,13 @@ import {
   collectMoonReroutes,
   MAX_DEFERRED_ALTERNATES,
   MAX_PENDING_FACTS,
+  moonRerouteParkingReason,
+  moonRerouteQuoteProbe,
+  moonRerouteShortlist,
   readMoonRerouteHint,
+  retainMoonRerouteParked,
+  selectMoonRerouteWake,
+  type MoonRerouteParked,
   type MoonReroutePending,
   type MoonRerouteReceipt,
 } from "./moonshots-reroute.js";
@@ -75,6 +81,7 @@ type PoolState = {
   rerouteReceipts?: MoonRerouteReceipt[];
   reroutePending?: MoonReroutePending[];
   rerouteDeferred?: Idea[];
+  rerouteParked?: MoonRerouteParked[];
   total: number;
   diagnostic: Record<string, number>;
   searchGaps: number;
@@ -218,10 +225,18 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     prev =
       parsed && [5, SCAN_VERSION].includes(parsed.scanVersion) ? parsed : null;
   const now = Date.now();
-  const previous = [...(prev?.ideas ?? []), ...(prev?.rerouteDeferred ?? [])];
+  const previous = [
+    ...(prev?.ideas ?? []).map((i) =>
+      i.rerouted && i.rerouteWarmAt === undefined
+        ? { ...i, rerouteWarmAt: prev?.pass?.started ?? prev?.written }
+        : i,
+    ),
+    ...(prev?.rerouteDeferred ?? []),
+  ];
+  const oldParked = prev?.rerouteParked ?? [];
   // Preserve already linked ideas while we rotate the indexed market page. A
   // late crawl must never replace a currently publishable exact-side decision.
-  const [next, previousLive, factualHints] = await Promise.all([
+  const [next, previousLive, factualHints, parkedLive] = await Promise.all([
     collectMoonRetrieval(
       s,
       repo,
@@ -231,7 +246,27 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     ),
     confirmLiveMoonIdeas(s, previous, false),
     s.factualHints(),
+    confirmLiveMoonIdeas(
+      s,
+      oldParked.map((x) => x.idea),
+      false,
+    ).catch(() => null),
   ]);
+  const parked = new Map(
+    oldParked.flatMap((x) => {
+      const live = parkedLive?.get(x.idea.digest);
+      return live
+        ? [
+            [
+              x.idea.digest,
+              { ...x, idea: { ...x.idea, quote: live.quote } },
+            ] as const,
+          ]
+        : parkedLive === null
+          ? [[x.idea.digest, x] as const]
+          : [];
+    }),
+  );
   const prior = previous.flatMap((i) => {
     const live = previousLive.get(i.digest);
     return live
@@ -248,10 +283,13 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     prior.map((i) => [i.digest, i]),
   );
   for (const i of next.ideas) {
+    if (parked.has(i.digest)) continue;
     const retained = candidatesByDigest.get(i.digest);
     candidatesByDigest.set(
       i.digest,
-      retained?.rerouted ? { ...i, rerouted: true } : i,
+      retained?.rerouted
+        ? { ...i, rerouted: true, rerouteWarmAt: retained.rerouteWarmAt }
+        : i,
     );
   }
   const candidates = [...candidatesByDigest.values()];
@@ -276,6 +314,8 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     rerouteSeeds = takenHints.flatMap(readMoonRerouteHint);
   const fresh = new Set(next.ideas.map((i) => i.digest));
   const pinned: Idea[] = [];
+  let parkedRejected = 0,
+    parkedMissing = 0;
   let linkRejected = 0,
     editorRejected = 0;
   candidates.forEach((i, j) => {
@@ -294,8 +334,18 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       linkRejected++;
       return;
     }
+    const park = moonRerouteParkingReason(i, now);
+    if (park) {
+      if (park === "quote_unavailable") parkedMissing++;
+      else parkedRejected++;
+      parked.set(i.digest, { idea: i, at: now, reason: park });
+      return;
+    }
     (fresh.has(i.digest) ? newPairs : overflow).push(i);
   });
+  const routeRoom = () =>
+    MAX_DEFERRED_ALTERNATES -
+    [...yes, ...overflow, ...newPairs].filter((i) => i.rerouted).length;
   const reroute = await collectMoonReroutes({
     reader: s,
     repo,
@@ -304,11 +354,15 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     pending: prev?.reroutePending,
     receipts: prev?.rerouteReceipts ?? [],
     linkPrefix: PREFIX + "j:",
-    // Reserve room for all alternatives this sweep can discover. Never write
-    // a completion receipt if the full result cannot be checkpointed.
-    alternateCapacity:
-      MAX_DEFERRED_ALTERNATES -
-      [...yes, ...overflow, ...newPairs].filter((i) => i.rerouted).length,
+    // Choose only as many alternatives as this checkpoint can retain.
+    alternateCapacity: routeRoom(),
+    excludedAlternates: new Set([
+      ...parked.keys(),
+      ...yes
+        .concat(overflow, newPairs)
+        .filter((i) => i.rerouted)
+        .map((i) => i.digest),
+    ]),
     now,
   });
   const reroutedDigests = new Set(reroute.ideas.map((i) => i.digest));
@@ -317,6 +371,19 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     ...reroute.ideas,
   ];
   overflow = overflow.filter((i) => !reroutedDigests.has(i.digest));
+  // A speculative retry must never take the last place from an unread fact.
+  // A parked pair only leaves the parked queue if admitted to the active pool.
+  const wake = parkedLive
+    ? selectMoonRerouteWake(
+        [...parked.values()].filter((x) => parkedLive.has(x.idea.digest)),
+        now,
+        routeRoom(),
+      )
+    : [];
+  const wakeDigests = new Set(wake.map(({ idea }) => idea.digest));
+  newPairs.push(
+    ...wake.map(({ idea }) => ({ ...idea, rerouteWarmAt: undefined })),
+  );
   const rank = (ideas: Idea[]) => {
     return diverseEditorialOrder(ideas, (i) => leadKeys(i)[0] ?? i.digest);
   };
@@ -368,11 +435,15 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
   // prevents rediscovery. Prefer the already waiting pairs before adding more.
   const alternatives = rank(
     [...overflow, ...newPairs].filter((i) => i.rerouted && keep(i)),
-  ).sort(oldestDeferredFirst);
+  ).sort(
+    (a, b) =>
+      Number(moonTopEligible(b, now)) - Number(moonTopEligible(a, now)) ||
+      oldestDeferredFirst(a, b),
+  );
   const backlog = [
     ...new Map(
       [
-        ...alternatives.slice(0, 6),
+        ...moonRerouteShortlist(alternatives, deferredOrder, now),
         ...rank(overflow.filter(keep)).slice(0, 8),
         ...rank(newPairs.filter(keep)).slice(0, 18),
         ...rank(newPairs.filter(keep)),
@@ -386,11 +457,22 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
         i,
       ]),
     ).values(),
-  ].slice(0, 48);
+  ]
+    .slice(0, 48)
+    .map((i) =>
+      i.rerouted && i.rerouteWarmAt === undefined
+        ? { ...i, rerouteWarmAt: now }
+        : i,
+    );
   const included = new Set(ideas.map((i) => i.digest));
+  let woken = 0;
+  for (const digest of wakeDigests) {
+    if (included.has(digest) && parked.delete(digest)) woken++;
+  }
   const rerouteDeferred = [...linkedAlternates, ...alternatives]
-    .filter((i) => !included.has(i.digest))
+    .filter((i) => !included.has(i.digest) && !wakeDigests.has(i.digest))
     .sort(oldestDeferredFirst);
+  const rerouteParked = retainMoonRerouteParked([...parked.values()], now);
   const state: PoolState = {
     scanVersion: SCAN_VERSION,
     cursor: next.cursor,
@@ -403,6 +485,7 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     rerouteReceipts: reroute.receipts,
     reroutePending: reroute.pending,
     rerouteDeferred,
+    rerouteParked,
     total: next.cards,
     diagnostic: {
       market_page: next.scanned,
@@ -428,6 +511,12 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
         factualHints.length -
         takenHints.length,
       reroute_dropped: reroute.dropped,
+      reroute_parked: rerouteParked.length,
+      reroute_parked_dropped: Math.max(0, parked.size - rerouteParked.length),
+      reroute_parked_price: parkedRejected,
+      reroute_parked_unavailable: parkedMissing,
+      reroute_woken: woken,
+      reroute_parked_read_failed: Number(parkedLive === null),
       screen_editorial_skip: editorRejected,
       ...(next.news.length ? {} : { news_unavailable: 1 }),
       source_search_gaps: next.searchGaps,
@@ -520,11 +609,28 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
       await s.snapshot(owner, p.id, JSON.stringify(warming), SNAP_TTL);
     return;
   }
+  // An independently refreshed quote can become actionable between sweeps.
+  // Sample only six deferred/parked pairs in the existing read. Admit a
+  // genuinely ready one; probing itself never queues a top refresh. Do not
+  // expand an old in-flight checkpoint's story set during rollout.
+  const recheck =
+    p.rerouteParked === undefined
+      ? []
+      : [...(p.rerouteDeferred ?? []), ...p.rerouteParked.map((x) => x.idea)];
+  const probe = moonRerouteQuoteProbe(
+    recheck,
+    p.pass?.started ?? p.written,
+    now,
+  );
+  const probeDigests = new Set(probe.map((i) => i.digest));
+  const inspected = [...p.ideas, ...probe];
   const [rows, allDecisions, links, validSources] = await Promise.all([
-    repo.marketCards([...new Set(p.ideas.map((i) => i.card.market.marketId))]),
-    s.mGet(p.ideas.map((i) => PREFIX + "d:" + i.digest)),
-    s.mGet(p.ideas.map((i) => PREFIX + "j:" + moonLinkKey(i))),
-    confirmedPreviousMoonIdeas(s, p.ideas, now),
+    repo.marketCards([
+      ...new Set(inspected.map((i) => i.card.market.marketId)),
+    ]),
+    s.mGet(inspected.map((i) => PREFIX + "d:" + i.digest)),
+    s.mGet(inspected.map((i) => PREFIX + "j:" + moonLinkKey(i))),
+    confirmedPreviousMoonIdeas(s, inspected, now),
   ]);
   const current = new Map<string, Idea["card"]>(),
     unknownAcceptance = new Set<string>();
@@ -544,14 +650,18 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
   const published = new Set<string>();
   const approvedIdentity = new Set<string>();
   let linkRejected = 0,
-    unverified = 0;
+    unverified = 0,
+    promoted = 0;
   const order = { publish: 0, new: 1, waiting: 2, closed: 3 };
-  p.ideas
+  inspected
     .map((i, j) => ({ i, j, kind: editorialKind(i, allDecisions[j], now) }))
     .sort((a, b) => order[a.kind] - order[b.kind])
     .forEach(({ i, j, kind }) => {
       const id = identity(i.card),
-        card = current.get(id);
+        card = current.get(id),
+        quote = quotes.get(id);
+      const probing = probeDigests.has(i.digest);
+      if (probing && !moonTopEligible({ ...i, quote }, now)) return;
       if (
         !valid.has(i.digest) ||
         !card ||
@@ -566,7 +676,7 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
         return;
       }
       const link = readMoonLink(links[j]);
-      const live = { ...i, card, quote: quotes.get(id) };
+      const live = { ...i, card, quote };
       if (link === "direct" || link === "attention") {
         // Preferred publishable cached pair comes first in the pool. Other
         // accepted sources stay in the pool as alternates for the next sweep.
@@ -576,15 +686,23 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
         if (kind === "publish") published.add(i.digest);
         approved.push({ ...live, link });
         decisions.push(allDecisions[j]);
+        if (probing) promoted++;
       } else if (!link) {
         awaiting.push(live);
+        if (probing) promoted++;
       } else linkRejected++;
     });
   const intake = awaiting.filter(
     (i) => !approvedIdentity.has(identity(i.card)),
   );
   const urgentTops = new Set(
-    await warmPending(s, owner, approved, published, intake),
+    await warmPending(
+      s,
+      owner,
+      approved,
+      published,
+      intake.filter((i) => !probeDigests.has(i.digest)),
+    ),
   );
   const reread = intake.filter((i) =>
     urgentTops.has(i.card.selection.instrument?.tokenId ?? ""),
@@ -647,7 +765,7 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
             pass: p.pass,
             // A stable group key survives individual results dropping out
             // of intake during the same sweep's spend window.
-            ideas: p.ideas,
+            ideas: [...p.ideas, ...recheck],
             ready,
             pending,
             intake,
@@ -749,6 +867,7 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
       link_pending: intake.filter((i) => moonTopEligible(i, now)).length,
       screen_quote_pending: intake.filter((i) => moonTopNeedsRefresh(i, now))
         .length,
+      reroute_promoted: promoted,
       link_rejected: (p.diagnostic.link_rejected ?? 0) + linkRejected,
       contract_changed: unverified,
     },
