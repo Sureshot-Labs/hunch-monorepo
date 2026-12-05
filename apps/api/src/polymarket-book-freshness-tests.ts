@@ -8,6 +8,7 @@ import { polymarketClient } from "./services/polymarket-client.js";
 import {
   loadPolymarketQuoteContext,
   calculatePolymarketQuote,
+  assertPolymarketFokDepth,
   PolymarketQuoteError,
 } from "./services/polymarket-quote.js";
 import {
@@ -16,10 +17,15 @@ import {
 } from "./services/polymarket-trading-service.js";
 import {
   assertHouseFokBeforeSubmit,
+  decisionSellTerms,
+  thinHouseBuyBudget,
+  houseBuyTermsPreserved,
+  houseSellTermsPreserved,
   indicativeSellQuote,
   sellQuote as houseSellQuote,
 } from "./services/house-trader-orders.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
+import { shouldReviewHouseAiExit } from "./services/house-trader-runner.js";
 
 const realNow = Date.now;
 const originalBook = polymarketClient.getOrderBook;
@@ -295,6 +301,147 @@ try {
     10_000_000n,
     houseTraderDefault,
   );
+  const fullLot = indicativeSellQuote(
+    houseContext,
+    sell.tokenId,
+    100_000_000n,
+    houseTraderDefault,
+  );
+  const thinBook = () =>
+    assertPolymarketFokDepth(houseContext.orderbook, fullLot);
+  const deepBook = () =>
+    assertPolymarketFokDepth(houseContext.orderbook, signedHouseSell);
+  assert.ok(houseContext.bookSnapshot);
+  const expiredHouseBook = {
+    ...houseContext,
+    bookSnapshot: {
+      ...houseContext.bookSnapshot,
+      expiresAt: new Date(clock - 5001).toISOString(),
+    },
+  };
+  assert.throws(
+    () =>
+      houseSellQuote(
+        expiredHouseBook,
+        sell.tokenId,
+        10_000_000n,
+        houseTraderDefault,
+      ),
+    /expir|stale/i,
+  );
+  assert.equal(
+    decisionSellTerms(
+      expiredHouseBook,
+      sell.tokenId,
+      10_000_000n,
+      houseTraderDefault,
+    ).takerAmount,
+    signedHouseSell.takerAmount,
+  );
+  const slimBook = {
+    ...houseContext,
+    orderbook: {
+      ...houseContext.orderbook,
+      asks: [{ price: 0.5, size: 2.2 }],
+      tickSize: 0.01,
+      minOrderSize: null,
+    },
+    platformFeeCurveUnavailable: false,
+    platformFeeCurve: {
+      rate: 0.02,
+      exponent: 1,
+      takerOnly: true,
+      makerBaseFeeBps: 0,
+      takerBaseFeeBps: 0,
+    },
+  };
+  const slim = thinHouseBuyBudget(
+    slimBook,
+    sell.tokenId,
+    1_500_000n,
+    1_000_000n,
+    houseTraderDefault,
+  );
+  assert.ok(slim !== null && slim > 1_000_000n && slim < 1_250_000n);
+  assert.equal(
+    houseBuyTermsPreserved(
+      { takerAmount: "1000000", totalRequiredUsdcRaw: "400000" },
+      { takerAmount: "1000000", totalRequiredUsdcRaw: "490000" },
+    ),
+    false,
+  );
+  assert.equal(
+    houseBuyTermsPreserved(
+      { takerAmount: "1000000", totalRequiredUsdcRaw: "400000" },
+      { takerAmount: "2000000", totalRequiredUsdcRaw: "800000" },
+    ),
+    true,
+  );
+  assert.equal(
+    houseSellTermsPreserved(
+      {
+        makerAmount: "1000000",
+        takerAmount: "600000",
+        totalFeeEstimateRaw: "1000",
+      },
+      {
+        makerAmount: "1000000",
+        takerAmount: "400000",
+        totalFeeEstimateRaw: "1000",
+      },
+    ),
+    false,
+  );
+  const noPriceAction = async (): Promise<never> =>
+    assert.fail("must not enqueue price SELL");
+  assert.equal(
+    await shouldReviewHouseAiExit(true, true, thinBook, noPriceAction),
+    true,
+    "triggered TP/SL on 100 shares, depth for 10: evaluate AI, never queue 10 as a price SELL",
+  );
+  assert.equal(
+    await shouldReviewHouseAiExit(true, false, thinBook, noPriceAction),
+    false,
+  );
+  assert.equal(
+    await shouldReviewHouseAiExit(
+      true,
+      true,
+      deepBook,
+      async () => "price_cooldown",
+    ),
+    true,
+  );
+  assert.equal(
+    await shouldReviewHouseAiExit(
+      true,
+      false,
+      deepBook,
+      async () => "price_cooldown",
+    ),
+    false,
+  );
+  assert.equal(
+    await shouldReviewHouseAiExit(true, true, deepBook, async () => "handled"),
+    false,
+    "full price route or pending exit must never also enqueue an AI exit",
+  );
+  await assert.rejects(
+    shouldReviewHouseAiExit(
+      true,
+      true,
+      () => {
+        throw new PolymarketQuoteError(
+          502,
+          "fixture stale book",
+          "stale_orderbook",
+        );
+      },
+      noPriceAction,
+    ),
+    (e: unknown) =>
+      e instanceof PolymarketQuoteError && e.reason === "stale_orderbook",
+  );
   const refreshHouseBook = () =>
     loadPolymarketQuoteContext(pool, {
       tokenId: sell.tokenId,
@@ -307,6 +454,39 @@ try {
     noLiquidity,
   );
   bidSize = "10";
+  const executable = await refreshHouseBook();
+  const buyBeforeFees = calculatePolymarketQuote({
+    context: executable,
+    tokenId: sell.tokenId,
+    side: "BUY",
+    orderType: "FOK",
+    amountType: "usd",
+    amountUsdInput: 2,
+    slippageBps: 0,
+  });
+  for (const signed of [signedHouseSell, buyBeforeFees]) {
+    for (const update of [
+      { platformFeeCurveUnavailable: true },
+      {
+        platformFeeCurve: {
+          rate: 0.5,
+          exponent: 1,
+          takerOnly: true,
+          makerBaseFeeBps: 0,
+          takerBaseFeeBps: 0,
+        },
+      },
+    ]) {
+      await assert.rejects(
+        assertHouseFokBeforeSubmit(expiredHouseBook, signed, async () => ({
+          ...executable,
+          ...update,
+        })),
+        (e: unknown) =>
+          e instanceof PolymarketQuoteError && e.reason === "fee_unavailable",
+      );
+    }
+  }
   await assertHouseFokBeforeSubmit(
     houseContext,
     signedHouseSell,

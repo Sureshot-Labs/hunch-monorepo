@@ -9,6 +9,9 @@ import {
   enqueue,
   finishHouseZeroFill,
   hasHouseExitInFlight,
+  houseExitInFlightSql,
+  houseAiExitAttemptSql,
+  readHouseAiExitAttempt,
   houseAdminActivitySql,
   houseBuyEligibility,
   houseBuyEligibilitySql,
@@ -20,6 +23,10 @@ import {
   type Action,
 } from "./services/house-trader-store.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
+import {
+  originalHouseSignal,
+  recentHouseEvidenceSql,
+} from "./services/house-trader-facts.js";
 import { recordHouseModelUsage } from "./services/house-trader-ai-usage.js";
 import {
   addHouseChats,
@@ -175,6 +182,30 @@ try {
   const a = await account(db);
   assert.ok(a);
   assert.equal(await houseBuyEligibility(db, a, first), null);
+  const observedEvidence = (
+    await db.query(recentHouseEvidenceSql, [first.market_id, first.event_id])
+  ).rows;
+  assert.ok(observedEvidence.length > 0 && observedEvidence.length <= 6);
+  // Use another event so these fixtures cannot enter the signal selector.
+  await db.query(`with sample_notes as (
+    insert into ai_notes(note_key,note_type,status,title,description,source_kind,source_id,producer_type,producer_run_id,direction,lineage,metrics,created_at)
+    select 'review-'||s.n,'signal','active','fixture','fact','event','review-fixture','map_signals','fixture','up','{}','{}',now()-s.n*interval '1 hour' from generate_series(1,7) s(n)
+    returning id
+  ) insert into ai_note_targets(note_id,target_kind,target_id,is_primary) select id,'event','review-fixture',true from sample_notes`);
+  const ranked = async () =>
+    (
+      await db.query(recentHouseEvidenceSql, ["missing", "review-fixture"])
+    ).rows.map((r) => r.id);
+  const six = await ranked();
+  assert.equal(six.length, 6);
+  await db.query(
+    "update ai_notes set updated_at=now() where note_key='review-7'",
+  );
+  assert.deepEqual(
+    await ranked(),
+    six,
+    "touching seventh note cannot displace real news",
+  );
   const firstNote = first.request.noteId;
   await db.query(
     "update unified_markets set close_time=now()+interval '1 minute' where id=$1",
@@ -293,13 +324,22 @@ try {
     await reserveHouseModelCost(db, { ...first, claim_token: null }, 25_000n),
     "ai_budget_or_claim_unavailable",
   );
+  const basisForFixture = { versions: [], price: 5100 };
   const modelReservations = await Promise.all([
-    reserveHouseModelCost(db, first, 25_000n),
-    reserveHouseModelCost(db, second, 25_000n),
+    reserveHouseModelCost(db, first, 25_000n, basisForFixture),
+    reserveHouseModelCost(db, second, 25_000n, basisForFixture),
   ]);
   assert.equal(
     modelReservations.filter((reservation) => reservation === null).length,
     1,
+  );
+  assert.deepEqual(
+    (
+      await db.query(
+        "select result->'aiExitBasis' as basis from house_trader_actions where result ? 'aiReservedRaw'",
+      )
+    ).rows[0].basis,
+    basisForFixture,
   );
   assert.equal(
     await reserveHouseModelCost(db, first, 25_000n),
@@ -460,7 +500,7 @@ try {
   };
   const preview = await newPreview("preview");
   const other = await newPreview("other preview");
-  assert.equal(await hasHouseExitInFlight(db, user, winner.id, true), true);
+  assert.equal(await hasHouseExitInFlight(db, user, winner.id, "ai"), true);
   assert.deepEqual(await confirmHousePreview(db, user, preview, "test-admin"), {
     ok: true,
   });
@@ -486,7 +526,7 @@ try {
     [preview, other],
   );
   assert.equal(
-    await hasHouseExitInFlight(db, user, winner.id, true),
+    await hasHouseExitInFlight(db, user, winner.id, "ai"),
     false,
     "expired previews don't hold a position",
   );
@@ -825,7 +865,24 @@ try {
   console.info(
     "PG16 migration, native signal admission/dedup, edits before submit, trade caps, pause fencing, confirmation fencing, portfolio and sweep recovery passed",
   );
-  await db.query("alter table unified_markets add column title text");
+  await db.query(
+    "alter table unified_markets add column title text, add column description text, add column updated_at timestamptz",
+  );
+  assert.equal(
+    (await originalHouseSignal(db, first))?.originalSignal.headline,
+    "fixture",
+  );
+  assert.equal(
+    await originalHouseSignal(db, { ...first, token_id: "other" }),
+    null,
+  );
+  assert.equal(
+    await originalHouseSignal(db, {
+      ...first,
+      request: { ...first.request, generation: "other" },
+    }),
+    null,
+  );
   await db.query(await migration("0310_house_trader_telegram.sql"));
   const chat = { id: "-100012345", title: "Fixture ops", type: "supergroup" };
   assert.equal((await listHouseChats(db)).rowCount, 0);
@@ -962,6 +1019,55 @@ try {
   console.info(
     "PG16 Telegram opt-in, no backfill, journal transitions/cost, concurrent claim, retry, uncertain send and unsubscribe passed",
   );
+  const fixturePosition = newAction;
+  const aiExitId = (
+    await db.query<{ id: string }>(
+      `insert into house_trader_actions(account_user_id,action_key,kind,state,revision,reason,request)
+     values($1,'exit-cooldown-fixture','sell','skipped',1,'insufficient_evidence',
+       jsonb_build_object('positionId',$2::text,'trigger','ai','automatic',true)) returning id`,
+      [user, fixturePosition],
+    )
+  ).rows[0].id;
+  const gate = (trigger: "ai" | "price" | "redeem" | null) =>
+    hasHouseExitInFlight(db, user, fixturePosition, trigger);
+  assert.equal(await gate("ai"), true);
+  for (const otherTrigger of ["price", "redeem", null] as const)
+    assert.equal(
+      await gate(otherTrigger),
+      false,
+      "HOLD must not block other exits",
+    );
+  assert.equal(
+    (await readHouseAiExitAttempt(db, user, fixturePosition, aiExitId))?.reason,
+    "insufficient_evidence",
+  );
+  assert.equal(
+    await readHouseAiExitAttempt(db, user, winner.id, aiExitId),
+    undefined,
+  );
+  await db.query(
+    "update house_trader_actions set state='submitted', reference='fixture-hash' where id=$1",
+    [aiExitId],
+  );
+  for (const trigger of ["price", "ai", "redeem", null] as const)
+    assert.equal(
+      await gate(trigger),
+      true,
+      "unknown send blocks all exit paths",
+    );
+  console.info("PG16 local exit EXPLAIN", {
+    inFlight: await readPlan(houseExitInFlightSql, [
+      user,
+      fixturePosition,
+      "price",
+      null,
+    ]),
+    aiAttempt: await readPlan(houseAiExitAttemptSql, [
+      aiExitId,
+      user,
+      fixturePosition,
+    ]),
+  });
 } finally {
   await db.end();
 }

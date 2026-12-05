@@ -706,6 +706,44 @@ export function calculatePolymarketSignedBuyRequiredSpendRaw(input: {
   return input.makerAmountRaw + fees.totalFeeRaw;
 }
 
+/** Check the fee allowance for these exact signed amounts after a book refresh. */
+export function signedFokFeeStillCovered(
+  context: PolymarketQuoteContext,
+  quote: PolymarketQuoteResult,
+) {
+  const makerAmountRaw = BigInt(quote.makerAmount),
+    takerAmountRaw = BigInt(quote.takerAmount);
+  if (quote.side === "BUY") {
+    const spend = calculatePolymarketSignedBuyRequiredSpendRaw({
+      context,
+      makerAmountRaw,
+      takerAmountRaw,
+      orderType: "FOK",
+    });
+    return (
+      spend !== null &&
+      quote.totalRequiredUsdcRaw !== null &&
+      spend <= BigInt(quote.totalRequiredUsdcRaw)
+    );
+  }
+  const fees = calculatePolymarketFeeEstimateRaw({
+    feeRoleAssumption: "taker",
+    feePolicySnapshot: context.feePolicySnapshot,
+    makerAmountRaw,
+    takerAmountRaw,
+    marketInfo: context.marketInfo,
+    platformFeeCurve: context.platformFeeCurve,
+    platformFeeCurveUnavailable: context.platformFeeCurveUnavailable === true,
+    price: quote.price,
+    priceTick: resolvePolymarketPriceTick(
+      context.orderbook.tickSize ?? quote.orderPriceMinTickSize,
+    ),
+    side: "SELL",
+    sizeRaw: makerAmountRaw,
+  });
+  return fees !== null && fees.totalFeeRaw <= BigInt(quote.totalFeeEstimateRaw);
+}
+
 /** Backward-compatible alias for existing FOK callers. */
 export function calculatePolymarketSignedFokBuyRequiredSpendRaw(input: {
   context: PolymarketQuoteContext;

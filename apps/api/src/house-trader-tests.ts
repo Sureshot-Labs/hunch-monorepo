@@ -64,7 +64,11 @@ assert.equal(
 );
 assert.equal(pilotDefaults.dailyBuyUsd, "1.50");
 assert.ok(!pilotDefaults.aiEntry && !pilotDefaults.aiExit);
-assert.match(pilotDefaults.aiEntryInstruction, /SKIP/);
+assert.match(
+  pilotDefaults.aiEntryInstruction,
+  /Skip for a concrete counterargument/,
+);
+assert.equal(pilotDefaults.aiPriceChangeBps, 0);
 assert.match(pilotDefaults.aiExitInstruction, /HOLD/);
 const aiMessage = houseModelContextMessage({
   operatorInstruction: pilotDefaults.aiExitInstruction,

@@ -13,17 +13,27 @@ import {
   finish,
   finishHouseZeroFill,
   houseBuyEligibility,
+  houseBuyCapacity,
+  houseBuyCapReason,
   houseSellPosition,
   reserveBuy,
   type Account,
   type Action,
 } from "./house-trader-store.js";
 import { houseModel } from "./house-trader-ai.js";
+import { houseExitBasis } from "./house-trader-exit-retry.js";
+import {
+  exactNews,
+  originalHouseSignal,
+  recentHouseEvidenceSql,
+} from "./house-trader-facts.js";
 import type { HouseWallet } from "./house-trader-wallet.js";
 import { signHouseOrder } from "./polymarket-order-signature.js";
 import {
   assertPolymarketFokDepth,
+  signedFokFeeStillCovered,
   calculatePolymarketQuote,
+  findMaxPolymarketMarketBuyUsdDetailed,
   loadPolymarketQuoteContext,
   PolymarketQuoteError,
   quotePolymarketMarketBuyWithinBudget,
@@ -127,42 +137,62 @@ export async function evidenceFor(
     id: string;
     text: string;
     at: Date;
+    created_at: Date;
     urls: unknown;
     fact: unknown;
-  }>(
-    `with target_candidates as materialized (
-        select note_id from ai_note_targets where target_id=$1 and target_kind='market'
-        union
-        select note_id from ai_note_targets where target_id=$2 and target_kind='event'
-      )
-      select note_row.id,note_row.updated_at as at,left(note_row.title || ': ' || note_row.description,440) as text,
-        note_row.model_meta->'public_source_citations' as urls,
-        note_row.model_meta #> '{external_research,freshFact}' as fact
-      from target_candidates join ai_notes note_row on note_row.id=target_candidates.note_id
-      where note_row.status='active' and note_row.updated_at>=now()-interval '2 days'
-        and note_row.producer_type in ('holder_research','map_signals','agent_theses')
-      order by note_row.updated_at desc,note_row.id desc limit 6`,
-    [market, event],
+    fact_sources: unknown;
+    market: string | null;
+    direction: string | null;
+  }>(recentHouseEvidenceSql, [market, event]);
+  return rows.map(
+    ({
+      id,
+      at,
+      created_at,
+      text,
+      urls,
+      fact,
+      fact_sources,
+      market,
+      direction,
+    }) => ({
+      id,
+      at: at.toISOString(),
+      createdAt: created_at.toISOString(),
+      text,
+      market,
+      sourceDirection: direction,
+      savedNews: exactNews(
+        fact,
+        fact_sources,
+        Math.min(at.getTime(), Date.now()),
+      ),
+      citations: Array.isArray(urls)
+        ? urls
+            .filter(
+              (e) =>
+                e &&
+                typeof e === "object" &&
+                (e.publishedAt == null ||
+                  Date.parse(e.publishedAt) <=
+                    Math.min(at.getTime(), Date.now())),
+            )
+            .slice(0, 2)
+            .map((entry) => ({
+              publishedAt:
+                typeof entry.publishedAt === "string"
+                  ? entry.publishedAt.slice(0, 40)
+                  : null,
+              url:
+                typeof entry?.url === "string" ? entry.url.slice(0, 200) : null,
+              title:
+                typeof entry?.title === "string"
+                  ? entry.title.slice(0, 100)
+                  : null,
+            }))
+        : [],
+    }),
   );
-  return rows.map(({ id, at, text, urls, fact }) => ({
-    id,
-    at: at.toISOString(),
-    text,
-    savedNews:
-      fact &&
-      typeof fact === "object" &&
-      (fact as Record<string, unknown>).matchesExactContract === true &&
-      (fact as Record<string, unknown>).trackerUpdateOnly === false
-        ? fact
-        : null,
-    citations: Array.isArray(urls)
-      ? urls.slice(0, 2).map((entry) => ({
-          url: typeof entry?.url === "string" ? entry.url.slice(0, 200) : null,
-          title:
-            typeof entry?.title === "string" ? entry.title.slice(0, 100) : null,
-        }))
-      : [],
-  }));
 }
 
 export function indicativeSellQuote(
@@ -203,6 +233,98 @@ export function sellNet(
   return BigInt(quote.takerAmount) - BigInt(quote.totalFeeEstimateRaw);
 }
 
+export function houseSellTermsPreserved(
+  before: Pick<
+    ReturnType<typeof sellQuote>,
+    "makerAmount" | "takerAmount" | "totalFeeEstimateRaw"
+  >,
+  after: typeof before,
+) {
+  const previousShares = BigInt(before.makerAmount),
+    newShares = BigInt(after.makerAmount);
+  return (
+    previousShares > 0n &&
+    newShares > 0n &&
+    sellNet(after) * previousShares >= sellNet(before) * newShares
+  );
+}
+
+export function houseBuyTermsPreserved(
+  before: Pick<
+    ReturnType<typeof sellQuote>,
+    "totalRequiredUsdcRaw" | "takerAmount"
+  >,
+  after: typeof before,
+) {
+  if (!before.totalRequiredUsdcRaw || !after.totalRequiredUsdcRaw) return false;
+  const prev = BigInt(before.takerAmount),
+    qty = BigInt(after.takerAmount);
+  return (
+    prev > 0n &&
+    qty > 0n &&
+    BigInt(after.totalRequiredUsdcRaw) * prev <=
+      BigInt(before.totalRequiredUsdcRaw) * qty
+  );
+}
+
+// Old levels are only used to compare unit economics after a model round trip.
+// Return comparison fields, never an executable quote, order, or signing context.
+export function decisionSellTerms(
+  book: Parameters<typeof sellQuote>[0],
+  token: string,
+  amount: bigint,
+  policy: HouseTraderPolicy,
+) {
+  const { makerAmount, takerAmount, totalFeeEstimateRaw } = sellQuote(
+    { ...book, bookSnapshot: undefined },
+    token,
+    amount,
+    policy,
+  );
+  return { makerAmount, takerAmount, totalFeeEstimateRaw };
+}
+function decisionBuyTerms(
+  book: Parameters<typeof sellQuote>[0],
+  token: string,
+  amount: bigint,
+  policy: HouseTraderPolicy,
+) {
+  const { totalRequiredUsdcRaw, takerAmount } =
+    quotePolymarketMarketBuyWithinBudget({
+      context: { ...book, bookSnapshot: undefined },
+      tokenId: token,
+      budgetRaw: amount,
+      executableFundsRaw: amount,
+      minimumNominalRaw: 1_000_000n,
+      slippageBps: policy.slippageBps,
+    });
+  return { totalRequiredUsdcRaw, takerAmount };
+}
+export function thinHouseBuyBudget(
+  book: Parameters<typeof sellQuote>[0],
+  token: string,
+  ceiling: bigint,
+  min: bigint,
+  policy: HouseTraderPolicy,
+) {
+  const found = findMaxPolymarketMarketBuyUsdDetailed({
+    context: book,
+    tokenId: token,
+    executableFundsRaw: ceiling,
+    slippageBps: policy.slippageBps,
+    strictSlippage: true,
+    requireOrderbookDepth: true,
+    requireSignedSpendDepth: true,
+  });
+  if (
+    !found.ok ||
+    !found.quote.totalRequiredUsdcRaw ||
+    BigInt(found.quote.makerAmount) < 1_000_000n
+  )
+    return null;
+  const amount = BigInt(found.quote.totalRequiredUsdcRaw);
+  return amount >= min && amount <= ceiling ? amount : null;
+}
 export async function assertHouseFokBeforeSubmit(
   context: Awaited<ReturnType<typeof loadPolymarketQuoteContext>>,
   quote: ReturnType<typeof sellQuote>,
@@ -223,6 +345,17 @@ export async function assertHouseFokBeforeSubmit(
     );
   // Keep the already signed amounts and limit. A refreshed book may prove
   // they cannot be filled; it must never reprice or replace the order.
+  if (
+    current !== context &&
+    (current.feePolicySnapshot.builderCode !==
+      context.feePolicySnapshot.builderCode ||
+      !signedFokFeeStillCovered(current, quote))
+  )
+    throw new PolymarketQuoteError(
+      409,
+      "Signed fee allowance no longer applies",
+      "fee_unavailable",
+    );
   assertPolymarketFokDepth(current.orderbook, quote);
 }
 
@@ -275,23 +408,76 @@ export async function doTrade(
   if (side === "BUY") {
     const balance = await wallet.balance(a.deposit_wallet);
     let size = usdRaw(policy.fixedBuyUsd);
+    let buyAtDecision: ReturnType<typeof decisionBuyTerms> | null = null;
     if (policy.aiEntry) {
-      const tentative = quotePolymarketMarketBuyWithinBudget({
-        context,
-        tokenId: token,
-        budgetRaw: size,
-        executableFundsRaw: size < balance ? size : balance,
-        slippageBps: policy.slippageBps,
-        minimumNominalRaw: 1_000_000n,
-      });
+      const oldBook = context;
+      const atBudget = (budget: bigint) =>
+        quotePolymarketMarketBuyWithinBudget({
+          context: oldBook,
+          tokenId: token,
+          budgetRaw: budget,
+          executableFundsRaw: budget,
+          slippageBps: policy.slippageBps,
+          minimumNominalRaw: 1_000_000n,
+        });
+      const min = usdRaw(policy.minAiBuyUsd);
+      const usage = await houseBuyCapacity(pool, job, policy, balance);
+      const blocked = houseBuyCapReason(usage, min);
+      if (blocked) return finish(pool, job, "skipped", blocked);
+      const ceiling = Object.values(usage.capacity).reduce((a, b) =>
+        a < b ? a : b,
+      );
+      const samples = new Map<bigint, ReturnType<typeof atBudget>>();
+      const budgets = [
+        ...new Set([
+          min,
+          ...(size >= min && size <= ceiling ? [size] : []),
+          ceiling,
+        ]),
+      ];
+      const evaluate = (budget: bigint) => {
+        const budgetRaw = budget.toString();
+        try {
+          const sample = atBudget(budget);
+          if (
+            adverseEntry(
+              sample.price,
+              Number(job.request.entry),
+              policy.maxAdverseBps,
+            )
+          )
+            return { budgetRaw, reason: "price_moved" };
+          samples.set(budget, sample);
+          return {
+            budgetRaw,
+            limitPrice: sample.price,
+            sharesRaw: sample.takerAmount,
+            estimatedFeesRaw: sample.totalFeeEstimateRaw,
+            totalCostRaw: sample.totalRequiredUsdcRaw,
+          };
+        } catch (e) {
+          if (!(e instanceof PolymarketQuoteError)) throw e;
+          return { budgetRaw, reason: e.reason };
+        }
+      };
+      const buyExamples = budgets.map(evaluate);
       if (
-        adverseEntry(
-          Number(tentative.price),
-          Number(job.request.entry),
-          policy.maxAdverseBps,
-        )
-      )
-        return finish(pool, job, "skipped", "price_moved");
+        !samples.size &&
+        ceiling > min &&
+        buyExamples.some((e) => e.reason === "no_liquidity")
+      ) {
+        const funded = thinHouseBuyBudget(oldBook, token, ceiling, min, policy);
+        if (funded !== null && !budgets.includes(funded))
+          buyExamples.push(evaluate(funded));
+      }
+      const tentative = samples.get(size) ?? samples.values().next().value;
+      if (!tentative)
+        return finish(
+          pool,
+          job,
+          "skipped",
+          buyExamples.at(-1)?.reason ?? "no_executable_size",
+        );
       const { decision: model, reason: unavailable } = await houseModel(
         pool,
         job,
@@ -303,7 +489,18 @@ export async function doTrade(
           signalPublishedAt: job.request.publishedAt,
           entryAsk: job.request.entry,
           quote: tentative.price,
+          bestAsk: tentative.bestAsk,
+          bestBid: tentative.bestBid,
+          bookObservedAt: context.bookSnapshot?.observedAt ?? null,
+          ...((await originalHouseSignal(pool, job)) ?? {
+            originalSignal: null,
+            currentContractRules: null,
+          }),
+          buyExamples,
           balanceRaw: balance.toString(),
+          remainingBudgetRaw: Object.fromEntries(
+            Object.entries(usage.capacity).map(([k, v]) => [k, String(v)]),
+          ),
           category: job.request.category,
           closesAt: job.request.closesAt,
           evidence: await evidenceFor(pool, job.market_id, job.event_id),
@@ -317,6 +514,10 @@ export async function doTrade(
         size > usdRaw(policy.maxOrderUsd)
       )
         return finish(pool, job, "skipped", "ai_size_outside_limits");
+      const capacityReason = houseBuyCapReason(usage, size);
+      if (capacityReason) return finish(pool, job, "skipped", capacityReason);
+      buyAtDecision =
+        samples.get(size) ?? decisionBuyTerms(oldBook, token, size, policy);
       decisionReason = model.reason;
       ({ context, instrument } = await contextFor(pool, job));
     }
@@ -329,6 +530,8 @@ export async function doTrade(
       minimumNominalRaw: 1_000_000n,
     });
     const signedPrice = Number(quote.makerAmount) / Number(quote.takerAmount);
+    if (buyAtDecision && !houseBuyTermsPreserved(buyAtDecision, quote))
+      return finish(pool, job, "skipped", "ai_entry_quote_changed");
     if (
       adverseEntry(signedPrice, Number(job.request.entry), policy.maxAdverseBps)
     )
@@ -356,6 +559,7 @@ export async function doTrade(
     if (available <= 0n)
       return finish(pool, job, "skipped", "no_sellable_position");
     let amount = auto ? available : usdRaw(String(job.request.shares));
+    let decisionQuote: ReturnType<typeof decisionSellTerms> | null = null;
     const basis =
       auto && position
         ? {
@@ -371,6 +575,31 @@ export async function doTrade(
     if (auto && job.request.trigger === "ai") {
       if (!policy.aiExit) return finish(pool, job, "skipped", "ai_disabled");
       const full = indicativeSellQuote(context, token, available, policy);
+      const evidence = await evidenceFor(pool, job.market_id, job.event_id);
+      const sellExamples = [
+        ...new Set([policy.aiMaxSellBps, Math.floor(policy.aiMaxSellBps / 2)]),
+      ]
+        .filter((bps) => bps > 0)
+        .map((sellBps) => {
+          try {
+            const sample = sellQuote(
+              context,
+              token,
+              (available * BigInt(sellBps)) / 10000n,
+              policy,
+            );
+            return {
+              sellBps,
+              depthVerified: true,
+              sharesRaw: sample.makerAmount,
+              signedFloor: sample.price,
+              estimatedNetRaw: sellNet(sample).toString(),
+            };
+          } catch (e) {
+            if (!(e instanceof PolymarketQuoteError)) throw e;
+            return { sellBps, depthVerified: false, reason: e.reason };
+          }
+        });
       const { decision: model, reason: unavailable } = await houseModel(
         pool,
         job,
@@ -378,18 +607,30 @@ export async function doTrade(
         "exit",
         {
           side: job.outcome,
-          bid: full.price,
-          feeAdjustedProceedsRaw: sellNet(full).toString(),
+          bestBid: full.bestBid,
+          bestAsk: full.bestAsk,
+          signedFloor: full.price,
+          sellExamples,
+          closesAt: position?.request.closesAt ?? null,
+          ...((await originalHouseSignal(pool, position)) ?? {
+            originalSignal: null,
+            currentContractRules: null,
+          }),
+          bookObservedAt: context.bookSnapshot?.observedAt ?? null,
+          entryReason: position?.result.decisionReason ?? null,
+          indicativeFullNetRaw: sellNet(full).toString(),
           sharesRaw: available.toString(),
           entryCostRaw: remainingCost?.toString(),
-          evidence: await evidenceFor(pool, job.market_id, job.event_id),
+          evidence,
         },
+        houseExitBasis(evidence, Number((sellNet(full) * 10000n) / available)),
       );
       if (!model || model.action !== "sell")
         return finish(pool, job, "skipped", model?.reason ?? unavailable);
       if (model.sellBps <= 0 || model.sellBps > policy.aiMaxSellBps)
         return finish(pool, job, "skipped", "ai_exit_outside_limits");
       amount = (available * BigInt(model.sellBps)) / 10_000n;
+      decisionQuote = decisionSellTerms(context, token, amount, policy);
       decisionReason = model.reason;
       ({ context, instrument } = await contextFor(
         pool,
@@ -400,6 +641,8 @@ export async function doTrade(
     if (amount <= 0n || amount > available)
       return finish(pool, job, "skipped", "shares_changed");
     quote = sellQuote(context, token, amount, policy);
+    if (decisionQuote && !houseSellTermsPreserved(decisionQuote, quote))
+      return finish(pool, job, "skipped", "ai_exit_quote_changed");
     if (BigInt(quote.makerAmount) > amount || sellNet(quote) <= 0n)
       return finish(pool, job, "skipped", "sell_quote_unavailable");
     if (auto && job.request.trigger === "price") {
@@ -524,7 +767,19 @@ export async function doTrade(
     });
   else {
     if (row.state === "working")
-      await finish(pool, job, "skipped", "trade_preflight_rejected");
+      await finish(
+        pool,
+        job,
+        "skipped",
+        result.statusCode === 409 &&
+          result.payload.code === "POLYMARKET_SELL_BALANCE_CHANGED"
+          ? "sell_balance_changed_before_send"
+          : result.statusCode === 409 &&
+              result.payload.error ===
+                "Polymarket trading action is temporarily disabled"
+            ? "venue_disabled"
+            : "trade_preflight_rejected",
+      );
     else
       await finish(
         pool,

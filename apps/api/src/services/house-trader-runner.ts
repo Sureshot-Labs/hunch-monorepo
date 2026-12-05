@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { ethers } from "ethers";
 import { tx, type Pool } from "@hunch/infra";
 import type { PolymarketAssetContext } from "@hunch/shared";
@@ -9,11 +8,18 @@ import {
   enqueue,
   finish,
   hasHouseExitInFlight,
+  readHouseAiExitAttempt,
   pollSignals,
   recordHouseWorker,
   type Account,
   type Action,
 } from "./house-trader-store.js";
+import {
+  nextHouseAiExitReview,
+  houseExitBasis,
+  legacyHouseExitBasis,
+  type HouseAiExitCheckpoint,
+} from "./house-trader-exit-retry.js";
 import { HouseWallet } from "./house-trader-wallet.js";
 import {
   houseMarkKey,
@@ -29,7 +35,6 @@ import {
   observeTrade,
   contextFor,
   sellNet,
-  sellQuote,
   indicativeSellQuote,
   trackedShares,
   repairHouseFillHistory,
@@ -42,7 +47,10 @@ import {
 } from "./house-trader-movements.js";
 import { buildPolymarketRedemptionPlan } from "./polymarket-redemption-plan.js";
 import { venueLifecycleAllowsTradingAction } from "./venue-lifecycle.js";
-import { PolymarketQuoteError } from "./polymarket-quote.js";
+import {
+  assertPolymarketFokDepth,
+  PolymarketQuoteError,
+} from "./polymarket-quote.js";
 import { EvidenceBudgetExhausted } from "./verified-buy.js";
 import { safePolymarketRelayerDiagnostic } from "./polymarket-deposit-wallet-relayer.js";
 import { scanHouseSignals } from "./house-trader-scan.js";
@@ -171,6 +179,28 @@ async function redemption(
     size.toString(),
     expected,
   );
+}
+
+// A price signal authorizes only the full FOK. A smaller sale needs an
+// independent AI decision, including its own cooldown, cap and executable quote.
+export async function shouldReviewHouseAiExit(
+  priceTriggered: boolean,
+  aiEnabled: boolean,
+  assertFullDepth: () => void,
+  handleFullPriceExit: () => Promise<"handled" | "price_cooldown">,
+) {
+  if (!priceTriggered) return aiEnabled;
+  try {
+    assertFullDepth();
+  } catch (error) {
+    if (
+      error instanceof PolymarketQuoteError &&
+      error.reason === "no_liquidity"
+    )
+      return aiEnabled;
+    throw error;
+  }
+  return (await handleFullPriceExit()) === "price_cooldown" && aiEnabled;
 }
 
 async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
@@ -304,7 +334,7 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
           const current = await account(db, true);
           if (
             !current ||
-            (await hasHouseExitInFlight(db, a.user_id, pos.id, true))
+            (await hasHouseExitInFlight(db, a.user_id, pos.id, "redeem"))
           )
             return;
           await enqueue(db, current, {
@@ -326,7 +356,7 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
           !policy.aiExit)
       )
         continue;
-      if (await hasHouseExitInFlight(pool, a.user_id, pos.id, true)) continue;
+      if (await hasHouseExitInFlight(pool, a.user_id, pos.id, null)) continue;
       if (
         !Number.isFinite(purchased) ||
         purchased <= 0 ||
@@ -355,40 +385,47 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
         BigInt(quote.makerAmount),
       );
       const priceCause = cost === null ? null : priceExit(net, cost, policy);
-      if (priceCause) {
-        sellQuote(context, pos.token_id, available, policy);
-        await tx(pool, async (db) => {
-          const current = await account(db, true);
-          if (
-            !current?.active ||
-            current.revision !== a.revision ||
-            (await hasHouseExitInFlight(db, a.user_id, pos.id, true))
-          )
-            return;
-          await enqueue(db, current, {
-            ...base,
-            kind: "sell",
-            key: `exit-price:${pos.id}:${available}:${Math.floor(Date.now() / 60_000)}`,
-            request: {
-              automatic: true,
-              positionId: pos.id,
-              assetContext: instrument,
-              trigger: "price",
-            },
-          });
-        });
-      } else if (policy.aiExit) {
+      const reviewAi = await shouldReviewHouseAiExit(
+        priceCause !== null,
+        policy.aiExit,
+        () => assertPolymarketFokDepth(context.orderbook, quote),
+        () =>
+          tx(pool, async (db) => {
+            const current = await account(db, true);
+            if (!current?.active || current.revision !== a.revision)
+              return "handled";
+            if (await hasHouseExitInFlight(db, a.user_id, pos.id, "price")) {
+              // Genuine pending work (including an unconfirmed manual preview)
+              // owns the position. Only a price-specific skip may yield to AI.
+              return (await hasHouseExitInFlight(db, a.user_id, pos.id, null))
+                ? "handled"
+                : "price_cooldown";
+            }
+            await enqueue(db, current, {
+              ...base,
+              kind: "sell",
+              key: `exit-price:${pos.id}:${available}:${Math.floor(Date.now() / 60_000)}`,
+              request: {
+                automatic: true,
+                positionId: pos.id,
+                assetContext: instrument,
+                trigger: "price",
+              },
+            });
+            return "handled";
+          }),
+      );
+      if (reviewAi) {
         const published = await evidenceFor(pool, pos.market_id, pos.event_id);
-        const fingerprint = createHash("sha256")
-          .update(JSON.stringify(published))
-          .digest("hex");
         const priceBps = Number((net * 10_000n) / available);
+        const basis = houseExitBasis(published, priceBps);
+        const fingerprint = "evidence-v2";
         await tx(pool, async (db) => {
           const current = await account(db, true);
           if (
             !current?.active ||
             current.revision !== a.revision ||
-            (await hasHouseExitInFlight(db, a.user_id, pos.id, true))
+            (await hasHouseExitInFlight(db, a.user_id, pos.id, "ai"))
           )
             return;
           const data = (
@@ -398,20 +435,35 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
             )
           ).rows[0];
           const old = data.result.lastExitReview as
-            | {
-                hash: string;
-                price: number;
-                sequence: number;
-                revision?: number;
-              }
+            | HouseAiExitCheckpoint
             | undefined;
-          if (
-            old?.revision === current.revision &&
-            old.hash === fingerprint &&
-            Math.abs(old.price - priceBps) < policy.aiPriceChangeBps
-          ) {
+          const seeded = legacyHouseExitBasis(old, current.revision, basis);
+          if (seeded) {
+            await finish(db, data, "filled", null, { lastExitReview: seeded });
             return;
           }
+          const previous =
+            old?.revision === current.revision && old.actionId
+              ? await readHouseAiExitAttempt(
+                  db,
+                  a.user_id,
+                  pos.id,
+                  old.actionId,
+                )
+              : undefined;
+          const retryCount = nextHouseAiExitReview(
+            old,
+            previous,
+            {
+              hash: fingerprint,
+              basis,
+              price: priceBps,
+              revision: current.revision,
+              priceChangeBps: policy.aiPriceChangeBps,
+            },
+            Date.now(),
+          );
+          if (retryCount === null) return;
           const sequence = (old?.sequence ?? 0) + 1;
           const job = await enqueue(db, current, {
             ...base,
@@ -427,7 +479,10 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
           if (job)
             await finish(db, data, "filled", null, {
               lastExitReview: {
+                actionId: job.id,
+                retryCount,
                 hash: fingerprint,
+                basis,
                 price: priceBps,
                 sequence,
                 revision: current.revision,
