@@ -9,6 +9,7 @@ import {
 import {
   IDEAS_MS,
   BOOK_MS,
+  PUBLISHED_BOOK_REFRESH_MS,
   decisionSchema,
   type Idea,
 } from "./moonshots-domain.js";
@@ -78,18 +79,111 @@ export function urgentMoonTokens(
   planned: Set<string>,
   books: Map<string, MoonEvidence>,
   now: number,
+  published: ReadonlySet<string> = new Set(),
+  cap = 8,
 ) {
   const urgent = new Set<string>();
   for (const idea of ranked) {
     const token = idea.card.selection.instrument?.tokenId;
     if (!token || !planned.has(token)) continue;
     const book = books.get(token);
-    if (book && now - book.at < BOOK_MS / 2 && compatible(book, idea.quote))
-      continue;
+    const age =
+      published.has(idea.digest) && book && "liquidity" in book.result
+        ? PUBLISHED_BOOK_REFRESH_MS
+        : BOOK_MS / 2;
+    if (book && now - book.at < age && compatible(book, idea.quote)) continue;
     urgent.add(token);
-    if (urgent.size === 8) break;
+    if (urgent.size === cap) break;
   }
   return [...urgent];
+}
+export function moonPublishNeedsBook(
+  e: MoonEvidence | undefined,
+  quote: Idea["quote"],
+  now: number,
+) {
+  return (
+    !e ||
+    !compatible(e, quote) ||
+    now - e.at >=
+      ("liquidity" in e.result ? PUBLISHED_BOOK_REFRESH_MS : BOOK_MS / 2)
+  );
+}
+export function moonApprovalSlots() {
+  const sides = new Set<string>();
+  const revisions = new Set<string>();
+  return {
+    has: (side: string) => sides.has(side),
+    claim(side: string, revise: boolean) {
+      if (sides.has(side) && (!revise || revisions.has(side))) return false;
+      sides.add(side);
+      if (revise) revisions.add(side);
+      return true;
+    },
+  };
+}
+export function planMoonDepthRefresh(
+  approved: Idea[],
+  published: ReadonlySet<string>,
+  books: Map<string, MoonEvidence>,
+  now: number,
+  max: number,
+  last?: string,
+) {
+  const token = (i: Idea) => i.card.selection.instrument?.tokenId ?? "";
+  const due = approved.filter(
+    (i) =>
+      token(i) &&
+      (!published.has(i.digest) ||
+        moonPublishNeedsBook(books.get(token(i)), i.quote, now)),
+  );
+  // A card with a positive proof remains visible until its own deadline.
+  // Don't pin the first eight by rank and make others rotate past expiry.
+  const positive = approved
+    .flatMap((i) => {
+      const b = books.get(token(i));
+      return token(i) &&
+        published.has(i.digest) &&
+        b &&
+        "liquidity" in b.result &&
+        now - b.at < BOOK_MS &&
+        compatible(b, i.quote)
+        ? [{ idea: i, at: b.at }]
+        : [];
+    })
+    .sort((a, b) => a.at - b.at);
+  const shownTokens = new Set(positive.map(({ idea }) => token(idea)));
+  const waitingDue = due.some(
+    (i) => !published.has(i.digest) && !shownTokens.has(token(i)),
+  );
+  // Use the ordinary 12 slots unless the public shelf would otherwise
+  // miss deadlines. This is still one bounded request to the same queue.
+  const cap = Math.min(max, Math.max(12, Math.ceil(shownTokens.size / 2) + 1));
+  // Keep one route for a new linked card. A 25s cadence leaves a second
+  // opportunity in a 60s window for the oldest proof left out this tick.
+  const liveCap =
+    waitingDue && (cap > 1 || now - (positive[0]?.at ?? now) < BOOK_MS / 2)
+      ? Math.max(0, cap - 1)
+      : cap;
+  const live = [
+    ...new Map(
+      positive
+        .filter(({ at }) => now - at >= PUBLISHED_BOOK_REFRESH_MS)
+        .map(({ idea }) => [token(idea), idea]),
+    ).values(),
+  ].slice(0, liveCap);
+  const liveIds = new Set(live.map(token));
+  const other = due.filter((i) => !liveIds.has(token(i)));
+  const at = other.findIndex((i) => i.digest === last);
+  const rotated = [...other.slice(at + 1), ...other.slice(0, at + 1)];
+  const waiting = rotated.find(
+    (i) => !published.has(i.digest) && !shownTokens.has(token(i)),
+  );
+  const rotating = [
+    ...(waiting ? [waiting] : []),
+    ...rotated.filter((i) => i !== waiting),
+  ].slice(0, cap - live.length);
+  return { live, rotating };
 }
 export function classifyMoonSides(
   ideas: Idea[],

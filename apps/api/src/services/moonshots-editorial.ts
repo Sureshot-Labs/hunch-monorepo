@@ -7,11 +7,15 @@ import {
   DAY,
   IDEAS_MS,
   eligibleCard,
-  ideaDigest,
+  moonIdeaMatches,
   identity,
   type Idea,
 } from "./moonshots-domain.js";
-import { diverseEditorialOrder, storiesFor } from "./moonshots-catalyst.js";
+import {
+  diverseEditorialOrder,
+  leadKeys,
+  storiesFor,
+} from "./moonshots-catalyst.js";
 import { editorialBook, readDepth } from "./moonshots-screen.js";
 import {
   moonBudget,
@@ -48,7 +52,7 @@ export function scoreReadyBooks(
       !card ||
       unknown.has(id) ||
       !eligibleCard(card, now) ||
-      ideaDigest(card, i.facts) !== i.digest
+      !moonIdeaMatches(card, i)
     )
       return [];
     const live = {
@@ -105,14 +109,36 @@ function linkCheckpoint(raw: string | null) {
         : [],
     );
   const value = JSON.parse(raw ?? "null") as
-    | { eligible?: unknown; sent?: unknown }
+    | { eligible?: unknown; sent?: unknown; stories?: unknown }
     | unknown[]
     | null;
   // An old checkpoint recorded only the full eligible set. Do not retry its
   // possibly sent pairs; overflow is safe only with the new exact sent set.
   return Array.isArray(value)
-    ? { eligible: keys(value), sent: keys(value) }
-    : { eligible: keys(value?.eligible), sent: keys(value?.sent) };
+    ? { eligible: keys(value), sent: keys(value), stories: keys(null) }
+    : {
+        eligible: keys(value?.eligible),
+        sent: keys(value?.sent),
+        stories: keys(value?.stories),
+      };
+}
+const linkStoryKeys = (i: Idea, storyOf: (i: Idea) => string) => [
+  "group:" + storyOf(i),
+  ...leadKeys(i),
+];
+
+export function packLateMoonLinks(
+  late: Idea[],
+  overflow: Idea[],
+  now: number,
+  storyOf: (i: Idea) => string,
+  seenStories: ReadonlySet<string>,
+) {
+  const novel = (i: Idea) =>
+    !linkStoryKeys(i, storyOf).some((k) => seenStories.has(k));
+  // Prefer unseen stories within each tier, without letting optional early
+  // overflow consume the only batch available for newly executable pairs.
+  return packMoonLinks(late, now, storyOf, overflow, novel);
 }
 export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
   const { pass, signal, db, key } = ctx;
@@ -152,6 +178,9 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
     const sentRaw =
       round === LATE_LINK_STORY ? await s.get(PREFIX + sentKey) : null;
     const first = linkCheckpoint(sentRaw);
+    for (const i of ctx.ideas)
+      if (first.sent.has(moonLinkKey(i)))
+        for (const k of linkStoryKeys(i, storyOf)) first.stories.add(k);
     const pool = new Map((ctx.intake ?? []).map((i) => [i.digest, i]));
     const allEligible = () =>
       [...pool.values()].filter((i) => moonTopEligible(i, Date.now()));
@@ -164,7 +193,9 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
       const eligible = allEligible();
       const rank = (ideas: Idea[]) => {
         const ordered = diverseEditorialOrder(ideas, storyOf);
-        const alternate = ordered.find((i) => i.rerouted);
+        const alternate =
+          ordered.find((i) => i.sourceRevised) ??
+          ordered.find((i) => i.rerouted);
         // Give a ready reroute one place ahead of ordinary candidates, not a
         // separate model call or a budget outside the existing sweep.
         return alternate
@@ -181,11 +212,12 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
         const key = moonLinkKey(i);
         return first.eligible.has(key) && !first.sent.has(key);
       });
-      const batch = packMoonLinks(
+      const batch = packLateMoonLinks(
         rank(late),
+        rank(overflow),
         Date.now(),
         storyOf,
-        rank(overflow),
+        first.stories,
       );
       return batch.some(isLate) ? batch : [];
     };
@@ -411,6 +443,9 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
                   ]),
                 ],
                 sent: current.map(moonLinkKey),
+                stories: [
+                  ...new Set(current.flatMap((i) => linkStoryKeys(i, storyOf))),
+                ],
               }),
               2 * IDEAS_MS,
             ))
@@ -455,6 +490,8 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
         console.info("[moonshots] linking", {
           round: round === LINK_STORY ? 1 : 2,
           pairs: current.length,
+          stories: new Set(current.map(storyOf)).size,
+          events: new Set(current.map((i) => i.card.market.eventId)).size,
           direct: result.links.filter((x) => x === "direct").length,
           attention: result.links.filter((x) => x === "attention").length,
           factualContext: result.links.filter((x) => x === "context_only_fact")

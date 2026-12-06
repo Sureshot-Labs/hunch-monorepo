@@ -6,7 +6,7 @@ import {
   decisionSchema,
   eligibleCard,
   identity,
-  ideaDigest,
+  moonIdeaMatches,
   publishable,
   snapshotSchema,
   type Idea,
@@ -122,7 +122,7 @@ export function makeMoonSnapshot(
       count("acceptance_unknown");
       return;
     }
-    if (ideaDigest(c, i.facts) !== i.digest) {
+    if (!moonIdeaMatches(c, i)) {
       count("awaiting_evaluation");
       return;
     }

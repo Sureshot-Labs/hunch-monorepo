@@ -9,6 +9,7 @@ import {
   factSchema,
   identity,
   ideaDigest,
+  moonIdeaMatches,
   IDEAS_MS,
   moonFactContentKey,
   MOON_MIN_HORIZON_DAYS,
@@ -143,7 +144,7 @@ export function readMoonRerouteHint(raw: string): Idea[] {
       typeof seed.evidenceKey !== "string" ||
       !Number.isFinite(seed.score) ||
       seed.rerouted ||
-      seed.digest !== ideaDigest(card.data, [fact.data])
+      !moonIdeaMatches(card.data, { digest: seed.digest, facts: [fact.data] })
     )
       return [];
     return [{ ...seed, card: card.data, facts: [fact.data] }];
@@ -292,7 +293,7 @@ export async function collectMoonReroutes({
           card,
           quote,
           facts: seed.facts,
-          evidenceKey: seed.evidenceKey,
+          evidenceKey: entry.key,
           digest,
           score: rank.score,
           rerouted: true,

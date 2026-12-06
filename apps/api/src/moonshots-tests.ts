@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import Fastify from "fastify";
 import swagger from "@fastify/swagger";
 import {
@@ -9,12 +10,16 @@ import {
 import {
   baseCard,
   bookCheck,
+  BOOK_MS,
+  BOOK_TICK_MS,
   cleanFacts,
   DAY,
   eligibleCard,
   explicitOutcomeCutoff,
   identity,
   ideaDigest,
+  moonIdeaMatches,
+  REVISION,
   IDEAS_MS,
   MOON_MIN_HORIZON_DAYS,
   type Decision,
@@ -47,6 +52,9 @@ import {
   readDepth,
   classifyMoonSides,
   minuteEvidence,
+  moonApprovalSlots,
+  moonPublishNeedsBook,
+  planMoonDepthRefresh,
   screenLocal,
   nextRepair,
   urgentMoonTokens,
@@ -63,6 +71,7 @@ import {
   scoreReadyBooks,
   dispatchMoonEditorial,
   moonLinkRound,
+  packLateMoonLinks,
 } from "./services/moonshots-editorial.js";
 import {
   dedupeMoonPairs,
@@ -81,6 +90,8 @@ import {
 } from "./services/moonshots-link.js";
 import {
   confirmedPreviousMoonIdeas,
+  mergeMoonSourceCandidates,
+  reconcilePreviousMoonIdeas,
   moonLinkKey,
   moonReverseLookup,
   moonTopEligible,
@@ -629,6 +640,74 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     packMoonLinks([idea, sibling, distinct], now).map((i) => i.digest),
     [idea.digest, distinct.digest, sibling.digest],
   );
+  const fresher = {
+    ...distinct,
+    digest: "novel-story",
+    facts: [
+      {
+        ...facts[0],
+        url: "https://wire.example.com/foundry",
+        headline: "Foundry announces new chip plant",
+        summary: "The facility will open in January.",
+      },
+    ],
+  };
+  // Optional overflow must not replace a sendable newly executable pair.
+  const repeatedLate = {
+    ...distinct,
+    card: {
+      ...distinct.card,
+      market: { ...distinct.card.market, marketId: "late-reprint" },
+    },
+  };
+  assert.deepEqual(
+    packLateMoonLinks(
+      [sibling, repeatedLate],
+      [fresher],
+      now,
+      (i) => (i === fresher ? "foundry" : "old"),
+      new Set(["group:old"]),
+    ),
+    [sibling, repeatedLate, fresher],
+  );
+  assert.deepEqual(
+    packLateMoonLinks(
+      [sibling, fresher],
+      [],
+      now,
+      (i) => (i === fresher ? "foundry" : "old"),
+      new Set(["group:old"]),
+    ),
+    [fresher, sibling],
+  );
+  const withRules = (i: Idea, tag: string, eventId: string) => ({
+    ...i,
+    digest: tag,
+    card: {
+      ...i.card,
+      market: {
+        ...i.card.market,
+        marketId: tag,
+        eventId,
+        resolutionCondition: tag.repeat(1500),
+      },
+    },
+  });
+  const novelA = withRules(idea, "tag-A", "new-event");
+  const novelB = withRules(idea, "tag-B", "new-event");
+  const repeat = withRules(idea, "repeat", "another-event");
+  assert.ok(linkRequest([novelA, novelB], now));
+  assert.equal(linkRequest([novelA, novelB, repeat], now), null);
+  assert.deepEqual(
+    packLateMoonLinks(
+      [repeat, novelA, novelB],
+      [],
+      now,
+      (i) => i.digest,
+      new Set(["group:repeat"]),
+    ),
+    [novelA, novelB],
+  );
   // Quoting a sibling must not push an unrelated event behind the urgent cap.
   const quoteDistinct = {
     ...topIdeas[9],
@@ -867,7 +946,11 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
       {
         mGet: async (keys) =>
           keys.map((k) =>
-            k.includes(":evidence-url:") ? '{"id":"correction"}' : cached,
+            k.includes(":evidence-url:")
+              ? '{"id":"correction"}'
+              : k.endsWith(":correction")
+                ? null
+                : cached,
           ),
       },
       [ideas[0]],
@@ -875,6 +958,122 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     ),
     [],
   );
+  const published = { ...ideas[0], link: "attention" as const };
+  const revision = (changes: Record<string, unknown>, id = "correction") => ({
+    mGet: async (keys: string[]) =>
+      keys.map((k) =>
+        k.includes(":evidence-url:")
+          ? JSON.stringify({ id })
+          : k.endsWith(":" + id)
+            ? JSON.stringify({ ...JSON.parse(cached), ...changes })
+            : null,
+      ),
+  });
+  const repackaged = revision({
+    sourceUrl: facts[0].url + "?utm_source=archive",
+    headline: " " + facts[0].headline + " ",
+    summary: facts[0].summary.replaceAll(" ", " \n  "),
+  });
+  const [kept] = await confirmedPreviousMoonIdeas(repackaged, [published], now);
+  assert.equal(kept.digest, published.digest);
+  assert.equal(kept.link, "attention");
+  assert.equal(kept.evidenceKey, "correction");
+  assert.deepEqual(kept.facts, published.facts);
+  const repackagedFact = {
+    ...published.facts[0],
+    url: published.facts[0].url + "?utm_source=archive",
+  };
+  const rediscovered = {
+    ...kept,
+    digest: ideaDigest(kept.card, [repackagedFact]),
+    facts: [repackagedFact],
+    score: 100,
+  };
+  assert.equal(rediscovered.digest, published.digest);
+  const legacyFact = published.facts[0].url + "?utm_source=old-bundle";
+  const exact = kept.card;
+  const legacy = {
+    ...kept,
+    facts: [{ ...kept.facts[0], url: legacyFact }],
+    digest: createHash("sha256")
+      .update(
+        JSON.stringify([
+          REVISION,
+          identity(exact),
+          exact.market.eventTitle,
+          exact.market.title,
+          exact.market.resolutionCondition,
+          exact.selection.outcomeLabel,
+          exact.timing,
+          [
+            [
+              legacyFact,
+              kept.facts[0].headline,
+              kept.facts[0].summary,
+              kept.facts[0].publishedAt,
+            ],
+          ],
+        ]),
+      )
+      .digest("hex"),
+  };
+  assert.notEqual(legacy.digest, rediscovered.digest);
+  assert.equal(moonIdeaMatches(exact, legacy), true);
+  assert.deepEqual(
+    mergeMoonSourceCandidates([legacy], [rediscovered]).map((i) => i.digest),
+    [legacy.digest],
+  );
+  let reads = 0;
+  assert.deepEqual(
+    await confirmedPreviousMoonIdeas(
+      {
+        mGet: async (keys) => {
+          reads++;
+          return keys.map((k) =>
+            k.includes(":evidence-url:")
+              ? JSON.stringify({ id: reads === 1 ? "new-copy" : "retracted" })
+              : cached,
+          );
+        },
+      },
+      [published],
+      now,
+    ),
+    [],
+  );
+  assert.equal(reads, 2);
+  // Both a new revision ID and a summary overwritten under the same ID
+  // invalidate public reuse and enqueue a new exact-side identity to assess.
+  for (const id of ["correction", "concrete"]) {
+    const updated = revision(
+      { summary: "The announced meeting was cancelled." },
+      id,
+    );
+    const replacement = (
+      await reconcilePreviousMoonIdeas(updated, [published], now)
+    ).get(published.digest);
+    assert.ok(replacement?.revised);
+    assert.equal(replacement.idea.sourceRevised, true);
+    assert.notEqual(replacement.idea.digest, published.digest);
+    assert.equal(identity(replacement.idea.card), identity(published.card));
+    assert.equal(replacement.idea.link, undefined);
+    assert.equal(dedupeMoonPairs([published, replacement.idea]).length, 2);
+    assert.deepEqual(
+      await confirmedPreviousMoonIdeas(updated, [published], now),
+      [],
+    );
+  }
+  for (const change of [
+    { confirmation: "developing" },
+    { sourceUrl: "https://other.example.com/story" },
+    { publishedAt: iso(now + 1000) },
+  ]) {
+    assert.equal(
+      (await reconcilePreviousMoonIdeas(revision(change), [published], now))
+        .size,
+      0,
+    );
+  }
   const request = linkRequest(ideas, now);
   assert.ok(request);
   const labeled = ["Oslo", "Stockholm"].map((city, i) => ({
@@ -1017,6 +1216,14 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
   );
   assert.equal(failed.costMicros, RESERVE_MICROS);
   assert.deepEqual(failed.links, [null, null]);
+}
+{
+  const slots = moonApprovalSlots();
+  assert.ok(slots.claim("same instrument", false)); // accepted alternate already showing
+  assert.ok(slots.claim("same instrument", true)); // corrected evidence can still reach Sol
+  assert.equal(slots.claim("same instrument", true), false);
+  assert.equal(slots.claim("same instrument", false), false);
+  assert.ok(slots.claim("different instrument", false));
 }
 {
   const cutoff = "2027-04-04T00:00:00.000Z";
@@ -2450,6 +2657,80 @@ assert.ok(good);
     ),
     ["90", "80", "70", "60", "50", "40", "30", "20"],
   );
+  const t = now + BOOK_TICK_MS;
+  assert.equal(BOOK_MS, 60_000);
+  assert.ok(t < now + BOOK_MS);
+  assert.deepEqual(
+    urgentMoonTokens(
+      [idea],
+      new Set(["123"]),
+      new Map([["123", good]]),
+      now + 22_000,
+      new Set([idea.digest]),
+    ),
+    ["123"],
+  );
+  assert.equal(moonPublishNeedsBook(good, undefined, now + 19_999), false);
+  assert.equal(moonPublishNeedsBook(good, undefined, t), true);
+  assert.equal(
+    moonPublishNeedsBook(
+      { ...good, result: { rejected: "entry_depth" } },
+      undefined,
+      now + 22_000,
+    ),
+    false,
+  );
+  const entries = Array.from({ length: 13 }, (_, n) => ({
+    ...withToken(String(n + 100)),
+    digest: String(n),
+  }));
+  const priorBooks = new Map(
+    entries
+      .slice(0, 12)
+      .map((i) => [i.card.selection.instrument?.tokenId ?? "", good]),
+  );
+  const publicDigests = new Set(entries.slice(0, 12).map((i) => i.digest));
+  const first = planMoonDepthRefresh(entries, publicDigests, priorBooks, t, 12);
+  assert.equal(first.live.length, 11);
+  assert.deepEqual(first.rotating, [entries[12]]);
+  for (const i of first.live)
+    priorBooks.set(i.card.selection.instrument?.tokenId ?? "", {
+      ...good,
+      at: t + 3000,
+    });
+  const nextAt = t + BOOK_TICK_MS;
+  assert.ok(nextAt < now + BOOK_MS);
+  const second = planMoonDepthRefresh(
+    entries,
+    publicDigests,
+    priorBooks,
+    nextAt,
+    12,
+  );
+  assert.equal(second.live[0], entries[11]);
+  assert.ok(second.rotating.includes(entries[12]));
+  const crowded = Array.from({ length: 25 }, (_, n) => ({
+    ...withToken(String(n + 120)),
+    digest: String(n),
+  }));
+  const busy = new Set(crowded.slice(0, 24).map((i) => i.digest));
+  const aging = new Map(
+    crowded
+      .slice(0, 24)
+      .map((i) => [i.card.selection.instrument?.tokenId ?? "", good]),
+  );
+  const full = planMoonDepthRefresh(crowded, busy, aging, t, 20);
+  assert.equal(full.live.length, 12);
+  assert.deepEqual(full.rotating, [crowded[24]]);
+  for (const i of full.live)
+    aging.set(i.card.selection.instrument?.tokenId ?? "", {
+      ...good,
+      at: t + 6000,
+    });
+  const next = planMoonDepthRefresh(crowded, busy, aging, nextAt, 20);
+  assert.equal(next.live[0], crowded[12]);
+  assert.ok(next.live.includes(crowded[23]));
+  assert.ok(next.rotating.includes(crowded[24]));
 }
 {
   const cards = new Map([[identity(card), card]]),

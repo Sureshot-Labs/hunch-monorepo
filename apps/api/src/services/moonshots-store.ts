@@ -55,6 +55,7 @@ export const SNAP_PUT = `if redis.call('GET',KEYS[1])~=ARGV[1] or redis.call('GE
 redis.call('SET',KEYS[2],ARGV[2],'PX',ARGV[3]);return 1`;
 export const ACQUIRE = `if redis.call('EXISTS',KEYS[1])==1 or redis.call('EXISTS',KEYS[2])==1 then return 0 end
 redis.call('SET',KEYS[1],ARGV[1],'PX',ARGV[2]);redis.call('SET',KEYS[2],ARGV[1],'PX',ARGV[3]);return 1`;
+export const RELEASE = `if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end;return 0`;
 // Keep a compact, bounded audit of first publication; no order-book history or user data.
 export const PICK_LOG = `if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
 for i=3,#KEYS do if redis.call('SET',KEYS[i],'1','NX','EX',1209600) then
@@ -225,11 +226,7 @@ export async function moonStore(lane: string) {
         [token, String(ttl), String(period)],
       ),
     release: (owner: string) =>
-      script(
-        "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end;return 0",
-        [PREFIX + lane + ":lock"],
-        [owner],
-      ),
+      script(RELEASE, [PREFIX + lane + ":lock"], [owner]),
     put: (token: string, key: string, value: string, ttl: number) =>
       script(
         PUT,
