@@ -11,7 +11,7 @@ import {
 } from "./signal-publication-contract.js";
 import {
   houseConfirmationIsFresh,
-  houseTraderDefault,
+  houseTraderSavedFallback,
   usdRaw,
   type HouseTraderPolicy,
 } from "./house-trader-policy.js";
@@ -61,7 +61,8 @@ export async function account(
         `select *, cursor_at::text from house_trader_account where singleton ${lock ? "for update" : ""}`,
       )
     ).rows[0] ?? null;
-  if (row?.settings) row.settings = { ...houseTraderDefault, ...row.settings };
+  if (row?.settings)
+    row.settings = { ...houseTraderSavedFallback, ...row.settings };
   return row;
 }
 

@@ -78,7 +78,19 @@ import {
   readOpenRouterBilling,
   traderOpenRouterKey,
 } from "./services/openrouter-billing.js";
-import type { Account } from "./services/house-trader-store.js";
+import { account, type Account } from "./services/house-trader-store.js";
+import type { DbQuery } from "./db.js";
+
+// Loading a new pilot preset is opt-in. Test the account reader, not just the
+// constants: an older saved strategy may lack newly introduced properties.
+const legacyAccount = await account({
+  query: async () => ({ rows: [{ settings: { fixedBuyUsd: "1.25" } }] }),
+} as unknown as DbQuery);
+assert.equal(legacyAccount?.settings?.fixedBuyUsd, "1.25");
+assert.equal(legacyAccount?.settings?.aiEntry, false);
+assert.equal(legacyAccount?.settings?.aiDailyUsd, "0");
+assert.equal(legacyAccount?.settings?.capitalUsd, "3");
+assert.equal(legacyAccount?.settings?.maxCloseMinutes, 10080);
 import { scanHouseSignals } from "./services/house-trader-scan.js";
 import { recordHouseModelUsage } from "./services/house-trader-ai-usage.js";
 import {
