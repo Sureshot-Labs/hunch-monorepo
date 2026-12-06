@@ -112,7 +112,7 @@ normal deploy starts the worker again without changing the saved strategy.
 - Pilot defaults are 3 pUSD total exposure, 1.50/day UTC, 1.50/event and a
   fixed 1.50 budget per buy including fees; entry filters are signal age up to
   30 minutes and 5 minutes to seven days to market close. AI entry/exit,
-  take-profit and stop-loss default off. See the [30-day replay and its
+  take-profit, stop-loss and trailing stop default off. See the [30-day replay and its
   limitations](house-trader-replay-2026-12-05.md) for why. Example AI prompts are editable and
   are not used until AI is enabled with a positive daily budget. Loading pilot
   defaults is an edit, not a save or a trading command. The **Activity** section shows recent decisions and
@@ -121,11 +121,22 @@ normal deploy starts the worker again without changing the saved strategy.
 - With AI exit enabled, the default evaluates the open position once, then
   when the selected recent Hunch evidence materially changes (or the operator
   changes strategy). Expiring notes and database timestamp refreshes aren't
-  new facts. An opt-in price-only trigger of 500 means 5¢ per share, not 5%
-  of the original price. New entries/marks do not start a recurring Sol chat.
+  new facts. If AI exits are enabled, pilot defaults allow another review on
+  a 10¢/share change in net executable price, at most once per 10 minutes
+  for price alone; 0 disables this trigger. Saved strategies retain their
+  setting. Choose Sol 6.2 or Sol 6.1 for both phases in the admin panel.
   Original signal, executable size examples, fee estimates and available
   budgets are separate from prose. After inference the worker checks the book
   and fees again and cannot send a worse deal than the one the model saw.
+- Optional trailing stop: arm on a net gain vs cost; exit on a relative
+  drawdown from the observed full-depth peak. Highs survive a worker restart
+  but not a new strategy revision. Hard exits take priority over a model HOLD;
+  we recheck their authority at the final send boundary. Missing/stale books,
+  failed RPC and unverified fills are not evidence of a zero price or a sale.
+- New reporting periods clear decision memory and compare realized plus
+  marked open P&L against a snapshot. Missing marks stay unknown. Periods
+  never reset spend limits, pending work, trailing peaks, holdings or receipts.
+  The model's rolling context labels confirmed manual reductions and closes.
 - The panel lists open positions by market and side, confirmed shares,
   average entry and remaining cost basis. A delayed or unavailable balance
   check is not reported as a closed position. Realized P&L is separate from

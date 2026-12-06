@@ -391,7 +391,7 @@ export async function hasHouseExitInFlight(
   return row.blocked;
 }
 
-export const houseAiExitAttemptSql = `select state,reason,reference,updated_at,result->'aiExitBasis' as evaluated from house_trader_actions
+export const houseAiExitAttemptSql = `select state,reason,reference,updated_at,coalesce((result->>'aiReservedAt')::timestamptz,created_at) as review_at,result->'aiExitBasis' as evaluated from house_trader_actions
         where id=$1 and account_user_id=$2 and kind='sell' and request->>'positionId'=$3
           and request->>'automatic'='true' and request->>'trigger'='ai'`;
 
@@ -575,7 +575,7 @@ export async function reserveHouseModelCost(
           and reference is null and not result ? 'aiReservedRaw' and
         coalesce((select sum(coalesce(result->>'aiChargedRaw',result->>'aiReservedRaw')::bigint)
           from house_trader_actions
-          where account_user_id=$3 and created_at >= now()-interval '2 days'
+          where account_user_id=$3 and result ? 'aiReservedAt'
             and (result->>'aiReservedAt')::timestamptz >= date_trunc('day',now() at time zone 'UTC') at time zone 'UTC'),0)
           + $2::bigint <= $4::bigint`,
       [

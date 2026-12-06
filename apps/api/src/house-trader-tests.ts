@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import {
+  houseTrail,
+  readHouseTrail,
+} from "./services/house-trader-trailing.js";
+import {
   parseHouseTraderKey,
   readHouseTraderPublicSettings,
 } from "./services/house-trader-key.js";
@@ -50,6 +54,22 @@ import {
 } from "./services/polymarket-deposit-wallet-relayer.js";
 
 const pilotDefaults = houseTraderPolicy.parse(houseTraderDefault);
+const trail = { ...pilotDefaults, trailArmBps: 2500, trailDrawdownBps: 1500 };
+assert.equal(
+  houseTraderPolicy.safeParse({ ...trail, trailArmBps: null }).success,
+  false,
+);
+assert.deepEqual(houseTrail(125n, 100n, null, pilotDefaults), {
+  newPeak: null,
+  triggered: false,
+});
+assert.equal(houseTrail(124n, 100n, null, trail).newPeak, null);
+assert.equal(houseTrail(125n, 100n, null, trail).newPeak, 12500);
+assert.equal(houseTrail(130n, 100n, 12500, trail).newPeak, 13000);
+assert.equal(houseTrail(11051n, 10000n, 13000, trail).triggered, false);
+assert.equal(houseTrail(11050n, 10000n, 13000, trail).triggered, true);
+assert.equal(houseTrail(5525n, 5000n, 13000, trail).triggered, true);
+assert.equal(readHouseTrail({ revision: 2, multipleBps: 13000 }, 3), null);
 assert.equal(pilotDefaults.maxAdverseBps, 0);
 assert.equal(
   houseTraderPolicy.safeParse({ ...pilotDefaults, maxAdverseBps: -1 }).success,
@@ -89,7 +109,7 @@ assert.match(
   pilotDefaults.aiEntryInstruction,
   /Skip for a concrete counterargument/,
 );
-assert.equal(pilotDefaults.aiPriceChangeBps, 0);
+assert.equal(pilotDefaults.aiPriceChangeBps, 1000);
 assert.match(pilotDefaults.aiExitInstruction, /HOLD/);
 const aiMessage = houseModelContextMessage({
   operatorInstruction: pilotDefaults.aiExitInstruction,

@@ -9,6 +9,17 @@ import {
 import { env } from "../env.js";
 import { costBasisForShares, priceExit } from "./house-trader-policy.js";
 import {
+  readHousePeriod,
+  baselineHousePeriod,
+  housePortfolioTotalsSql,
+  reconcileHouseMarkedLots,
+} from "./house-trader-period.js";
+import {
+  advanceHouseTrailSql,
+  houseTrail,
+  readHouseTrail,
+} from "./house-trader-trailing.js";
+import {
   account,
   latestHouseSetup,
   enqueue,
@@ -67,6 +78,7 @@ import {
 } from "./house-trader-work-sql.js";
 
 const safePreflightReasons = new Set([
+  "exit_trigger_changed",
   "strategy_changed_or_paused",
   "venue_disabled",
   "signal_or_instrument_inactive",
@@ -227,6 +239,7 @@ export async function shouldReviewHouseAiExit(
 }
 
 async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
+  const scanStarted = Date.now();
   if (!a.deposit_wallet) return;
   const positions = (
     await pool.query<Action>(
@@ -329,7 +342,9 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
         title: market?.title ?? pos.market_id,
         side: pos.outcome,
         sharesRaw: available.toString(),
+        ledgerSharesRaw: tracked.toString(),
         fillPrice: pos.result.fillPrice,
+        trailingPeakBps: readHouseTrail(pos.result.trailingPeak, a.revision),
         marketStatus: market?.status ?? null,
         checkedAt: new Date(balanceCheckedAt).toISOString(),
         balanceUnavailable: false,
@@ -385,6 +400,7 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
         !policy ||
         (policy.takeProfitBps === null &&
           policy.stopLossBps === null &&
+          policy.trailArmBps == null &&
           !policy.aiExit)
       )
         continue;
@@ -416,7 +432,36 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
         purchasedRaw,
         BigInt(quote.makerAmount),
       );
-      const priceCause = cost === null ? null : priceExit(net, cost, policy);
+      const trail = houseTrail(
+        net,
+        cost ?? 0n,
+        positionValue.trailingPeakBps,
+        policy,
+      );
+      const priceCause =
+        cost === null
+          ? null
+          : (priceExit(net, cost, policy) ??
+            (trail.triggered ? "trailing_stop" : null));
+      if (trail.newPeak !== null) {
+        try {
+          assertPolymarketFokDepth(context.orderbook, quote);
+          const updated = await pool.query(advanceHouseTrailSql, [
+            pos.id,
+            a.user_id,
+            a.revision,
+            { revision: a.revision, multipleBps: trail.newPeak },
+            pos.result.trailingPeak ?? null,
+          ]);
+          if (updated.rowCount === 1)
+            positionValue.trailingPeakBps = trail.newPeak;
+        } catch (e) {
+          if (
+            !(e instanceof PolymarketQuoteError && e.reason === "no_liquidity")
+          )
+            throw e;
+        }
+      }
       const reviewAi = await shouldReviewHouseAiExit(
         priceCause !== null,
         policy.aiExit,
@@ -449,7 +494,7 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
       );
       if (reviewAi) {
         const published = await evidenceFor(pool, pos.market_id, pos.event_id);
-        const priceBps = Number((net * 10_000n) / available);
+        const priceBps = Number((net * 10_000n) / BigInt(quote.makerAmount));
         const basis = houseExitBasis(published, priceBps);
         const fingerprint = "evidence-v2";
         await tx(pool, async (db) => {
@@ -457,7 +502,7 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
           if (
             !current?.active ||
             current.revision !== a.revision ||
-            (await hasHouseExitInFlight(db, a.user_id, pos.id, "ai"))
+            (await hasHouseExitInFlight(db, a.user_id, pos.id, null))
           )
             return;
           const data = (
@@ -506,6 +551,12 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
               positionId: pos.id,
               assetContext: instrument,
               trigger: "ai",
+              previousNetPriceBps:
+                old?.revision === current.revision
+                  ? (previous?.evaluated?.price ??
+                    old.basis?.price ??
+                    old.price)
+                  : null,
             },
           });
           if (job)
@@ -539,63 +590,42 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
   ]);
   const {
     rows: [totals],
-  } = await pool.query(
-    `with actions as materialized (
-       select * from house_trader_actions where account_user_id=$1
-     ), exits as (
-       select request->>'positionId' as position_id,
-         sum((result->>'cashDeltaRaw')::numeric) as proceeds,
-         sum((result->>'fillSharesRaw')::numeric) as shares
-       from actions where kind in ('sell','redeem') and state='done'
-         and result ? 'cashDeltaRaw' and result ? 'fillSharesRaw'
-       group by request->>'positionId'
-     ), pnl as (
-       select count(*) as covered, sum(exits.proceeds + trunc(
-         (entry.result->>'cashDeltaRaw')::numeric * exits.shares /
-         nullif((entry.result->>'fillSharesRaw')::numeric,0))) as realized
-       from exits join actions entry on entry.id::text=exits.position_id and entry.kind='buy'
-       where exits.shares <= (entry.result->>'fillSharesRaw')::numeric and entry.result ? 'cashDeltaRaw'
-     )
-     select (select case when covered>0 then (realized/1000000)::numeric(24,6)::text end from pnl) as "pnlUsd",
-       coalesce(sum(budget_raw) filter(where kind='buy' and state in ('submitting','submitted','filled')),0)::text as "reservedRaw",
-       coalesce(sum((result->>'aiChargedRaw')::bigint),0)::text as "aiChargedRaw",
-       coalesce(sum((result->>'aiReservedRaw')::bigint) filter(where not result ? 'aiChargedRaw'),0)::text as "aiUnconfirmedRaw"
-       from actions`,
-    [a.user_id],
-  );
-  const tracked = (
-    await pool.query<{ id: string }>(
-      `select id from house_trader_actions
-      where account_user_id=$1 and kind='buy' and state='filled'`,
-      [a.user_id],
-    )
-  ).rows;
-  const openIds = tracked.map((p) => p.id);
+  } = await pool.query(housePortfolioTotalsSql, [a.user_id]);
+  const { openQuantities, ...financialTotals } = totals;
+  const openIds = reconcileHouseMarkedLots(openQuantities, shown);
   const trackedIds = new Set(openIds);
   const snapshotAt = Date.now();
+  const snapshot = {
+    asOf: new Date(snapshotAt).toISOString(),
+    pusdRaw: balance.toString(),
+    collateral: wallet.collateral,
+    chainId: 137,
+    controllerPusdRaw: controllerBalance.toString(),
+    controllerPolRaw,
+    positions: [...shown]
+      .filter(([id]) => trackedIds.has(id))
+      .map(([, value]) => value),
+    positionsAwaitingBalance: openIds.reduce(
+      (count, id) => count + Number(!shown.has(id)),
+      0,
+    ),
+    valuation: summarizeHouseValuations(openIds, shown, snapshotAt),
+    ...financialTotals,
+  };
   await pool.query(
     "update house_trader_account set snapshot=$1,position_cursor=$2 where singleton",
-    [
-      {
-        asOf: new Date(snapshotAt).toISOString(),
-        pusdRaw: balance.toString(),
-        collateral: wallet.collateral,
-        chainId: 137,
-        controllerPusdRaw: controllerBalance.toString(),
-        controllerPolRaw,
-        positions: [...shown]
-          .filter(([id]) => trackedIds.has(id))
-          .map(([, value]) => value),
-        positionsAwaitingBalance: tracked.reduce(
-          (count, position) => count + Number(!shown.has(position.id)),
-          0,
-        ),
-        valuation: summarizeHouseValuations(openIds, shown, snapshotAt),
-        ...totals,
-      },
-      positions.length === 20 ? positions.at(-1)?.id : null,
-    ],
+    [snapshot, positions.length === 20 ? positions.at(-1)?.id : null],
   );
+  const pending = readHousePeriod(a.worker_status.performancePeriod);
+  const baseline =
+    pending && baselineHousePeriod(pending, snapshot, scanStarted, snapshotAt);
+  if (baseline)
+    await tx(pool, async (db) => {
+      const locked = await account(db, true);
+      const current = readHousePeriod(locked?.worker_status.performancePeriod);
+      if (current?.id === baseline.id && !current.asOf)
+        await recordHouseWorker(db, a.user_id, { performancePeriod: baseline });
+    });
 }
 
 export async function houseTick(pool: Pool, wallet: HouseWallet) {

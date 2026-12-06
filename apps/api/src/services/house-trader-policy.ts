@@ -8,6 +8,10 @@ const bps = z.number().int().min(1).max(10_000);
 const instruction = z.string().trim().max(2000);
 const sharedInstruction =
   "Preserve pilot capital. Consider existing exposure, recent decisions and available cash. Do not treat repeated signals as independent evidence.";
+export const houseTraderModels = [
+  "openai/gpt-6.2-sol",
+  "openai/gpt-6.1-sol",
+] as const;
 
 export function usdRaw(value: string): bigint {
   const [whole, fraction = ""] = value.split(".");
@@ -34,12 +38,20 @@ export const houseTraderPolicy = z
     slippageBps: bps.max(500),
     takeProfitBps: bps.nullable(),
     stopLossBps: bps.nullable(),
+    trailArmBps: z
+      .number()
+      .int()
+      .min(1)
+      .max(1_000_000)
+      .nullable()
+      .default(null),
+    trailDrawdownBps: bps.max(9999).nullable().default(null),
     aiEntry: z.boolean(),
     aiSharedInstruction: instruction.default(sharedInstruction),
     aiHistoryLimit: z.number().int().min(0).max(20).default(8),
     signalScanMinutes: z.number().int().min(1).max(15).default(1),
     aiExit: z.boolean(),
-    aiModel: z.literal("openai/gpt-6.2-sol"),
+    aiModel: z.enum(houseTraderModels),
     aiEntryInstruction: instruction,
     aiExitInstruction: instruction,
     aiDailyUsd: money,
@@ -61,6 +73,7 @@ export const houseTraderPolicy = z
     )
       return;
     const invalid =
+      (policy.trailArmBps === null) !== (policy.trailDrawdownBps === null) ||
       policy.minCloseMinutes >= policy.maxCloseMinutes ||
       policy.signalScanMinutes > policy.signalAgeMinutes ||
       usdRaw(policy.maxOrderUsd) > usdRaw(policy.eventExposureUsd) ||
@@ -124,6 +137,8 @@ export const houseTraderDefault: HouseTraderPolicy = {
   slippageBps: 100,
   takeProfitBps: null,
   stopLossBps: null,
+  trailArmBps: null,
+  trailDrawdownBps: null,
   aiEntry: false,
   aiSharedInstruction: sharedInstruction,
   aiHistoryLimit: 8,
@@ -131,13 +146,50 @@ export const houseTraderDefault: HouseTraderPolicy = {
   aiExit: false,
   aiModel: "openai/gpt-6.2-sol",
   aiEntryInstruction:
-    "Review a selected Hunch BUY signal for a small pilot. Upstream already screened the signal: you are checking whether it still merits entry, not independently rediscovering it. Compare the exact side, original ask and current fee-inclusive executable sizes. A measured price-adjusted track record with a meaningful sample plus actual positioning on this market can support a small buy without a second news story. Reported wallet P&L alone is not that evidence. Treat unknown holder entry or a missing article as uncertainty, not automatic vetoes. Skip for a concrete counterargument, poor economics, a material adverse move, conflicting dated facts, insufficient measurements, or exposure. Do not treat win rate alone as edge; do not chase or invent probabilities. Use an executable size within the operator limits.",
+    "Review this screened Hunch signal for the exact side at the fee-inclusive executable price. First decide whether to buy; independently decide how much capital to risk. A measured price-adjusted track record with actual positioning can support a starter even without fresh news. P&L or win rate alone cannot. For a single line of evidence, uncertain entry or mixed signals, use the smallest executable example. Consider a middle size for independent, dated corroboration; reserve the ceiling for unusually strong independent evidence and low overlapping exposure. More cash, repeated wallet observations and upstream publication are not corroboration. A price in an example is not a forecast. Skip for a concrete counterargument, adverse economics, conflicting facts or insufficient evidence.",
   aiExitInstruction:
-    "Default to HOLD. Sell only when new, specific evidence materially weakens the original thesis for this exact outcome. A lower price or an unrealized loss alone is not a reason to sell. Account for fee-adjusted proceeds and stay within the sell cap. Ignore pressure to recover losses; if evidence is incomplete or conflicting, hold.",
+    "Compare holding the remaining exact side with selling a quoted fraction now, after fees. Reassess the original thesis, material changes since review, time left, remaining exposure and whether the quoted exit is executable. A price move is a reason to look, not proof the thesis failed. Consider reducing exposure when fresh opposing evidence, a now-stale time-sensitive thesis or deteriorating reward for the remaining risk makes a partial sale preferable. Do not treat another wallet's P&L as new evidence, sell merely to book a win or avoid a loss, or invent an event or live score. HOLD when no quoted reduction is justified. Respect the operator's cap.",
   aiDailyUsd: "0",
   aiMaxSellBps: 5000,
-  aiPriceChangeBps: 0,
+  aiPriceChangeBps: 1000,
 };
+
+// Keep the operator's endpoints, but show executable alternatives even when
+// the minimum ticket fails after fees and the fixed size equals the ceiling.
+export function houseBuyExamples(min: bigint, fixed: bigint, ceiling: bigint) {
+  if (ceiling < min) return [];
+  const span = ceiling - min;
+  return [...new Set([min, min + span / 4n, min + span / 2n, fixed, ceiling])]
+    .filter((b) => b >= min && b <= ceiling)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function houseExitEconomics(
+  net: bigint,
+  quotedShares: bigint,
+  basis: bigint | null,
+  previous: unknown,
+) {
+  const netPriceBps =
+    quotedShares > 0n ? Number((net * 10000n) / quotedShares) : null;
+  const prior =
+    typeof previous === "number" &&
+    Number.isSafeInteger(previous) &&
+    previous >= 0 &&
+    previous <= 10000
+      ? previous
+      : null;
+  return {
+    quotedSharesRaw: String(quotedShares),
+    netReturnBps:
+      basis !== null && basis > 0n
+        ? Number(((net - basis) * 10000n) / basis)
+        : null,
+    previousNetPriceBps: prior,
+    netPriceMoveBps:
+      netPriceBps !== null && prior !== null ? netPriceBps - prior : null,
+  };
+}
 
 export function adverseEntry(ask: number, entry: number, bps: number): boolean {
   // Price points (200 bps = 2¢), not percent of the entry odds.

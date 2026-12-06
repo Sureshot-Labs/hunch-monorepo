@@ -21,6 +21,10 @@ export function houseDecisionRequest(
       model: policy.aiModel,
       effort: "low",
     }),
+    provider: {
+      max_price: { prompt: 2, completion: 10, request: 0 },
+      require_parameters: true,
+    },
     messages: [
       {
         role: "system",

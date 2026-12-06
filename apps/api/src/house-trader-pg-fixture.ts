@@ -25,6 +25,11 @@ import {
   type Action,
 } from "./services/house-trader-store.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
+import { advanceHouseTrailSql } from "./services/house-trader-trailing.js";
+import {
+  housePortfolioTotalsSql,
+  reconcileHouseMarkedLots,
+} from "./services/house-trader-period.js";
 import {
   houseQueuedWorkSql,
   housePositionMarketSql,
@@ -103,6 +108,49 @@ try {
     values($1,'fixture',true,$2,now()-interval '10 minutes')`,
     [user, { ...houseTraderDefault, dailyBuyUsd: "2" }],
   );
+  const reportDb = await db.connect();
+  try {
+    await reportDb.query("begin");
+    const lots = (
+      await reportDb.query(
+        `insert into house_trader_actions(account_user_id,action_key,kind,state,revision,result)
+    select $1,'period-'||n,'buy','filled',1,'{"cashDeltaRaw":"-10000000","fillSharesRaw":"10000000"}'::jsonb from generate_series(1,21) as seq(n) returning id`,
+        [user],
+      )
+    ).rows;
+    const lastLot = lots[20].id;
+    await reportDb.query(
+      `insert into house_trader_actions(account_user_id,action_key,kind,state,revision,request,result)
+    values($1,'manual-part','sell','done',1,jsonb_build_object('positionId',$2::text),'{"cashDeltaRaw":"10000000","fillSharesRaw":"5000000"}')`,
+      [user, lastLot],
+    );
+    const report = (await reportDb.query(housePortfolioTotalsSql, [user]))
+      .rows[0];
+    assert.equal(report.periodRealizedRaw, "5000000");
+    const cached = new Map(lots.map((l) => [l.id, { sharesRaw: "10000000" }]));
+    assert.equal(
+      reconcileHouseMarkedLots(report.openQuantities, cached).length,
+      21,
+    );
+    assert.equal(
+      cached.has(lastLot),
+      false,
+      "a prior page cannot count the 5 sold shares again",
+    );
+    console.log(
+      "PG16 ledger totals:",
+      (
+        await reportDb.query(
+          "explain (analyze,format json,buffers) " + housePortfolioTotalsSql,
+          [user],
+        )
+      ).rows[0]["QUERY PLAN"][0]["Execution Time"],
+      "ms",
+    );
+  } finally {
+    await reportDb.query("rollback");
+    reportDb.release();
+  }
   await db.query(`insert into unified_markets values
     ('polymarket:1','event:1','polymarket','sports','ACTIVE',null,null,now()+interval '2 hours',null),
     ('polymarket:2','event:2','polymarket','sports','ACTIVE',null,null,now()+interval '2 hours',null)`);
@@ -308,7 +356,7 @@ try {
   });
   assert.ok(second);
   await db.query(
-    "update house_trader_actions set state='working',claim_token=gen_random_uuid(),created_at=now()-interval '1 day' where id in ($1,$2)",
+    "update house_trader_actions set state='working',claim_token=gen_random_uuid(),created_at=now()-interval '3 days' where id in ($1,$2)",
     [first.id, second.id],
   );
   first = (
@@ -421,14 +469,6 @@ try {
     boundary(db, loser, "paused"),
     /strategy_changed_or_paused/,
   );
-  const portfolioSource = await readFile(
-    new URL("./services/house-trader-runner.ts", import.meta.url),
-    "utf8",
-  );
-  const statement = portfolioSource.match(
-    /`(with actions as materialized \([\s\S]*?from actions)`/,
-  );
-  assert.ok(statement);
   await db.query(
     `update house_trader_actions set result='{"cashDeltaRaw":"-1500000","fillSharesRaw":"3000000"}' where id=$1`,
     [winner.id],
@@ -441,10 +481,10 @@ try {
   );
   const {
     rows: [accounting],
-  } = await db.query(statement[1], [user]);
+  } = await db.query(housePortfolioTotalsSql, [user]);
   assert.equal(accounting.pnlUsd, "0.250000");
   const explain = await db.query(
-    `explain (analyze,buffers,format json) ${statement[1]}`,
+    `explain (analyze,buffers,format json) ${housePortfolioTotalsSql}`,
     [user],
   );
   assert.ok(explain.rows[0]["QUERY PLAN"][0]["Execution Time"] >= 0);
@@ -1035,6 +1075,71 @@ try {
     "PG16 Telegram opt-in, no backfill, journal transitions/cost, concurrent claim, retry, uncertain send and unsubscribe passed",
   );
   const fixturePosition = newAction;
+  const lot = (
+    await db.query(
+      "insert into house_trader_actions(account_user_id,action_key,kind,state,revision) values($1,'peak-test','buy','filled',0) returning id,updated_at",
+      [user],
+    )
+  ).rows[0];
+  const current = (
+    await db.query(
+      "select revision,active from house_trader_account where user_id=$1",
+      [user],
+    )
+  ).rows[0];
+  await db.query(
+    "update house_trader_account set active=true where user_id=$1",
+    [user],
+  );
+  const peak = { revision: current.revision, multipleBps: 13000 };
+  assert.equal(
+    (
+      await db.query(advanceHouseTrailSql, [
+        lot.id,
+        user,
+        current.revision,
+        peak,
+        null,
+      ])
+    ).rowCount,
+    1,
+  );
+  assert.equal(
+    (
+      await db.query(advanceHouseTrailSql, [
+        lot.id,
+        user,
+        current.revision,
+        { ...peak, multipleBps: 12500 },
+        null,
+      ])
+    ).rowCount,
+    0,
+  );
+  assert.equal(
+    (
+      await db.query(advanceHouseTrailSql, [
+        lot.id,
+        user,
+        current.revision + 1,
+        peak,
+        peak,
+      ])
+    ).rowCount,
+    0,
+  );
+  const retained = (
+    await db.query(
+      "select result,updated_at from house_trader_actions where id=$1",
+      [lot.id],
+    )
+  ).rows[0];
+  assert.deepEqual(retained.result.trailingPeak, peak);
+  assert.equal(retained.updated_at.getTime(), lot.updated_at.getTime());
+  await db.query("update house_trader_account set active=$2 where user_id=$1", [
+    user,
+    current.active,
+  ]);
   const aiExitId = (
     await db.query<{ id: string }>(
       `insert into house_trader_actions(account_user_id,action_key,kind,state,revision,reason,request)

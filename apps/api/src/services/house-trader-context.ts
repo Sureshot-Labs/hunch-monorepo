@@ -1,9 +1,10 @@
 import type { Account, Action } from "./house-trader-store.js";
 import type { DbQuery } from "../db.js";
+import { readHousePeriod, housePeriodView } from "./house-trader-period.js";
 
 export const houseDecisionWindowSql = `select id,kind,state,created_at,market_id,outcome,reason,
-  jsonb_build_object('trigger',request->>'trigger') as request,
-  jsonb_build_object('decisionReason',result->>'decisionReason','fillSharesRaw',result->>'fillSharesRaw','cashDeltaRaw',result->>'cashDeltaRaw') as result
+  jsonb_build_object('trigger',request->>'trigger','manualSell',kind='sell' and request ? 'adminId' and not (request @> '{"automatic":true}')) as request,
+  jsonb_build_object('decisionReason',result->>'decisionReason','fillSharesRaw',result->>'fillSharesRaw','manualLotBeforeRaw',result->>'manualLotBeforeRaw','cashDeltaRaw',result->>'cashDeltaRaw') as result
   from house_trader_actions where account_user_id=$1
     and kind in ('buy','sell','redeem') and state in ('filled','done','skipped','submitted')
     and created_at > $2::timestamptz order by created_at desc,id desc limit $3`;
@@ -30,6 +31,34 @@ const record = (v: unknown): Record<string, unknown> =>
 const str = (v: unknown, length = 140) =>
   typeof v === "string" ? v.slice(0, length) : null;
 const time = (v: unknown) => (v instanceof Date ? v.toISOString() : str(v, 40));
+
+function manualExitMemory(
+  r: Pick<Action, "kind" | "request" | "result" | "state">,
+) {
+  if (
+    r.kind !== "sell" ||
+    (r.request.manualSell !== true && r.result.decisionReason !== "manual_sell")
+  )
+    return {};
+  const before = r.result.manualLotBeforeRaw,
+    filled = r.result.fillSharesRaw;
+  const amount = (x: unknown): x is string =>
+    typeof x === "string" && /^[0-9]{1,78}$/.test(x);
+  if (
+    r.state !== "done" ||
+    !amount(filled) ||
+    !amount(before) ||
+    BigInt(filled) <= 0n ||
+    BigInt(filled) > BigInt(before)
+  )
+    return { origin: "operator" };
+  const remaining = BigInt(before) - BigInt(filled);
+  return {
+    origin: "operator",
+    positionEffect: remaining === 0n ? "closed" : "reduced",
+    remainingTrackedSharesRaw: String(remaining),
+  };
+}
 
 // Use the same allowlisted projection for the operator and model. Never forward
 // raw activity, references, wallet addresses, admin IDs or submission data.
@@ -83,6 +112,7 @@ export function houseContext(
         reason: str(r.reason ?? r.result.decisionReason ?? r.request.trigger),
         filledSharesRaw: str(r.result.fillSharesRaw),
         cashDeltaRaw: str(r.result.cashDeltaRaw),
+        ...manualExitMemory(r),
       })),
     },
     portfolio: {
@@ -90,6 +120,15 @@ export function houseContext(
       cashPusdRaw: str(snap.pusdRaw),
       committedRaw: str(snap.reservedRaw),
       realizedPnlUsd: str(snap.pnlUsd),
+      ...(readHousePeriod(a.worker_status?.performancePeriod)
+        ? {
+            reportingPeriod: housePeriodView(
+              readHousePeriod(a.worker_status.performancePeriod),
+              snap,
+              now,
+            ),
+          }
+        : {}),
       awaitingBalance: snap.positionsAwaitingBalance ?? null,
       knownPositions: positions.length,
       omittedPositions: Math.max(0, positions.length - 20),

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { exactNews, signalFactSheet } from "./services/house-trader-facts.js";
 import { houseDecisionRequest } from "./services/house-trader-prompt.js";
-import { houseTraderDefault } from "./services/house-trader-policy.js";
+import {
+  houseBuyExamples,
+  houseExitEconomics,
+  houseTraderModels,
+  houseTraderDefault,
+  houseTraderPolicy,
+} from "./services/house-trader-policy.js";
 const asOf = "2026-03-15T12:00:00Z",
   future = "2026-03-16T00:00:00Z",
   url = "https://example.org/report";
@@ -40,6 +46,37 @@ const signal = signalFactSheet({
 });
 assert.equal(signal.news?.supportsSourceSide, false);
 assert.equal(signal.measurements.length, 0);
+const identity = {
+  version: 1,
+  venue: "polymarket",
+  marketId: "m",
+  asOf,
+  selectedSide: "NO",
+  selectedSideLabel: "Vitality",
+  eventTitle: "FURIA vs Vitality",
+  marketQuestion: "Match Winner",
+  subject: "FURIA",
+};
+const origin = {
+  published_at: asOf,
+  side: "NO",
+  bound_market: "m",
+  frozen_identity: identity,
+};
+assert.equal(
+  signalFactSheet(origin).contractAtPublication?.selectedSideLabel,
+  "Vitality",
+);
+for (const patch of [
+  { asOf: future },
+  { marketId: "other" },
+  { selectedSide: "YES" },
+])
+  assert.equal(
+    signalFactSheet({ ...origin, frozen_identity: { ...identity, ...patch } })
+      .contractAtPublication,
+    null,
+  );
 assert.ok(!JSON.stringify(signal).includes("later change"));
 const shared = {
   memory: { decisions: [] },
@@ -52,6 +89,58 @@ const req = houseDecisionRequest(
   { market_id: "m", event_id: "e" },
   shared,
   { originalSignal: signal },
+);
+assert.deepEqual(houseBuyExamples(1_000_000n, 100_000_000n, 100_000_000n), [
+  1_000_000n,
+  25_750_000n,
+  50_500_000n,
+  100_000_000n,
+]);
+assert.deepEqual(houseBuyExamples(1_000_000n, 1_500_000n, 1_500_000n), [
+  1_000_000n,
+  1_125_000n,
+  1_250_000n,
+  1_500_000n,
+]);
+assert.deepEqual(houseBuyExamples(10n, 99n, 11n), [10n, 11n]);
+assert.deepEqual(houseBuyExamples(5n, 8n, 5n), [5n]);
+assert.deepEqual(houseBuyExamples(5n, 8n, 4n), []);
+assert.deepEqual(houseExitEconomics(6n, 10n, 8n, 7500), {
+  quotedSharesRaw: "10",
+  netReturnBps: -2500,
+  previousNetPriceBps: 7500,
+  netPriceMoveBps: -1500,
+});
+assert.equal(houseExitEconomics(6n, 10n, null, null).netPriceMoveBps, null);
+for (const model of houseTraderModels) {
+  const parsed = houseTraderPolicy.parse({
+    ...houseTraderDefault,
+    aiModel: model,
+    aiPriceChangeBps: 0,
+  });
+  assert.equal(parsed.aiPriceChangeBps, 0);
+  for (const side of ["entry", "exit"] as const) {
+    const r = houseDecisionRequest(
+      parsed,
+      side,
+      { market_id: "m", event_id: "e" },
+      shared,
+      {},
+    );
+    assert.equal(r.model, model);
+    assert.equal(r.response_format.json_schema.strict, true);
+    assert.deepEqual(r.provider, {
+      require_parameters: true,
+      max_price: { prompt: 2, completion: 10, request: 0 },
+    });
+  }
+}
+assert.equal(
+  houseTraderPolicy.safeParse({
+    ...houseTraderDefault,
+    aiModel: "unknown/meter",
+  }).success,
+  false,
 );
 assert.ok(
   req.messages

@@ -17,6 +17,8 @@ import {
 } from "./services/polymarket-trading-service.js";
 import {
   assertHouseFokBeforeSubmit,
+  assertHouseExitAuthority,
+  houseSellExamples,
   decisionSellTerms,
   thinHouseBuyBudget,
   houseBuyTermsPreserved,
@@ -25,6 +27,7 @@ import {
   sellQuote as houseSellQuote,
 } from "./services/house-trader-orders.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
+import { houseExecutableBuyMenu } from "./services/house-trader-buy-menu.js";
 import { shouldReviewHouseAiExit } from "./services/house-trader-runner.js";
 
 const realNow = Date.now;
@@ -321,6 +324,48 @@ try {
   };
   assert.throws(
     () =>
+      houseSellExamples(
+        expiredHouseBook,
+        sell.tokenId,
+        100_000_000n,
+        houseTraderDefault,
+      ),
+    (e: unknown) =>
+      e instanceof PolymarketQuoteError && e.reason === "stale_orderbook",
+    "transient quote expiry reaches the bounded retry lane, not the structural size skip",
+  );
+  const executableFractions = houseSellExamples(
+    houseContext,
+    sell.tokenId,
+    100_000_000n,
+    { ...houseTraderDefault, aiMaxSellBps: 5000 },
+  );
+  assert.ok(
+    executableFractions.some(
+      (r) => r.depthVerified && r.sellBps <= 1000 && r.sellBps > 0,
+    ),
+    "smaller executable fraction when both preset sizes are too large",
+  );
+  assert.throws(
+    () => assertHouseExitAuthority(null, "stop_loss"),
+    /exit_trigger_changed/,
+    "a signed fractional AI exit cannot replace a newly triggered full stop",
+  );
+  await assert.rejects(
+    assertHouseFokBeforeSubmit(
+      expiredHouseBook,
+      signedHouseSell,
+      async () => houseContext,
+      async (book) => {
+        assert.equal(book, houseContext);
+        assertHouseExitAuthority("stop_loss", null);
+      },
+    ),
+    /exit_trigger_changed/,
+    "recovered live market revoked old stop before boundary",
+  );
+  assert.throws(
+    () =>
       houseSellQuote(
         expiredHouseBook,
         sell.tokenId,
@@ -363,6 +408,61 @@ try {
     houseTraderDefault,
   );
   assert.ok(slim !== null && slim > 1_000_000n && slim < 1_250_000n);
+  const menu = houseExecutableBuyMenu(
+    {
+      ...slimBook,
+      orderbook: { ...slimBook.orderbook, asks: [{ price: 0.5, size: 12 }] },
+    },
+    sell.tokenId,
+    0.5,
+    1_000_000n,
+    100_000_000n,
+    100_000_000n,
+    { ...houseTraderDefault, slippageBps: 0 },
+  );
+  const options = [...menu.samples.keys()];
+  assert.ok(
+    options.some((n) => n > 1_000_000n && n <= 1_100_000n),
+    "fee-inclusive starter",
+  );
+  assert.ok(
+    options.some((n) => n >= 2_000_000n && n < 5_000_000n),
+    "inside available depth",
+  );
+  assert.ok(!menu.samples.has(100_000_000n));
+  const odd = houseExecutableBuyMenu(
+    {
+      ...slimBook,
+      orderbook: { ...slimBook.orderbook, asks: [{ price: 0.47, size: 1000 }] },
+    },
+    sell.tokenId,
+    0.47,
+    1_000_000n,
+    100_000_000n,
+    100_000_000n,
+    { ...houseTraderDefault, slippageBps: 0 },
+  );
+  assert.ok(
+    [...odd.samples.keys()].some((n) => n > 1_000_000n && n <= 1_500_000n),
+    "47-cent maker lattice has a small fee-inclusive starter",
+  );
+  for (const bids of [
+    [],
+    [{ price: 0, size: 100 }],
+    [{ price: 0.5, size: 0 }],
+    [{ price: NaN, size: 10 }],
+  ]) {
+    assert.throws(
+      () =>
+        indicativeSellQuote(
+          { ...houseContext, orderbook: { ...houseContext.orderbook, bids } },
+          sell.tokenId,
+          10_000_000n,
+          houseTraderDefault,
+        ),
+      /bid/i,
+    );
+  }
   assert.equal(
     houseBuyTermsPreserved(
       { takerAmount: "1000000", totalRequiredUsdcRaw: "400000" },

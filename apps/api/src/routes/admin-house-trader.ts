@@ -10,6 +10,10 @@ import {
 } from "../services/house-trader-context.js";
 import { billingReader } from "../services/openrouter-billing.js";
 import {
+  readHousePeriod,
+  housePeriodView,
+} from "../services/house-trader-period.js";
+import {
   addHouseChats,
   houseChatRef,
   listHouseChats,
@@ -21,6 +25,7 @@ import {
   account,
   confirmHousePreview,
   requestHouseSetupCheck,
+  recordHouseWorker,
   enqueue,
   houseAdminActivitySql,
   type Action,
@@ -28,11 +33,35 @@ import {
 import {
   houseTraderAmount,
   houseTraderDefault,
+  houseTraderModels,
   houseTraderPolicy,
+  type HouseTraderPolicy,
   usdRaw,
 } from "../services/house-trader-policy.js";
 
+function storedPolicy(
+  policy: HouseTraderPolicy,
+  memoryClearedAt?: string | null,
+) {
+  return {
+    ...Object.fromEntries(
+      Object.entries(policy).filter(
+        ([k, v]) =>
+          v !== null || (k !== "trailArmBps" && k !== "trailDrawdownBps"),
+      ),
+    ),
+    ...(memoryClearedAt ? { memoryClearedAt } : {}),
+  };
+}
 const operation = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("new_period"),
+      revision: z.number().int().nonnegative(),
+      requestId: z.string().uuid(),
+      previous: z.string().uuid().nullable(),
+    })
+    .strict(),
   z
     .object({
       kind: z.literal("clear_ai_memory"),
@@ -210,6 +239,13 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
       },
       aiContext: data ? await readHouseContext(pool, data) : null,
       defaults: houseTraderDefault,
+      performancePeriod: data
+        ? housePeriodView(
+            readHousePeriod(data.worker_status.performancePeriod),
+            data.snapshot,
+          )
+        : null,
+      modelOptions: houseTraderModels,
       categoryOptions: DEFAULT_CATEGORY_NAMES,
       actions,
     };
@@ -247,6 +283,27 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
       const current = await account(db, true);
       if (!current) return { error: "create_trader_first" };
       switch (input.kind) {
+        case "new_period": {
+          const previous = readHousePeriod(
+            current.worker_status.performancePeriod,
+          );
+          if (previous?.id === input.requestId) return { ok: true };
+          if (
+            (previous?.id ?? null) !== input.previous ||
+            current.revision !== input.revision
+          )
+            return { error: "refresh_strategy" };
+          if (!current.settings) return { error: "save_strategy_first" };
+          const at = new Date().toISOString();
+          await db.query(houseSaveSettingsSql, [
+            storedPolicy(current.settings, at),
+            0,
+          ]);
+          await recordHouseWorker(db, current.user_id, {
+            performancePeriod: { id: input.requestId, requestedAt: at },
+          });
+          return { ok: true };
+        }
         case "clear_ai_memory":
         case "save": {
           if (current.revision !== input.revision)
@@ -259,7 +316,7 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
               ? new Date().toISOString()
               : current.settings?.memoryClearedAt;
           await db.query(houseSaveSettingsSql, [
-            { ...settings, ...(memoryClearedAt ? { memoryClearedAt } : {}) },
+            storedPolicy(settings, memoryClearedAt),
             input.kind === "save" ? 1 : 0,
           ]);
           return { ok: true };

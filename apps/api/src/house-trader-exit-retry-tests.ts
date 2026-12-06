@@ -123,7 +123,35 @@ assert.equal(
   1,
 );
 const changed = { ...next, price: next.price + next.priceChangeBps };
-assert.equal(review(5, { reason: "insufficient_evidence" }, old, changed), 0);
+assert.equal(
+  review(
+    1,
+    { reason: "risk", state: "done", review_at: new Date(t - 600000) },
+    old,
+    changed,
+  ),
+  0,
+  "fill-history updates do not extend a completed price review",
+);
+assert.equal(
+  review(9.99, { reason: "insufficient_evidence" }, old, changed),
+  null,
+);
+assert.equal(review(10, { reason: "insufficient_evidence" }, old, changed), 0);
+assert.equal(
+  review(1, { reason: "insufficient_evidence" }, old, {
+    ...changed,
+    hash: "genuinely new fact",
+  }),
+  0,
+);
+assert.equal(
+  review(1, { reason: "insufficient_evidence" }, old, {
+    ...changed,
+    revision: 2,
+  }),
+  0,
+);
 assert.equal(
   review(60, { state: "submitted", reference: "hash" }, old, changed),
   null,
