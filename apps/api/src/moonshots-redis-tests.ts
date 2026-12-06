@@ -9,6 +9,7 @@ import {
 } from "./lib/map-search-evidence-url.js";
 import {
   ACQUIRE,
+  RELEASE,
   ADMIT,
   SETTLE,
   PUT,
@@ -113,6 +114,32 @@ try {
   assert.equal(await run(ACK_MOON_TOP, ["top-want"], ["203"]), 1);
   assert.equal(await r.get(k("top-want")), null);
   assert.equal(await r.get(k("want")), "201");
+
+  assert.equal(
+    await run(ACQUIRE, ["book-lock", "book-tick"], ["first", "55000", "30000"]),
+    1,
+  );
+  assert.equal(await run(RELEASE, ["book-lock"], ["stale"]), 0);
+  assert.equal(await run(RELEASE, ["book-lock"], ["first"]), 1);
+  assert.equal(
+    await run(
+      ACQUIRE,
+      ["book-lock", "book-tick"],
+      ["second", "55000", "30000"],
+    ),
+    0,
+  );
+  assert.ok((await r.pTTL(k("book-tick"))) > 0);
+  await r.del(k("book-tick")); // Model the interval elapsing, without sleeping in the test.
+  assert.equal(
+    await run(
+      ACQUIRE,
+      ["book-lock", "book-tick"],
+      ["second", "55000", "30000"],
+    ),
+    1,
+  );
+  assert.equal(await run(RELEASE, ["book-lock"], ["first"]), 0);
 
   assert.equal(
     await run(ACQUIRE, ["lock", "slot"], ["a", "30000", "30000"]),
@@ -223,6 +250,8 @@ try {
     [
       "lock",
       "slot",
+      "book-lock",
+      "book-tick",
       "day",
       "otherday",
       "log",

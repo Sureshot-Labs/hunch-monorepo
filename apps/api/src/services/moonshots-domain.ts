@@ -3,10 +3,13 @@ import { isIP } from "node:net";
 import { z } from "zod";
 import { liquiditySchema } from "@hunch/shared";
 import { discoveryItemSchema } from "../schemas/discovery.js";
+import { normalizeMapEvidenceUrl } from "../lib/map-search-evidence-url.js";
 
 export const DAY = 86_400_000,
   IDEAS_MS = 15 * 60_000,
-  BOOK_MS = 60_000;
+  BOOK_MS = 60_000,
+  BOOK_TICK_MS = 25_000,
+  PUBLISHED_BOOK_REFRESH_MS = 20_000;
 export const MOON_MIN_HORIZON_DAYS = 7;
 export const REVISION = "moonshots-v2-one-link";
 export const factSchema = z.object({
@@ -28,6 +31,7 @@ export type Idea = {
   score: number;
   digest: string;
   evidenceKey?: string;
+  sourceRevised?: boolean;
   rerouted?: boolean;
   rerouteWarmAt?: number;
   link?: "direct" | "attention";
@@ -262,7 +266,18 @@ export function identity(c: Base) {
     c.selection.instrument?.tokenId,
   ].join("/");
 }
-export function ideaDigest(c: Base, facts: Fact[]) {
+const normalizeFactText = (value: string) =>
+  value.normalize("NFC").trim().replace(/\s+/gu, " ");
+const stableFact = (f: Fact) => [
+  normalizeMapEvidenceUrl(f.url),
+  normalizeFactText(f.headline),
+  normalizeFactText(f.summary),
+  f.publishedAt,
+];
+export function sameMoonEvidence(a: Fact, b: Fact) {
+  return JSON.stringify(stableFact(a)) === JSON.stringify(stableFact(b));
+}
+function hashIdea(c: Base, payload: string[][]) {
   return createHash("sha256")
     .update(
       JSON.stringify([
@@ -273,10 +288,27 @@ export function ideaDigest(c: Base, facts: Fact[]) {
         c.market.resolutionCondition,
         c.selection.outcomeLabel,
         c.timing,
-        facts.map((f) => [f.url, f.headline, f.summary, f.publishedAt]),
+        payload,
       ]),
     )
     .digest("hex");
+}
+export function ideaDigest(c: Base, facts: Fact[]) {
+  return hashIdea(c, facts.map(stableFact));
+}
+export function legacyMoonIdeaDigest(c: Base, facts: Fact[]) {
+  return hashIdea(
+    c,
+    facts.map((f) => [f.url, f.headline, f.summary, f.publishedAt]),
+  );
+}
+export function moonIdeaMatches(c: Base, i: Pick<Idea, "facts" | "digest">) {
+  return (
+    ideaDigest(c, i.facts) === i.digest ||
+    // Frozen picks and reroute receipts from the previous release keep
+    // their decisions. New assessments get a stable formatting-insensitive key.
+    legacyMoonIdeaDigest(c, i.facts) === i.digest
+  );
 }
 export function publishable(d: Decision, f: Fact[], now: number) {
   return (

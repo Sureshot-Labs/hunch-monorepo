@@ -234,6 +234,10 @@ export function dedupeMoonPairs(
       priority(a, b),
   );
   return ranked.filter((idea) => {
+    // The usual alias/reprint filter must not replace a confirmed correction
+    // with an old assertion from a syndicated alternate on the same side.
+    // Exact digests are already merged; revision intake is bounded upstream.
+    if (idea.sourceRevised) return true;
     const side = identity(idea.card);
     const keys = leadKeys(idea).map((key) => JSON.stringify([side, key]));
     if (keys.some((key) => seen.has(key))) return false;

@@ -16,17 +16,21 @@ import {
   readDepth,
   compatible,
   minuteEvidence,
+  moonApprovalSlots,
+  moonPublishNeedsBook,
+  planMoonDepthRefresh,
   urgentMoonTokens,
 } from "./moonshots-screen.js";
 import {
   baseCard,
-  BOOK_MS,
+  BOOK_TICK_MS,
   DAY,
   eligibleCard,
   decisionSchema,
   publishable,
   identity,
-  ideaDigest,
+  moonIdeaMatches,
+  legacyMoonIdeaDigest,
   IDEAS_MS,
   type Idea,
 } from "./moonshots-domain.js";
@@ -40,6 +44,8 @@ import { moonCandidate, moonQuote } from "./moonshots-source.js";
 import {
   collectMoonRetrieval,
   confirmedPreviousMoonIdeas,
+  mergeMoonSourceCandidates,
+  reconcilePreviousMoonIdeas,
   moonLinkKey,
   moonTopEligible,
   moonTopNeedsRefresh,
@@ -129,36 +135,29 @@ async function warmPending(
     depth?: string;
     top?: string;
     urgentTop?: string;
-    fixedTurn?: boolean;
-  };
-  const spin = (xs: Idea[], last?: string) => {
-    const at = xs.findIndex((i) => i.digest === last);
-    return [...xs.slice(at + 1), ...xs.slice(0, at + 1)];
   };
   const cap = Math.min(12, env.priceRefreshEnqueueMaxPerRequest);
-  const hasWaiting = approved.some((i) => !published.has(i.digest));
-  const fixedCap = hasWaiting ? (cap === 1 && c.fixedTurn ? 1 : cap - 1) : cap;
-  const fixed = approved
-    .filter((i) => published.has(i.digest))
-    .slice(0, Math.min(8, fixedCap));
-  const rotating = spin(
-    approved.filter(
-      (i) =>
-        !fixed.includes(i) &&
-        (fixed.length !== cap || !published.has(i.digest)),
-    ),
-    c.depth,
-  ).slice(0, cap - fixed.length);
-  const live = [...fixed, ...rotating];
-  const ids = new Set(
-    live.flatMap((i) => i.card.selection.instrument?.tokenId ?? []),
-  );
   const now = Date.now();
-  const urgent = urgentMoonTokens(
-    live,
-    ids,
-    await readDepth(s, live, now),
+  const books = await readDepth(s, approved, now);
+  const plan = planMoonDepthRefresh(
+    approved,
+    published,
+    books,
     now,
+    Math.min(20, env.priceRefreshEnqueueMaxPerRequest),
+    c.depth,
+  );
+  const due = [...plan.live, ...plan.rotating];
+  const ids = new Set(
+    due.flatMap((i) => i.card.selection.instrument?.tokenId ?? []),
+  );
+  const urgent = urgentMoonTokens(
+    due,
+    ids,
+    books,
+    now,
+    published,
+    Math.max(8, plan.live.length),
   );
   const urgentTokens = new Set(urgent);
   await warm(s, urgent, "high");
@@ -186,10 +185,9 @@ async function warmPending(
     owner,
     "refresh-v5",
     JSON.stringify({
-      depth: rotating.at(-1)?.digest ?? c.depth,
+      depth: plan.rotating.at(-1)?.digest ?? c.depth,
       top: top.top,
       urgentTop: top.urgentTop,
-      fixedTurn: !c.fixedTurn,
     }),
     2 * DAY,
   );
@@ -244,7 +242,7 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       now,
       prev?.newsCursor ?? null,
     ),
-    confirmLiveMoonIdeas(s, previous, false),
+    confirmLiveMoonIdeas(s, previous, false, true),
     s.factualHints(),
     confirmLiveMoonIdeas(
       s,
@@ -272,27 +270,17 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     return live
       ? [
           {
-            ...i,
+            ...live.idea,
             score: prev?.scanVersion === 5 ? i.score * 0.42 : i.score,
             quote: live.quote,
           },
         ]
       : [];
   });
-  const candidatesByDigest = new Map<string, Idea>(
-    prior.map((i) => [i.digest, i]),
+  const candidates = mergeMoonSourceCandidates(
+    prior,
+    next.ideas.filter((i) => !parked.has(i.digest)),
   );
-  for (const i of next.ideas) {
-    if (parked.has(i.digest)) continue;
-    const retained = candidatesByDigest.get(i.digest);
-    candidatesByDigest.set(
-      i.digest,
-      retained?.rerouted
-        ? { ...i, rerouted: true, rerouteWarmAt: retained.rerouteWarmAt }
-        : i,
-    );
-  }
-  const candidates = [...candidatesByDigest.values()];
   const links: (string | null)[] = [];
   const decisions: (string | null)[] = [];
   for (let i = 0; i < candidates.length; i += 72) {
@@ -301,6 +289,29 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       s.mGet(batch.map((x) => PREFIX + "j:" + moonLinkKey(x))),
       s.mGet(batch.map((x) => PREFIX + "d:" + x.digest)),
     ]);
+    // Keep an exact legacy verdict if the same raw input is encountered
+    // after rollout. New inputs use the canonical key and don't need an
+    // extra lookup when it already holds a decision or a link.
+    const old = batch.flatMap((idea, n) => {
+      if (j[n] || d[n]) return [];
+      const digest = legacyMoonIdeaDigest(idea.card, idea.facts);
+      return digest === idea.digest ? [] : [{ n, idea: { ...idea, digest } }];
+    });
+    if (old.length) {
+      const legacy = await s.mGet([
+        ...old.map(({ idea }) => PREFIX + "j:" + moonLinkKey(idea)),
+        ...old.map(({ idea }) => PREFIX + "d:" + idea.digest),
+      ]);
+      old.forEach(({ n, idea }, k) => {
+        const vote = legacy[k];
+        const decision = legacy[old.length + k];
+        if (vote || decision) {
+          candidates[i + n] = idea;
+          j[n] = vote;
+          d[n] = decision;
+        }
+      });
+    }
     links.push(...j);
     decisions.push(...d);
   }
@@ -443,6 +454,9 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
   const backlog = [
     ...new Map(
       [
+        ...rank(
+          [...overflow, ...newPairs].filter((i) => i.sourceRevised && keep(i)),
+        ).slice(0, 4),
         ...moonRerouteShortlist(alternatives, deferredOrder, now),
         ...rank(overflow.filter(keep)).slice(0, 8),
         ...rank(newPairs.filter(keep)).slice(0, 18),
@@ -518,6 +532,7 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       reroute_woken: woken,
       reroute_parked_read_failed: Number(parkedLive === null),
       screen_editorial_skip: editorRejected,
+      source_revisions_queued: ideas.filter((i) => i.sourceRevised).length,
       ...(next.news.length ? {} : { news_unavailable: 1 }),
       source_search_gaps: next.searchGaps,
       source_reverse_failed: next.reverseFailures,
@@ -538,16 +553,17 @@ async function confirmLiveMoonIdeas(
   s: Store,
   ideas: Idea[],
   mustBeLinked: boolean,
+  allowSourceRevision = false,
 ) {
-  if (!ideas.length) return new Map<string, { quote: Idea["quote"] }>();
+  const result = new Map<string, { quote: Idea["quote"]; idea: Idea }>();
+  if (!ideas.length) return result;
   const [rows, confirmed, votes] = await Promise.all([
     repo.marketCards([...new Set(ideas.map((i) => i.card.market.marketId))]),
-    confirmedPreviousMoonIdeas(s, ideas, Date.now()),
+    reconcilePreviousMoonIdeas(s, ideas, Date.now()),
     mustBeLinked
       ? s.mGet(ideas.map((i) => PREFIX + "j:" + moonLinkKey(i)))
       : [],
   ]);
-  const validated = new Set(confirmed.map((i) => i.digest));
   const current = new Map(
     rows.flatMap((r) => {
       const candidate = moonCandidate(r, Date.now());
@@ -561,18 +577,20 @@ async function confirmLiveMoonIdeas(
         : [];
     }),
   );
-  return new Map(
-    ideas.flatMap((i, j) => {
-      const live = current.get(identity(i.card));
-      return live &&
-        validated.has(i.digest) &&
-        eligibleCard(live.card, Date.now()) &&
-        ideaDigest(live.card, i.facts) === i.digest &&
-        (!mustBeLinked || readMoonLink(votes[j]) === i.link)
-        ? [[i.digest, live] as const]
-        : [];
-    }),
-  );
+  ideas.forEach((i, j) => {
+    const live = current.get(identity(i.card));
+    const source = confirmed.get(i.digest);
+    if (
+      live &&
+      source &&
+      (!source.revised || (allowSourceRevision && !mustBeLinked)) &&
+      eligibleCard(live.card, Date.now()) &&
+      moonIdeaMatches(live.card, i) &&
+      (!mustBeLinked || readMoonLink(votes[j]) === i.link)
+    )
+      result.set(i.digest, { quote: live.quote, idea: source.idea });
+  });
+  return result;
 }
 async function fast(s: Store, owner: string, signal: AbortSignal) {
   if (!(await enabled())) {
@@ -648,14 +666,18 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
     decisions: (string | null)[] = [];
   const valid = new Set(validSources.map((i) => i.digest));
   const published = new Set<string>();
-  const approvedIdentity = new Set<string>();
+  const approvedIdentity = moonApprovalSlots();
   let linkRejected = 0,
     unverified = 0,
     promoted = 0;
   const order = { publish: 0, new: 1, waiting: 2, closed: 3 };
   inspected
     .map((i, j) => ({ i, j, kind: editorialKind(i, allDecisions[j], now) }))
-    .sort((a, b) => order[a.kind] - order[b.kind])
+    .sort(
+      (a, b) =>
+        order[a.kind] - order[b.kind] ||
+        Number(!!b.i.sourceRevised) - Number(!!a.i.sourceRevised),
+    )
     .forEach(({ i, j, kind }) => {
       const id = identity(i.card),
         card = current.get(id),
@@ -671,7 +693,7 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
         unverified++;
         return;
       }
-      if (ideaDigest(card, i.facts) !== i.digest) {
+      if (!moonIdeaMatches(card, i)) {
         unverified++;
         return;
       }
@@ -681,8 +703,8 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
         // Preferred publishable cached pair comes first in the pool. Other
         // accepted sources stay in the pool as alternates for the next sweep.
         if (kind === "closed") return;
-        if (approvedIdentity.has(id)) return;
-        approvedIdentity.add(id);
+        const needsRevision = !!i.sourceRevised && kind === "new";
+        if (!approvedIdentity.claim(id, needsRevision)) return;
         if (kind === "publish") published.add(i.digest);
         approved.push({ ...live, link });
         decisions.push(allDecisions[j]);
@@ -693,7 +715,7 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
       } else linkRejected++;
     });
   const intake = awaiting.filter(
-    (i) => !approvedIdentity.has(identity(i.card)),
+    (i) => i.sourceRevised || !approvedIdentity.has(identity(i.card)),
   );
   const urgentTops = new Set(
     await warmPending(
@@ -813,10 +835,10 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
         Date.now() < deadline &&
         publishing.some((i) => {
           const e = cached.get(i.card.selection.instrument?.tokenId ?? "");
-          return (
-            !e ||
-            Date.now() - e.at >= SNAP_TTL - BOOK_MS ||
-            !compatible(e, quotes.get(identity(i.card)))
+          return moonPublishNeedsBook(
+            e,
+            quotes.get(identity(i.card)),
+            Date.now(),
           );
         })
       ) {
@@ -826,11 +848,13 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
       return cached;
     },
   );
-  const publishChecks = await confirmLiveMoonIdeas(
-    s,
-    approved.filter((i) => published.has(i.digest)),
-    true,
+  const publishing = approved.filter((i) => published.has(i.digest));
+  const publishingTokens = new Set(
+    publishing.flatMap((i) => i.card.selection.instrument?.tokenId ?? []),
   );
+  const publishChecks = await confirmLiveMoonIdeas(s, publishing, true);
+  // A change in sizes can supersede an earlier proof at the same prices.
+  const publicationBooks = await readDepth(s, publishing, Date.now());
   for (const i of approved) {
     if (!published.has(i.digest)) continue;
     if (!publishChecks.has(i.digest)) {
@@ -843,7 +867,9 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
   const found = new Map<string, MoonEvidence>();
   for (const i of approved) {
     const token = i.card.selection.instrument?.tokenId,
-      e = token ? cached.get(token) : null;
+      e = token
+        ? (publishingTokens.has(token) ? publicationBooks : cached).get(token)
+        : null;
     if (token && e && compatible(e, quotes.get(identity(i.card))))
       found.set(token, e);
   }
@@ -920,7 +946,7 @@ export function startMoonshots() {
   const signal = controller.signal;
   for (const [lane, period, ttl, work] of [
     ["ideas", IDEAS_MS, 240_000, slow],
-    ["books", BOOK_MS, 55_000, fast],
+    ["books", BOOK_TICK_MS, 55_000, fast],
   ] as const) {
     let running = false;
     const tick = async () => {
@@ -929,8 +955,15 @@ export function startMoonshots() {
       try {
         const s = await moonStore(lane),
           owner = randomUUID();
-        if (!signal.aborted && (await s.claim(owner, ttl, period)))
-          await work(s, owner, signal);
+        if (!signal.aborted && (await s.claim(owner, ttl, period))) {
+          try {
+            await work(s, owner, signal);
+          } finally {
+            // The interval key still throttles the lane; release the
+            // comparison-guarded lease so a healthy short pass can run early.
+            if (lane === "books") await s.release(owner);
+          }
+        }
       } catch (e) {
         if (lane === "ideas" && !signal.aborted) warmingUntil = 0;
         const safe =
@@ -947,7 +980,7 @@ export function startMoonshots() {
     };
     // Poll ownership frequently for failover; the distributed clock, not the HTTP request, sets the cadence.
     timers.push(
-      setInterval(() => void tick(), Math.min(period, 10_000)).unref(),
+      setInterval(() => void tick(), lane === "books" ? 5_000 : 10_000).unref(),
     );
     void tick();
   }

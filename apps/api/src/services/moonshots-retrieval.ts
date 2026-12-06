@@ -8,7 +8,10 @@ import {
 } from "@hunch/embeddings";
 import { MOON_MAX_ASK, MOON_MIN_ASK } from "@hunch/shared";
 import { canonicalMarketTokenPairSql } from "../repos/canonical-market-token-sql.js";
-import { mapEvidenceUrlKey } from "../lib/map-search-evidence-url.js";
+import {
+  mapEvidenceUrlKey,
+  normalizeMapEvidenceUrl,
+} from "../lib/map-search-evidence-url.js";
 import { marketMapRunNodeEventsKey } from "./market-map.js";
 import { leadKeys } from "./moonshots-catalyst.js";
 import {
@@ -26,6 +29,8 @@ import {
   factSchema,
   identity,
   ideaDigest,
+  moonIdeaMatches,
+  sameMoonEvidence,
   MOON_MIN_HORIZON_DAYS,
   type Fact,
   type Idea,
@@ -289,38 +294,61 @@ function sourceFact(raw: string | null, now: number) {
 function currentRevision(raw: string | null | undefined, id: string) {
   return raw == null || json(raw).id === id;
 }
+function revisionSourceId(raw: string | null | undefined) {
+  const id = json(raw).id;
+  return typeof id === "string" && id.length > 0 && id.length <= 160
+    ? id
+    : undefined;
+}
 export async function readMoonRerouteNews(
   reader: Pick<Cache, "mGet">,
   generation: EmbeddingGeneration,
   idea: Idea,
   now: number,
 ): Promise<MoonNews | "missing_vector" | null> {
-  const key = idea.evidenceKey;
+  let key = idea.evidenceKey;
   if (!key || idea.facts.length !== 1) return null;
-  const [doc, revision, rawVector] = await reader.mGet([
-    EVIDENCE_PREFIX + key,
-    mapEvidenceUrlKey(idea.facts[0].url),
-    embeddingCachePrefix(generation) + ":news:" + key,
-  ]);
+  const read = (id: string) =>
+    reader.mGet([
+      EVIDENCE_PREFIX + id,
+      mapEvidenceUrlKey(idea.facts[0].url),
+      embeddingCachePrefix(generation) + ":news:" + id,
+    ]);
+  let [doc, revision, rawVector] = await read(key);
+  if (!currentRevision(revision, key)) {
+    const successor = revisionSourceId(revision);
+    if (!successor) return null;
+    [doc, revision, rawVector] = await read(successor);
+    if (revisionSourceId(revision) !== successor) return null;
+    key = successor;
+  }
   const f = sourceFact(doc ?? null, now);
   if (
     !f ||
-    f.url !== idea.facts[0].url ||
     !currentRevision(revision, key) ||
-    ideaDigest(idea.card, [f]) !== idea.digest
+    !sameMoonEvidence(f, idea.facts[0]) ||
+    !moonIdeaMatches(idea.card, idea)
   )
     return null;
   const v = parseEmbeddingVector(json(rawVector), generation);
-  return v && norm(v) ? { ...f, key, vector: v } : "missing_vector";
+  return v && norm(v) ? { ...idea.facts[0], key, vector: v } : "missing_vector";
 }
-export async function confirmedPreviousMoonIdeas(
+export async function reconcilePreviousMoonIdeas(
   reader: Pick<Cache, "mGet">,
   candidates: Idea[],
   now: number,
 ) {
-  const ids = [...new Set(candidates.flatMap((i) => i.evidenceKey ?? []))];
-  if (!ids.length) return [];
-  const urls = [...new Set(candidates.flatMap((i) => i.facts[0]?.url ?? []))];
+  const eligible = candidates.filter(
+    (i) =>
+      i.evidenceKey &&
+      i.facts.length === 1 &&
+      moonIdeaMatches(i.card, i) &&
+      eligibleCard(i.card, now),
+  );
+  const checked = new Map<string, { idea: Idea; revised: boolean }>();
+  const ids = [...new Set(eligible.flatMap((i) => i.evidenceKey ?? []))];
+  if (!ids.length) return checked;
+  const urls = [...new Set(eligible.map((i) => i.facts[0].url))];
   const rows = await reader.mGet([
     ...ids.map((id) => EVIDENCE_PREFIX + id),
     ...urls.map(mapEvidenceUrlKey),
@@ -329,17 +357,102 @@ export async function confirmedPreviousMoonIdeas(
   const facts = new Map(
     ids.map((id, j) => [id, sourceFact(rows[j] ?? null, now)]),
   );
-  return candidates.filter((i) => {
-    const f = i.evidenceKey ? facts.get(i.evidenceKey) : null;
-    return (
-      !!f &&
-      !!i.evidenceKey &&
-      currentRevision(revisions.get(f.url), i.evidenceKey) &&
-      i.facts.length === 1 &&
-      ideaDigest(i.card, [f]) === i.digest &&
-      eligibleCard(i.card, now)
-    );
+  const latestId = (i: Idea) => {
+    const raw = revisions.get(i.facts[0].url);
+    if (raw == null) return i.evidenceKey;
+    return revisionSourceId(raw);
+  };
+  const following = eligible.filter((i) => {
+    const id = latestId(i);
+    return id && !facts.has(id);
   });
+  const newer = [
+    ...new Set(
+      following.flatMap((i) => {
+        const id = latestId(i);
+        return id ? [id] : [];
+      }),
+    ),
+  ];
+  const followed = new Map<string, string | null>();
+  if (newer.length) {
+    const followUrls = [...new Set(following.map((i) => i.facts[0].url))];
+    // Read the successor and the pointer together. An atomic update between
+    // the two MGETs may have published a retraction or a third revision.
+    const docs = await reader.mGet([
+      ...newer.map((id) => EVIDENCE_PREFIX + id),
+      ...followUrls.map(mapEvidenceUrlKey),
+    ]);
+    newer.forEach((id, j) => facts.set(id, sourceFact(docs[j] ?? null, now)));
+    followUrls.forEach((url, j) =>
+      followed.set(url, docs[newer.length + j] ?? null),
+    );
+  }
+  for (const i of eligible) {
+    const id = latestId(i);
+    const fact = id ? facts.get(id) : null;
+    if (
+      !fact ||
+      (followed.has(i.facts[0].url) &&
+        json(followed.get(i.facts[0].url)).id !== id) ||
+      normalizeMapEvidenceUrl(i.facts[0].url) !==
+        normalizeMapEvidenceUrl(fact.url)
+    )
+      continue;
+    if (sameMoonEvidence(fact, i.facts[0])) {
+      checked.set(i.digest, {
+        idea: { ...i, evidenceKey: id },
+        revised: false,
+      });
+    } else {
+      checked.set(i.digest, {
+        idea: {
+          ...i,
+          evidenceKey: id,
+          facts: [fact],
+          digest: ideaDigest(i.card, [fact]),
+          link: undefined,
+          sourceRevised: true,
+        },
+        revised: true,
+      });
+    }
+  }
+  return checked;
+}
+export async function confirmedPreviousMoonIdeas(
+  reader: Pick<Cache, "mGet">,
+  candidates: Idea[],
+  now: number,
+) {
+  return [
+    ...(await reconcilePreviousMoonIdeas(reader, candidates, now)).values(),
+  ]
+    .filter((entry) => !entry.revised)
+    .map((entry) => entry.idea);
+}
+export function mergeMoonSourceCandidates(prior: Idea[], incoming: Idea[]) {
+  const key = (i: Idea) => JSON.stringify([identity(i.card), i.evidenceKey]);
+  const bySource = new Map(
+    prior.filter((i) => i.evidenceKey).map((i) => [key(i), i]),
+  );
+  const merged = new Map(prior.map((i) => [i.digest, i]));
+  for (const i of incoming) {
+    const alias = bySource.get(key(i));
+    // Merge repacks before consulting cached votes, including reject/skip.
+    const previous =
+      alias &&
+      i.facts.length === 1 &&
+      sameMoonEvidence(alias.facts[0], i.facts[0]) &&
+      moonIdeaMatches(i.card, alias)
+        ? alias
+        : merged.get(i.digest);
+    const stable = previous
+      ? { ...previous, score: i.score, quote: i.quote ?? previous.quote }
+      : i;
+    merged.set(stable.digest, stable);
+  }
+  return [...merged.values()];
 }
 function quoteRange(bid: unknown, ask: unknown) {
   if (

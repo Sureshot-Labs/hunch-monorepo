@@ -133,6 +133,7 @@ export function packMoonLinks(
   now: number,
   storyOf = (idea: Idea) => idea.digest,
   overflow: Idea[] = [],
+  novel?: (idea: Idea) => boolean,
 ) {
   const intake: Idea[] = [];
   const stories = new Map<string, number>();
@@ -144,7 +145,13 @@ export function packMoonLinks(
   // alternates: two genuinely different facts for the same side shouldn't
   // make the second impossible to assess. Overflow may use space only after
   // all sendable higher-priority pairs have been considered.
-  for (const group of [ranked, overflow]) {
+  const groups = novel
+    ? [ranked, overflow].flatMap((pool) => [
+        pool.filter(novel),
+        pool.filter((i) => !novel(i)),
+      ])
+    : [ranked, overflow];
+  for (const group of groups) {
     for (const limit of [1, 2, MAX_LINKS]) {
       for (const i of group) {
         if (intake.length >= MAX_LINKS) return intake;
