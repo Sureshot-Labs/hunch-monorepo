@@ -5,7 +5,7 @@ FROM node:24.22.3-bookworm-slim AS builder
 WORKDIR /app
 
 RUN corepack enable \
-  && corepack prepare pnpm@11.8.0 --activate
+  && corepack prepare pnpm@11.29.0 --activate
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends python3 make g++ \
