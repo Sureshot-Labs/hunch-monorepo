@@ -56,6 +56,181 @@ const identityWords = (s: string) =>
   });
 const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
 
+const marketVerdict =
+  "(?:this|the) (?:market|contract) (?:will )?resolves? (?:to |as )?";
+const binaryVerdict = "[\"“‘']?(?:yes|no)[\"”’']?";
+const afterVerdict = new RegExp(
+  "^" + marketVerdict + binaryVerdict + " (?:if|when),? (.*)",
+  "iu",
+);
+const beforeVerdict = new RegExp(
+  "^(?:if|when) (.*?),? " + marketVerdict + binaryVerdict + "(?=[\\s.;,]|$)",
+  "iu",
+);
+const namedVerdict = new RegExp("^" + marketVerdict + "(.+)", "iu");
+const bareVerdict = new RegExp("^" + binaryVerdict + "(?=[\\s.;,]|$)", "iu");
+const qualifier =
+  /^(?:only\b|to qualify\b|for the purposes? of this (?:market|contract)\b)/iu;
+const exclusion = /\b(?:do|does|will|would|shall) not (?:qualify|count)\b/iu;
+function moonOperativeRule(rules: string) {
+  // Unknown wording retains its semantic rank; a news preface is not a rule.
+  const parts = Array.from(
+    sentences.segment(rules.slice(0, 2400).replace(/\s+/gu, " ")),
+    ({ segment }) => segment.split(/;\s+/u).map((text) => text.trim()),
+  ).flat();
+  for (const [i, part] of parts.entries()) {
+    const named = namedVerdict.exec(part)?.[1];
+    const predicate =
+      afterVerdict.exec(part)?.[1] ??
+      beforeVerdict.exec(part)?.[1] ??
+      (named && !bareVerdict.test(named) ? named : null);
+    if (predicate) {
+      const details = parts.slice(i + 1, i + 5);
+      return {
+        predicate: predicate.split(/\botherwise\b/i)[0],
+        qualifications: details
+          .filter((text) => qualifier.test(text) && !exclusion.test(text))
+          .join(" "),
+        exclusions: details.filter((text) => exclusion.test(text)).join(" "),
+      };
+    }
+  }
+  return null;
+}
+const dateMonths = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+function ruleDates(s: string) {
+  const named = Array.from(
+    s.matchAll(
+      /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.? (\d{1,2})(?:st|nd|rd|th)?\b(?:,? (20\d\d))?/giu,
+    ),
+    ([, month, day, year]) => ({
+      month: dateMonths.indexOf(month.slice(0, 3).toLowerCase()) + 1,
+      day: Number(day),
+      year,
+    }),
+  );
+  return named.concat(
+    Array.from(
+      s.matchAll(/\b(20\d\d)-(\d\d)-(\d\d)\b/gu),
+      ([, year, month, day]) => ({
+        month: Number(month),
+        day: Number(day),
+        year,
+      }),
+    ),
+  );
+}
+const ruleScaffolding = new Set(
+  "according condition contract covered criterion criteria listed otherwise primary qualify qualifies qualifying reporting resolution resolves source specified timeframe within".split(
+    " ",
+  ),
+);
+const ruleTerm = (s: string) =>
+  s.length >= 6
+    ? s.replace(/(?:tion(?:s)?|ment(?:s)?|ings?|ed|es|s)$/u, "")
+    : s;
+const ruleTerms = (s: string) =>
+  new Set(
+    tokens(s)
+      .filter((w) => !ruleScaffolding.has(w) && !quantityScaffolding.has(w))
+      .filter((w) => !/^20\d\d$/u.test(w))
+      .map(ruleTerm),
+  );
+const ruleYears = (s: string) => new Set(s.match(/\b20\d\d\b/gu) ?? []);
+const ruleFactPart = (s: string) => ({
+  terms: ruleTerms(s),
+  dates: ruleDates(s),
+  years: ruleYears(s),
+});
+
+// Match the operative condition, not the boilerplate about settlement sources
+// or the background paragraph before it. This is a soft retrieval signal, not
+// an inference of YES/NO: Jev still applies the full rules to the exact side.
+export function moonRerouteRuleRanker(fact: Fact) {
+  const parts = [
+    ruleFactPart(fact.headline),
+    ...Array.from(sentences.segment(fact.summary), ({ segment }) =>
+      ruleFactPart(segment),
+    ),
+  ];
+  const scores = new Map<string, number>();
+  return (rules: string) => {
+    const saved = scores.get(rules);
+    if (saved !== undefined) return saved;
+    const rule = moonOperativeRule(rules);
+    if (!rule) {
+      scores.set(rules, 0);
+      return 0;
+    }
+    const terms = ruleTerms(rule.predicate);
+    const text = rule.predicate + " " + rule.qualifications;
+    const dates = ruleDates(text);
+    const years = ruleYears(text);
+    // Take names from the contract as well as ordinary tokens from the news.
+    // Title case, all caps and honorifics in an article must not let one
+    // person masquerade as two independent matches for the same activity.
+    const namesInRule = Array.from(
+      rule.predicate.matchAll(
+        /\b(?:\p{Lu}{2,} )?\p{Lu}[\p{Ll}\p{M}]+(?: \p{Lu}[\p{Ll}\p{M}]+)+\b|\b\p{Lu}{2,}(?: \p{Lu}{2,})+\b/gu,
+      ),
+      ([name]) => ruleTerms(name),
+    );
+    const extra = [...ruleTerms(rule.qualifications)].filter(
+      (w) => !terms.has(w) && !quantity(w),
+    );
+    const exclusionTerms = [...ruleTerms(rule.exclusions)].filter(
+      (w) => terms.has(w) && !quantity(w),
+    );
+    let best = 0;
+    for (const { terms: part, dates: factDates, years: factYears } of parts) {
+      if (!part.size || !terms.size) continue;
+      let subjects = 0,
+        numbers = 0;
+      for (const term of part) {
+        if (!terms.has(term)) continue;
+        if (quantity(term)) numbers++;
+        else subjects++;
+      }
+      const names = new Set<string>();
+      for (const phrase of namesInRule) {
+        const shared = [...phrase].filter((w) => part.has(w) && !names.has(w));
+        if (shared.length < 2) continue;
+        subjects -= shared.length - 1;
+        for (const w of shared) names.add(w);
+      }
+      // A shared number or a single recurring name isn't a contract match.
+      if (subjects < 2) continue;
+      const dateMatch = factDates.some((a) =>
+        dates.some(
+          (b) =>
+            a.month === b.month &&
+            a.day === b.day &&
+            (!a.year || !b.year || a.year === b.year),
+        ),
+      );
+      const yearMatch =
+        factDates.length === 0 &&
+        factYears.size === 1 &&
+        years.size === 1 &&
+        years.has([...factYears][0]);
+      const qualificationWeight = extra.length
+        ? 0.75 + (0.25 * extra.filter((w) => part.has(w)).length) / extra.length
+        : 1;
+      const exclusionWeight = exclusionTerms.some((w) => part.has(w)) ? 0.7 : 1;
+      best = Math.max(
+        best,
+        qualificationWeight *
+          exclusionWeight *
+          ((subjects + Math.min(numbers, 1) * 0.4) /
+            Math.sqrt(part.size * terms.size) +
+            (dateMatch ? 0.12 : yearMatch ? 0.06 : 0)),
+      );
+    }
+    scores.set(rules, best);
+    return best;
+  };
+}
+
 // Cosine proposes neighbours. The ranking prefers evidence about the exact
 // contract over broad topic similarity without a domain/entity allowlist.
 export function moonFactRanker(news: FactScope[]) {

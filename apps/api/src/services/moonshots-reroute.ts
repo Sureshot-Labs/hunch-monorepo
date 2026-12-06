@@ -16,7 +16,7 @@ import {
   type Idea,
 } from "./moonshots-domain.js";
 import { moonLinkAccepted, readMoonLink } from "./moonshots-link.js";
-import { moonFactRanker } from "./moonshots-ranking.js";
+import { moonFactRanker, moonRerouteRuleRanker } from "./moonshots-ranking.js";
 import {
   MOON_REROUTE_EVENT_SQL,
   moonLinkKey,
@@ -262,6 +262,7 @@ export async function collectMoonReroutes({
         ),
       );
       const scopeRank = moonFactRanker([entry]);
+      const ruleRank = moonRerouteRuleRanker(entry);
       const rows = await repo.marketCards(ids);
       const alternatives = new Map<string, Idea>();
       for (const r of rows) {
@@ -295,7 +296,7 @@ export async function collectMoonReroutes({
           facts: seed.facts,
           evidenceKey: entry.key,
           digest,
-          score: rank.score,
+          score: rank.score + ruleRank(card.market.resolutionCondition) * 0.8,
           rerouted: true,
         });
       }

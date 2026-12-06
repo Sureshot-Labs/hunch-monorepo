@@ -2,7 +2,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createClient } from "redis";
-import { ACK_MOON_TOP, WRITE_MOON_DEPTH } from "@hunch/shared";
+import {
+  ACK_MOON_TOP,
+  bookCheck,
+  parseMoonEvidence,
+  WRITE_MOON_DEPTH,
+} from "@hunch/shared";
 import {
   MAP_EVIDENCE_REVISION_PUT,
   mapEvidenceUrlKey,
@@ -107,6 +112,35 @@ try {
   assert.equal(await write(105), 1);
   assert.equal(await r.get(k("want")), null);
   assert.ok((await r.ttl(k("proof"))) > 0);
+  const thinBook = {
+    asset_id: "123",
+    bids: [{ price: "0.024", size: "2500" }],
+    asks: [{ price: "0.025", size: "2500" }],
+  };
+  const putEnvelope = (at: number, result: ReturnType<typeof bookCheck>) =>
+    run(
+      WRITE_MOON_DEPTH,
+      ["proof", "want"],
+      [
+        String(at),
+        JSON.stringify({ token: "123", at, bid: 0.024, ask: 0.025, result }),
+        "60",
+      ],
+    );
+  assert.equal(await putEnvelope(106, { rejected: "entry_depth" }), 1);
+  assert.deepEqual(
+    parseMoonEvidence(await r.get(k("proof")), "123", 106, 60)?.result,
+    { rejected: "entry_depth" },
+  );
+  assert.equal(await putEnvelope(107, bookCheck(thinBook, "123", 107)), 1);
+  assert.equal(await putEnvelope(106, { rejected: "entry_depth" }), 0);
+  assert.deepEqual(
+    parseMoonEvidence(await r.get(k("proof")), "123", 107, 60)?.result,
+    {
+      rejected: "entry_depth",
+      depth: { entryDepthUsd: "62.50000000", exitDepthUsd: "60.00000000" },
+    },
+  );
   await r.set(k("top-want"), "202", { EX: 60 });
   await r.set(k("want"), "201", { EX: 60 });
   assert.equal(await run(ACK_MOON_TOP, ["top-want"], ["201"]), 0);
