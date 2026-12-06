@@ -43,6 +43,7 @@ import {
   houseModelContextMessage,
   houseTraderDefault,
   houseTraderPolicy,
+  houseTraderSavedFallback,
   priceExit,
   usdRaw,
 } from "./services/house-trader-policy.js";
@@ -103,8 +104,25 @@ assert.equal(
   houseTraderPolicy.safeParse({ ...pilotDefaults, aiHistoryLimit: 21 }).success,
   false,
 );
-assert.equal(pilotDefaults.dailyBuyUsd, "1.50");
-assert.ok(!pilotDefaults.aiEntry && !pilotDefaults.aiExit);
+assert.equal(pilotDefaults.capitalUsd, "100");
+assert.equal(pilotDefaults.dailyBuyUsd, "15");
+assert.equal(pilotDefaults.eventExposureUsd, "1.50");
+assert.equal(pilotDefaults.fixedBuyUsd, "1.50");
+assert.equal(pilotDefaults.maxOrderUsd, "1.50");
+assert.equal(pilotDefaults.maxCloseMinutes, 30 * 24 * 60);
+assert.equal(pilotDefaults.minCloseMinutes, 5);
+assert.equal(houseTraderSavedFallback.capitalUsd, "3");
+assert.equal(houseTraderSavedFallback.dailyBuyUsd, "1.50");
+assert.equal(houseTraderSavedFallback.maxCloseMinutes, 7 * 24 * 60);
+assert.equal(houseTraderSavedFallback.aiEntry, false);
+assert.equal(houseTraderSavedFallback.aiExit, false);
+assert.ok(pilotDefaults.aiEntry && !pilotDefaults.aiExit);
+assert.equal(pilotDefaults.aiModel, "openai/gpt-6.2-sol");
+assert.equal(pilotDefaults.minAiBuyUsd, pilotDefaults.maxOrderUsd);
+assert.equal(pilotDefaults.aiDailyUsd, "1");
+assert.equal(pilotDefaults.stopLossBps, null);
+assert.equal(pilotDefaults.trailArmBps, null);
+assert.equal(pilotDefaults.takeProfitBps, null);
 assert.match(
   pilotDefaults.aiEntryInstruction,
   /Skip for a concrete counterargument/,
@@ -442,7 +460,8 @@ assert.equal(
   false,
 );
 assert.equal(
-  houseTraderPolicy.safeParse({ ...houseTraderDefault, aiExit: true }).success,
+  houseTraderPolicy.safeParse({ ...houseTraderDefault, aiDailyUsd: "0" })
+    .success,
   false,
 );
 assert.equal(usdRaw("2.001234"), 2_001_234n);

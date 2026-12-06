@@ -122,7 +122,9 @@ export function houseConfirmationIsFresh(value: unknown, now = Date.now()) {
   const at = typeof value === "string" ? Date.parse(value) : NaN;
   return Number.isFinite(at) && at <= now && now - at < 180_000;
 }
-export const houseTraderDefault: HouseTraderPolicy = {
+// A partially populated saved strategy must not inherit a later pilot's risk
+// limits or start paying for inference when the account is read.
+export const houseTraderSavedFallback: HouseTraderPolicy = {
   capitalUsd: "3",
   dailyBuyUsd: "1.50",
   eventExposureUsd: "1.50",
@@ -152,6 +154,17 @@ export const houseTraderDefault: HouseTraderPolicy = {
   aiDailyUsd: "0",
   aiMaxSellBps: 5000,
   aiPriceChangeBps: 1000,
+};
+
+// Offered in the admin editor only; an operator must still save and start it.
+export const houseTraderDefault: HouseTraderPolicy = {
+  ...houseTraderSavedFallback,
+  capitalUsd: "100",
+  dailyBuyUsd: "15",
+  minAiBuyUsd: "1.50",
+  maxCloseMinutes: 30 * 24 * 60,
+  aiEntry: true,
+  aiDailyUsd: "1",
 };
 
 // Keep the operator's endpoints, but show executable alternatives even when

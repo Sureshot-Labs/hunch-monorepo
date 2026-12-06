@@ -109,13 +109,16 @@ normal deploy starts the worker again without changing the saved strategy.
   exit or redemption. Safe pre-submission model failures retry at 5, 15, then
   60 minutes; daily budget exhaustion is checked again after UTC midnight.
   This authorizes a fresh evaluation, never resubmission of an uncertain order.
-- Pilot defaults are 3 pUSD total exposure, 1.50/day UTC, 1.50/event and a
-  fixed 1.50 budget per buy including fees; entry filters are signal age up to
-  30 minutes and 5 minutes to seven days to market close. AI entry/exit,
-  take-profit, stop-loss and trailing stop default off. See the [30-day replay and its
-  limitations](house-trader-replay-2026-12-05.md) for why. Example AI prompts are editable and
-  are not used until AI is enabled with a positive daily budget. Loading pilot
-  defaults is an edit, not a save or a trading command. The **Activity** section shows recent decisions and
+- The pilot preset caps total exposure at 100 pUSD, buys at 15/day UTC,
+  and exposure per event at 1.50. Sol 6.2 decides whether to buy a
+  1.50 pUSD ticket including fees or skip; AI spending is capped at $1/day UTC.
+  All categories are eligible. Signals must be at most 30 minutes old, with
+  5 minutes to 30 days left on the market. The preset holds to settlement:
+  no automatic take-profit, stop-loss, trailing stop or model sale. Manual
+  exits remain available. Prompts, limits and exit rules are editable.
+  See the [60-day replay, category results and limitations](house-trader-replay-2026-12-06.md).
+  Loading pilot defaults edits a draft. It does not save, start trading, or
+  alter any previously saved account. The **Activity** section shows recent decisions and
   outstanding actions, including rejection, missing evidence, transaction
   finality, and the worker's last completed cycle.
 - With AI exit enabled, the default evaluates the open position once, then
