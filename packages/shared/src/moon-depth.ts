@@ -1,5 +1,7 @@
 import { z } from "zod";
 const amount = z.string().regex(/^\d+(?:\.\d+)?$/);
+const depthSchema = z.object({ entryDepthUsd: amount, exitDepthUsd: amount });
+type MoonDepthAmounts = z.infer<typeof depthSchema>;
 export const liquiditySchema = z.object({
   bid: amount,
   ask: amount,
@@ -60,7 +62,9 @@ export function bookCheck(
   raw: unknown,
   token: string,
   now: number,
-): { rejected: string } | { liquidity: z.infer<typeof liquiditySchema> } {
+):
+  | { rejected: string; depth?: MoonDepthAmounts }
+  | { liquidity: z.infer<typeof liquiditySchema> } {
   try {
     const b = raw as Record<string, unknown>;
     if (!b || b.asset_id !== token) return { rejected: "book_unavailable" };
@@ -71,15 +75,21 @@ export function bookCheck(
       ask = asks[0][0],
       sum = bid + ask;
     const rejected = topRejection(bid, ask);
-    if (rejected) return { rejected };
+    if (rejected === "invalid_book") return { rejected };
     const A = asks.filter(([p]) => 5n * p <= 3n * sum),
       B = bids.filter(([p]) => 5n * p >= 2n * sum);
     const depth = (ls: typeof A) => ls.reduce((v, [p, s]) => v + p * s, 0n);
     const buy = depth(A),
       sell = depth(B),
       cash = 100n * U * U;
-    if (buy < cash) return { rejected: "entry_depth" };
-    if (sell < cash) return { rejected: "exit_depth" };
+    const amounts = {
+      entryDepthUsd: fmt(buy / U),
+      exitDepthUsd: fmt(sell / U),
+    };
+    const reason =
+      rejected ??
+      (buy < cash ? "entry_depth" : sell < cash ? "exit_depth" : null);
+    if (reason) return { rejected: reason, depth: amounts };
     let left = cash,
       shares = 0n;
     for (const [p, s] of A) {
@@ -102,8 +112,7 @@ export function bookCheck(
         bid: fmt(bid),
         midpoint: fmt(sum / 2n),
         spreadPct: fmt(((ask - bid) * 200n * U) / sum),
-        entryDepthUsd: fmt(buy / U),
-        exitDepthUsd: fmt(sell / U),
+        ...amounts,
         buy100Average: fmt(cash / shares),
         immediateExitUsd: fmt(proceeds / U),
         observedAt: new Date(now).toISOString(),
@@ -144,6 +153,9 @@ const evidenceSchema = z.object({
         "entry_depth",
         "exit_depth",
       ]),
+      // Keep reading legacy cache entries during a rolling deploy. An invalid
+      // or one-sided book has no defensible midpoint and carries no amounts.
+      depth: depthSchema.optional(),
     }),
   ]),
 });

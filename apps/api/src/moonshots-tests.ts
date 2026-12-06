@@ -76,6 +76,7 @@ import {
 import {
   dedupeMoonPairs,
   moonFactRanker,
+  moonRerouteRuleRanker,
   planMoonTopRefresh,
   selectMoonReverseNews,
 } from "./services/moonshots-ranking.js";
@@ -2043,6 +2044,144 @@ for (const flag of [null, undefined])
   });
   // The cheap opposite side and direct KNN hit don't outrank the same activity.
   assert.equal(scoped.ideas[0].card.market.marketId, "polymarket:124");
+  // Identical listing titles, in the same event, with a misleading background
+  // paragraph. Only the exact qualification conditions distinguish the sides.
+  const airRule =
+    "This market will resolve to “Yes” if Iran officially reopens its civilian airspace. Otherwise it will resolve to “No”.";
+  const shipRule =
+    "Iran reopened its civilian airspace. This market will resolve to “Yes” if Iran removes the ban on commercial shipping. Credible reports on airspace reopening will be ignored.";
+  const ruleRank = moonRerouteRuleRanker(incident);
+  assert.ok(ruleRank(airRule) > ruleRank(shipRule));
+  assert.equal(ruleRank(shipRule), 0);
+  const airConditionFirst =
+    "Iran previously closed its airspace; if Iran officially reopens its civilian airspace, this market resolves to Yes; otherwise No.";
+  assert.ok(ruleRank(airConditionFirst) > 0);
+  assert.ok(
+    ruleRank(
+      "This market resolves to Yes if, after August 1, Iran officially reopens its civilian airspace.",
+    ) > 0,
+  );
+  const priorRule =
+    "A prior contract will resolve to Yes if Iran reopens its civilian airspace after temporary closure. ";
+  assert.ok(
+    ruleRank(airConditionFirst) >
+      ruleRank(
+        priorRule +
+          "If Iran permits commercial shipping, this market resolves to Yes.",
+      ),
+  );
+  assert.equal(ruleRank(incident.headline + "."), 0);
+  const civilian = moonRerouteRuleRanker({
+    ...incident,
+    headline: "Iran reopened its civilian airspace",
+    summary: "",
+  });
+  assert.ok(
+    civilian(
+      "This market resolves to Yes if Iran officially reopens its civilian airspace to passenger traffic.",
+    ) >
+      civilian(
+        "This market resolves to Yes if Iran reopened its civilian airspace. To qualify, the reopening must involve military aircraft; civilian passenger flights do not qualify.",
+      ),
+  );
+  assert.ok(
+    civilian(
+      "This market resolves to Yes if Iran officially reopens its civilian airspace to regularly scheduled civilian passenger traffic.",
+    ) >
+      civilian(
+        "This market resolves to Yes if Iran reopens its civilian airspace. However, civilian passenger flights do not qualify.",
+      ),
+  );
+  const ipo = moonRerouteRuleRanker({
+    ...incident,
+    headline: "Acme IPO targeted for December 31, 2027",
+    summary: "",
+  });
+  assert.ok(
+    ipo(
+      "This market resolves to Yes if the Acme IPO occurs by December 31, 2027.",
+    ) >
+      ipo(
+        "This market resolves to Yes if the Acme IPO occurs by October 31, 2027.",
+      ),
+  );
+  const filing =
+    "This market resolves to Yes if Acme files for an IPO. To qualify, the IPO must occur by ";
+  assert.ok(
+    ipo(filing + "December 31, 2027.") > ipo(filing + "October 31, 2027."),
+  );
+  assert.ok(ipo(filing + "2027-12-31.") > ipo(filing + "December 31, 2028."));
+  const annualIpo = moonRerouteRuleRanker({
+    ...incident,
+    headline: "Acme IPO targeted for 2027",
+    summary: "",
+  });
+  assert.ok(annualIpo(filing + "2027.") > annualIpo(filing + "2028."));
+  const healthFactRank = moonRerouteRuleRanker({
+    ...incident,
+    headline: "Donald Trump receives a clean bill of health",
+    summary: "A physician reported that Donald Trump passed the medical exam.",
+  });
+  assert.equal(
+    healthFactRank(
+      'This market resolves to "YES" if Donald Trump travels to space.',
+    ),
+    0,
+  );
+  assert.ok(
+    healthFactRank(
+      'This market resolves to "YES" if Donald Trump passes a medical exam.',
+    ) > 0,
+  );
+  for (const actor of [
+    "Donald Trump",
+    "DONALD TRUMP",
+    "US President Donald Trump",
+  ]) {
+    const headline = actor + " passes the medical exam";
+    const rank = moonRerouteRuleRanker({ ...incident, headline, summary: "" });
+    assert.equal(
+      rank("This market resolves to Yes if Donald Trump travels to space."),
+      0,
+    );
+    assert.equal(
+      rank("This market resolves to Yes if " + actor + " travels to space."),
+      0,
+    );
+  }
+  // The KNN hit alone and the two quoting sides don't invent directional proof.
+  const byRules = await collectMoonReroutes({
+    ...args,
+    seeds: [
+      { ...seed, facts: [incident], digest: ideaDigest(seed.card, [incident]) },
+    ],
+    alternateCapacity: 1,
+    reader: {
+      ...args.reader,
+      relatedPolymarket: async () => ["polymarket:123"],
+    },
+    repo: {
+      ...args.repo,
+      marketCards: async () => [
+        {
+          ...maritime,
+          title: "December 31",
+          event_title: "Iran restrictions",
+          description:
+            priorRule +
+            "If Iran permits commercial shipping, this market resolves to Yes.",
+        },
+        {
+          ...aviation,
+          title: "December 31",
+          event_title: "Iran restrictions",
+          description: airConditionFirst,
+        },
+      ],
+    },
+  });
+  assert.equal(byRules.ideas[0].card.market.marketId, "polymarket:124");
+  assert.equal(byRules.ideas[0].link, undefined);
   const bothSides = [row("124", "YES"), row("124", "NO")];
   const firstSide = await collectMoonReroutes({
     ...args,
@@ -3122,7 +3261,24 @@ for (const [b, r] of [
     "entry_depth",
   ],
 ] as const)
-  assert.deepEqual(check(b), { rejected: r });
+  assert.equal((check(b) as { rejected: string }).rejected, r);
+const thin = raw("0.024", "0.025", "2500");
+assert.deepEqual(check(thin), {
+  rejected: "entry_depth",
+  depth: { entryDepthUsd: "62.50000000", exitDepthUsd: "60.00000000" },
+});
+assert.deepEqual(evidence("123", thin)?.result, check(thin));
+assert.deepEqual(check({ ...bk, bids: [{ price: "0.028", size: "100" }] }), {
+  rejected: "exit_depth",
+  depth: { entryDepthUsd: "380.00000000", exitDepthUsd: "2.80000000" },
+});
+assert.deepEqual(check(raw("0.018", "0.03")), {
+  rejected: "spread",
+  depth: { entryDepthUsd: "0.00000000", exitDepthUsd: "0.00000000" },
+});
+assert.deepEqual(check({ ...thin, bids: [] }), { rejected: "one_sided" });
+assert.deepEqual(check(raw("0.03", "0.02")), { rejected: "invalid_book" });
+assert.ok("liquidity" in check(raw("0.025", "0.03", "4000"))); // $100 bid depth exactly
 for (const b of [
   raw("0.0048", "0.005"),
   raw("0.048", "0.05"),
