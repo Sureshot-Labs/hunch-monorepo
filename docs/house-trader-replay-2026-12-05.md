@@ -1,5 +1,23 @@
 # House Trader: what the 30-day paper replay actually showed
 
+## December 6 follow-up: sizing, exits and outages
+
+Same 85 published signals, 27 eligible. The old $1–100 prompt often showed only one executable example ($100); the $1 example did not cover the venue minimum and fees. Most old exit reviews happened at entry; with no new evidence and the price-only trigger disabled, a later drawdown was never shown to the model. This was not a model that saw the crash and chose to hold.
+
+For Vitality NO the signal side cost 71¢; the early review saw about 69¢, before bids fell to 64.7¢ and eventually below 1¢. Conversely Bilibili YES briefly dropped from its 40¢ entry to 35¢ and later won. There was no live match score in those prompts. A dip alone did not distinguish those two cases.
+
+The revised paper prompts include exact-side evidence, several fee-inclusive executable sizes when available, risk capacity and net exit economics. They use contemporaneous inputs, not later results, and reprice a proposed sale against a later observed book. This is still a minute-bar simulation with assumed depth, not a fill backtest.
+
+| Bank / allowed entry | Filled entries | Partial AI sales | Calls / AI cost | Net realized after estimated trading fees and AI |
+|---|---:|---:|---:|---:|
+| $100 / $1–1.50 | 3 | 6 | 37 / $0.182 | +$1.53 |
+| $10,000 / fixed $100 | 4 | 7 | 48 / $0.233 | +$30.84 |
+| $10,000 / $1–100 | 4 | 6 | 48 / $0.240 | −$0.59 |
+
+With the $100 ceiling, the 13 proposed flexible sizes were $1.06–4.57, none $100. Fixing an anchoring problem is not proof of an edge. With fixed entries and no AI, holding beat six mechanical exit combinations on realized P&L across five budget scenarios in this same sample. For $10k/$100, holding returned +$105.75, a −15% stop returned −$61.27, and a +25% arm/15% trailing retreat returned −$13.79. At $3/$1.50 holding returned +$3.02 vs −$0.34 and +$1.24 respectively. A stop protected some losers but sold eventual winners. These comparisons use a subsequent eligible observation to confirm mechanical exits, unlike the earlier same-bar comparison below. No holdout period; no guaranteed liquidity or future profits. Default remains fixed, no chase, hold to settlement, no paid calls. Existing saved settings are not silently changed.
+
+The earlier figures below describe the **prior** prompt and execution simulation.
+
 **Pilot choice:** fixed entries, no chasing, no AI calls, hold to settlement by default. This is the least complicated policy tested, not a claim that it maximizes returns. Do not fund the large stress-test balances based on this study.
 
 ## Sample and method

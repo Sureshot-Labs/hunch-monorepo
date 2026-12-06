@@ -83,6 +83,14 @@ export function signalFactSheet(v: unknown) {
       ? r.published_at.toISOString()
       : cut(r.published_at, 40);
   const at = Date.parse(publishedAt ?? "");
+  const identity = row(r.frozen_identity);
+  const exactIdentity =
+    identity.version === 1 &&
+    identity.venue === "polymarket" &&
+    identity.marketId === r.bound_market &&
+    identity.selectedSide === r.side &&
+    typeof identity.asOf === "string" &&
+    Date.parse(identity.asOf) <= at;
   const citations = (Array.isArray(r.citations) ? r.citations : [])
     .map(row)
     .filter(
@@ -102,6 +110,14 @@ export function signalFactSheet(v: unknown) {
     headline: cut(r.headline, 180),
     thesis: cut(r.thesis, 420),
     marketTitle: cut(r.market_title, 180),
+    contractAtPublication: exactIdentity
+      ? {
+          event: cut(identity.eventTitle, 180),
+          question: cut(identity.marketQuestion, 180),
+          subject: cut(identity.subject, 100),
+          selectedSideLabel: cut(identity.selectedSideLabel, 100),
+        }
+      : null,
     publishedAt,
     side: cut(r.side, 3),
     riskTags: Array.isArray(r.risks)
@@ -119,6 +135,7 @@ export function signalFactSheet(v: unknown) {
 }
 // Exact originating publication, not whichever note currently ranks first for the event.
 export const originalSignalSql = `select note_row.title as headline,note_row.description as thesis,note_row.metrics#>>'{telegramMarketIdentityV1,predicate}' as market_title,left(market_row.description,550) as rules_excerpt,market_row.updated_at as catalog_at,
+  note_row.source_id as bound_market,note_row.metrics->'telegramMarketIdentityV1' as frozen_identity,
   note_row.created_at as published_at,note_row.metrics#>>'{socialInstrumentV1,outcome}' as side,
   note_row.metrics->'signalEvidence' as measurements,note_row.metrics#>'{quality,riskTags}' as risks,
   note_row.model_meta#>'{external_research,freshFact}' as news,note_row.model_meta#>'{external_research,citations}' as citations

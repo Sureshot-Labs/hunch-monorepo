@@ -50,6 +50,7 @@ export type HouseAiExitAttempt = {
   reason: string | null;
   reference: string | null;
   updated_at: Date;
+  review_at?: Date;
   evaluated?: HouseExitBasis | null;
 };
 // Before v2 a checkpoint carried a hash over volatile fields, not the
@@ -68,6 +69,7 @@ export function legacyHouseExitBasis(
 }
 
 const retryableBeforeSend = new Set([
+  "exit_trigger_changed",
   "ai_key_unavailable",
   "ai_rate_limited",
   "ai_exit_quote_changed",
@@ -99,11 +101,18 @@ export function nextHouseAiExitReview(
 ): number | null {
   if (!old || old.revision !== next.revision) return 0;
   const basis = attempt?.evaluated ?? old.basis;
+  // Only debounce price noise, per position, from the last completed attempt.
+  // Material research, revised settings, hard exits and their own retries
+  // do not need to wait for this price-only window.
+  const priceReviewReady =
+    !attempt ||
+    now - (attempt.review_at ?? attempt.updated_at).getTime() >= 10 * 60_000;
   const changed =
     (basis && next.basis
       ? addsEvidence(basis.versions, next.basis.versions)
       : old.hash !== next.hash) ||
-    (next.priceChangeBps > 0 &&
+    (priceReviewReady &&
+      next.priceChangeBps > 0 &&
       Math.abs((basis?.price ?? old.price) - next.price) >=
         next.priceChangeBps);
   if (!old.actionId || !attempt) return changed ? 0 : null;

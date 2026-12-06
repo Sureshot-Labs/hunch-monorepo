@@ -1,4 +1,77 @@
 import assert from "node:assert/strict";
+import {
+  baselineHousePeriod,
+  housePeriodView,
+  reconcileHouseMarkedLots,
+} from "./services/house-trader-period.js";
+const partiallyAvailable = new Map([
+  ["lot", { sharesRaw: "80", ledgerSharesRaw: "100", valuation: null }],
+]);
+reconcileHouseMarkedLots({ lot: "100" }, partiallyAvailable);
+assert.equal(
+  partiallyAvailable.get("lot")?.sharesRaw,
+  "80",
+  "fresh wallet inventory stays sellable without a valuation",
+);
+reconcileHouseMarkedLots({ lot: "50" }, partiallyAvailable);
+assert.equal(
+  partiallyAvailable.size,
+  0,
+  "later ledger sale invalidates that page",
+);
+const periodStamp = "2026-12-05T10:00:00.000Z",
+  at = Date.parse(periodStamp),
+  period = { id: "p", requestedAt: periodStamp };
+const baseSnapshot = {
+  asOf: periodStamp,
+  periodRealizedRaw: "8000000",
+  positionsAwaitingBalance: 0,
+  valuation: {
+    valuedPositions: 1,
+    openPositions: 1,
+    pnlRaw: "-2000000",
+    validUntil: new Date(at + 60000).toISOString(),
+  },
+};
+assert.equal(baselineHousePeriod(period, baseSnapshot, at - 1, at), null);
+const baseline = baselineHousePeriod(period, baseSnapshot, at, at);
+assert.ok(baseline);
+assert.equal(housePeriodView(baseline, baseSnapshot, at)?.totalRaw, "0");
+// Realizing an already-marked loss is not a second loss for the new period.
+assert.equal(
+  housePeriodView(
+    baseline,
+    {
+      ...baseSnapshot,
+      periodRealizedRaw: "6000000",
+      valuation: {
+        ...baseSnapshot.valuation,
+        pnlRaw: "0",
+        openPositions: 0,
+        valuedPositions: 0,
+      },
+    },
+    at,
+  )?.totalRaw,
+  "0",
+);
+assert.equal(
+  housePeriodView(baseline, baseSnapshot, at + 60001)?.totalRaw,
+  null,
+);
+assert.equal(
+  housePeriodView(baseline, baseSnapshot, at + 60001)?.realizedRaw,
+  "0",
+);
+assert.equal(
+  baselineHousePeriod(
+    period,
+    { ...baseSnapshot, positionsAwaitingBalance: 1 },
+    at,
+    at,
+  )?.openRaw,
+  null,
+);
 import { houseContext } from "./services/house-trader-context.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
 import {
@@ -46,6 +119,32 @@ assert.equal(
   "supports_signal",
 );
 assert(!JSON.stringify(houseContext(wallet, [row])).includes("sensitive"));
+const manual = {
+  ...row,
+  kind: "sell" as const,
+  state: "done",
+  request: { manualSell: true },
+  result: { manualLotBeforeRaw: "1200000", fillSharesRaw: "300000" },
+};
+const manualDecision = (v: typeof manual) =>
+  houseContext(wallet, [v]).memory.decisions[0];
+assert.equal(manualDecision(manual)?.remainingTrackedSharesRaw, "900000");
+assert.equal(manualDecision(manual)?.positionEffect, "reduced");
+assert.equal(
+  manualDecision({
+    ...manual,
+    result: { ...manual.result, fillSharesRaw: "1200000" },
+  })?.positionEffect,
+  "closed",
+);
+assert.equal(
+  manualDecision({ ...manual, state: "submitted" })?.positionEffect,
+  undefined,
+);
+assert.equal(
+  manualDecision({ ...manual, state: "submitted" })?.origin,
+  "operator",
+);
 assert.equal(
   houseContext(wallet, [row, { ...row, kind: "withdraw" }]).memory.decisions
     .length,
