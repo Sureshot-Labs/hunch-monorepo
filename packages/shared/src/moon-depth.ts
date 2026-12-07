@@ -9,14 +9,18 @@ export const liquiditySchema = z.object({
   spreadPct: amount,
   entryDepthUsd: amount,
   exitDepthUsd: amount,
-  buy100Average: amount,
-  immediateExitUsd: amount,
+  buy25Average: amount.optional(),
+  immediateExit25Usd: amount.optional(),
+  // Legacy $100 simulation is present only when the old $100 gate passes.
+  buy100Average: amount.optional(),
+  immediateExitUsd: amount.optional(),
   observedAt: z.string().datetime(),
 });
 // Integer fixed point. Thresholds use the unrounded midpoint; no displayed rounding in gates.
 const U = 100_000_000n;
 export const MOON_MIN_ASK = 0.005;
 export const MOON_MAX_ASK = 0.05;
+export const MOON_TRADE_SIZE_USD = 25;
 const MIN_ASK_UNITS = BigInt(MOON_MIN_ASK * Number(U));
 const MAX_ASK_UNITS = BigInt(MOON_MAX_ASK * Number(U));
 function units(s: unknown) {
@@ -47,6 +51,25 @@ function topRejection(bid: bigint, ask: bigint) {
   if (ask < MIN_ASK_UNITS || ask > MAX_ASK_UNITS) return "price";
   if ((ask - bid) * 8n > bid + ask) return "spread";
   return null;
+}
+function simulate(A: ReturnType<typeof levels>, B: typeof A, cash: bigint) {
+  let left = cash,
+    shares = 0n;
+  for (const [p, s] of A) {
+    const take = left < p * s ? left / p : s;
+    shares += take;
+    if (left <= p * s) break;
+    left -= p * s;
+  }
+  let remaining = shares,
+    proceeds = 0n;
+  for (const [p, s] of B) {
+    const take = s < remaining ? s : remaining;
+    proceeds += take * p;
+    remaining -= take;
+    if (!remaining) break;
+  }
+  return { average: fmt(cash / shares), exit: fmt(proceeds / U) };
 }
 /** A catalog quote is not evidence of executable depth.
  * Only a well-formed two-sided top can rule a token out without a book. */
@@ -81,7 +104,7 @@ export function bookCheck(
     const depth = (ls: typeof A) => ls.reduce((v, [p, s]) => v + p * s, 0n);
     const buy = depth(A),
       sell = depth(B),
-      cash = 100n * U * U;
+      cash = BigInt(MOON_TRADE_SIZE_USD) * U * U;
     const amounts = {
       entryDepthUsd: fmt(buy / U),
       exitDepthUsd: fmt(sell / U),
@@ -90,22 +113,12 @@ export function bookCheck(
       rejected ??
       (buy < cash ? "entry_depth" : sell < cash ? "exit_depth" : null);
     if (reason) return { rejected: reason, depth: amounts };
-    let left = cash,
-      shares = 0n;
-    for (const [p, s] of A) {
-      const take = left < p * s ? left / p : s;
-      shares += take;
-      if (left <= p * s) break;
-      left -= p * s;
-    }
-    let remaining = shares,
-      proceeds = 0n;
-    for (const [p, s] of B) {
-      const take = s < remaining ? s : remaining;
-      proceeds += take * p;
-      remaining -= take;
-      if (!remaining) break;
-    }
+    const position = simulate(A, B, cash);
+    const legacyCash = 100n * U * U;
+    const legacy =
+      buy >= legacyCash && sell >= legacyCash
+        ? simulate(A, B, legacyCash)
+        : null;
     return {
       liquidity: {
         ask: fmt(ask),
@@ -113,8 +126,12 @@ export function bookCheck(
         midpoint: fmt(sum / 2n),
         spreadPct: fmt(((ask - bid) * 200n * U) / sum),
         ...amounts,
-        buy100Average: fmt(cash / shares),
-        immediateExitUsd: fmt(proceeds / U),
+        buy25Average: position.average,
+        immediateExit25Usd: position.exit,
+        ...(legacy && {
+          buy100Average: legacy.average,
+          immediateExitUsd: legacy.exit,
+        }),
         observedAt: new Date(now).toISOString(),
       },
     };
@@ -175,6 +192,16 @@ export function parseMoonEvidence(
       now - e.at >= maxAge ||
       ("liquidity" in e.result &&
         Date.parse(e.result.liquidity.observedAt) !== e.at)
+    )
+      return null;
+    // A cached $100-era rejection may actually pass $25. Re-read the book;
+    // two aggregate depth amounts cannot reconstruct the fill simulation.
+    if (
+      "rejected" in e.result &&
+      ["entry_depth", "exit_depth"].includes(e.result.rejected) &&
+      e.result.depth &&
+      Number(e.result.depth.entryDepthUsd) >= MOON_TRADE_SIZE_USD &&
+      Number(e.result.depth.exitDepthUsd) >= MOON_TRADE_SIZE_USD
     )
       return null;
     return e;

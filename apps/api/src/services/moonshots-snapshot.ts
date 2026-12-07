@@ -9,10 +9,23 @@ import {
   moonIdeaMatches,
   publishable,
   snapshotSchema,
+  watchReasonSchema,
   type Idea,
   type Snapshot,
 } from "./moonshots-domain.js";
 export const SNAP_TTL = 90_000;
+const WATCH_LIMIT = 3;
+type WatchItem = NonNullable<Snapshot["watchItems"]>[number];
+function uniqueWatchItems(items: WatchItem[], live: Snapshot["items"]) {
+  const seen = new Set(live.map((i) => i.market.eventId));
+  return items
+    .filter((i) => {
+      if (seen.has(i.market.eventId)) return false;
+      seen.add(i.market.eventId);
+      return true;
+    })
+    .slice(0, WATCH_LIMIT);
+}
 export function warmingMoonSnapshot(now: number, sourceAt = now): Snapshot {
   return makeMoonSnapshot(
     [],
@@ -86,6 +99,7 @@ export function makeMoonSnapshot(
     diagnostics[k] = (diagnostics[k] ?? 0) + 1;
   };
   const items: Snapshot["items"] = [],
+    watchItems: WatchItem[] = [],
     events = new Set<string>();
   const liveSides = new Set(
     [...liveCards.values()]
@@ -114,51 +128,58 @@ export function makeMoonSnapshot(
         now - proof.at < BOOK_MS
           ? proof.result
           : { rejected: "book_unavailable" };
-    if ("rejected" in b) {
-      count(b.rejected);
-      return;
-    }
+    const watch = "rejected" in b;
+    if (watch) count(b.rejected);
+    const countEditorial = (k: string) => {
+      if (!watch) count(k);
+    };
     if (unknownAcceptance.has(identity(c))) {
-      count("acceptance_unknown");
+      countEditorial("acceptance_unknown");
       return;
     }
     if (!moonIdeaMatches(c, i)) {
-      count("awaiting_evaluation");
+      countEditorial("awaiting_evaluation");
       return;
     }
     const raw = decisions[j];
     if (!raw) {
-      count("awaiting_evaluation");
+      countEditorial("awaiting_evaluation");
       return;
     }
-    const value = JSON.parse(raw);
-    if (value.pending) {
-      count("awaiting_evaluation");
+    let value;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      countEditorial("model_unavailable");
       return;
     }
-    if (value.error) {
-      count("model_unavailable");
+    if (value?.pending) {
+      countEditorial("awaiting_evaluation");
       return;
     }
-    const d = decisionSchema.parse(value);
+    if (value?.error) {
+      countEditorial("model_unavailable");
+      return;
+    }
+    const parsed = decisionSchema.safeParse(value);
+    if (!parsed.success) {
+      countEditorial("model_unavailable");
+      return;
+    }
+    const d = parsed.data;
     if (d.action === "skip") {
-      count("editorial_skip");
+      countEditorial("editorial_skip");
       return;
     }
     if (d.driver === "none" || !publishable(d, i.facts, now)) {
-      count("thesis_expired");
+      countEditorial("thesis_expired");
       return;
     }
-    if (events.has(c.market.eventId)) {
-      count("same_event");
-      return;
-    }
-    events.add(c.market.eventId);
-    items.push({
+    const story = {
       ...c,
       id: identity(c),
       reason: {
-        kind: "moonshot",
+        kind: "moonshot" as const,
         driver: d.driver,
         trend: d.trend,
         next: d.next,
@@ -169,8 +190,21 @@ export function makeMoonSnapshot(
           return rest;
         }),
       },
-      liquidity: b.liquidity,
-    });
+    };
+    if ("rejected" in b) {
+      watchItems.push({
+        ...story,
+        availability: "watch_only",
+        watchReason: watchReasonSchema.parse(b.rejected),
+      });
+      return;
+    }
+    if (events.has(c.market.eventId)) {
+      count("same_event");
+      return;
+    }
+    events.add(c.market.eventId);
+    items.push({ ...story, liquidity: b.liquidity });
   });
   if (remainingEvents) diagnostics.remaining_events = remainingEvents;
   if (missingNodes) diagnostics.missing_news_nodes = missingNodes;
@@ -184,6 +218,7 @@ export function makeMoonSnapshot(
     generatedAt: new Date(now).toISOString(),
     sourceAsOf: new Date(sourceAt).toISOString(),
     items,
+    watchItems: uniqueWatchItems(watchItems, items),
     nextCursor: null,
     diagnostics,
   });
@@ -206,8 +241,23 @@ export function readableSnapshot(
   if (fresh.length < s.items.length)
     s.diagnostics.book_unavailable =
       (s.diagnostics.book_unavailable ?? 0) + s.items.length - fresh.length;
-  s.items = fresh.filter(
-    (i) => Date.parse(i.reason.reviewBy) > now && eligibleCard(i, now),
+  const valid = (i: Snapshot["items"][number] | WatchItem) =>
+    Date.parse(i.reason.reviewBy) > now && eligibleCard(i, now);
+  const live = fresh.filter(valid);
+  const freshIds = new Set(fresh.map((i) => i.id));
+  const downgraded = s.items
+    .filter((i) => !freshIds.has(i.id) && valid(i))
+    .map(
+      ({ liquidity: _liquidity, ...i }): WatchItem => ({
+        ...i,
+        availability: "watch_only",
+        watchReason: "book_unavailable",
+      }),
+    );
+  s.items = live;
+  s.watchItems = uniqueWatchItems(
+    [...downgraded, ...(s.watchItems ?? []).filter(valid)],
+    live,
   );
   s.status = status(s.items, s.diagnostics);
   return s;

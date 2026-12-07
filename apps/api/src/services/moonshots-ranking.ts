@@ -11,6 +11,7 @@ import {
 type FactScope = Fact & {
   key: string;
   tier?: string;
+  searchFocus?: { marketId: string; side: "YES" | "NO" };
   eventScope?: ReadonlySet<string>;
 };
 const grammar = new Set(
@@ -426,6 +427,7 @@ export type MoonNewsCursor = {
   visited: string[];
   routeVersion?: number;
   archiveAfter?: string;
+  preferArchive?: boolean;
   retry?: { key: string; revision: string }[];
 };
 
@@ -467,6 +469,8 @@ export function selectMoonReverseNews<T extends FactScope>(
   generation: string,
   previous: MoonNewsCursor | null,
   stories?: ReadonlyMap<string, string>,
+  newlyCaptured: ReadonlySet<string> = new Set(),
+  archiveKeys: ReadonlySet<string> = new Set(),
 ) {
   // Source IDs alone do not identify a revision: ingestion can correct the
   // summary under the same ID. Keep compact revision keys across archive pages.
@@ -493,14 +497,14 @@ export function selectMoonReverseNews<T extends FactScope>(
   const storyOf = (f: T) => stories?.get(f.key) ?? f.key;
   const seenStories = new Set(news.filter(done).map(storyOf));
   const replay = prior?.retry?.[0];
-  const retry =
+  const savedRetry =
     replay &&
     news.find(
       (f) => f.key === replay.key && revisions.get(f.key) === replay.revision,
     );
-  const unseen = news.filter((f) => !done(f) && f.key !== retry?.key);
+  const unseen = news.filter((f) => !done(f) && f.key !== savedRetry?.key);
   const picked = new Set<string>();
-  const take = (rows: T[], count: number) => {
+  const take = (rows: T[], count: number, distinctOnly = false) => {
     const batch: T[] = [];
     const add = (f: T) => {
       batch.push(f);
@@ -511,25 +515,47 @@ export function selectMoonReverseNews<T extends FactScope>(
       if (batch.length >= count) break;
       if (!picked.has(f.key) && !seenStories.has(storyOf(f))) add(f);
     }
-    for (const f of rows) {
+    for (const f of distinctOnly ? [] : rows) {
       if (batch.length >= count) break;
       if (!picked.has(f.key)) add(f);
     }
     return batch;
   };
-  const recent = take(unseen, 2);
-  // Reserve at least one archive slot. A recovered source can rerun once
-  // without increasing queries or holding the entire sweep open.
-  const remaining = take([...unseen].reverse(), retry ? 1 : 2);
+  const incoming = unseen.filter((f) => newlyCaptured.has(f.key));
+  const freshOrder = [...incoming].sort(
+    (a, b) => Number(!!b.searchFocus) - Number(!!a.searchFocus),
+  );
+  const freshBatch =
+    new Set(incoming.map(storyOf).filter((key) => !seenStories.has(key)))
+      .size >= 3;
+  const archive = unseen.filter((f) => archiveKeys.has(f.key));
+  const competing = freshBatch && !!savedRetry && archive.length > 0;
+  const serveArchive = competing && !!prior?.preferArchive;
+  const retry = serveArchive ? undefined : savedRetry;
+  const recent = take(
+    freshBatch
+      ? freshOrder
+      : [...freshOrder, ...unseen.filter((f) => !newlyCaptured.has(f.key))],
+    freshBatch ? 3 : 2,
+    freshBatch,
+  );
+  // Keep the fourth slot for old work (retry or archive), even at a burst.
+  const remaining = take(
+    [...archive].reverse().concat([...unseen].reverse()),
+    4 - recent.length - Number(!!retry),
+  );
   return {
     selected: [...recent, ...remaining, ...(retry ? [retry] : [])],
+    freshBatch,
+    archiveOpportunity: !competing || serveArchive,
     advance: (
       completed: string[],
       recover: ReadonlySet<string> = new Set(),
       watch: ReadonlySet<string> = new Set(),
     ): MoonNewsCursor => {
       const current = completed.filter((id) => revisions.has(id));
-      const queue = prior?.retry?.slice(1) ?? [];
+      const queue =
+        (serveArchive ? prior?.retry : prior?.retry?.slice(1)) ?? [];
       const pending = new Map(queue.map((entry) => [entry.key, entry]));
       for (const key of current) {
         const revision = revisions.get(key);
@@ -556,6 +582,7 @@ export function selectMoonReverseNews<T extends FactScope>(
       return {
         generation,
         routeVersion,
+        preferArchive: competing ? !serveArchive : prior?.preferArchive,
         visited: [
           ...new Set([
             ...visited,

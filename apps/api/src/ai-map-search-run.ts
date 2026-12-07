@@ -17,7 +17,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   MAP_EVIDENCE_REVISION_PUT,
   MAP_EVIDENCE_REVISION_TTL_SEC,
-  mapEvidenceUrlKey,
   normalizeMapEvidenceUrl,
 } from "./lib/map-search-evidence-url.js";
 import { pathToFileURL } from "node:url";
@@ -65,6 +64,22 @@ import {
 } from "./services/market-map-representative.js";
 import { isMarketMapUsable } from "./services/market-map-quality.js";
 import { resolveAiCost } from "./lib/ai-cost.js";
+import { DiscoveryRepository } from "./repos/discovery.js";
+import {
+  moonshotSearchNodeId,
+  moonshotSearchPrompt,
+  moonshotSearchSlots,
+  readMoonshotSearchNode,
+  readMoonshotSearchTargets,
+} from "./services/moonshots-search-target.js";
+import {
+  MOON_FOCUS_NEWS_INDEX,
+  moonEvidenceDocKey,
+  moonEvidenceEmbeddingKey,
+  moonEvidenceUrlKey,
+  moonFocusedEvidenceId,
+} from "./lib/moonshot-evidence-keys.js";
+import { PREFIX as MOONSHOTS_PREFIX } from "./services/moonshots-store.js";
 import {
   chooseMapSearchFocus,
   MAP_SEARCH_FOCUS_RESERVE_USD,
@@ -107,10 +122,6 @@ function mapSearchRunStatusKey(runId: string): string {
 
 function mapSearchLatestForMapRunKey(runId: string): string {
   return `${MAP_SEARCH_KEY_PREFIX}:map_run:${runId}:latest_search`;
-}
-
-function mapSearchEvidenceDocKey(evidenceId: string): string {
-  return `${MAP_SEARCH_KEY_PREFIX}:evidence:${evidenceId}`;
 }
 
 function mapSearchNewsEmbeddingKey(
@@ -1453,7 +1464,11 @@ function fromPersistedEvidence(
   evidence: PersistedEvidence,
   nodeById: Map<string, MarketMapNode>,
 ): MapEvidence | null {
-  if (!nodeById.has(evidence.nodeId)) return null;
+  if (
+    !nodeById.has(evidence.nodeId) &&
+    !readMoonshotSearchNode(evidence.nodeId)
+  )
+    return null;
   const assignedNodeId =
     evidence.assignedNodeId && nodeById.has(evidence.assignedNodeId)
       ? evidence.assignedNodeId
@@ -1507,7 +1522,9 @@ function parsePriorEvidenceFromArtifact(
   const parsed = safeJsonParse<{ evidence?: PersistedEvidence[] }>(raw);
   const evidence = parsed?.evidence;
   if (!Array.isArray(evidence)) return [];
-  return evidence.slice(0, Math.max(0, limit));
+  return evidence
+    .filter((item) => !readMoonshotSearchNode(item.nodeId))
+    .slice(0, Math.max(0, limit));
 }
 
 function serializeCallRecord(
@@ -2352,6 +2369,7 @@ async function runMapSearchWithSnapshot({
         if (!restored) continue;
         evidenceById.set(restored.id, restored);
         restoredEvidence.add(restored.id);
+        if (readMoonshotSearchNode(restored.nodeId)) continue;
         const assignedNodeId = restored.assignedNodeId ?? restored.nodeId;
         const set = leafEvidenceIds.get(assignedNodeId) ?? new Set<string>();
         set.add(restored.id);
@@ -2687,6 +2705,7 @@ async function runMapSearchWithSnapshot({
 
   async function writeCheckpoint(reason: string): Promise<void> {
     const evidence = Array.from(evidenceById.values())
+      .filter((item) => !readMoonshotSearchNode(item.nodeId))
       .sort(
         (a, b) =>
           a.callIndex - b.callIndex ||
@@ -3161,9 +3180,47 @@ async function runMapSearchWithSnapshot({
     rawCall: XaiCallRaw;
   };
 
+  const completedFocus = callRecords
+    .map((call) => readMoonshotSearchNode(call.nodeId))
+    .filter((target) => target !== null);
+  const focusSlots = Math.max(
+    0,
+    moonshotSearchSlots(args.maxCalls) - completedFocus.length,
+  );
+  const moonTargets =
+    args.dryRun || !focusSlots || !snapshot.meta.venues.includes("polymarket")
+      ? []
+      : await (async () => {
+          try {
+            const previousId = await redis.get(MAP_SEARCH_LATEST_KEY);
+            const previousReport = previousId
+              ? safeJsonParse<{ calls?: { nodeId: string }[] }>(
+                  await redis.get(mapSearchArtifactKey(previousId)),
+                )
+              : null;
+            const recentMarkets = new Set(
+              (previousReport?.calls ?? []).flatMap(
+                (call) => readMoonshotSearchNode(call.nodeId)?.marketId ?? [],
+              ),
+            );
+            return await readMoonshotSearchTargets(
+              await redis.get(MOONSHOTS_PREFIX + "pool"),
+              new DiscoveryRepository(pool),
+              Date.now(),
+              focusSlots,
+              new Set(completedFocus.map((x) => x.marketId)),
+              recentMarkets,
+            );
+          } catch {
+            // Optional discovery input cannot stop or shrink a normal run.
+            console.warn(logPrefix() + " moonshot_focus_unavailable");
+            return [];
+          }
+        })();
+
   await writeCheckpoint("started");
 
-  while (queue.length > 0) {
+  while (queue.length > 0 || moonTargets.length > 0) {
     generationPin?.assertHeld();
     const budgetStopBefore = evaluateBudgetStop(args, budgetState);
     if (budgetStopBefore) {
@@ -3190,7 +3247,10 @@ async function runMapSearchWithSnapshot({
     let batchReservedCostUsd = 0;
     let batchReservedOutputTokens = 0;
 
-    while (launches.length < args.concurrency && queue.length > 0) {
+    while (
+      launches.length < args.concurrency &&
+      (queue.length > 0 || moonTargets.length > 0)
+    ) {
       if (budgetState.callsExecuted + launches.length >= args.maxCalls) {
         launchGuardStop = "max_calls";
         break;
@@ -3200,7 +3260,8 @@ async function runMapSearchWithSnapshot({
         budgetState.expectedNextInputTokens,
       );
       const reserveCostUsd = Math.max(0, budgetState.expectedNextCallCostUsd);
-      const nextNodeId = peekHighestPriority(queue)?.nodeId;
+      const moonTarget = moonTargets[0];
+      const nextNodeId = moonTarget ? null : peekHighestPriority(queue)?.nodeId;
       const nextParentId = nextNodeId
         ? nodeById.get(nextNodeId)?.parentId
         : null;
@@ -3248,13 +3309,31 @@ async function runMapSearchWithSnapshot({
         break;
       }
 
-      const item = popHighestPriority(queue);
-      if (!item) break;
-      queued.delete(item.nodeId);
-      if (visited.has(item.nodeId)) continue;
-      const node = nodeById.get(item.nodeId);
-      if (!node) continue;
-      visited.add(item.nodeId);
+      let node: MarketMapNode;
+      if (moonTarget) {
+        moonTargets.shift();
+        // This is a research slot, not a node in the map. Evidence is cached
+        // for Discovery without attributing it to a made-up cluster.
+        node = {
+          ...rootNodes[0],
+          id: moonshotSearchNodeId(moonTarget.marketId, moonTarget.side),
+          label: moonTarget.event,
+          labelRepresentative: moonTarget.title,
+          labelAi: null,
+          level: 2,
+          parentId: null,
+          childIds: [],
+        };
+      } else {
+        const item = popHighestPriority(queue);
+        if (!item) break;
+        queued.delete(item.nodeId);
+        if (visited.has(item.nodeId)) continue;
+        const current = nodeById.get(item.nodeId);
+        if (!current) continue;
+        node = current;
+        visited.add(item.nodeId);
+      }
 
       const launchOrder = budgetState.callsExecuted + launches.length + 1;
       const inFlightAtLaunch = launches.length + 1;
@@ -3271,7 +3350,7 @@ async function runMapSearchWithSnapshot({
         const childLabels = children
           .slice(0, args.childSampleLimit)
           .map(nodeDisplayLabel);
-        const events = await getNodeEvents(node.id);
+        const events = moonTarget ? [] : await getNodeEvents(node.id);
         const sampledEvents = events.slice(0, args.eventSampleLimit);
         const sampleEventTitles = sampledEvents.map((event) =>
           event.title.trim(),
@@ -3326,10 +3405,14 @@ async function runMapSearchWithSnapshot({
           askedQuestionKeys: askedFocusQuestionKeys,
         });
         const focus: NonNullable<NodeCallRecord["focus"]> = {
-          marketId: focusOptions?.marketId ?? null,
+          marketId: moonTarget?.marketId ?? focusOptions?.marketId ?? null,
           questions: focusOptions?.questions ?? [],
           selectedQuestion: null,
-          reason: focusOptions ? "not_selected" : "no_exact_question_pair",
+          reason: moonTarget
+            ? "moonshot_exact_side"
+            : focusOptions
+              ? "not_selected"
+              : "no_exact_question_pair",
           jev: null,
         };
         if (focusOptions && !args.dryRun && reserveJev && openRouterKey) {
@@ -3374,48 +3457,50 @@ async function runMapSearchWithSnapshot({
           requireDistinctDomains: args.requireDistinctDomains,
           disallowedSourceDomains: args.sourceDenyDomains,
         });
-        const userPrompt = buildMapSearchUserPromptV2(
-          {
-            runId,
-            level: node.level,
-            nodeId: node.id,
-            nodeLabel: nodeDisplayLabel(node),
-            nodeRepresentative: node.labelRepresentative,
-            parentLabel: parent ? nodeDisplayLabel(parent) : null,
-            siblingLabels,
-            childLabels,
-            sampleEventTitles,
-            sampleEventMarketTitles,
-            priorHeadlines,
-            priorEvidenceBriefs,
-            priorFocusedQuestions: callRecords
-              .filter(
-                (record) =>
-                  record.focus?.selectedQuestion &&
-                  record.focus.marketId &&
-                  sampledMarketIds.includes(record.focus.marketId),
-              )
-              .slice(-8)
-              .map((record) => record.focus?.selectedQuestion ?? ""),
-            focusedQuestion: focus.selectedQuestion
-              ? {
-                  marketId: focus.marketId ?? "",
-                  question: focus.selectedQuestion,
-                }
-              : null,
-            softToolCapThisCall,
-            windowHoursForThisCall: nodeWindowHours,
-          },
-          {
-            maxEvidence: args.maxEvidencePerCall,
-            windowHours: nodeWindowHours,
-            recentHoursHint: args.recentHoursHint,
-            includeWebTool: args.includeWebTool,
-            includeXTool: args.includeXTool,
-            requireDistinctDomains: args.requireDistinctDomains,
-            disallowedSourceDomains: args.sourceDenyDomains,
-          },
-        );
+        const userPrompt = moonTarget
+          ? moonshotSearchPrompt(moonTarget, softToolCapThisCall)
+          : buildMapSearchUserPromptV2(
+              {
+                runId,
+                level: node.level,
+                nodeId: node.id,
+                nodeLabel: nodeDisplayLabel(node),
+                nodeRepresentative: node.labelRepresentative,
+                parentLabel: parent ? nodeDisplayLabel(parent) : null,
+                siblingLabels,
+                childLabels,
+                sampleEventTitles,
+                sampleEventMarketTitles,
+                priorHeadlines,
+                priorEvidenceBriefs,
+                priorFocusedQuestions: callRecords
+                  .filter(
+                    (record) =>
+                      record.focus?.selectedQuestion &&
+                      record.focus.marketId &&
+                      sampledMarketIds.includes(record.focus.marketId),
+                  )
+                  .slice(-8)
+                  .map((record) => record.focus?.selectedQuestion ?? ""),
+                focusedQuestion: focus.selectedQuestion
+                  ? {
+                      marketId: focus.marketId ?? "",
+                      question: focus.selectedQuestion,
+                    }
+                  : null,
+                softToolCapThisCall,
+                windowHoursForThisCall: nodeWindowHours,
+              },
+              {
+                maxEvidence: args.maxEvidencePerCall,
+                windowHours: nodeWindowHours,
+                recentHoursHint: args.recentHoursHint,
+                includeWebTool: args.includeWebTool,
+                includeXTool: args.includeXTool,
+                requireDistinctDomains: args.requireDistinctDomains,
+                disallowedSourceDomains: args.sourceDenyDomains,
+              },
+            );
         const tools = buildXTools(args, nodeWindowHours);
 
         console.log(
@@ -3541,6 +3626,7 @@ async function runMapSearchWithSnapshot({
 
     for (const task of results) {
       const node = task.node;
+      const moonFocus = readMoonshotSearchNode(node.id);
       const children = task.children;
       const systemPrompt = task.systemPrompt;
       const userPrompt = task.userPrompt;
@@ -3585,9 +3671,13 @@ async function runMapSearchWithSnapshot({
         })) ?? [],
         new Set(task.sampledMarketIds),
       );
-      focusSuggestionsByNode.set(node.id, generatedFocusQuestions);
+      if (!moonFocus)
+        focusSuggestionsByNode.set(node.id, generatedFocusQuestions);
       const newEvidence: MapEvidence[] = [];
       if (agentData) {
+        const focusSources = moonFocus
+          ? extractAiSourceUrls(rawCall.rawResponse)
+          : null;
         const callStartedMs = Date.now();
         const freshnessCutoffMs = callStartedMs - nodeWindowHours * 3_600_000;
         const acceptedDomainCounts = new Map<string, number>();
@@ -3597,6 +3687,14 @@ async function runMapSearchWithSnapshot({
           0,
           args.maxEvidencePerCall,
         )) {
+          if (
+            focusSources &&
+            !resolveVerifiedExternalSourceUrl(
+              itemEvidence.source_url,
+              focusSources,
+            )
+          )
+            continue;
           const sourceDomain = normalizeSourceDomain(
             itemEvidence.source_url,
             itemEvidence.source_domain,
@@ -3627,6 +3725,7 @@ async function runMapSearchWithSnapshot({
             itemEvidence.source_tier,
             itemEvidence.confirmation,
           );
+          if (moonFocus && reliability.confirmation !== "confirmed") continue;
           if (
             reliability.confirmation === "unconfirmed" &&
             acceptedUnconfirmedCount >= args.maxUnconfirmedEvidencePerCall
@@ -3638,7 +3737,14 @@ async function runMapSearchWithSnapshot({
             sourceUrl: itemEvidence.source_url,
             headline: itemEvidence.headline,
           });
-          if (evidenceById.has(evidenceId)) continue;
+          const previous = evidenceById.get(evidenceId);
+          // A focused hit must not suppress ordinary attribution when the
+          // general lane independently found the same source.
+          if (
+            previous &&
+            (moonFocus || !readMoonshotSearchNode(previous.nodeId))
+          )
+            continue;
           acceptedDomainCounts.set(sourceDomain, domainCount + 1);
           if (xSource) acceptedXCount += 1;
           const evidence: MapEvidence = {
@@ -3655,7 +3761,11 @@ async function runMapSearchWithSnapshot({
             confidence: itemEvidence.confidence,
             callIndex: budgetState.callsExecuted,
             nodeId: node.id,
-            embedding: null,
+            embedding:
+              previous?.headline === itemEvidence.headline &&
+              previous.summary === itemEvidence.summary
+                ? previous.embedding
+                : null,
             assignedNodeId: null,
             assignedSimilarity: null,
             routeMethod: "none",
@@ -3666,22 +3776,24 @@ async function runMapSearchWithSnapshot({
             routeThresholdUsed: null,
             routeReason: null,
           };
+          if (previous) restoredEvidence.delete(evidence.id);
           evidenceById.set(evidence.id, evidence);
           newEvidence.push(evidence);
           if (evidence.confirmation === "unconfirmed") {
             acceptedUnconfirmedCount += 1;
           }
-          pushNodeEvidenceContext(node.id, evidence);
+          if (!moonFocus) pushNodeEvidenceContext(node.id, evidence);
         }
       }
       droppedByFreshnessTotal += droppedByFreshnessCount;
       droppedBySourceCapTotal += droppedBySourceCapCount;
       droppedByDomainPolicyTotal += droppedByDomainPolicyCount;
 
-      if (newEvidence.length > 0 && openRouterKey) {
+      const missingEmbeddings = newEvidence.filter((e) => !e.embedding);
+      if (missingEmbeddings.length > 0 && openRouterKey) {
         generationPin?.assertHeld();
         try {
-          const texts = newEvidence.map((evidence) =>
+          const texts = missingEmbeddings.map((evidence) =>
             buildNewsEmbeddingText(
               evidence.headline,
               evidence.summary,
@@ -3694,8 +3806,8 @@ async function runMapSearchWithSnapshot({
             texts,
             generationPin?.assertHeld,
           );
-          for (let i = 0; i < newEvidence.length; i += 1) {
-            newEvidence[i].embedding = vectors[i] ?? null;
+          for (let i = 0; i < missingEmbeddings.length; i += 1) {
+            missingEmbeddings[i].embedding = vectors[i] ?? null;
           }
         } catch (error) {
           console.warn(`${logPrefix()} evidence embedding failed`, {
@@ -3855,7 +3967,7 @@ async function runMapSearchWithSnapshot({
         }
       }
 
-      if (children.length === 0) {
+      if (!moonFocus && children.length === 0) {
         for (const evidence of newEvidence) {
           evidence.routeMethod = "none";
           evidence.routeBestChildId = null;
@@ -3876,6 +3988,10 @@ async function runMapSearchWithSnapshot({
       }
 
       for (const evidence of newEvidence) {
+        if (moonFocus) {
+          assignedNullCount++;
+          continue;
+        }
         if (!evidence.assignedNodeId) {
           evidence.assignedNodeId = node.id;
           evidence.assignedSimilarity = null;
@@ -3912,12 +4028,14 @@ async function runMapSearchWithSnapshot({
       newEvidenceCount = newEvidence.length;
 
       const lowYieldHighTools =
+        !moonFocus &&
         rawCall.ok &&
         newEvidenceCount === 0 &&
         rawCall.toolAttemptCount >= args.lowYieldToolAttemptThreshold;
-      consecutiveLowYieldHighTools = lowYieldHighTools
-        ? consecutiveLowYieldHighTools + 1
-        : 0;
+      if (!moonFocus)
+        consecutiveLowYieldHighTools = lowYieldHighTools
+          ? consecutiveLowYieldHighTools + 1
+          : 0;
       fallbackSuppressed =
         lowYieldHighTools &&
         consecutiveLowYieldHighTools >= args.lowYieldConsecutiveThreshold;
@@ -4092,7 +4210,10 @@ async function runMapSearchWithSnapshot({
     );
 
   const topLeaves = leafRows.slice(0, args.reportTopLeaves);
-  const topEvidence = Array.from(evidenceById.values())
+  const ordinaryEvidence = [...evidenceById.values()].filter(
+    (item) => !readMoonshotSearchNode(item.nodeId),
+  );
+  const topEvidence = [...ordinaryEvidence]
     .sort(
       (a, b) =>
         b.relevance + b.confidence - (a.relevance + a.confidence) ||
@@ -4190,6 +4311,10 @@ async function runMapSearchWithSnapshot({
     totals: {
       durationMs: Date.now() - startedAt,
       callsExecuted: budgetState.callsExecuted,
+      moonshotCalls: callRecords.filter((call) =>
+        readMoonshotSearchNode(call.nodeId),
+      ).length,
+      moonshotOnlyEvidence: evidenceById.size - ordinaryEvidence.length,
       nodesVisited: visited.size,
       queueRemaining: queue.length,
       evidenceTotal: evidenceById.size,
@@ -4249,7 +4374,7 @@ async function runMapSearchWithSnapshot({
       fallbackSuppressed: call.fallbackSuppressed,
       budgetStop: call.budgetStop,
     })),
-    evidence: Array.from(evidenceById.values())
+    evidence: ordinaryEvidence
       .sort(
         (a, b) =>
           a.callIndex - b.callIndex ||
@@ -4383,16 +4508,25 @@ async function runMapSearchWithSnapshot({
     const nowMs = Date.now();
     const evidenceItems = Array.from(evidenceById.values());
     if (evidenceItems.length > 0) {
+      const updatedIndices = new Set<string>();
       for (const evidence of evidenceItems) {
         generationPin?.assertHeld();
-        await redis.eval(MAP_EVIDENCE_REVISION_PUT, {
+        const focused = !!readMoonshotSearchNode(evidence.nodeId);
+        const evidenceId = focused
+          ? moonFocusedEvidenceId(evidence.id)
+          : evidence.id;
+        const evidenceIndex = focused
+          ? MOON_FOCUS_NEWS_INDEX
+          : MAP_SEARCH_RECENT_EVIDENCE_KEY;
+        const revisionWritten = await redis.eval(MAP_EVIDENCE_REVISION_PUT, {
           keys: [
-            mapSearchEvidenceDocKey(evidence.id),
-            mapEvidenceUrlKey(evidence.sourceUrl),
+            moonEvidenceDocKey(evidenceId),
+            moonEvidenceUrlKey(evidenceId, evidence.sourceUrl),
           ],
           arguments: [
             JSON.stringify({
               ...toPersistedEvidence(evidence),
+              id: evidenceId,
               runId,
               capturedAt: nowIso(),
             }),
@@ -4400,7 +4534,7 @@ async function runMapSearchWithSnapshot({
               Math.max(args.artifactTtlSec, MAP_SEARCH_RECENT_EVIDENCE_TTL_SEC),
             ),
             JSON.stringify({
-              id: evidence.id,
+              id: evidenceId,
               run: restoredEvidence.has(evidence.id) ? 0 : startedAt,
               rank:
                 evidence.callIndex * 2 +
@@ -4409,15 +4543,20 @@ async function runMapSearchWithSnapshot({
             String(MAP_EVIDENCE_REVISION_TTL_SEC),
           ],
         });
+        if (focused && revisionWritten !== 1) continue;
         const publishedTs =
           parseDateIso(evidence.publishedAt)?.getTime() ?? nowMs;
-        await redis.zAdd(MAP_SEARCH_RECENT_EVIDENCE_KEY, {
+        await redis.zAdd(evidenceIndex, {
           score: publishedTs,
-          value: evidence.id,
+          value: evidenceId,
         });
+        updatedIndices.add(evidenceIndex);
         if (evidence.embedding && evidence.embedding.length > 0) {
           await redis.set(
-            mapSearchNewsEmbeddingKey(generation, evidence.id),
+            moonEvidenceEmbeddingKey(
+              embeddingCachePrefix(generation),
+              evidenceId,
+            ),
             JSON.stringify(evidence.embedding),
             {
               EX: Math.max(
@@ -4428,15 +4567,14 @@ async function runMapSearchWithSnapshot({
           );
         }
       }
-      await redis.expire(
-        MAP_SEARCH_RECENT_EVIDENCE_KEY,
-        MAP_SEARCH_RECENT_EVIDENCE_TTL_SEC,
-      );
-      await redis.zRemRangeByScore(
-        MAP_SEARCH_RECENT_EVIDENCE_KEY,
-        0,
-        nowMs - MAP_SEARCH_RECENT_EVIDENCE_TTL_SEC * 1000,
-      );
+      for (const index of updatedIndices) {
+        await redis.expire(index, MAP_SEARCH_RECENT_EVIDENCE_TTL_SEC);
+        await redis.zRemRangeByScore(
+          index,
+          0,
+          nowMs - MAP_SEARCH_RECENT_EVIDENCE_TTL_SEC * 1000,
+        );
+      }
     }
   }
 

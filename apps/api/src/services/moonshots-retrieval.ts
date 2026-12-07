@@ -8,10 +8,7 @@ import {
 } from "@hunch/embeddings";
 import { MOON_MAX_ASK, MOON_MIN_ASK } from "@hunch/shared";
 import { canonicalMarketTokenPairSql } from "../repos/canonical-market-token-sql.js";
-import {
-  mapEvidenceUrlKey,
-  normalizeMapEvidenceUrl,
-} from "../lib/map-search-evidence-url.js";
+import { normalizeMapEvidenceUrl } from "../lib/map-search-evidence-url.js";
 import { marketMapRunNodeEventsKey } from "./market-map.js";
 import { leadKeys } from "./moonshots-catalyst.js";
 import {
@@ -36,6 +33,17 @@ import {
   type Idea,
 } from "./moonshots-domain.js";
 import { mapSearchGaps, moonCandidate, moonQuote } from "./moonshots-source.js";
+import {
+  moonQuoteRange,
+  readMoonshotSearchNode,
+} from "./moonshots-search-target.js";
+import {
+  MOON_FOCUS_NEWS_INDEX,
+  moonEvidenceDocKey,
+  moonEvidenceEmbeddingKey,
+  moonEvidenceRevisionKeys,
+  selectMoonEvidenceRevision,
+} from "../lib/moonshot-evidence-keys.js";
 
 const RECENT_NEWS = "ai:map_search:v1:recent_evidence";
 export const MOON_QUOTE_PAGE = 360;
@@ -44,13 +52,14 @@ const MOON_QUOTE_REPAIR_PAGE = 30;
 const MOON_QUOTE_TIMEOUT_MS = 15_000;
 const HOT_NEWS_LIMIT = 400;
 const ARCHIVE_NEWS_LIMIT = 120;
-export const MOON_NEWS_LIMIT = HOT_NEWS_LIMIT + ARCHIVE_NEWS_LIMIT;
+const FOCUS_NEWS_LIMIT = 48;
+export const MOON_NEWS_LIMIT =
+  HOT_NEWS_LIMIT + ARCHIVE_NEWS_LIMIT + FOCUS_NEWS_LIMIT;
 const MAX_HYDRATE = 64;
 const MAX_FACTS_PER_SIDE = 3;
 const REVERSE_MARKETS_PER_FACT = 8;
 const REVERSE_EVENTS_PER_FACT = 32;
 const REVERSE_MARKETS_PER_FAMILY = 16;
-const EVIDENCE_PREFIX = "ai:map_search:v1:evidence:";
 const cheapSideSql = (quote: string) =>
   `(${quote}.best_ask BETWEEN ${MOON_MIN_ASK} AND ${MOON_MAX_ASK} AND ${quote}.best_bid>0 AND ${quote}.best_bid<${quote}.best_ask
  AND (${quote}.best_ask-${quote}.best_bid)*8<=${quote}.best_bid+${quote}.best_ask)`;
@@ -194,6 +203,7 @@ export type MoonNews = Fact & {
   vector: number[];
   tier?: string;
   eventScope?: ReadonlySet<string>;
+  searchFocus?: NonNullable<ReturnType<typeof readMoonshotSearchNode>>;
 };
 type Cache = {
   get(key: string): Promise<string | null>;
@@ -308,12 +318,19 @@ export async function readMoonRerouteNews(
 ): Promise<MoonNews | "missing_vector" | null> {
   let key = idea.evidenceKey;
   if (!key || idea.facts.length !== 1) return null;
-  const read = (id: string) =>
-    reader.mGet([
-      EVIDENCE_PREFIX + id,
-      mapEvidenceUrlKey(idea.facts[0].url),
-      embeddingCachePrefix(generation) + ":news:" + id,
+  const [revisionKey, ...otherRevisionKeys] = moonEvidenceRevisionKeys(
+    key,
+    idea.facts[0].url,
+  );
+  const read = async (id: string) => {
+    const [doc, own, vector, ...other] = await reader.mGet([
+      moonEvidenceDocKey(id),
+      revisionKey,
+      moonEvidenceEmbeddingKey(embeddingCachePrefix(generation), id),
+      ...otherRevisionKeys,
     ]);
+    return [doc, selectMoonEvidenceRevision([own, ...other]), vector] as const;
+  };
   let [doc, revision, rawVector] = await read(key);
   if (!currentRevision(revision, key)) {
     const successor = revisionSourceId(revision);
@@ -339,8 +356,8 @@ export async function reconcilePreviousMoonIdeas(
   now: number,
 ) {
   const eligible = candidates.filter(
-    (i) =>
-      i.evidenceKey &&
+    (i): i is Idea & { evidenceKey: string } =>
+      !!i.evidenceKey &&
       i.facts.length === 1 &&
       moonIdeaMatches(i.card, i) &&
       eligibleCard(i.card, now),
@@ -348,17 +365,23 @@ export async function reconcilePreviousMoonIdeas(
   const checked = new Map<string, { idea: Idea; revised: boolean }>();
   const ids = [...new Set(eligible.flatMap((i) => i.evidenceKey ?? []))];
   if (!ids.length) return checked;
-  const urls = [...new Set(eligible.map((i) => i.facts[0].url))];
+  const keysFor = (i: (typeof eligible)[number]) =>
+    moonEvidenceRevisionKeys(i.evidenceKey, i.facts[0].url);
+  const revisionKeys = [...new Set(eligible.flatMap(keysFor))];
   const rows = await reader.mGet([
-    ...ids.map((id) => EVIDENCE_PREFIX + id),
-    ...urls.map(mapEvidenceUrlKey),
+    ...ids.map(moonEvidenceDocKey),
+    ...revisionKeys,
   ]);
-  const revisions = new Map(urls.map((url, j) => [url, rows[ids.length + j]]));
+  const revisions = new Map(
+    revisionKeys.map((key, j) => [key, rows[ids.length + j]]),
+  );
   const facts = new Map(
     ids.map((id, j) => [id, sourceFact(rows[j] ?? null, now)]),
   );
-  const latestId = (i: Idea) => {
-    const raw = revisions.get(i.facts[0].url);
+  const latestId = (i: (typeof eligible)[number]) => {
+    const raw = selectMoonEvidenceRevision(
+      keysFor(i).map((key) => revisions.get(key)),
+    );
     if (raw == null) return i.evidenceKey;
     return revisionSourceId(raw);
   };
@@ -376,25 +399,27 @@ export async function reconcilePreviousMoonIdeas(
   ];
   const followed = new Map<string, string | null>();
   if (newer.length) {
-    const followUrls = [...new Set(following.map((i) => i.facts[0].url))];
+    const followKeys = [...new Set(following.flatMap(keysFor))];
     // Read the successor and the pointer together. An atomic update between
     // the two MGETs may have published a retraction or a third revision.
     const docs = await reader.mGet([
-      ...newer.map((id) => EVIDENCE_PREFIX + id),
-      ...followUrls.map(mapEvidenceUrlKey),
+      ...newer.map(moonEvidenceDocKey),
+      ...followKeys,
     ]);
     newer.forEach((id, j) => facts.set(id, sourceFact(docs[j] ?? null, now)));
-    followUrls.forEach((url, j) =>
-      followed.set(url, docs[newer.length + j] ?? null),
+    followKeys.forEach((key, j) =>
+      followed.set(key, docs[newer.length + j] ?? null),
     );
   }
   for (const i of eligible) {
     const id = latestId(i);
     const fact = id ? facts.get(id) : null;
+    const keys = keysFor(i);
     if (
       !fact ||
-      (followed.has(i.facts[0].url) &&
-        json(followed.get(i.facts[0].url)).id !== id) ||
+      (keys.every((key) => followed.has(key)) &&
+        json(selectMoonEvidenceRevision(keys.map((key) => followed.get(key))))
+          .id !== id) ||
       normalizeMapEvidenceUrl(i.facts[0].url) !==
         normalizeMapEvidenceUrl(fact.url)
     )
@@ -454,26 +479,10 @@ export function mergeMoonSourceCandidates(prior: Idea[], incoming: Idea[]) {
   }
   return [...merged.values()];
 }
-function quoteRange(bid: unknown, ask: unknown) {
-  if (
-    !["number", "string"].includes(typeof bid) ||
-    !["number", "string"].includes(typeof ask)
-  )
-    return false;
-  const b = Number(bid),
-    a = Number(ask);
-  return (
-    b > 0 &&
-    b < a &&
-    a >= MOON_MIN_ASK &&
-    a <= MOON_MAX_ASK &&
-    (a - b) * 8 <= a + b + 1e-12
-  );
-}
 export function moonTopEligible(i: Idea, now: number) {
   const at = Date.parse(i.quote?.asOf ?? "");
   return (
-    at <= now && now - at < 60_000 && quoteRange(i.quote?.bid, i.quote?.ask)
+    at <= now && now - at < 60_000 && moonQuoteRange(i.quote?.bid, i.quote?.ask)
   );
 }
 export function moonTopNeedsRefresh(i: Pick<Idea, "quote">, now: number) {
@@ -554,7 +563,12 @@ export function retrievalIdeas(
         .map(({ n, len }) => {
           const { headline, summary, url, publishedAt, key } = n;
           const cosine = cosineMoon(v, n.vector, length, len);
-          const score = rank(card.card, n, cosine).score;
+          const score =
+            rank(card.card, n, cosine).score +
+            (n.searchFocus?.marketId === id &&
+            n.searchFocus.side === card.card.selection.side
+              ? 0.15
+              : 0);
           return {
             f: { headline, summary, url, publishedAt },
             key,
@@ -623,32 +637,48 @@ export async function collectMoonRetrieval(
   newsCursor: MoonNewsCursor | null = null,
 ) {
   const nextAfter = new Date(now + MOON_MIN_HORIZON_DAYS * DAY).toISOString();
-  const [generation, [newestIds, archive], marketPage, run, priorityPage] =
-    await Promise.all([
-      readActiveGeneration(reader),
-      reader.newsPage(
-        RECENT_NEWS,
-        now,
-        HOT_NEWS_LIMIT,
-        ARCHIVE_NEWS_LIMIT,
-        newsCursor?.archiveAfter,
-      ),
-      readMoonMarketPage(repo, cursor, nextAfter),
-      reader.get("ai:map_search:v1:latest"),
-      readMoonPriorityPage(repo, cursor, nextAfter),
-    ]);
+  const [
+    generation,
+    [newestIds, archive],
+    marketPage,
+    run,
+    priorityPage,
+    [focused],
+  ] = await Promise.all([
+    readActiveGeneration(reader),
+    reader.newsPage(
+      RECENT_NEWS,
+      now,
+      HOT_NEWS_LIMIT,
+      ARCHIVE_NEWS_LIMIT,
+      newsCursor?.archiveAfter,
+    ),
+    readMoonMarketPage(repo, cursor, nextAfter),
+    reader.get("ai:map_search:v1:latest"),
+    readMoonPriorityPage(repo, cursor, nextAfter),
+    reader
+      .newsPage(MOON_FOCUS_NEWS_INDEX, now, FOCUS_NEWS_LIMIT, 1)
+      .catch(() => [[], []] as [string[], string[]]),
+  ]);
   const retry =
     newsCursor?.generation === generation.id ? newsCursor.retry?.[0] : null;
   const ids = [
-    ...new Set([...newestIds, ...archive, ...(retry ? [retry.key] : [])]),
+    ...new Set([
+      ...focused,
+      ...newestIds,
+      ...archive,
+      ...(retry ? [retry.key] : []),
+    ]),
   ];
   const page = marketPage.rows;
   const selected = selectMoonCatalogPage(marketPage, priorityPage.rows);
   const picked = selected.picked;
   const [rawDocs, rawVectors, mapRaw] = await Promise.all([
-    reader.mGet(ids.map((id) => EVIDENCE_PREFIX + id)),
+    reader.mGet(ids.map(moonEvidenceDocKey)),
     reader.mGet(
-      ids.map((id) => embeddingCachePrefix(generation) + ":news:" + id),
+      ids.map((id) =>
+        moonEvidenceEmbeddingKey(embeddingCachePrefix(generation), id),
+      ),
     ),
     run ? reader.get("ai:map_search:v1:run:" + run + ":artifact") : null,
   ]);
@@ -660,15 +690,23 @@ export async function collectMoonRetrieval(
       tier?: string;
       eventScope?: ReadonlySet<string>;
       mapKey?: string;
+      capturedAt?: number;
+      searchFocus?: MoonNews["searchFocus"];
     }
   >();
   const confirmed = rawDocs.map((raw) => sourceFact(raw, now));
-  const revisions = await reader.mGet(
-    confirmed.flatMap((fact) => (fact ? [mapEvidenceUrlKey(fact.url)] : [])),
+  const revisionKeys = confirmed.map((fact, i) =>
+    fact ? moonEvidenceRevisionKeys(ids[i], fact.url) : [],
   );
+  const revisions = await reader.mGet(revisionKeys.flat());
   let revisionAt = 0;
   confirmed.forEach((fact, i) => {
-    if (!fact || !currentRevision(revisions[revisionAt++], ids[i])) return;
+    const width = revisionKeys[i].length;
+    const revision = selectMoonEvidenceRevision(
+      revisions.slice(revisionAt, revisionAt + width),
+    );
+    revisionAt += width;
+    if (!fact || !currentRevision(revision, ids[i])) return;
     let v: number[] | null = null;
     try {
       v = parseEmbeddingVector(JSON.parse(rawVectors[i] ?? "null"), generation);
@@ -678,8 +716,11 @@ export async function collectMoonRetrieval(
     if (v && norm(v)) {
       const doc = json(rawDocs[i]);
       const node = doc.assignedNodeId ?? doc.nodeId;
+      const searchFocus = readMoonshotSearchNode(doc.nodeId) ?? undefined;
       const mapKey =
-        typeof doc.runId === "string" && typeof node === "string"
+        !searchFocus &&
+        typeof doc.runId === "string" &&
+        typeof node === "string"
           ? marketMapRunNodeEventsKey(doc.runId, node)
           : undefined;
       keys.set(fact, {
@@ -687,9 +728,24 @@ export async function collectMoonRetrieval(
         vector: v,
         tier: typeof doc.sourceTier === "string" ? doc.sourceTier : undefined,
         mapKey,
+        capturedAt: Date.parse(String(doc.capturedAt ?? "")),
+        searchFocus,
       });
     }
   });
+  // Map Search arrives in bursts six hours apart. Unvisited fresh revisions
+  // retain priority across scans, including articles whose vectors arrive late.
+  const recentCapture = now - DAY / 4;
+  const newlyCaptured = new Set(
+    [...keys]
+      .filter(
+        ([fact, { capturedAt = NaN }]) =>
+          capturedAt > recentCapture &&
+          capturedAt <= now &&
+          Date.parse(fact.publishedAt) >= now - DAY,
+      )
+      .map(([, { key }]) => key),
+  );
   // Soft prior only. A missing map or evidence routed to a different topic
   // cannot block the vector route, and the number of large scopes is bounded.
   const scopes = new Map<string, ReadonlySet<string>>();
@@ -727,6 +783,7 @@ export async function collectMoonRetrieval(
             key: stored.key,
             vector: stored.vector,
             tier: stored.tier,
+            searchFocus: stored.searchFocus,
             eventScope: scopes.get(stored.mapKey ?? ""),
           },
         ]
@@ -740,6 +797,8 @@ export async function collectMoonRetrieval(
     generation.id,
     newsCursor,
     stories,
+    newlyCaptured,
+    new Set(archive),
   );
   const searchNews = newsBatch.selected;
   const matches = await Promise.allSettled(
@@ -748,9 +807,19 @@ export async function collectMoonRetrieval(
     ),
   );
   const routed = new Map<string, Set<string>>();
+  const ordinaryMarkets = new Set(picked.map((r) => String(r.market_id)));
+  const focusedSides = new Set<string>();
   matches.forEach((result, j) => {
-    if (result.status !== "fulfilled") return;
-    for (const id of result.value.ids) {
+    // At most one extra market for each of the four facts. The 64 catalog
+    // slots + four (8 + 1) reverse slots fit the existing 100-ID hydration.
+    const focus = searchNews[j].searchFocus;
+    if (focus) focusedSides.add(focus.marketId + "/" + focus.side);
+    if (result.status === "fulfilled")
+      for (const id of result.value.ids) ordinaryMarkets.add(id);
+    for (const id of [
+      ...(focus ? [focus.marketId] : []),
+      ...(result.status === "fulfilled" ? result.value.ids : []),
+    ]) {
       const facts = routed.get(id) ?? new Set<string>();
       facts.add(searchNews[j].key);
       routed.set(id, facts);
@@ -778,8 +847,13 @@ export async function collectMoonRetrieval(
     const c = moonCandidate(r, now);
     if (!c || !eligibleCard(c.card, now)) return [];
     const id = c.card.market.marketId;
+    if (
+      !ordinaryMarkets.has(id) &&
+      !focusedSides.has(id + "/" + c.card.selection.side)
+    )
+      return [];
     const quote = moonQuote(r, c.card.quote.asOf);
-    const quoted = quoteRange(quote.bid, quote.ask);
+    const quoted = moonQuoteRange(quote.bid, quote.ask);
     if (
       !ordinaryIds.has(id) &&
       (c.acceptanceUnknown || !quoted || !markets.has(id))
@@ -796,7 +870,12 @@ export async function collectMoonRetrieval(
     retrievalIdeas(
       [c],
       markets,
-      news.filter((f) => routed.get(c.card.market.marketId)?.has(f.key)),
+      news.filter(
+        (f) =>
+          routed.get(c.card.market.marketId)?.has(f.key) &&
+          (f.searchFocus?.marketId !== c.card.market.marketId ||
+            f.searchFocus.side === c.card.selection.side),
+      ),
       rank,
       stories,
     ),
@@ -834,9 +913,13 @@ export async function collectMoonRetrieval(
         recover,
         watching,
       ),
-      archiveAfter:
-        archive.length >= ARCHIVE_NEWS_LIMIT ? archive.at(-1) : undefined,
+      archiveAfter: !newsBatch.archiveOpportunity
+        ? newsCursor?.archiveAfter
+        : archive.length >= ARCHIVE_NEWS_LIMIT
+          ? archive.at(-1)
+          : undefined,
     },
+    searchSides: cards,
     archivedNews: archive.length,
     news,
     ideas: [
@@ -856,10 +939,13 @@ export async function collectMoonRetrieval(
     searchGaps: Array.isArray(json(mapRaw).calls)
       ? mapSearchGaps(
           false,
-          json(mapRaw).calls as Parameters<typeof mapSearchGaps>[1],
+          (json(mapRaw).calls as Parameters<typeof mapSearchGaps>[1]).filter(
+            (call) => !readMoonshotSearchNode(call?.nodeId),
+          ),
         )
       : 0,
     reverseLookups: searchNews.length,
+    freshBatch: newsBatch.freshBatch,
     reverseFailures: matches.filter((r) => r.status === "rejected").length,
     reverseEventMatches: matches.reduce(
       (n, r) => n + (r.status === "fulfilled" ? r.value.eventMatches : 0),

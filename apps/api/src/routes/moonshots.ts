@@ -12,7 +12,7 @@ export function createMoonshotsRoutes(
         schema: {
           tags: ["Discovery"],
           summary:
-            "Prepared low-price trend candidates with verified two-sided $100 depth",
+            "Low-price trend candidates with verified two-sided $25 depth and optional watch-only ideas",
           response: {
             200: snapshotSchema,
             503: z.object({

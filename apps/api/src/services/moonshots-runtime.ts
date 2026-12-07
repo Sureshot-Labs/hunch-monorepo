@@ -59,6 +59,7 @@ import {
   type MoonNewsCursor,
 } from "./moonshots-ranking.js";
 import { moonStore, PREFIX } from "./moonshots-store.js";
+import { buildMoonshotSearchSeeds } from "./moonshots-search-target.js";
 import {
   collectMoonReroutes,
   MAX_DEFERRED_ALTERNATES,
@@ -84,6 +85,7 @@ type PoolState = {
   written: number;
   sourceAt: number;
   ideas: Idea[];
+  searchSeeds?: ReturnType<typeof buildMoonshotSearchSeeds>;
   rerouteReceipts?: MoonRerouteReceipt[];
   reroutePending?: MoonReroutePending[];
   rerouteDeferred?: Idea[];
@@ -496,6 +498,12 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     sourceAt: next.sourceAt,
     written: Date.now(),
     ideas,
+    searchSeeds: buildMoonshotSearchSeeds(
+      next.searchSides,
+      candidates,
+      yes,
+      now,
+    ),
     rerouteReceipts: reroute.receipts,
     reroutePending: reroute.pending,
     rerouteDeferred,
@@ -513,6 +521,7 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       same_story_deduped:
         yes.length + newPairs.length + overflow.length - deduped.size,
       source_reverse_processed: next.reverseLookups,
+      ...(next.freshBatch ? { source_reverse_fresh_batch: 1 } : {}),
       source_reverse_event_matches: next.reverseEventMatches,
       source_reverse_partial: next.reversePartial,
       link_rejected: linkRejected,
@@ -920,6 +929,8 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
                   bid: i.liquidity.bid,
                   entry: i.liquidity.buy100Average,
                   immediateExitUsd: i.liquidity.immediateExitUsd,
+                  entry25: i.liquidity.buy25Average,
+                  immediateExit25Usd: i.liquidity.immediateExit25Usd,
                   digest,
                 }),
               },

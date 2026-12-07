@@ -52,7 +52,7 @@ export const decisionSchema = z
   .strict();
 export type Decision = z.infer<typeof decisionSchema>;
 export { bookCheck, liquiditySchema } from "@hunch/shared";
-export const itemSchema = baseCard.extend({
+const storyCardSchema = baseCard.extend({
   id: z.string(),
   reason: z.object({
     kind: z.literal("moonshot"),
@@ -63,7 +63,22 @@ export const itemSchema = baseCard.extend({
     sources: z.array(factSchema.omit({ summary: true })),
     reviewBy: z.string(),
   }),
+});
+export const itemSchema = storyCardSchema.extend({
   liquidity: liquiditySchema,
+});
+export const watchReasonSchema = z.enum([
+  "book_unavailable",
+  "invalid_book",
+  "one_sided",
+  "price",
+  "spread",
+  "entry_depth",
+  "exit_depth",
+]);
+const watchItemSchema = storyCardSchema.extend({
+  availability: z.literal("watch_only"),
+  watchReason: watchReasonSchema,
 });
 export const snapshotSchema = z.object({
   section: z.literal("moonshots"),
@@ -74,6 +89,7 @@ export const snapshotSchema = z.object({
   generatedAt: z.string().datetime(),
   sourceAsOf: z.string().datetime(),
   items: z.array(itemSchema),
+  watchItems: z.array(watchItemSchema).optional(),
   nextCursor: z.null(),
   diagnostics: z.record(z.string(), z.number().int().nonnegative()),
 });

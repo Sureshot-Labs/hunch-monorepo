@@ -13,6 +13,13 @@ import {
   mapEvidenceUrlKey,
 } from "./lib/map-search-evidence-url.js";
 import {
+  moonEvidenceDocKey,
+  moonEvidenceRevisionKeys,
+  moonEvidenceUrlKey,
+  moonFocusedEvidenceId,
+  selectMoonEvidenceRevision,
+} from "./lib/moonshot-evidence-keys.js";
+import {
   ACQUIRE,
   RELEASE,
   ADMIT,
@@ -96,6 +103,32 @@ try {
   assert.equal(await revision("very-old", 1, 200, "confirmed"), 0);
   const remaining = await r.pTTL(k("news-very-old"));
   assert.ok(remaining > 0 && remaining <= 5000);
+  const url = "https://example.com/focused-news";
+  const normal = "normal-id";
+  const focused = moonFocusedEvidenceId(normal);
+  const storeSource = (id: string, generation: number, value: string) =>
+    run(
+      MAP_EVIDENCE_REVISION_PUT,
+      [moonEvidenceDocKey(id), moonEvidenceUrlKey(id, url)],
+      [value, "60", JSON.stringify({ id, run: generation, rank: 0 }), "120"],
+    );
+  assert.equal(await storeSource(normal, 2, "normal"), 1);
+  assert.equal(await storeSource(focused, 3, "focus"), 1);
+  assert.equal(await r.get(k(moonEvidenceDocKey(normal))), "normal");
+  assert.equal(await r.get(k(moonEvidenceDocKey(focused))), "focus");
+  const revisionsForFocus = () =>
+    r.mGet(moonEvidenceRevisionKeys(focused, url).map(k));
+  assert.equal(
+    JSON.parse(selectMoonEvidenceRevision(await revisionsForFocus()) ?? "null")
+      .id,
+    focused,
+  );
+  assert.equal(await storeSource(normal, 4, "ordinary correction"), 1);
+  assert.equal(
+    JSON.parse(selectMoonEvidenceRevision(await revisionsForFocus()) ?? "null")
+      .id,
+    normal,
+  );
   await r.set(k("pool-id"), "pass-1", { EX: 60 });
   await r.set(k("ideas-tick"), "sweep-1", { EX: 60 });
   const write = (at: number) =>
@@ -127,19 +160,27 @@ try {
         "60",
       ],
     );
-  assert.equal(await putEnvelope(106, { rejected: "entry_depth" }), 1);
+  assert.equal(await putEnvelope(105, { rejected: "entry_depth" }), 1);
   assert.deepEqual(
     parseMoonEvidence(await r.get(k("proof")), "123", 106, 60)?.result,
     { rejected: "entry_depth" },
+  );
+  assert.equal(
+    await putEnvelope(106, {
+      rejected: "entry_depth",
+      depth: { entryDepthUsd: "62.50", exitDepthUsd: "60" },
+    }),
+    1,
+  );
+  assert.equal(
+    parseMoonEvidence(await r.get(k("proof")), "123", 106, 60),
+    null,
   );
   assert.equal(await putEnvelope(107, bookCheck(thinBook, "123", 107)), 1);
   assert.equal(await putEnvelope(106, { rejected: "entry_depth" }), 0);
   assert.deepEqual(
     parseMoonEvidence(await r.get(k("proof")), "123", 107, 60)?.result,
-    {
-      rejected: "entry_depth",
-      depth: { entryDepthUsd: "62.50000000", exitDepthUsd: "60.00000000" },
-    },
+    bookCheck(thinBook, "123", 107),
   );
   await r.set(k("top-want"), "202", { EX: 60 });
   await r.set(k("want"), "201", { EX: 60 });
