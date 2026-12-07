@@ -136,6 +136,8 @@ import {
   collectDestinationInspectionCoverage,
   isDestinationDriverApplicable,
 } from "./destination-inspection-coverage.js";
+import { directPusdDestination } from "./polymarket-direct-pusd-destination.js";
+import { hasDirectPusdClobCredential } from "./polymarket-funding-observer.js";
 
 const PREPARATION_TTL_MS = 45_000;
 const DESTINATION_INSPECTION_REUSE_MS = 30_000;
@@ -2536,8 +2538,28 @@ export class WalletPreparationRuntimeService {
   async resolvedCandidates(
     input: DestinationOptionsInput,
     resolvedMarket: ApiTradeMarket | null = null,
+    scope?: "direct_polymarket_pusd",
   ): Promise<readonly ResolvedDestinationCandidate[]> {
-    const facts = await this.frozenDestinations(input, resolvedMarket);
+    const ordinary = await this.preparedDestinations(input, resolvedMarket);
+    const facts =
+      scope === "direct_polymarket_pusd"
+        ? (
+            await Promise.all(
+              ordinary.map(async (candidate) => {
+                const direct = directPusdDestination(candidate.frozen);
+                return direct &&
+                  (await hasDirectPusdClobCredential({
+                    db: this.db,
+                    userId: input.accountId,
+                    signerAddress: candidate.wallet.walletAddress,
+                    depositWallet: direct.preparation.binding.accountRef,
+                  }))
+                  ? direct
+                  : null;
+              }),
+            )
+          ).filter((fact) => fact !== null)
+        : ordinary.map((candidate) => candidate.frozen);
     const resolver = this.destinationResolver(facts);
     const options = await resolver.listOptions(input);
     return options.flatMap((option): ResolvedDestinationCandidate[] => {

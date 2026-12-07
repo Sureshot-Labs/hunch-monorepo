@@ -105,6 +105,7 @@ import { ProductionFundingSourcePlanner } from "./production-source-planner.js";
 import { sessionSourceAccount } from "./session-source-account.js";
 import { suggestSmallerMarketBuy } from "./market-buy-suggestion.js";
 import { PolymarketFundingSourceAdapter } from "../preparation/polymarket-funding-source-adapter.js";
+import { PolymarketDirectPusdSource } from "../preparation/polymarket-direct-pusd-source.js";
 import { DirectIngressFundingSourceAdapter } from "./direct-ingress-source-adapter.js";
 import { DirectWithdrawalSourceAdapter } from "./direct-withdrawal-source-adapter.js";
 import { DIRECT_WITHDRAWAL_ADAPTER_ID } from "../execution/direct-withdrawal-transfer.js";
@@ -135,6 +136,7 @@ function productionFundingSourceAdapters(
 ): readonly FundingSourceAdapter[] {
   return [
     new PolymarketFundingSourceAdapter(account),
+    new PolymarketDirectPusdSource(account),
     new DirectWithdrawalSourceAdapter(account),
     new DirectIngressFundingSourceAdapter(account),
   ];
@@ -895,7 +897,7 @@ export class FundingPlanningRuntime {
     preview?: Readonly<{
       account?: AccountValueReadModel;
       store: FundingPlanningStore;
-      sourceScope?: "receive_catalog";
+      sourceScope?: "receive_catalog" | "direct_polymarket_pusd";
     }>,
   ): Promise<IntentLiquidityProjection> {
     let resolvedMarketForPreparation: ApiTradeMarket | null = null;
@@ -922,6 +924,16 @@ export class FundingPlanningRuntime {
         account,
         request.connectedExternalWalletRefs,
       );
+      if (preview?.sourceScope === "direct_polymarket_pusd") {
+        const direct = new PolymarketDirectPusdSource(sources);
+        return {
+          list: async (sourceInput: FundingSourcePlanningInput) =>
+            (await direct.fallback(sourceInput)).sources,
+          discover: (sourceInput: FundingSourcePlanningInput) =>
+            direct.fallback(sourceInput),
+          listBlockingReasonCodes: async () => [],
+        };
+      }
       if (preview?.sourceScope === "receive_catalog") {
         const receiveIngress = new DirectIngressFundingSourceAdapter(sources);
         return {
@@ -945,6 +957,7 @@ export class FundingPlanningRuntime {
         ? new CapturingFundingPlanningStore(this.planningStore)
         : null;
     const planner = new FundingPlanner({
+      exactTradeShortfall: preview?.sourceScope === "direct_polymarket_pusd",
       listDestinations: async ({ accountId, request, marketContext }) =>
         this.preparationRuntime.resolvedCandidates(
           {
@@ -967,6 +980,9 @@ export class FundingPlanningRuntime {
             controllerWalletRef: request.controllerWalletRef ?? null,
           },
           resolvedMarketForPreparation,
+          preview?.sourceScope === "direct_polymarket_pusd"
+            ? preview.sourceScope
+            : undefined,
         ),
       resolveMarketContext: async ({ marketContextId }) => {
         const requestedAmount = request.requestedDestinationAmount;
@@ -1049,7 +1065,7 @@ export class FundingPlanningRuntime {
         (await sourcePlannerPromise).listBlockingReasonCodes(sourceInput),
       store: preview?.store ?? capture ?? this.planningStore,
     });
-    const discovered = await planner.discover({
+    let discovered = await planner.discover({
       accountId: userId,
       request,
       policy: resolvedPolicy.runtime,
@@ -1058,6 +1074,66 @@ export class FundingPlanningRuntime {
         (account) => account.ownershipEvidenceRevision,
       ),
     });
+    if (
+      !preview?.sourceScope &&
+      request.purpose === "trade_shortfall" &&
+      request.consumerIntent?.venueId === "polymarket" &&
+      request.serverExecutionProfileId == null &&
+      request.confirmedSourceAmount == null &&
+      request.connectedExternalWalletRefs?.length &&
+      resolvedMarketForPreparation &&
+      (discovered.venueId == null || BigInt(discovered.shortfallRaw) > 0n) &&
+      !discovered.sourceOptions.some(
+        (source) =>
+          source.selectable && source.source.kind !== "external_ingress",
+      )
+    ) {
+      const isolated = new CapturingFundingPlanningStore();
+      const direct = await this.discoverLiquidity(userId, request, {
+        account: await accountPromise,
+        store: isolated,
+        sourceScope: "direct_polymarket_pusd",
+      }).catch((error: unknown) => {
+        // The isolated scope deliberately excludes Safe/legacy/unprepared
+        // wallets. The ordinary discovery already validated the market.
+        if (
+          error instanceof FundingPlannerError &&
+          error.code === "invalid_market_context"
+        )
+          return null;
+        throw error;
+      });
+      if (
+        direct &&
+        isolated.latest &&
+        direct.sourceOptions.some(
+          (source) =>
+            source.selectable ||
+            (request.serverQuoteAvailableSourceCapacity === true &&
+              source.minimumDestination !== null),
+        )
+      ) {
+        await (preview?.store ?? this.planningStore).create(isolated.latest);
+        return direct;
+      }
+      if (direct?.sourceBlockers?.length) {
+        const blockers = [
+          ...(discovered.sourceBlockers ?? []),
+          ...direct.sourceBlockers,
+        ];
+        discovered = {
+          ...discovered,
+          sourceBlockers: [
+            ...new Map(
+              blockers.map((blocker) => [
+                `${blocker.networkId}:${blocker.walletAddress.toLowerCase()}:${blocker.assetId.toLowerCase()}:${blocker.reason}`,
+                blocker,
+              ]),
+            ).values(),
+          ],
+        };
+      }
+    }
     const preparation = await limitlessBuyPreparationRequest(
       request,
       discovered,

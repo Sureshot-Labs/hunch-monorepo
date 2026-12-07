@@ -3,6 +3,7 @@ import { recordWithdrawalCompletionNotification } from "./withdrawal-completion-
 import { closeExpiredSafeFundingPreparationsInTransaction } from "../execution/safe-funding-submission.js";
 import { closeExpiredEmbeddedFundingPreparationsInTransaction } from "../execution/embedded-funding-submission.js";
 import { closeExpiredSolanaPreparationsInTransaction } from "../execution/solana-preparation.js";
+import { POLYMARKET_DIRECT_PUSD_RECOVERY_MS } from "../preparation/polymarket-direct-pusd.js";
 
 import type {
   FundingOperationState,
@@ -1395,7 +1396,14 @@ export async function fundingReconciliationWaitState(
           action.state,
         ),
       ) &&
-      unresolvedBroadcasts.length === 0,
+      unresolvedBroadcasts.length === 0 &&
+      !attempts.some(
+        ({ action, attempt }) =>
+          action.directPusdChainRecovery &&
+          attempt.outcome === "started" &&
+          now.getTime() - attempt.startedAt.getTime() <
+            POLYMARKET_DIRECT_PUSD_RECOVERY_MS,
+      ),
     broadcastEvidenceActiveUntil,
     providerReferenceRecoveryAt,
   };

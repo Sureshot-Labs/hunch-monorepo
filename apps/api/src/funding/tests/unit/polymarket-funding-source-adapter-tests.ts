@@ -30,6 +30,10 @@ import {
 } from "../../persistence/funding-operation-repository.js";
 import { isValidFundingCommitPlanBoundary } from "../../validation/funding-commit-plan-validator.js";
 import { isPolymarketRouterCommitPlan } from "../../validation/polymarket-router-commit-plan-validator.js";
+import { PolymarketDirectPusdSource } from "../../preparation/polymarket-direct-pusd-source.js";
+import { polymarketDirectPusdCalldata } from "../../preparation/polymarket-direct-pusd.js";
+import { normalizedActionSchema } from "../../domain/schemas.js";
+import { canonicalJsonHash } from "../../persistence/canonical.js";
 
 const ACCOUNT_ID = "account_pm_router_source_12345678";
 const SIGNER = "0x00000000000000000000000000000000000000a1";
@@ -250,6 +254,202 @@ function delegatedPusdPlanningInput(
       serverExecutionProfileId: POLYMARKET_DEPOSIT_PUSD_FUND_PROFILE_ID,
     },
   };
+}
+
+// MAR37: funds belong to a different verified wallet than the Deposit Wallet
+// controller. No Router, ERC-20 approval, or delegated signer is needed.
+{
+  const metamask = "0x00000000000000000000000000000000000000f1";
+  const walletRef = "a62bf8a1-92d4-4a81-ac57-9f2d794a937a";
+  const source = component(
+    "available_external_pusd",
+    metamask,
+    PUSD,
+    "2000000",
+  );
+  const baseAccount = account(false);
+  assert.ok(baseAccount.ownership);
+  const model: AccountValueReadModel = {
+    ...baseAccount,
+    connectedExternalWalletRefs: [walletRef],
+    projection: { ...baseAccount.projection, components: [source] },
+    cashAvailability: {
+      ...baseAccount.cashAvailability,
+      components: [
+        {
+          ...baseAccount.cashAvailability.components[0]!,
+          componentId: source.componentId,
+          availableRaw: "2000000",
+          freshness: "fresh",
+        },
+      ],
+    },
+    ownership: {
+      ...baseAccount.ownership,
+      wallets: [
+        ...baseAccount.ownership.wallets,
+        {
+          walletId: "wallet_pm_metamask_12345678",
+          controllerWalletRef: walletRef,
+          networkId: "evm:137",
+          address: metamask,
+          source: "external",
+          signingModes: ["web_client"],
+          serverWalletRef: null,
+          sponsorshipPolicyIds: [],
+        },
+      ],
+    },
+  };
+  const base = planningInput("2000000", "1059502");
+  assert.ok(base.destinationFacts);
+  const input = {
+    ...base,
+    request: { ...base.request, connectedExternalWalletRefs: [walletRef] },
+    marketContext: {
+      marketId: "polymarket:7431433",
+      marketContextId: "market_context_pm_12345678",
+    } as NonNullable<FundingSourcePlanningInput["marketContext"]>,
+    destinationFacts: {
+      ...base.destinationFacts,
+      option: {
+        ...base.destinationFacts.option,
+        selectable: true,
+        preparationStatus: "ready",
+      },
+      bindingOption: {
+        ...base.destinationFacts.bindingOption,
+        topology: "deposit_wallet",
+        preparationPurpose: "buy",
+        venueBindingOptionId: "binding_option_pm_12345678",
+      },
+      availableNow: { asset: PUSD, raw: "100000" },
+      freshness: "fresh",
+      sourcePlanningEvidence: null,
+    },
+  } satisfies FundingSourcePlanningInput;
+  const checked: unknown[] = [];
+  const direct = new PolymarketDirectPusdSource(model, async (call) => {
+    checked.push(call);
+    return "ready";
+  });
+  const [directOption] = (await direct.fallback(input)).sources;
+  assert.ok(directOption?.option.selectable);
+  const transferTag =
+    directOption.commitPlan.operation.supportMetadata?.transferTag;
+  assert.equal(typeof transferTag, "string");
+  assert.match(transferTag as string, /^[0-9a-f]{64}$/);
+  const exactData = polymarketDirectPusdCalldata(
+    DEPOSIT,
+    "1059502",
+    transferTag as string,
+  );
+  assert.deepEqual(checked, [
+    { from: metamask, to: PUSD.assetId, data: exactData },
+  ]);
+  const directPlan = directOption.commitPlan;
+  assert.equal(directPlan.reservations.length, 1);
+  assert.equal(directPlan.reservations[0]?.componentId, source.componentId);
+  assert.equal(directPlan.reservations[0]?.rawAmount, "1059502");
+  assert.equal(
+    directPlan.operation.supportMetadata?.minimumReadyRaw,
+    "1159502",
+  );
+  const directStep = directPlan.steps[0]!;
+  assert.equal(directStep.payerRequirement, "user");
+  assert.equal(directStep.normalizedAction.data, exactData);
+  assert.equal(
+    directStep.actionValidationResult.expectedDestinationAddress,
+    DEPOSIT,
+  );
+  assert.ok(
+    normalizedActionSchema.safeParse(directStep.normalizedAction).success,
+  );
+  assert.ok(isValidFundingCommitPlanBoundary(directPlan));
+  const changedAction = {
+    ...directStep.normalizedAction,
+    data: polymarketDirectPusdCalldata(metamask, "1059502"),
+  };
+  assert.equal(
+    isValidFundingCommitPlanBoundary({
+      ...directPlan,
+      steps: [
+        {
+          ...directStep,
+          normalizedAction: changedAction,
+          actionFingerprint: canonicalJsonHash(changedAction),
+        },
+      ],
+    }),
+    false,
+  );
+  const noGas = await new PolymarketDirectPusdSource(
+    model,
+    async () => "insufficient_gas",
+  ).fallback(input);
+  assert.deepEqual(noGas.reasonCodes, ["insufficient_gas"]);
+  assert.deepEqual(noGas.sourceBlockers, [
+    {
+      networkId: "evm:137",
+      walletAddress: metamask,
+      assetId: PUSD.assetId,
+      availableSourceRaw: "2000000",
+      reason: "insufficient_gas",
+    },
+  ]);
+  assert.deepEqual(noGas.sources, []);
+  const gasUnknown = await new PolymarketDirectPusdSource(model, async () => {
+    throw new Error("RPC");
+  }).fallback(input);
+  assert.deepEqual(gasUnknown.reasonCodes, ["rpc_unavailable"]);
+  assert.deepEqual(gasUnknown.sourceBlockers, []);
+  for (const ineligible of [
+    {
+      ...input,
+      request: { ...input.request, connectedExternalWalletRefs: [] },
+    },
+    {
+      ...input,
+      request: {
+        ...input.request,
+        serverExecutionProfileId: POLYMARKET_DEPOSIT_PUSD_FUND_PROFILE_ID,
+      },
+    },
+    { ...input, requiredAmount: { asset: USDCE, raw: "1059502" } },
+    { ...input, requiredAmount: { asset: PUSD, raw: "2000001" } },
+    {
+      ...input,
+      destinationFacts: {
+        ...input.destinationFacts,
+        bindingOption: {
+          ...input.destinationFacts.bindingOption,
+          topology: "safe_1_1",
+        },
+      },
+    },
+  ]) {
+    assert.deepEqual((await direct.fallback(ineligible)).sources, []);
+  }
+  assert.deepEqual(checked, [
+    { from: metamask, to: PUSD.assetId, data: exactData },
+  ]);
+  const capacityProbe = await new PolymarketDirectPusdSource(
+    model,
+    async () => "ready",
+  ).fallback({
+    ...input,
+    requiredAmount: { asset: PUSD, raw: "10000000" },
+    request: { ...input.request, serverQuoteAvailableSourceCapacity: true },
+  });
+  assert.equal(
+    capacityProbe.sources[0]?.option.minimumDestination?.raw,
+    "2000000",
+  );
+  assert.equal(
+    capacityProbe.sources[0]?.option.selectable,
+    false,
+    "the server-only Max capacity estimate is not a quotable transfer",
+  );
 }
 
 const adapter = new PolymarketFundingSourceAdapter(account(), {

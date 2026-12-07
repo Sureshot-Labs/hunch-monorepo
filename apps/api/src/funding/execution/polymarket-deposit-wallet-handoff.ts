@@ -4,6 +4,7 @@ import { RELAY_PINNED_ASSETS } from "../../funding-providers/relay/mappings.js";
 import { POLYMARKET_COLLATERAL_ONRAMP } from "../../funding-providers/relay/rehearsal.js";
 import type { JsonValue, NormalizedAction } from "../domain/types.js";
 import { parsePrivyFundingTransactionReference } from "./privy-transaction-reference.js";
+import { POLYMARKET_DIRECT_PUSD } from "../preparation/polymarket-direct-pusd.js";
 
 type JsonRecord = Readonly<Record<string, JsonValue>>;
 
@@ -231,6 +232,12 @@ export function normalizePolymarketDepositWalletTransactionReference(
   reference: string,
 ): PolymarketDepositWalletTransactionReference {
   const trimmed = reference.trim();
+  if (
+    action.kind === "evm_transaction" &&
+    validation.validatorId === POLYMARKET_DIRECT_PUSD
+  ) {
+    return { kind: "transaction", reference: trimmed.toLowerCase() };
+  }
   if (
     (action.kind === "evm_transaction" ||
       action.kind === "evm_transaction_batch") &&

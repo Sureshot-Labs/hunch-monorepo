@@ -44,6 +44,13 @@ import {
   shouldIgnoreFundingStepReceiptUpdate,
 } from "../../persistence/funding-step-receipt-repository.js";
 import { fundingReceiptSourceKey } from "../../reconciliation/funding-evidence-repair-state.js";
+import {
+  POLYMARKET_DIRECT_PUSD,
+  POLYMARKET_PUSD_ASSET,
+  polymarketDirectPusdCalldata,
+} from "../../preparation/polymarket-direct-pusd.js";
+import { inspectEvmTransactionGas } from "../../../services/polygon-rpc.js";
+import { recoverDirectPusdTransaction } from "../../execution/polymarket-direct-pusd-recovery.js";
 
 const evmAction = {
   kind: "evm_transaction" as const,
@@ -70,6 +77,252 @@ const evmReceipt = {
   canonicalBlockHash: `0x${"ab".repeat(32)}`,
   logs: [],
 };
+
+{
+  const source = evmTransaction.from;
+  const destination = "0x3333333333333333333333333333333333333333";
+  const raw = "1059502";
+  const tag = "ab".repeat(32);
+  const oldHash = `0x${"21".repeat(32)}`;
+  const exactHash = `0x${"22".repeat(32)}`;
+  const transferLog = new ethers.Interface([
+    "event Transfer(address indexed from,address indexed to,uint256 amount)",
+  ]).encodeEventLog("Transfer", [source, destination, raw]);
+  const logs = [oldHash, exactHash].map((transactionHash) => ({
+    transactionHash,
+    logIndex: 1,
+    blockNumber: 11n,
+    blockHash: evmReceipt.blockHash,
+    fromAddress: source,
+    toAddress: destination,
+    rawAmount: BigInt(raw),
+  }));
+  const reads = {
+    head: async () => 11n,
+    receipt: async () => ({
+      succeeded: true,
+      blockNumber: 11,
+      blockHash: evmReceipt.blockHash,
+      logs: [{ ...transferLog, address: POLYMARKET_PUSD_ASSET.assetId }],
+    }),
+    blockHash: async () => evmReceipt.blockHash,
+    logs: async (request: {
+      fromBlock: bigint;
+      sourceAddress?: string;
+      recipientAddress: string;
+    }) => {
+      assert.equal(request.fromBlock, 11n);
+      assert.equal(request.sourceAddress, source);
+      assert.equal(request.recipientAddress, destination);
+      return logs;
+    },
+    transaction: async ({ transactionHash }: { transactionHash: string }) => ({
+      chainId: 137n,
+      from: source,
+      to: POLYMARKET_PUSD_ASSET.assetId,
+      value: 0n,
+      data: polymarketDirectPusdCalldata(
+        destination,
+        raw,
+        transactionHash === exactHash ? tag : "ff".repeat(32),
+      ),
+    }),
+  };
+  const transfer = { source, destination, raw, tag, beforeBlock: "10" };
+  assert.equal(await recoverDirectPusdTransaction(transfer, reads), exactHash);
+  assert.equal(
+    await recoverDirectPusdTransaction(
+      transfer,
+      {
+        ...reads,
+        receipt: async ({ transactionHash }: { transactionHash: string }) =>
+          transactionHash === oldHash ? null : reads.receipt(),
+      },
+      oldHash,
+    ),
+    exactHash,
+    "a pending or replaced wallet hash does not prevent recovering the exact finalized transfer",
+  );
+  assert.equal(
+    await recoverDirectPusdTransaction(
+      transfer,
+      {
+        ...reads,
+        receipt: async () => ({
+          ...(await reads.receipt()),
+          succeeded: false,
+          logs: [],
+        }),
+      },
+      exactHash,
+    ),
+    null,
+    "a reverted transaction cannot credit funds",
+  );
+  assert.equal(
+    await recoverDirectPusdTransaction(transfer, reads, exactHash, false),
+    exactHash,
+    "a known exact hash can be checked after the log scanning window",
+  );
+  assert.equal(
+    await recoverDirectPusdTransaction(transfer, {
+      ...reads,
+      logs: async () => [logs[0]!],
+    }),
+    null,
+  );
+  assert.equal(
+    await recoverDirectPusdTransaction(transfer, {
+      ...reads,
+      logs: async () => [],
+    }),
+    null,
+  );
+  assert.equal(
+    await recoverDirectPusdTransaction(transfer, {
+      ...reads,
+      transaction: async () =>
+        reads.transaction({ transactionHash: exactHash }),
+    }),
+    null,
+    "two indistinguishable transactions may not be auto-bound",
+  );
+}
+
+{
+  const recipient = "0x3333333333333333333333333333333333333333";
+  const action = {
+    ...evmAction,
+    to: POLYMARKET_PUSD_ASSET.assetId,
+    data: polymarketDirectPusdCalldata(recipient, "1059502"),
+  };
+  const validation = {
+    validatorId: POLYMARKET_DIRECT_PUSD,
+    signerAddress: evmTransaction.from,
+    postconditionEvidenceKind: "exact_erc20_destination_credit_v1",
+    expectedDestinationAssetId: action.to,
+    expectedDestinationAddress: recipient,
+    expectedDestinationRaw: "1059502",
+  };
+  const hash = `0x${"CD".repeat(32)}`;
+  const reference = normalizePolymarketDepositWalletTransactionReference(
+    action,
+    validation,
+    hash,
+  );
+  assert.equal(reference.reference, hash.toLowerCase());
+  const log = new ethers.Interface([
+    "event Transfer(address indexed from,address indexed to,uint256 amount)",
+  ]).encodeEventLog("Transfer", [evmTransaction.from, recipient, "1059502"]);
+  const oldFetch = globalThis.fetch;
+  let balance = 0n;
+  let estimated = false;
+  let finalizedHeight = "0x9";
+  globalThis.fetch = async (_url, init) => {
+    const request = JSON.parse(String(init?.body)) as {
+      method: string;
+      params: unknown[];
+    };
+    const blockHash = evmReceipt.blockHash;
+    const result = (() => {
+      switch (request.method) {
+        case "eth_getTransactionByHash":
+          return {
+            chainId: "0x89",
+            from: evmTransaction.from,
+            to: action.to,
+            input: action.data,
+            value: "0x0",
+          };
+        case "eth_getTransactionReceipt":
+          return {
+            status: "0x1",
+            blockNumber: "0xa",
+            blockHash,
+            logs: [{ ...log, address: action.to, logIndex: "0x1" }],
+          };
+        case "eth_getBlockByNumber":
+          return {
+            hash: blockHash,
+            number: request.params[0] === "finalized" ? finalizedHeight : "0xa",
+          };
+        case "eth_blockNumber":
+          return "0x20";
+        case "eth_getBalance":
+          return ethers.toQuantity(balance);
+        case "eth_gasPrice":
+          return "0x64";
+        case "eth_estimateGas":
+          estimated = true;
+          assert.deepEqual(request.params[0], {
+            from: evmTransaction.from,
+            to: action.to,
+            data: action.data,
+            value: "0x0",
+          });
+          return ethers.toQuantity(98_000);
+        default:
+          throw new Error(`Unexpected fixture RPC ${request.method}`);
+      }
+    })();
+    return Response.json({ jsonrpc: "2.0", id: 1, result });
+  };
+  try {
+    const target = {
+      operationId: "operation_direct_pusd",
+      attemptId: "attempt_direct_pusd",
+      attemptStartedAt: new Date(),
+      userId: "user_direct_pusd",
+      stepId: "step_direct_pusd",
+      segmentId: null,
+      stepKind: "venue_preparation",
+      payerRequirement: "user",
+      networkId: "evm:137",
+      action,
+      actionValidationResult: validation,
+      referenceKind: "transaction",
+      receiptRefCiphertext: "test",
+      receiptRefLookupHmac: "test",
+      lookupKeyVersion: 1,
+      previousReceipt: null,
+    } satisfies FundingStepReceiptTarget;
+    const old = await inspectEvmTarget(
+      { ...target, directPusdBeforeBlockRaw: "10" },
+      hash,
+    );
+    assert.equal(old.status, "mismatch");
+    assert.equal(old.failureCode, "direct_pusd_receipt_predates_attempt");
+    const tip = await inspectEvmTarget(
+      { ...target, directPusdBeforeBlockRaw: "9" },
+      hash,
+    );
+    assert.equal(tip.status, "confirmed");
+    finalizedHeight = "0xa";
+    const fresh = await inspectEvmTarget(
+      { ...target, directPusdBeforeBlockRaw: "9" },
+      hash,
+    );
+    assert.equal(fresh.status, "finalized");
+    assert.equal(fresh.evidence.attributedDestinationRaw, "1059502");
+    assert.equal(fresh.evidence.transactionHash, hash.toLowerCase());
+    const gasInput = {
+      rpcUrl: "https://polygon.invalid",
+      timeoutMs: 100,
+      from: evmTransaction.from,
+      to: action.to,
+      data: action.data,
+    };
+    assert.equal(await inspectEvmTransactionGas(gasInput), "insufficient_gas");
+    assert.equal(estimated, false);
+    balance = 9_799_999n;
+    assert.equal(await inspectEvmTransactionGas(gasInput), "insufficient_gas");
+    assert.equal(estimated, true);
+    balance = 9_800_000n;
+    assert.equal(await inspectEvmTransactionGas(gasInput), "ready");
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
+}
 
 assert.equal(evmFundingActionFinalityConfirmations(137n), 1);
 assert.equal(evmFundingActionFinalityConfirmations(8453n), 1);

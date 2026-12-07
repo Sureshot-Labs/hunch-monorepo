@@ -6186,13 +6186,21 @@ async function testTransactionalPersistenceContracts(): Promise<void> {
       null,
     );
 
-    const planB = buildPlan({
+    const basePlanB = buildPlan({
       purpose: "trade_shortfall",
       venueId: "polymarket",
       marketId,
       marketSide: "NO",
       requestedCollateralRaw: "1000000",
     });
+    const intendedFunder = "0x00000000000000000000000000000000000000b2";
+    const planB = {
+      ...basePlanB,
+      operation: {
+        ...basePlanB.operation,
+        venueBindingSnapshot: { accountRef: intendedFunder },
+      },
+    };
     const marketContextId = String(
       planB.operation.marketContextSnapshot?.marketContextId ?? "",
     );
@@ -6903,6 +6911,51 @@ async function testTransactionalPersistenceContracts(): Promise<void> {
     assert.equal(suppressed[0]?.amount.raw, "1000000");
     assert.equal(suppressed[0]?.estimatedUsd?.value, "1");
 
+    await client.query("savepoint direct_pusd_account_value");
+    await client.query(
+      `update funding_operations set version = version + 1,
+         support_metadata = support_metadata ||
+             jsonb_build_object('preparationKind', 'polymarket_direct_pusd_v1')
+       where id = $1`,
+      [committedA.operation.id],
+    );
+    const sourceFact = sourceObservation.observation;
+    await allocateFundingObservationInTransaction(client, {
+      operationId: committedA.operation.id,
+      segmentId: sourceFact.segmentId,
+      kind: "venue_readiness",
+      networkId: ASSET.networkId,
+      assetId: ASSET.assetId,
+      assetDecimals: ASSET.decimals,
+      txHash: sourceFact.txHash,
+      eventIndex: "venue-readiness",
+      fromAddress: "0xsender",
+      toAddress: "0xvenue",
+      rawAmount: "1000000",
+      observedAt: sourceFact.observedAt,
+      ledgerHeight: sourceFact.ledgerHeight,
+      blockHash: sourceFact.blockHash,
+      finalityStatus: "finalized",
+      finalizedAt: sourceFact.finalizedAt,
+      metadata: {},
+    });
+    const settledDirect = await loadFundingAccountValueFacts(client, userA);
+    assert.equal(settledDirect.inTransit.length, 0);
+    const directAvailability = settledDirect.availability.find(
+      (row) => row.componentId === staleComponent.componentId,
+    );
+    assert.equal(directAvailability?.submittedDebitRaw, "0");
+    assert.equal(directAvailability?.directDebits[0]?.amount.raw, "1000000");
+    assert.equal(
+      applyFundingSourceDebitSuppression(
+        [staleComponent],
+        settledDirect.sourceDebits,
+      )[0]?.amount.raw,
+      "1000000",
+      "settled direct pUSD is not in transit, but still suppresses the stale source snapshot",
+    );
+    await client.query("rollback to savepoint direct_pusd_account_value");
+
     const sourceReduction = await reduceFundingOperationInTransaction(client, {
       operationId: committedA.operation.id,
     });
@@ -7463,6 +7516,40 @@ async function testTransactionalPersistenceContracts(): Promise<void> {
         where id = $1::uuid`,
       [handoffIntentId],
     );
+    await client.query("savepoint direct_pusd_account_fence");
+    await client.query(
+      `update funding_operations
+          set support_metadata = support_metadata ||
+              jsonb_build_object('preparationKind', 'polymarket_direct_pusd_v1'),
+              version = version + 1
+        where id = $1`,
+      [committedB.operation.id],
+    );
+    const directClaim = { ...tradeClaimInput, allowTelegramAppHandoffV2: true };
+    for (const venueAccountRef of [
+      undefined,
+      "0x0000000000000000000000000000000000009999",
+    ]) {
+      await assert.rejects(
+        claimFundingTradeAttemptInTransaction(client, {
+          ...directClaim,
+          venueAccountRef,
+        }),
+        (error: unknown) =>
+          error instanceof FundingTradeAttemptError &&
+          error.code === "reservation_unavailable",
+      );
+    }
+    assert.equal(
+      (
+        await claimFundingTradeAttemptInTransaction(client, {
+          ...directClaim,
+          venueAccountRef: intendedFunder,
+        })
+      ).claimed,
+      true,
+    );
+    await client.query("rollback to savepoint direct_pusd_account_fence");
     const tradeClaim =
       await claimTelegramAppHandoffV2FundedTradeAttemptInTransaction(
         client,

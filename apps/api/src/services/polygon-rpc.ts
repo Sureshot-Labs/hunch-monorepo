@@ -583,6 +583,7 @@ export async function fetchErc20TransferLogs(inputs: {
   maxAttempts?: number;
   contractAddress: string;
   recipientAddress: string;
+  sourceAddress?: string;
   fromBlock: bigint;
   toBlock: bigint;
 }): Promise<readonly EvmErc20TransferLog[]> {
@@ -599,7 +600,11 @@ export async function fetchErc20TransferLogs(inputs: {
         address: contractAddress,
         fromBlock: rpcQuantity(inputs.fromBlock),
         toBlock: rpcQuantity(inputs.toBlock),
-        topics: [ERC20_TRANSFER_TOPIC, null, addressTopic(recipientAddress)],
+        topics: [
+          ERC20_TRANSFER_TOPIC,
+          inputs.sourceAddress ? addressTopic(inputs.sourceAddress) : null,
+          addressTopic(recipientAddress),
+        ],
       },
     ],
   });
@@ -871,6 +876,49 @@ export async function fetchEvmCall(inputs: {
   });
 }
 
+/** Read-only Polygon gas budget for the exact unsponsored transaction. */
+export async function inspectEvmTransactionGas(inputs: {
+  rpcUrl: string;
+  timeoutMs: number;
+  from: string;
+  to: string;
+  data: string;
+}): Promise<"ready" | "insufficient_gas"> {
+  const rpc = {
+    rpcUrl: inputs.rpcUrl,
+    timeoutMs: inputs.timeoutMs,
+    maxAttempts: 1,
+  };
+  const quantity = (value: string) => {
+    if (!/^0x[0-9a-f]+$/i.test(value))
+      throw new Error("Invalid RPC gas quantity");
+    return BigInt(value);
+  };
+  const [balanceRaw, price] = await Promise.all([
+    ethRpcRequest<string>({
+      ...rpc,
+      method: "eth_getBalance",
+      params: [inputs.from, "latest"],
+    }),
+    ethRpcRequest<string>({ ...rpc, method: "eth_gasPrice", params: [] }),
+  ]);
+  const balance = quantity(balanceRaw);
+  const gasPrice = quantity(price);
+  if (gasPrice === 0n) throw new Error("Missing RPC gas price");
+  // Some providers reject estimateGas outright for an unfunded sender.
+  if (balance < 21000n * gasPrice) return "insufficient_gas";
+  const estimate = await ethRpcRequest<string>({
+    ...rpc,
+    method: "eth_estimateGas",
+    params: [
+      { from: inputs.from, to: inputs.to, data: inputs.data, value: "0x0" },
+    ],
+  });
+  const gas = quantity(estimate);
+  if (gas < 21000n) throw new Error("Invalid RPC gas estimate");
+  return balance >= gas * gasPrice ? "ready" : "insufficient_gas";
+}
+
 export async function fetchEvmBalance(inputs: {
   rpcUrl: string;
   timeoutMs: number;
@@ -894,6 +942,7 @@ export async function fetchErc20BalanceOf(inputs: {
   timeoutMs: number;
   tokenAddress: string;
   owner: string;
+  blockNumber?: bigint;
 }): Promise<bigint> {
   const tokenAddress = ethers.getAddress(inputs.tokenAddress);
   const owner = ethers.getAddress(inputs.owner);
@@ -903,7 +952,12 @@ export async function fetchErc20BalanceOf(inputs: {
     rpcUrl: inputs.rpcUrl,
     timeoutMs: inputs.timeoutMs,
     method: "eth_call",
-    params: [{ to: tokenAddress, data }, "latest"],
+    params: [
+      { to: tokenAddress, data },
+      inputs.blockNumber === undefined
+        ? "latest"
+        : rpcQuantity(inputs.blockNumber),
+    ],
   });
 
   const decoded = erc20Iface.decodeFunctionResult(

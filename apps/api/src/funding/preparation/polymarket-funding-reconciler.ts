@@ -21,6 +21,12 @@ import {
   type PolymarketFundingObservation,
 } from "./polymarket-funding-followup.js";
 import type { FundingPostconditionDriver } from "./postcondition-driver.js";
+import { isRawAmount } from "../domain/raw-amount.js";
+import { polymarketClobCollateralIsVisible } from "./polymarket-clob-collateral.js";
+import {
+  POLYMARKET_DIRECT_PUSD,
+  isPositiveUint256,
+} from "./polymarket-direct-pusd.js";
 
 type JsonRecord = Readonly<Record<string, JsonValue>>;
 type PolymarketFundingRuntimeObserver = (
@@ -28,8 +34,20 @@ type PolymarketFundingRuntimeObserver = (
     userId: string;
     signerAddress: string;
     depositWallet: string;
+    directTransfer?: boolean;
+    receiptBlockRaw?: string;
   }>,
 ) => Promise<PolymarketFundingObservation | null>;
+
+type PolymarketFundingPostconditionPlan =
+  | PolymarketFundingPlan
+  | Readonly<{
+      directTransfer: true;
+      depositWallet: string;
+      controllerAddress: string;
+      totalAmountRaw: string;
+      minimumReadyRaw: string;
+    }>;
 
 export type PolymarketFundingPostconditionTarget = Readonly<{
   operationId: string;
@@ -40,8 +58,8 @@ export type PolymarketFundingPostconditionTarget = Readonly<{
   /** Compatibility payload for injected tests; projection is fact-derived. */
   stepState?: "submitted" | "succeeded" | "recovery_required";
   binding: VenueAccountBinding;
-  plan: PolymarketFundingPlan;
-  before: PolymarketFundingObservation;
+  plan: PolymarketFundingPostconditionPlan;
+  before: PolymarketFundingObservation | null;
   destinationAsset: AssetRef;
   signerAddress: string;
   receiptRefCiphertext: string;
@@ -51,6 +69,8 @@ export type PolymarketFundingPostconditionTarget = Readonly<{
   blockHash: string | null;
   finalizedAt: Date;
   attributedPusdRaw: string;
+  receiptTransactionHash?: string;
+  directTransferEventIndex?: string;
 }>;
 
 function stringField(
@@ -94,6 +114,30 @@ function parseFundingPlan(value: unknown): PolymarketFundingPlan {
     signerUsdceAmountRaw: stringField(value, "signerUsdceAmountRaw"),
     usdceAmountRaw: stringField(value, "usdceAmountRaw"),
     calldata: stringField(value, "calldata"),
+  };
+}
+
+function parseDirectPlan(
+  metadata: JsonRecord,
+): PolymarketFundingPostconditionPlan {
+  const plan = metadata.fundingPlan;
+  if (
+    !isRecord(plan) ||
+    !isPositiveUint256(plan.totalAmountRaw) ||
+    !isPositiveUint256(metadata.minimumReadyRaw) ||
+    BigInt(metadata.minimumReadyRaw) < BigInt(plan.totalAmountRaw)
+  ) {
+    throw new FundingPersistenceError(
+      "quote_mismatch",
+      "Invalid direct pUSD funding evidence",
+    );
+  }
+  return {
+    directTransfer: true,
+    depositWallet: stringField(plan, "depositWallet"),
+    totalAmountRaw: plan.totalAmountRaw,
+    minimumReadyRaw: metadata.minimumReadyRaw,
+    controllerAddress: stringField(metadata, "depositControllerAddress"),
   };
 }
 
@@ -193,6 +237,8 @@ async function loadTarget(
     block_hash: string | null;
     finalized_at: Date;
     attributed_pusd_raw: string;
+    receipt_transaction_hash: string | null;
+    direct_transfer_event_index: string | null;
   }>(
     `
       select
@@ -211,7 +257,9 @@ async function loadTarget(
         receipt.ledger_height,
         receipt.block_hash,
         receipt.finalized_at,
-        receipt.evidence ->> 'attributedDestinationRaw' as attributed_pusd_raw
+        receipt.evidence ->> 'attributedDestinationRaw' as attributed_pusd_raw,
+        receipt.evidence ->> 'transactionHash' as receipt_transaction_hash,
+        receipt.evidence #>> '{destinationCreditTransfers,0,eventIndex}' as direct_transfer_event_index
       from funding_operations operation
       join funding_operation_steps step
         on step.operation_id = operation.id
@@ -234,8 +282,13 @@ async function loadTarget(
           'direct_external_handoff',
           'composite_route'
         )
-        and operation.support_metadata->>'preparationKind'
-          = 'polymarket_funding_router'
+        and (
+          operation.support_metadata->>'preparationKind' = 'polymarket_funding_router'
+          or (
+            operation.plan_kind = 'venue_preparation'
+            and operation.support_metadata->>'preparationKind' = $2
+          )
+        )
         and not exists (
           select 1
           from funding_observations observation
@@ -247,7 +300,7 @@ async function loadTarget(
       order by attempt.attempt_number desc
       limit 1
     `,
-    [operationId],
+    [operationId, POLYMARKET_DIRECT_PUSD],
   );
   const row = rows[0];
   if (!row) return null;
@@ -257,6 +310,7 @@ async function loadTarget(
   });
   if (!facts || deriveFundingLifecycle(facts).safety.terminal) return null;
   const metadata = row.support_metadata;
+  const direct = metadata.preparationKind === POLYMARKET_DIRECT_PUSD;
   const requested = row.requested_destination_amount;
   return {
     operationId: row.operation_id,
@@ -269,8 +323,10 @@ async function loadTarget(
         ? metadata.venueBinding
         : row.venue_binding_snapshot,
     ),
-    plan: parseFundingPlan(metadata.fundingPlan),
-    before: parseBefore(metadata.before),
+    plan: direct
+      ? parseDirectPlan(metadata)
+      : parseFundingPlan(metadata.fundingPlan),
+    before: direct ? null : parseBefore(metadata.before),
     destinationAsset: parseAsset(requested.asset),
     signerAddress: stringField(row.action_validation_result, "signerAddress"),
     receiptRefCiphertext: row.receipt_ref_ciphertext,
@@ -280,6 +336,12 @@ async function loadTarget(
     blockHash: row.block_hash,
     finalizedAt: row.finalized_at,
     attributedPusdRaw: row.attributed_pusd_raw,
+    ...(row.receipt_transaction_hash
+      ? { receiptTransactionHash: row.receipt_transaction_hash }
+      : {}),
+    ...(isRawAmount(row.direct_transfer_event_index)
+      ? { directTransferEventIndex: row.direct_transfer_event_index }
+      : {}),
   };
 }
 
@@ -306,6 +368,27 @@ async function persistSatisfiedPostcondition(
     [input.target.operationId],
   );
   if (!locked.rows[0]) return;
+  if ("directTransfer" in input.target.plan) {
+    // The receipt writer takes the same operation lock. Never apply the
+    // result of the RPC/CLOB read if the receipt was replaced meanwhile.
+    const stillCurrent = await client.query<{ found: boolean }>(
+      `select true as found
+         from funding_step_receipt_observations
+        where operation_id = $1 and attempt_id = $2 and step_id = $3
+          and status = 'finalized' and canonical and action_match
+          and ledger_height = $4 and block_hash = $5
+          and evidence ->> 'transactionHash' = $6`,
+      [
+        input.target.operationId,
+        input.target.attemptId,
+        input.target.stepId,
+        input.target.ledgerHeight,
+        input.target.blockHash,
+        input.transactionHash,
+      ],
+    );
+    if (!stillCurrent.rows[0]?.found) return;
+  }
   const currentFacts = await loadFundingLifecycleFactsForOperationInTransaction(
     client,
     { operationId: input.target.operationId, now: input.now },
@@ -336,13 +419,32 @@ async function persistSatisfiedPostcondition(
     metadata: {
       receiptAttemptId: input.target.attemptId,
       expectedDepositPusdRaw: input.expectedDepositPusdRaw,
-      routerNonceBefore: input.target.before.routerNonceRaw,
+      routerNonceBefore: input.target.before?.routerNonceRaw ?? null,
       routerNonceAfter: input.after.routerNonceRaw,
       depositPusdAfter: input.after.depositPusdRaw,
       clobPusdAfter: input.after.clobPusdRaw,
       checks: input.checks,
     },
   });
+  if ("directTransfer" in input.target.plan) {
+    const eventIndex = input.target.directTransferEventIndex;
+    if (!isRawAmount(eventIndex))
+      throw new FundingPersistenceError(
+        "quote_mismatch",
+        "Missing direct pUSD Transfer event",
+      );
+    // Attribute the source debit to the canonical Transfer log. This releases
+    // the source hold without counting the same internal credit as a deposit.
+    await allocateFundingObservationInTransaction(client, {
+      ...observationBase,
+      kind: "source_debit",
+      eventIndex,
+      metadata: {
+        receiptAttemptId: input.target.attemptId,
+        directPolymarketFunding: true,
+      },
+    });
+  }
   if (input.target.planKind === "direct_external_handoff") {
     await allocateFundingObservationInTransaction(client, {
       ...observationBase,
@@ -406,9 +508,9 @@ export class PolymarketFundingPostconditionDriver implements FundingPostconditio
         "Polymarket receipt key version is unavailable",
       );
     }
-    const transactionHash = this.codec.decrypt(target.receiptRefCiphertext);
+    const storedReference = this.codec.decrypt(target.receiptRefCiphertext);
     if (
-      this.codec.fingerprint(transactionHash) !== target.receiptRefLookupHmac
+      this.codec.fingerprint(storedReference) !== target.receiptRefLookupHmac
     ) {
       throw new FundingPersistenceError(
         "quote_mismatch",
@@ -418,22 +520,46 @@ export class PolymarketFundingPostconditionDriver implements FundingPostconditio
     if (!this.dependencies.observe) {
       throw new Error("Polymarket funding observer is unavailable");
     }
+    const plan = target.plan;
+    const direct = "directTransfer" in plan;
+    const transactionHash = direct
+      ? target.receiptTransactionHash
+      : storedReference;
+    if (
+      !transactionHash ||
+      (direct &&
+        (!/^0x[0-9a-f]{64}$/.test(transactionHash) ||
+          transactionHash !== storedReference.toLowerCase() ||
+          !isRawAmount(target.ledgerHeight) ||
+          !isRawAmount(target.directTransferEventIndex)))
+    ) {
+      throw new FundingPersistenceError(
+        "quote_mismatch",
+        "Invalid direct pUSD receipt reference",
+      );
+    }
     const after = await this.dependencies.observe({
       userId: target.userId,
-      signerAddress: target.signerAddress,
-      depositWallet: target.plan.depositWallet,
+      signerAddress: direct ? plan.controllerAddress : target.signerAddress,
+      depositWallet: plan.depositWallet,
+      ...(direct && target.ledgerHeight
+        ? { directTransfer: true, receiptBlockRaw: target.ledgerHeight }
+        : {}),
     });
-    const result = verifyPolymarketFundingPostconditions({
-      after,
-      before: target.before,
-      binding: target.binding,
-      canonicalRouterAddress: target.plan.routerAddress,
-      plan: target.plan,
-      receipt: "success",
-      attributedPusdRaw: target.attributedPusdRaw,
-    });
+    const result = direct
+      ? directPusdReadiness(target, plan, after)
+      : target.before &&
+        verifyPolymarketFundingPostconditions({
+          after,
+          before: target.before,
+          binding: target.binding,
+          canonicalRouterAddress: plan.routerAddress,
+          plan,
+          receipt: "success",
+          attributedPusdRaw: target.attributedPusdRaw,
+        });
     if (
-      result.status === "satisfied" &&
+      result?.status === "satisfied" &&
       result.expectedDepositPusdRaw &&
       after
     ) {
@@ -455,4 +581,35 @@ export class PolymarketFundingPostconditionDriver implements FundingPostconditio
     }
     return { postconditionsPolled: 1 };
   }
+}
+
+function directPusdReadiness(
+  target: PolymarketFundingPostconditionTarget,
+  plan: Extract<PolymarketFundingPostconditionPlan, { directTransfer: true }>,
+  after: PolymarketFundingObservation | null,
+) {
+  const expected = BigInt(plan.minimumReadyRaw);
+  const covers = (value: string | null | undefined) =>
+    isRawAmount(value) && BigInt(value) >= expected;
+  const checks = {
+    exactPusdAttributed: target.attributedPusdRaw === plan.totalAmountRaw,
+    targetBalanceObserved: covers(after?.depositPusdRaw),
+    clobVisible: polymarketClobCollateralIsVisible({
+      classified: {
+        collateralVisible: isRawAmount(after?.clobPusdRaw),
+        safeBalanceRaw: after?.clobPusdRaw ?? null,
+      },
+      observedWalletBalanceRaw: after?.depositPusdRaw ?? null,
+      signatureType: 3,
+      walletDeployed: true,
+      walletTopology: "deposit_wallet",
+    }),
+    observedAfterReceipt:
+      !!after && Date.parse(after.observedAt) >= target.finalizedAt.getTime(),
+  };
+  return {
+    status: Object.values(checks).every(Boolean) ? "satisfied" : "unavailable",
+    expectedDepositPusdRaw: plan.minimumReadyRaw,
+    checks,
+  };
 }

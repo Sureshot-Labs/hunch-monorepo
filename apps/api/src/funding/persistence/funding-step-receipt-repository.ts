@@ -46,6 +46,7 @@ export type FundingStepReceiptTarget = Readonly<{
   segmentId: string | null;
   attemptId: string;
   attemptStartedAt: Date;
+  directPusdBeforeBlockRaw?: string;
   stepKind:
     | "approval"
     | "transaction"
@@ -351,6 +352,12 @@ export async function listFundingStepReceiptTargets(
       segmentId: row.segment_id,
       attemptId: row.attempt_id,
       attemptStartedAt: row.attempt_started_at,
+      ...(isRawAmount(row.attempt_actual_costs?.directPusdBeforeBlockRaw)
+        ? {
+            directPusdBeforeBlockRaw:
+              row.attempt_actual_costs.directPusdBeforeBlockRaw,
+          }
+        : {}),
       verifiedSolanaSubmission: parseVerifiedSolanaSubmission(
         row.attempt_actual_costs?.verifiedSolanaSubmission,
       ),
@@ -1048,6 +1055,10 @@ export async function applyFundingStepReceiptEvidenceInTransaction(
             or (
               kind in ('source_debit', 'destination_credit')
               and $4 = 'transaction'
+            )
+            or (
+              kind = 'source_debit' and $4 = 'venue_preparation'
+              and metadata ->> 'directPolymarketFunding' = 'true'
             )
           )
           and metadata->>'receiptAttemptId' = $3

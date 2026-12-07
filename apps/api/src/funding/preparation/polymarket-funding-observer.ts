@@ -6,6 +6,7 @@ import { polymarketL2Request } from "../../services/polymarket-clob-l2.js";
 import { POLYMARKET_FUNDING_ROUTER_ABI } from "../../services/polymarket-funding-router.js";
 import {
   fetchErc20BalanceOf,
+  fetchEvmBlockNumber,
   fetchEvmCall,
 } from "../../services/polygon-rpc.js";
 import { fundingSidecarRuntimeConfig } from "../runtime/sidecar-runtime-config.js";
@@ -19,19 +20,21 @@ function raw(value: unknown): string | null {
     : null;
 }
 
-async function clobBalance(input: {
+async function loadClobCredential(input: {
   db: Pick<Pool, "query">;
-  encryptionKey: Buffer;
   userId: string;
   signerAddress: string;
-}): Promise<string | null> {
+  depositWallet: string;
+  directTransfer?: boolean;
+}) {
   const { rows } = await input.db.query<{
     api_key: string | null;
     api_secret_enc: string | null;
     api_passphrase_enc: string | null;
+    funder_address: string | null;
   }>(
     `
-      select api_key, api_secret_enc, api_passphrase_enc
+      select api_key, api_secret_enc, api_passphrase_enc, funder_address
       from user_venue_credentials
       where user_id = $1
         and venue = 'polymarket'
@@ -50,27 +53,63 @@ async function clobBalance(input: {
   if (
     !credential?.api_key ||
     !credential.api_secret_enc ||
-    !credential.api_passphrase_enc
+    !credential.api_passphrase_enc ||
+    (input.directTransfer &&
+      credential.funder_address?.toLowerCase() !==
+        input.depositWallet.toLowerCase())
   ) {
     return null;
   }
-  const response = await polymarketL2Request({
+  return {
+    apiKey: credential.api_key,
+    secret: credential.api_secret_enc,
+    passphrase: credential.api_passphrase_enc,
+  };
+}
+
+export async function hasDirectPusdClobCredential(
+  input: Omit<Parameters<typeof loadClobCredential>[0], "directTransfer">,
+): Promise<boolean> {
+  return (
+    (await loadClobCredential({ ...input, directTransfer: true })) !== null
+  );
+}
+
+async function clobBalance(
+  input: Parameters<typeof loadClobCredential>[0] & {
+    encryptionKey: Buffer;
+  },
+): Promise<string | null> {
+  const credential = await loadClobCredential(input);
+  if (!credential) return null;
+  const clob = {
     baseUrl: fundingSidecarRuntimeConfig.polymarketClobBase,
     timeoutMs: 10_000,
     address: input.signerAddress,
     creds: {
-      apiKey: credential.api_key,
+      apiKey: credential.apiKey,
       apiSecret: decryptCredentialsString(
-        credential.api_secret_enc,
+        credential.secret,
         input.encryptionKey,
       ),
       apiPassphrase: decryptCredentialsString(
-        credential.api_passphrase_enc,
+        credential.passphrase,
         input.encryptionKey,
       ),
     },
-    method: "GET",
-    requestPath: "/balance-allowance?asset_type=COLLATERAL&signature_type=3",
+    method: "GET" as const,
+  };
+  const params = "asset_type=COLLATERAL&signature_type=3";
+  if (input.directTransfer) {
+    const refreshed = await polymarketL2Request({
+      ...clob,
+      requestPath: `/balance-allowance/update?${params}`,
+    });
+    if (!refreshed.ok) return null;
+  }
+  const response = await polymarketL2Request({
+    ...clob,
+    requestPath: `/balance-allowance?${params}`,
   });
   if (
     !response.ok ||
@@ -88,38 +127,54 @@ export async function observePolymarketFundingRuntimeSidecar(input: {
   userId: string;
   signerAddress: string;
   depositWallet: string;
+  directTransfer?: boolean;
+  receiptBlockRaw?: string;
 }): Promise<PolymarketFundingObservation | null> {
   const routerAddress =
     fundingSidecarRuntimeConfig.polymarketFundingRouterAddress;
-  if (!routerAddress) return null;
+  if (!routerAddress && !input.directTransfer) return null;
   const rpc = {
     rpcUrl: fundingSidecarRuntimeConfig.polygonRpcUrl,
     timeoutMs: fundingSidecarRuntimeConfig.polygonRpcTimeoutMs,
   };
   try {
+    const blockNumber = input.directTransfer
+      ? await fetchEvmBlockNumber({ ...rpc, maxAttempts: 1, bypassCache: true })
+      : undefined;
+    if (
+      blockNumber !== undefined &&
+      (!input.receiptBlockRaw || blockNumber < BigInt(input.receiptBlockRaw))
+    )
+      return null;
     const [depositPusdRaw, nonceResult, clobPusdRaw] = await Promise.all([
       fetchErc20BalanceOf({
         ...rpc,
         tokenAddress: fundingSidecarRuntimeConfig.polymarketPusdAddress,
         owner: input.depositWallet,
+        ...(blockNumber !== undefined ? { blockNumber } : {}),
       }),
-      fetchEvmCall({
-        ...rpc,
-        to: routerAddress,
-        data: fundingRouterInterface.encodeFunctionData("fundingNonce", [
-          input.signerAddress,
-        ]),
-      }),
+      input.directTransfer
+        ? null
+        : fetchEvmCall({
+            ...rpc,
+            to: routerAddress,
+            data: fundingRouterInterface.encodeFunctionData("fundingNonce", [
+              input.signerAddress,
+            ]),
+          }),
       clobBalance(input).catch(() => null),
     ]);
-    const decoded = fundingRouterInterface.decodeFunctionResult(
-      "fundingNonce",
-      nonceResult,
-    ) as unknown;
+    const decoded =
+      nonceResult === null
+        ? null
+        : (fundingRouterInterface.decodeFunctionResult(
+            "fundingNonce",
+            nonceResult,
+          ) as unknown);
     const nonce = Array.isArray(decoded) ? decoded[0] : null;
-    if (typeof nonce !== "bigint") return null;
+    if (!input.directTransfer && typeof nonce !== "bigint") return null;
     return {
-      routerNonceRaw: nonce.toString(),
+      routerNonceRaw: typeof nonce === "bigint" ? nonce.toString() : null,
       depositPusdRaw: depositPusdRaw.toString(),
       clobPusdRaw,
       observedAt: new Date().toISOString(),

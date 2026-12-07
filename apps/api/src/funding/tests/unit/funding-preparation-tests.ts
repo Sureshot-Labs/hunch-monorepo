@@ -24,6 +24,7 @@ import {
   PolymarketWalletPreparationAdapter,
 } from "../../preparation/polymarket-adapter.js";
 import { OwnerBoundPositionActionExecutor } from "../../preparation/position-action-executor.js";
+import { directPusdDestination } from "../../preparation/polymarket-direct-pusd-destination.js";
 import {
   derivePolymarketBeaconDepositWallet,
   derivePolymarketUupsDepositWallet,
@@ -389,6 +390,101 @@ await test("Polymarket Receive does not require trading connection or Router app
       assert.deepEqual(inspected.requiredActions, []);
       assert.deepEqual(inspected.reasonCodes, []);
     }
+  }
+});
+
+await test("Direct pUSD alone can ignore Router checks; ordinary BUY, CLOB, and exchange checks are preserved", async () => {
+  const exactBinding = binding("polymarket");
+  const input = preparationInput(exactBinding, "buy", "standard");
+  const unavailable = {
+    status: "unavailable",
+    reasonCode: "binding_not_ready",
+    postcondition: null,
+  } as const;
+  const adapter = new PolymarketWalletPreparationAdapter(
+    async () =>
+      facts({
+        exactBinding,
+        purpose: "buy",
+        marketClass: "standard",
+        topology: "deposit_wallet",
+        checkIds: polymarketCheckIds,
+        overrides: {
+          funding_router_ready: unavailable,
+          funding_router_signer_usdce_allowance: unavailable,
+        },
+      }),
+    () => NOW,
+  );
+  const preparation = await adapter.inspect(input);
+  assert.equal(preparation.status, "unavailable");
+  const asset = exactBinding.settlementLocation.asset;
+  const balance = { asset, raw: "0" };
+  const fact = {
+    venueId: "polymarket" as const,
+    destinationLocationPatternId: "test",
+    collateralValuation: null,
+    target: {
+      kind: "owned_location" as const,
+      location: exactBinding.settlementLocation,
+    },
+    requiredAsset: asset,
+    networkLabel: "Polygon",
+    sourcePlanningEvidence: null,
+    preparation,
+    bindingOption: {
+      venueBindingOptionId: "binding_option_fixture",
+      safeLabel: preparation.safeLabel,
+      readinessClass: preparation.readinessClass,
+      preparationPurpose: preparation.purpose,
+      marketClass: preparation.marketClass,
+      topology: preparation.topology,
+      inspectionRevision: preparation.inspectionRevision,
+      selectable: false,
+      reasonCodes: preparation.reasonCodes,
+    },
+    spendability: {
+      observedAmount: balance,
+      availableAmount: balance,
+      lockedRaw: "0",
+      reservedRaw: "0",
+      submittedDebitRaw: "0",
+      revision: "fixture",
+      asOf: preparation.inspectedAt,
+      expiresAt: preparation.expiresAt,
+    },
+  };
+  const eligible = directPusdDestination(fact);
+  assert.equal(eligible?.preparation.status, "ready");
+  assert.equal(
+    eligible?.preparation.inspectionRevision,
+    preparation.inspectionRevision,
+    "the old destinationOptionId remains usable when the source route changes",
+  );
+  for (const checkId of [
+    "clob_collateral_visible",
+    "erc20_exchange_allowance",
+    "binding_owned",
+    "wallet_deployed",
+  ]) {
+    assert.equal(
+      directPusdDestination({
+        ...fact,
+        preparation: {
+          ...preparation,
+          evidence: {
+            ...preparation.evidence,
+            checks: preparation.evidence.checks.map((check) =>
+              check.checkId === checkId
+                ? { ...check, status: "unavailable" }
+                : check,
+            ),
+          },
+        },
+      }),
+      null,
+      checkId,
+    );
   }
 });
 

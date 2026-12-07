@@ -73,6 +73,8 @@ export type FundingSourcePlanningResult = Readonly<{
 }>;
 
 export type FundingPlannerDependencies = Readonly<{
+  /** Only the isolated same-token route bypasses the cross-route refill floor. */
+  exactTradeShortfall?: boolean;
   listDestinations(
     input: Readonly<{
       accountId: string;
@@ -961,7 +963,8 @@ export class FundingPlanner {
       targetRequirement: amount,
       availableNow,
       minimumExecutableDestination:
-        input.request.purpose === "trade_shortfall"
+        input.request.purpose === "trade_shortfall" &&
+        !this.dependencies.exactTradeShortfall
           ? minimumExecutableDestination(selected, input.policy)
           : null,
       selectionReason,
