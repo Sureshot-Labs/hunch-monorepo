@@ -1,4 +1,13 @@
 import assert from "node:assert/strict";
+import {
+  MOON_FOCUS_NEWS_INDEX,
+  moonEvidenceDocKey,
+  moonEvidenceEmbeddingKey,
+  moonEvidenceRevisionKeys,
+  moonEvidenceUrlKey,
+  moonFocusedEvidenceId,
+  selectMoonEvidenceRevision,
+} from "./lib/moonshot-evidence-keys.js";
 import { createHash } from "node:crypto";
 import Fastify from "fastify";
 import swagger from "@fastify/swagger";
@@ -90,6 +99,7 @@ import {
   readMoonLink,
 } from "./services/moonshots-link.js";
 import {
+  collectMoonRetrieval,
   confirmedPreviousMoonIdeas,
   mergeMoonSourceCandidates,
   reconcilePreviousMoonIdeas,
@@ -103,6 +113,14 @@ import {
   retrievalIdeas,
 } from "./services/moonshots-retrieval.js";
 import {
+  buildMoonshotSearchSeeds,
+  moonshotSearchNodeId,
+  moonshotSearchPrompt,
+  moonshotSearchSlots,
+  readMoonshotSearchNode,
+  readMoonshotSearchTargets,
+} from "./services/moonshots-search-target.js";
+import {
   collectMoonReroutes,
   moonRerouteParkingReason,
   moonRerouteQuoteProbe,
@@ -112,7 +130,11 @@ import {
   selectMoonRerouteWake,
 } from "./services/moonshots-reroute.js";
 import { DEFAULT_JEV_MODEL } from "./lib/jev-model-identity.js";
-import { LEGACY_EMBEDDING_GENERATION } from "@hunch/embeddings";
+import {
+  embeddingCachePrefix,
+  embeddingVectorBuffer,
+  LEGACY_EMBEDDING_GENERATION,
+} from "@hunch/embeddings";
 import {
   moonDepthKey,
   moonTopRejection,
@@ -473,6 +495,35 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
     first.selected.map((n) => n.key),
     ["0", "1", "9", "8"],
   );
+  const burst = new Set(["0", "1", "2", "3", "4"]);
+  const newBatch = selectMoonReverseNews(news, "G", null, undefined, burst);
+  assert.equal(newBatch.freshBatch, true);
+  assert.deepEqual(
+    newBatch.selected.map((n) => n.key),
+    ["0", "1", "2", "9"],
+  );
+  const delayed = [...news, { ...close, key: "late-vector" }];
+  const nextFresh = selectMoonReverseNews(
+    delayed,
+    "G",
+    newBatch.advance(["0", "1", "2", "9"]),
+    undefined,
+    new Set([...burst, "late-vector"]),
+  );
+  assert.deepEqual(
+    nextFresh.selected.map((n) => n.key),
+    ["3", "4", "late-vector", "8"],
+  );
+  const differentCopy = new Map([
+    ["0", "shared"],
+    ["1", "shared"],
+    ["2", "shared"],
+    ["3", "shared"],
+  ]);
+  assert.equal(
+    selectMoonReverseNews(news, "G", null, differentCopy, burst).freshBatch,
+    false,
+  );
   const second = selectMoonReverseNews(
     [{ ...close, key: "new" }, ...news],
     "G",
@@ -542,6 +593,43 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
   const retryRun = selectMoonReverseNews(news, "G", scheduled);
   assert.equal(retryRun.selected.at(-1)?.key, "0");
   assert.equal(retryRun.selected.length, 4);
+  const burstRetry = selectMoonReverseNews(
+    news,
+    "G",
+    scheduled,
+    undefined,
+    new Set(["2", "3", "4"]),
+  );
+  assert.equal(burstRetry.freshBatch, true);
+  assert.deepEqual(
+    burstRetry.selected.map((n) => n.key),
+    ["2", "3", "4", "0"],
+  );
+  assert.equal(burstRetry.advance(["2", "3", "4"]).retry?.[0]?.key, "0");
+  const withArchive = new Set(["8", "9"]);
+  const retryFirst = selectMoonReverseNews(
+    news,
+    "G",
+    scheduled,
+    undefined,
+    new Set(["2", "3", "4"]),
+    withArchive,
+  );
+  assert.equal(retryFirst.archiveOpportunity, false);
+  const archiveNext = selectMoonReverseNews(
+    news,
+    "G",
+    retryFirst.advance(["0", "2", "3", "4"], new Set(), new Set(["0"])),
+    undefined,
+    new Set(["5", "6", "7"]),
+    withArchive,
+  );
+  assert.equal(archiveNext.archiveOpportunity, true);
+  assert.deepEqual(
+    archiveNext.selected.map((n) => n.key),
+    ["5", "6", "7", "9"],
+  );
+  assert.equal(archiveNext.advance(["5", "6", "7", "9"]).retry?.[0]?.key, "0");
   assert.equal(retryRun.advance(["0"], new Set(["0"])).retry?.length, 0);
   assert.equal(retryRun.advance([]).retry?.[0]?.key, "0");
   const outsideBand = retryRun.advance(["0"], new Set(), new Set(["0"]));
@@ -1728,6 +1816,184 @@ assert.equal(
   moonCandidate({ ...nativeRow, pm_accepting_orders: false }, now),
   null,
 );
+{
+  const row = (market: string, side: "YES" | "NO", overrides = {}) => ({
+    ...nativeRow,
+    title: "Test contract with exact condition",
+    description:
+      "This market will resolve to Yes if Acme files for a merger by June 30, 2027.",
+    event_id: "polymarket:42",
+    event_title: "Acme merger",
+    id: "polymarket:" + market,
+    side,
+    token_id: market + (side === "YES" ? "1" : "2"),
+    metadata: {
+      polymarketProtocol: resolvePolymarketMarketAssets({
+        version: "v1",
+        conditionId: "0x" + "1".repeat(64),
+        clobTokenIds: [market + "1", market + "2"],
+        outcomes: ["Yes", "No"],
+      }),
+    },
+    best_bid: "0.019",
+    best_ask: "0.02",
+    quote_at: iso(now),
+    pm_accepting_orders: true,
+    ...overrides,
+  });
+  const yes = row("161", "YES"),
+    no = row("161", "NO");
+  const later = row("162", "NO", { event_id: "polymarket:43" });
+  const sides = [yes, no, later].flatMap((raw) => {
+    const c = moonCandidate(raw, now);
+    return c
+      ? [{ card: c.card, quote: moonQuote(raw, c.card.quote.asOf) }]
+      : [];
+  });
+  const covered = { ...idea, card: sides[0].card };
+  assert.deepEqual(
+    buildMoonshotSearchSeeds([sides[0]], [covered], [covered], now),
+    [],
+  );
+  const seeds = buildMoonshotSearchSeeds(sides, [covered], [covered], now);
+  assert.deepEqual(
+    seeds.map((x) => [x.marketId, x.side]),
+    [
+      ["polymarket:161", "NO"],
+      ["polymarket:162", "NO"],
+    ],
+  );
+  const packed = JSON.stringify({ written: now, searchSeeds: seeds });
+  const repo = {
+    marketCards: async (ids: string[]) => {
+      assert.deepEqual(ids, ["polymarket:161", "polymarket:162"]);
+      return [yes, no, later];
+    },
+  };
+  const targets = await readMoonshotSearchTargets(packed, repo, now, 3);
+  assert.equal(targets[0].rules, no.description);
+  assert.equal(targets[0].cutoff, "2027-07-01T00:00:00.000Z");
+  assert.equal(targets[0].side, "NO");
+  assert.equal(
+    (
+      await readMoonshotSearchTargets(
+        packed,
+        repo,
+        now,
+        1,
+        new Set(),
+        new Set([no.id]),
+      )
+    )[0]?.marketId,
+    later.id,
+  );
+  const reject = {
+    marketCards: async () => [
+      row("161", "NO", { best_ask: "0.08" }),
+      row("162", "NO", {
+        event_id: "polymarket:43",
+        pm_accepting_orders: false,
+      }),
+    ],
+  };
+  assert.deepEqual(await readMoonshotSearchTargets(packed, reject, now, 3), []);
+  assert.deepEqual(
+    await readMoonshotSearchTargets(packed, repo, now + 2 * IDEAS_MS, 3),
+    [],
+  );
+  assert.deepEqual(
+    await readMoonshotSearchTargets("invalid", repo, now, 3),
+    [],
+  );
+  assert.deepEqual(
+    [15, 16, 32, 48, 96].map(moonshotSearchSlots),
+    [0, 1, 2, 3, 3],
+  );
+  const prompt = moonshotSearchPrompt(targets[0], 10);
+  assert.ok(prompt.includes(no.description));
+  assert.ok(prompt.includes('"side":"NO"'));
+  assert.match(prompt, /NO_EVIDENCE/);
+  const nodeId = moonshotSearchNodeId(no.id, "NO");
+  assert.deepEqual(readMoonshotSearchNode(nodeId), {
+    marketId: no.id,
+    side: "NO",
+  });
+  assert.equal(readMoonshotSearchNode("ordinary:node"), null);
+  // Focused news can reach the exact side even with an empty KNN result
+  // and a market outside the volume page and the map.
+  const generation = LEGACY_EMBEDDING_GENERATION;
+  const vector = [1, ...Array(generation.dimensions - 1).fill(0)];
+  const f = {
+    ...facts[0],
+    sourceUrl: facts[0].url,
+    nodeId,
+    confirmation: "confirmed",
+    capturedAt: iso(now - 1000),
+  };
+  const publicId = "exact-source";
+  const focusId = moonFocusedEvidenceId(publicId);
+  const focusVersion = JSON.stringify({ id: focusId, run: 2 });
+  const olderPublicVersion = JSON.stringify({ id: publicId, run: 1 });
+  const publicCorrection = JSON.stringify({ id: publicId, run: 3 });
+  assert.notEqual(moonEvidenceDocKey(focusId), moonEvidenceDocKey(publicId));
+  assert.notEqual(
+    moonEvidenceEmbeddingKey("prefix", focusId),
+    moonEvidenceEmbeddingKey("prefix", publicId),
+  );
+  assert.notEqual(
+    moonEvidenceUrlKey(focusId, f.sourceUrl),
+    moonEvidenceUrlKey(publicId, f.sourceUrl),
+  );
+  assert.equal(moonEvidenceRevisionKeys(publicId, f.sourceUrl).length, 1);
+  assert.equal(
+    selectMoonEvidenceRevision([focusVersion, olderPublicVersion]),
+    focusVersion,
+  );
+  assert.equal(
+    selectMoonEvidenceRevision([focusVersion, publicCorrection]),
+    publicCorrection,
+  );
+  const routed = await collectMoonRetrieval(
+    {
+      get: async () => null,
+      mGet: async (keys) =>
+        keys.map((k) =>
+          k === moonEvidenceDocKey(focusId)
+            ? JSON.stringify(f)
+            : k ===
+                moonEvidenceEmbeddingKey(
+                  embeddingCachePrefix(generation),
+                  focusId,
+                )
+              ? JSON.stringify(vector)
+              : k === moonEvidenceUrlKey(focusId, f.sourceUrl)
+                ? focusVersion
+                : k === moonEvidenceUrlKey(publicId, f.sourceUrl)
+                  ? olderPublicVersion
+                  : null,
+        ),
+      newsPage: async (key) =>
+        key === MOON_FOCUS_NEWS_INDEX ? [[focusId], []] : [[], []],
+      marketVectors: async (keys) =>
+        keys.map(() => embeddingVectorBuffer(vector, generation)),
+      relatedPolymarket: async () => [],
+    },
+    {
+      query: async () => [],
+      marketCards: async (ids: string[]) => {
+        assert.deepEqual(ids, [no.id]);
+        return [yes, no];
+      },
+    },
+    null,
+    now,
+  );
+  assert.deepEqual(
+    routed.ideas.map((i) => [i.card.market.marketId, i.card.selection.side]),
+    [[no.id, "NO"]],
+  );
+  assert.ok(routed.ideas.every((i) => !("link" in i)));
+}
 for (const flag of [null, undefined])
   assert.equal(
     moonCandidate({ ...nativeRow, pm_accepting_orders: flag }, now)
@@ -3263,10 +3529,25 @@ for (const [b, r] of [
 ] as const)
   assert.equal((check(b) as { rejected: string }).rejected, r);
 const thin = raw("0.024", "0.025", "2500");
-assert.deepEqual(check(thin), {
+const oldThin = {
   rejected: "entry_depth",
   depth: { entryDepthUsd: "62.50000000", exitDepthUsd: "60.00000000" },
-});
+};
+assert.equal(
+  parseMoonEvidence(
+    JSON.stringify({ ...good, result: oldThin }),
+    "123",
+    now,
+    BOOK_MS,
+  ),
+  null,
+);
+const small = check(thin);
+assert.ok("liquidity" in small);
+assert.equal(small.liquidity.buy25Average, "0.02500000");
+assert.equal(small.liquidity.immediateExit25Usd, "24.00000000");
+assert.equal(small.liquidity.buy100Average, undefined);
+assert.equal(small.liquidity.immediateExitUsd, undefined);
 assert.deepEqual(evidence("123", thin)?.result, check(thin));
 assert.deepEqual(check({ ...bk, bids: [{ price: "0.028", size: "100" }] }), {
   rejected: "exit_depth",
@@ -3279,6 +3560,12 @@ assert.deepEqual(check(raw("0.018", "0.03")), {
 assert.deepEqual(check({ ...thin, bids: [] }), { rejected: "one_sided" });
 assert.deepEqual(check(raw("0.03", "0.02")), { rejected: "invalid_book" });
 assert.ok("liquidity" in check(raw("0.025", "0.03", "4000"))); // $100 bid depth exactly
+assert.ok("liquidity" in check(raw("0.025", "0.03", "1000"))); // $25 bid depth exactly
+assert.equal(
+  (check(raw("0.025", "0.03", "999.99999999")) as { rejected: string })
+    .rejected,
+  "exit_depth",
+);
 for (const b of [
   raw("0.0048", "0.005"),
   raw("0.048", "0.05"),
@@ -3480,6 +3767,49 @@ assert.equal(
   "checking",
 );
 assert.equal(snap.items.length, 1);
+assert.deepEqual(snap.watchItems, []);
+const watch = makeMoonSnapshot(
+  [idea],
+  new Map(),
+  live,
+  [JSON.stringify(dec)],
+  now,
+  now,
+  1,
+);
+assert.equal(watch.items.length, 0);
+assert.equal(watch.watchItems?.[0]?.availability, "watch_only");
+assert.equal(watch.watchItems?.[0]?.watchReason, "book_unavailable");
+assert.equal(
+  watch.watchItems?.some((i) => "liquidity" in i),
+  false,
+);
+for (const d of [
+  null,
+  "invalid JSON",
+  JSON.stringify({ ...dec, action: "skip" }),
+]) {
+  assert.deepEqual(
+    makeMoonSnapshot([idea], new Map(), live, [d], now, now, 1).watchItems,
+    [],
+  );
+}
+assert.equal(
+  readableSnapshot(JSON.stringify(snap), now + 61_000).watchItems?.[0]?.id,
+  snap.items[0].id,
+);
+assert.deepEqual(
+  makeMoonSnapshot(
+    [idea],
+    new Map(),
+    new Map([[identity(revised), revised]]),
+    [JSON.stringify(dec)],
+    now,
+    now,
+    1,
+  ).watchItems,
+  [],
+);
 assert.equal(snap.items[0]?.reason.sources[0]?.url, facts[0]?.url);
 assert.equal(
   makeMoonSnapshot([idea], books, new Map(), [JSON.stringify(dec)], now, now, 1)
@@ -3739,24 +4069,20 @@ await app.register(swagger, {
 let reads = 0;
 await app.register(
   createMoonshotsRoutes(async () => {
-    if (reads++ === 0) return snap;
-    if (reads === 2)
+    if (reads++ === 0) {
+      const proof = evidence("123", thin);
+      assert.ok(proof);
       return makeMoonSnapshot(
-        [],
-        new Map(),
-        new Map(),
-        [],
+        [idea],
+        new Map([["123", proof]]),
+        live,
+        [JSON.stringify(dec)],
         now,
         now,
-        0,
-        0,
-        0,
-        0,
-        0,
-        false,
-        new Set(),
-        { catalog_warming: 1 },
+        1,
       );
+    }
+    if (reads === 2) return watch;
     if (reads === 3)
       return makeMoonSnapshot([], new Map(), new Map(), [], now, now, 0);
     throw Error();
@@ -3768,11 +4094,18 @@ const ok = await app.inject("/discovery/moonshots");
 assert.equal(ok.statusCode, 200);
 assert.equal(ok.json().items.length, 1);
 assert.equal(ok.json().status, "ready");
+assert.equal(ok.json().items[0].liquidity.ask, "0.02500000");
+assert.equal(ok.json().items[0].liquidity.bid, "0.02400000");
+assert.equal(ok.json().items[0].liquidity.observedAt, iso(now));
+assert.equal(ok.json().items[0].liquidity.buy25Average, "0.02500000");
+assert.equal(ok.json().items[0].liquidity.buy100Average, undefined);
 for (const status of ["checking", "no_qualifying_picks"]) {
   const res = await app.inject("/discovery/moonshots");
   assert.equal(res.statusCode, 200);
   assert.equal(res.json().status, status);
   assert.deepEqual(res.json().items, []);
+  if (status === "checking")
+    assert.equal(res.json().watchItems[0].availability, "watch_only");
 }
 const err = await app.inject("/discovery/moonshots");
 assert.equal(err.statusCode, 503);
