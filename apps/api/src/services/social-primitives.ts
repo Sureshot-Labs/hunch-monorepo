@@ -56,7 +56,14 @@ export type SocialCursor = {
   version: 1;
   scope: string;
   timestamp: string;
-  kind: "thesis" | "hunch" | "curated" | "comment" | "user" | "report";
+  kind:
+    | "thesis"
+    | "hunch"
+    | "curated"
+    | "comment"
+    | "user"
+    | "report"
+    | "trade";
   id: string;
   asOf?: string;
   paperVisibility?: string;
@@ -146,9 +153,15 @@ export function decodeSocialCursor(
         (typeof value.asOf !== "string" ||
           !Number.isFinite(Date.parse(value.asOf)) ||
           new Date(value.asOf).toISOString() !== value.asOf)) ||
-      !["thesis", "hunch", "curated", "comment", "user", "report"].includes(
-        value.kind,
-      ) ||
+      ![
+        "thesis",
+        "hunch",
+        "curated",
+        "comment",
+        "user",
+        "report",
+        "trade",
+      ].includes(value.kind) ||
       !/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/.test(
         value.timestamp,
       ) ||

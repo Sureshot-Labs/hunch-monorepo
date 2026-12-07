@@ -93,6 +93,33 @@ export const socialProfilesResponse = z.object({
   items: z.array(socialProfileSchema),
   nextCursor: z.string().nullable(),
 });
+export const socialProfileTradesQuery = z.object({
+  cursor: z.string().min(1).max(512).optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+});
+export const socialProfileTradesResponse = z.object({
+  items: z.array(
+    z.object({
+      id: z.guid(),
+      venue: z.enum(["polymarket", "limitless"]),
+      marketId: z.string(),
+      eventId: z.string().nullable(),
+      marketTitle: z.string(),
+      tokenId: z.string(),
+      outcomeSide: z.enum(["YES", "NO"]),
+      outcomeLabel: z.string(),
+      side: z.enum(["BUY", "SELL"]),
+      price: decimal,
+      shares: decimal,
+      executedAt: timestamp,
+    }),
+  ),
+  nextCursor: z.string().nullable(),
+  coverage: z.object({
+    status: z.literal("partial"),
+    basis: z.literal("detected_executions"),
+  }),
+});
 export const socialHandleResponse = z.object({
   handle: z.string(),
   available: z.boolean(),

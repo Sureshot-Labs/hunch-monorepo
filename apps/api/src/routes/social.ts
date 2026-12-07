@@ -14,6 +14,7 @@ import {
   SocialPolicyUnavailableError,
 } from "../services/social-policy.js";
 import { SocialError } from "../services/social-primitives.js";
+import { listSocialProfileTrades } from "../services/social-profile-trades.js";
 
 const errors = {
   400: schema.socialErrorSchema,
@@ -207,6 +208,24 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request) =>
       service.getProfile(request.user?.id ?? null, request.params.id),
+  );
+  typed.get(
+    "/social/users/:id/trades",
+    {
+      preHandler: optional,
+      schema: {
+        params: schema.socialIdParams,
+        querystring: schema.socialProfileTradesQuery,
+        response: { 200: schema.socialProfileTradesResponse, ...errors },
+      },
+    },
+    async (request) =>
+      listSocialProfileTrades(
+        pool,
+        request.user?.id ?? null,
+        request.params.id,
+        request.query,
+      ),
   );
   for (const kind of ["followers", "following"] as const)
     typed.get(
