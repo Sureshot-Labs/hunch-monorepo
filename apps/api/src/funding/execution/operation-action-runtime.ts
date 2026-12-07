@@ -1,5 +1,13 @@
 import { tx, type Pool } from "@hunch/infra";
 import { PublicKey } from "@solana/web3.js";
+import {
+  fetchEvmFinalizedBlockNumber,
+  inspectEvmTransactionGas,
+} from "../../services/polygon-rpc.js";
+import { POLYMARKET_DIRECT_PUSD } from "../preparation/polymarket-direct-pusd.js";
+import { recoverDirectPusdFundingReference } from "./polymarket-direct-pusd-recovery.js";
+import { hasDirectPusdClobCredential } from "../preparation/polymarket-funding-observer.js";
+import { fundingSidecarRuntimeConfig } from "../runtime/sidecar-runtime-config.js";
 import { createSolanaRpcConnection } from "../../services/rpc-client-factory.js";
 import {
   parseSolanaSigningContext,
@@ -379,6 +387,68 @@ export class FundingOperationActionRuntime {
         ? undefined
         : step.payerRequirement,
     );
+    let directPusdBeforeBlockRaw: string | undefined;
+    if (step.actionValidationResult.validatorId === POLYMARKET_DIRECT_PUSD) {
+      if (
+        action.kind !== "evm_transaction" ||
+        execution.executionMode !== "web_client" ||
+        execution.payerRequirement !== "user" ||
+        execution.controllerProfile.source !== "external"
+      ) {
+        throw new FundingPersistenceError(
+          "quote_mismatch",
+          "Invalid direct pUSD wallet action",
+        );
+      }
+      const rpc = {
+        rpcUrl: fundingSidecarRuntimeConfig.polygonRpcUrl,
+        timeoutMs: Math.min(
+          fundingSidecarRuntimeConfig.polygonRpcTimeoutMs,
+          1500,
+        ),
+      };
+      const { depositControllerAddress } = operation.supportMetadata;
+      const { expectedDestinationAddress } = step.actionValidationResult;
+      const [gas, credentialReady] = await Promise.all([
+        inspectEvmTransactionGas({
+          ...rpc,
+          from: execution.controllerProfile.address,
+          to: action.to,
+          data: action.data,
+        }).catch(() => null),
+        typeof depositControllerAddress === "string" &&
+          typeof expectedDestinationAddress === "string" &&
+          hasDirectPusdClobCredential({
+            db: this.db,
+            userId,
+            signerAddress: depositControllerAddress,
+            depositWallet: expectedDestinationAddress,
+          }),
+      ]);
+      if (!credentialReady)
+        throw new FundingPersistenceError(
+          "quote_invalidated",
+          "The selected Polymarket Deposit Wallet must be connected again",
+        );
+      if (gas !== "ready") {
+        throw new FundingPersistenceError(
+          "quote_invalidated",
+          gas === null
+            ? "Unable to verify Polygon gas; refresh the quote"
+            : "Connected wallet needs POL to confirm the pUSD transfer",
+        );
+      }
+      const block = await fetchEvmFinalizedBlockNumber({
+        ...rpc,
+        maxAttempts: 1,
+      }).catch(() => null);
+      if (block === null)
+        throw new FundingPersistenceError(
+          "quote_invalidated",
+          "Unable to verify Polygon head",
+        );
+      directPusdBeforeBlockRaw = block.toString();
+    }
     // Bind a server-observed lifetime BEFORE signing. A delayed registration
     // can then be reconciled even if the wallet dialog outlives this blockhash.
     let solanaSigningContext: SolanaSigningContext | undefined;
@@ -614,6 +684,9 @@ export class FundingOperationActionRuntime {
           canonicalActionFingerprint: fingerprint,
           executorId: step.executorId,
           solanaSigningContext,
+          ...(directPusdBeforeBlockRaw !== undefined
+            ? { directPusdBeforeBlockRaw }
+            : {}),
           ...(input.submissionProtocols?.solana === 1 &&
           solanaSigningContext &&
           execution.executionMode === "web_client"
@@ -658,7 +731,11 @@ export class FundingOperationActionRuntime {
       const embeddedSubmission = storedEmbeddedSubmission
         ? { version: 1 as const, expiresAt: storedEmbeddedSubmission.expiresAt }
         : undefined;
-      if (safeSubmission || embeddedSubmission) {
+      if (
+        safeSubmission ||
+        embeddedSubmission ||
+        directPusdBeforeBlockRaw !== undefined
+      ) {
         await wakeFundingReconciliationInTransaction(client, {
           operationId: input.operationId,
           dueAt: durableStart.attempt.startedAt,
@@ -734,6 +811,8 @@ export class FundingOperationActionRuntime {
         "this endpoint accepts only committed transaction or relayer reports",
       );
     }
+    const directPusd =
+      step.actionValidationResult.validatorId === POLYMARKET_DIRECT_PUSD;
     const report = normalizeFundingActionReport(input);
     const mayHaveBroadcast =
       report.outcome === "submitted" || report.outcome === "ambiguous";
@@ -793,14 +872,56 @@ export class FundingOperationActionRuntime {
       lookupHmacKey: lookupKey,
       keyVersion,
     });
-    const normalizedReference = input.transactionReference
+    let normalizedReference = input.transactionReference
       ? normalizePolymarketDepositWalletTransactionReference(
           action,
           step.actionValidationResult,
           input.transactionReference,
         )
       : null;
+    let durableOutcome = report.outcome;
+    let directPusdHintHmac: string | null = null;
+    if (directPusd && normalizedReference !== null) {
+      const hash = normalizedReference.reference;
+      // The wallet provider's hash may still be pending or be replaced. Store
+      // it as a locator, not as the immutable chain transaction reference.
+      normalizedReference = /^0x[0-9a-f]{64}$/.test(hash)
+        ? { kind: "provider_receipt", reference: hash }
+        : null;
+      if (normalizedReference) directPusdHintHmac = codec.fingerprint(hash);
+      durableOutcome = "ambiguous";
+    }
+    // Both clients use a bare cancelled report for an explicit wallet rejection
+    // before dispatch, and ambiguous for a lost/uncertain result. A generic
+    // failure after prepare cannot establish that the wallet was never called.
+    // The attempt lock prevents a negative report from undoing prior evidence.
+    if (
+      directPusd &&
+      (report.outcome === "failed" ||
+        (report.outcome === "cancelled" && input.failureCode !== null))
+    ) {
+      durableOutcome = "ambiguous";
+    }
     const reference = normalizedReference?.reference ?? null;
+    if (
+      directPusdHintHmac &&
+      reference &&
+      input.signedTransaction === undefined &&
+      (await recoverDirectPusdFundingReference(
+        this.db,
+        input.operationId,
+        codec,
+        new Date(),
+        {
+          userId,
+          stepId: input.stepId,
+          attemptId: input.attemptId,
+          hash: reference,
+        },
+      ))
+    ) {
+      return { accepted: true, stepState: "submitted" };
+    }
     let signedSubmission = null;
     if (input.signedTransaction !== undefined) {
       const signer = step.actionValidationResult.signerAddress;
@@ -906,12 +1027,17 @@ export class FundingOperationActionRuntime {
       }
     }
     const actualCosts = {
-      ...input.actualCosts,
+      // These attempt facts are server-owned. In particular a client cannot
+      // install its own scan boundary, success proof, or retry flags.
+      ...(directPusd
+        ? { networkFeeRaw: input.actualCosts.networkFeeRaw ?? null }
+        : input.actualCosts),
       ...(input.failureCode ? { reasonCode: input.failureCode } : {}),
+      ...(directPusdHintHmac ? { directPusdHintHmac } : {}),
       ...(signedSubmission
         ? { verifiedSolanaSubmission: signedSubmission }
         : {}),
-      ...(normalizedReference?.kind === "provider_receipt"
+      ...(!directPusd && normalizedReference?.kind === "provider_receipt"
         ? { providerReferenceKind: "privy_transaction" }
         : {}),
     };
@@ -920,8 +1046,9 @@ export class FundingOperationActionRuntime {
       operationId: input.operationId,
       stepId: input.stepId,
       attemptId: input.attemptId,
-      outcome: report.outcome,
-      broadcastMayHaveOccurred: mayHaveBroadcast,
+      outcome: durableOutcome,
+      broadcastMayHaveOccurred:
+        durableOutcome === "submitted" || durableOutcome === "ambiguous",
       referenceKind: normalizedReference
         ? action.kind === "svm_transaction"
           ? "signature"

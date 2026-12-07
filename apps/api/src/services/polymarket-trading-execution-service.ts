@@ -7786,6 +7786,7 @@ export async function submitPolymarketClientSignedOrder(input: {
         {
           userId: input.userId,
           operationId: fundingReservation.operationId,
+          expectedVenueAccountRef: normalizedForHash.maker,
         },
       );
       if (
@@ -7858,6 +7859,7 @@ export async function submitPolymarketClientSignedOrder(input: {
         consumerIntent: fundingConsumerIntent,
         executionPath: "polymarket_clob",
         externalReference: orderHash,
+        venueAccountRef: normalizedForHash.maker,
         handoff:
           directHandoffBinding &&
           directHandoffSubmission &&

@@ -72,6 +72,7 @@ import {
   applyFundingSourceDebitSuppression,
   buildFundingInTransitObservations,
   loadFundingAccountValueFacts,
+  sourceDebitRawAfterObservation,
   type FundingAccountValueFacts,
 } from "./funding-movement-feed.js";
 import {
@@ -649,6 +650,7 @@ export async function buildAccountValueReadModel(inputs: {
     schemaReady: false,
     availability: [],
     inTransit: [],
+    sourceDebits: [],
   };
   const fundingFactErrors: CollectorError[] = [];
   try {
@@ -684,7 +686,10 @@ export async function buildAccountValueReadModel(inputs: {
     now,
   );
   const projectedAssets = [
-    ...applyFundingSourceDebitSuppression(valuedAssets, fundingFacts.inTransit),
+    ...applyFundingSourceDebitSuppression(
+      valuedAssets,
+      fundingFacts.sourceDebits,
+    ),
     ...inTransitAssets,
   ];
 
@@ -791,12 +796,19 @@ export async function buildAccountValueReadModel(inputs: {
       const fundingAvailability = fundingAvailabilityByComponent.get(
         component.componentId,
       );
-      const submittedDebitRaw =
+      const legacySubmittedDebitRaw =
         fundingAvailability?.submittedDebitObservedAt != null &&
         Date.parse(component.observedAt) <
           Date.parse(fundingAvailability.submittedDebitObservedAt)
           ? fundingAvailability.submittedDebitRaw
           : "0";
+      const submittedDebitRaw = (
+        BigInt(legacySubmittedDebitRaw) +
+        sourceDebitRawAfterObservation(
+          fundingAvailability?.directDebits ?? [],
+          component.observedAt,
+        )
+      ).toString();
       return {
         componentId: component.componentId,
         venueId,

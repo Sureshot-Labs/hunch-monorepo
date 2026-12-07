@@ -218,6 +218,24 @@ function facts(
 }
 
 {
+  const pending = action("exposed-direct-pusd-transfer", {
+    executorId: "wallet_profile_evm_v1",
+    directPusdChainRecovery: true,
+    attempts: [attempt()],
+  });
+  const waiting = deriveFundingLifecycle(facts({ actions: [pending] }));
+  assert.equal(waiting.safety.cancelAllowed, false);
+  assert.equal(waiting.safety.reservationsMayRelease, false);
+  const rejected = deriveFundingLifecycle(
+    facts({
+      actions: [{ ...pending, attempts: [attempt({ outcome: "cancelled" })] }],
+    }),
+  );
+  assert.equal(rejected.status, "cancelled");
+  assert.equal(rejected.safety.reservationsMayRelease, true);
+}
+
+{
   const pending = action("solana-sign-only", {
     executorId: "wallet_profile_svm_v1",
     attempts: [attempt()],

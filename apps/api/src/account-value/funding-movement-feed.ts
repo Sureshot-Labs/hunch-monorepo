@@ -13,6 +13,12 @@ export type FundingAvailabilityFact = Readonly<{
   reservedRaw: string;
   submittedDebitRaw: string;
   submittedDebitObservedAt: string | null;
+  directDebits: readonly TimedSourceDebit[];
+}>;
+
+type TimedSourceDebit = Readonly<{
+  amount: Readonly<{ raw: string }>;
+  observedAt: string;
 }>;
 
 export type FundingInTransitFact = Readonly<{
@@ -31,6 +37,7 @@ export type FundingAccountValueFacts = Readonly<{
   schemaReady: boolean;
   availability: readonly FundingAvailabilityFact[];
   inTransit: readonly FundingInTransitFact[];
+  sourceDebits: readonly FundingInTransitFact[];
 }>;
 
 type AvailabilityRow = {
@@ -38,6 +45,7 @@ type AvailabilityRow = {
   reserved_raw: string;
   submitted_debit_raw: string;
   submitted_debit_observed_at: Date | null;
+  direct_debits: TimedSourceDebit[] | null;
 };
 
 type InTransitRow = {
@@ -50,6 +58,7 @@ type InTransitRow = {
   asset_decimals: number;
   raw_amount: string;
   observed_at: Date;
+  destination_accounted: boolean;
 };
 
 async function isFundingAccountValueSchemaReady(
@@ -72,7 +81,12 @@ export async function loadFundingAccountValueFacts(
   userId: string,
 ): Promise<FundingAccountValueFacts> {
   if (!(await isFundingAccountValueSchemaReady(pool))) {
-    return { schemaReady: false, availability: [], inTransit: [] };
+    return {
+      schemaReady: false,
+      availability: [],
+      inTransit: [],
+      sourceDebits: [],
+    };
   }
 
   const [availabilityResult, movementResult] = await Promise.all([
@@ -102,10 +116,23 @@ export async function loadFundingAccountValueFacts(
         submitted_debits as (
           select
             reservation.component_id,
-            sum(observation.raw_amount::numeric)::text as submitted_debit_raw,
+            (sum(observation.raw_amount::numeric) filter (
+              where operation.support_metadata ->> 'preparationKind'
+                    is distinct from 'polymarket_direct_pusd_v1'
+            ))::text as submitted_debit_raw,
             max(
               coalesce(observation.finalized_at, observation.observed_at)
-            ) as submitted_debit_observed_at
+            ) filter (
+              where operation.support_metadata ->> 'preparationKind'
+                    is distinct from 'polymarket_direct_pusd_v1'
+            ) as submitted_debit_observed_at,
+            jsonb_agg(jsonb_build_object(
+              'amount', jsonb_build_object('raw', observation.raw_amount),
+              'observedAt', coalesce(observation.finalized_at, observation.observed_at)
+            )) filter (
+              where operation.support_metadata ->> 'preparationKind' =
+                    'polymarket_direct_pusd_v1'
+            ) as direct_debits
           from funding_operations operation
           join balance_reservations reservation
             on reservation.operation_id = operation.id
@@ -139,7 +166,8 @@ export async function loadFundingAccountValueFacts(
           component.component_id,
           coalesce(reservation.reserved_raw, '0') as reserved_raw,
           coalesce(debit.submitted_debit_raw, '0') as submitted_debit_raw,
-          debit.submitted_debit_observed_at
+          debit.submitted_debit_observed_at,
+          debit.direct_debits
         from component_ids component
         left join active_reservations reservation
           on reservation.component_id = component.component_id
@@ -189,7 +217,18 @@ export async function loadFundingAccountValueFacts(
           )
             as asset_decimals,
           source.raw_amount,
-          source.observed_at
+          source.observed_at,
+          (operation.support_metadata ->> 'preparationKind' =
+               'polymarket_direct_pusd_v1'
+           and exists (
+             select 1
+             from funding_observations settlement
+             where settlement.operation_id = operation.id
+               and settlement.segment_id is not distinct from source.segment_id
+               and settlement.kind = 'venue_readiness'
+               and settlement.canonical
+               and settlement.finality_status = 'finalized'
+           )) is true as destination_accounted
         from funding_operations operation
         join source_evidence source on source.operation_id = operation.id
         left join funding_operation_segments segment
@@ -233,16 +272,8 @@ export async function loadFundingAccountValueFacts(
     ),
   ]);
 
-  return {
-    schemaReady: true,
-    availability: availabilityResult.rows.map((row) => ({
-      componentId: row.component_id,
-      reservedRaw: row.reserved_raw,
-      submittedDebitRaw: row.submitted_debit_raw,
-      submittedDebitObservedAt:
-        row.submitted_debit_observed_at?.toISOString() ?? null,
-    })),
-    inTransit: movementResult.rows.map((row) => ({
+  const sourceDebits = movementResult.rows.map(
+    (row): FundingInTransitFact => ({
       operationId: row.operation_id,
       segmentId: row.segment_id,
       sourceComponentId: row.source_component_id,
@@ -256,7 +287,24 @@ export async function loadFundingAccountValueFacts(
         raw: row.raw_amount,
       },
       observedAt: row.observed_at.toISOString(),
+    }),
+  );
+  return {
+    schemaReady: true,
+    availability: availabilityResult.rows.map((row) => ({
+      componentId: row.component_id,
+      reservedRaw: row.reserved_raw,
+      submittedDebitRaw: row.submitted_debit_raw,
+      submittedDebitObservedAt:
+        row.submitted_debit_observed_at?.toISOString() ?? null,
+      directDebits: row.direct_debits ?? [],
     })),
+    sourceDebits,
+    // A direct Deposit Wallet credit now lives in the observed wallet. Keep
+    // the debit for stale source snapshots, but don't add fake in-transit cash.
+    inTransit: sourceDebits.filter(
+      (_, index) => movementResult.rows[index]?.destination_accounted !== true,
+    ),
   };
 }
 
@@ -305,13 +353,10 @@ export function applyFundingSourceDebitSuppression(
   return components.map((component) => {
     const debits = debitByComponent.get(component.componentId);
     if (!debits || component.amount.raw === "0") return component;
-    const debitRaw = debits
-      .filter(
-        (debit) =>
-          Date.parse(component.observedAt) < Date.parse(debit.observedAt),
-      )
-      .reduce((total, debit) => total + BigInt(debit.amount.raw), 0n)
-      .toString();
+    const debitRaw = sourceDebitRawAfterObservation(
+      debits,
+      component.observedAt,
+    ).toString();
     if (debitRaw === "0") return component;
     const residualRaw = subtractRawFloor(component.amount.raw, [debitRaw]);
     const estimatedUsd =
@@ -331,4 +376,18 @@ export function applyFundingSourceDebitSuppression(
       estimatedUsd,
     };
   });
+}
+
+export function sourceDebitRawAfterObservation(
+  debits: readonly TimedSourceDebit[],
+  observedAt: string,
+): bigint {
+  const observedTime = Date.parse(observedAt);
+  return debits.reduce(
+    (total, debit) =>
+      observedTime < Date.parse(debit.observedAt)
+        ? total + BigInt(debit.amount.raw)
+        : total,
+    0n,
+  );
 }

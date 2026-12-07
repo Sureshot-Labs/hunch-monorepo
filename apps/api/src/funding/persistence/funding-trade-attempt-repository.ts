@@ -108,6 +108,8 @@ type FundingTradeReservationScopeRow = Readonly<{
   asset_decimals: number;
   market_context_snapshot: unknown;
   requested_destination_amount: unknown;
+  preparation_kind: string | null;
+  venue_account_ref: string | null;
 }>;
 
 const ATTEMPT_COLUMNS = `
@@ -248,7 +250,9 @@ async function loadReservationForUpdate(
         reservation.asset_id,
         reservation.asset_decimals,
         operation.market_context_snapshot,
-        operation.requested_destination_amount
+        operation.requested_destination_amount,
+        operation.support_metadata ->> 'preparationKind' as preparation_kind,
+        operation.venue_binding_snapshot ->> 'accountRef' as venue_account_ref
       from balance_reservations reservation
       join funding_operations operation
         on operation.id = reservation.operation_id
@@ -725,6 +729,8 @@ export async function claimFundingTradeAttemptInTransaction(
     canonicalFingerprint: string;
     consumerIntent: FundingTradeConsumerIntent;
     externalReference?: string | null;
+    /** Server-derived from the order actually being sent to the venue. */
+    venueAccountRef?: string;
     /** Only the exact v2 handoff claimer may consume a bound reservation. */
     allowTelegramAppHandoffV2?: boolean;
     /** A failed fresh-order preflight may only observe an existing submission. */
@@ -748,6 +754,20 @@ export async function claimFundingTradeAttemptInTransaction(
   // takes intent → operation.
   await assertTelegramAppHandoffV2FundingClaimBoundary(client, input);
   const scope = await loadReservationForUpdate(client, input);
+  if (
+    scope.preparation_kind === "polymarket_direct_pusd_v1" &&
+    (input.venueId !== "polymarket" ||
+      input.executionPath !== "polymarket_clob" ||
+      !input.venueAccountRef ||
+      !scope.venue_account_ref ||
+      input.venueAccountRef.toLowerCase() !==
+        scope.venue_account_ref.toLowerCase())
+  ) {
+    throw new FundingTradeAttemptError(
+      "reservation_unavailable",
+      "direct pUSD funding is bound to the selected Polymarket Deposit Wallet",
+    );
+  }
 
   const activeResult = await client.query<FundingTradeAttemptRow>(
     `

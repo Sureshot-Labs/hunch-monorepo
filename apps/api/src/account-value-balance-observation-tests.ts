@@ -5,6 +5,7 @@ import { projectCashAvailability } from "./account-value/cash-availability-proje
 import {
   applyFundingSourceDebitSuppression,
   buildFundingInTransitObservations,
+  sourceDebitRawAfterObservation,
   type FundingInTransitFact,
 } from "./account-value/funding-movement-feed.js";
 import { buildAccountValueObservation } from "./account-value/runtime-service.js";
@@ -94,6 +95,21 @@ try {
     amount: { asset, raw: "40000000" },
     observedAt: debitAt,
   };
+  assert.equal(
+    sourceDebitRawAfterObservation(
+      [
+        debit,
+        {
+          ...debit,
+          amount: { raw: "10000000" },
+          observedAt: new Date(nowMs).toISOString(),
+        },
+      ],
+      debitAt,
+    ),
+    10_000_000n,
+    "a wallet snapshot between consecutive direct pUSD transfers only owes the later debit",
+  );
   const policies = [
     {
       asset,

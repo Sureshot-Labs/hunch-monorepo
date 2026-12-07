@@ -1,5 +1,7 @@
 import type { FundingCommitPlan } from "../persistence/funding-operation-repository.js";
 import { POLYMARKET_FUNDING_SOURCE_ADAPTER_ID } from "../preparation/polymarket-funding-snapshot.js";
+import { POLYMARKET_DIRECT_PUSD } from "../preparation/polymarket-direct-pusd.js";
+import { isPolymarketDirectPusdCommitPlan } from "./polymarket-direct-pusd-validator.js";
 import {
   isPolymarketRouterV1CommitPlan,
   isPolymarketRouterV2CommitPlan,
@@ -17,6 +19,7 @@ const VERSIONED_COMMIT_PLAN_VALIDATORS = new Map<
   string,
   ReadonlyMap<number, CommitPlanValidator>
 >([
+  [POLYMARKET_DIRECT_PUSD, new Map([[1, isPolymarketDirectPusdCommitPlan]])],
   [
     POLYMARKET_FUNDING_SOURCE_ADAPTER_ID,
     new Map([

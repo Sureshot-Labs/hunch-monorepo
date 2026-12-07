@@ -102,6 +102,97 @@ const driver = new PolymarketFundingPostconditionDriver(
   },
 );
 const pool = {} as Pool;
+{
+  const controller = "0x00000000000000000000000000000000000000d4";
+  const direct = {
+    ...target,
+    before: null,
+    plan: {
+      directTransfer: true,
+      controllerAddress: controller,
+      depositWallet: DEPOSIT,
+      totalAmountRaw: "1059502",
+      minimumReadyRaw: "1159502",
+    },
+    attributedPusdRaw: "1059502",
+    receiptTransactionHash: TX_HASH,
+    directTransferEventIndex: "1",
+  } as const;
+  let persistedDirect = 0;
+  for (const scenario of [
+    {
+      target: direct,
+      balance: "105000000",
+      clob: "100000000",
+      at: "2026-07-24T12:00:05.000Z",
+    },
+    {
+      target: null,
+      balance: "1159502",
+      clob: "1159502",
+      at: "2026-07-24T12:00:05.000Z",
+    },
+    {
+      target: { ...direct, attributedPusdRaw: "1059501" },
+      balance: "1159502",
+      clob: "1159502",
+      at: "2026-07-24T12:00:05.000Z",
+    },
+    {
+      target: direct,
+      balance: "1159502",
+      clob: "0",
+      at: "2026-07-24T12:00:05.000Z",
+    },
+    {
+      target: direct,
+      balance: "1159501",
+      clob: "1159502",
+      at: "2026-07-24T12:00:05.000Z",
+    },
+    {
+      target: direct,
+      balance: "1159502",
+      clob: "1159502",
+      at: "2026-07-24T12:00:03.000Z",
+    },
+    {
+      target: direct,
+      balance: "1159502",
+      clob: "1159502",
+      at: "2026-07-24T12:00:05.000Z",
+    },
+  ]) {
+    const directDriver = new PolymarketFundingPostconditionDriver(
+      {
+        keyVersion: 1,
+        decrypt: (value) => value.slice("encrypted:".length),
+        fingerprint: (value) => `fingerprint:${value}`,
+      },
+      {
+        loadTarget: async () => scenario.target,
+        observe: async (input) => {
+          assert.equal(input.signerAddress, controller);
+          assert.equal(input.depositWallet, DEPOSIT);
+          assert.equal(input.directTransfer, true);
+          return {
+            routerNonceRaw: null,
+            depositPusdRaw: scenario.balance,
+            clobPusdRaw: scenario.clob,
+            observedAt: scenario.at,
+          };
+        },
+        persistSatisfied: async (_pool, input) => {
+          assert.equal(input.target.signerAddress, SIGNER);
+          assert.equal(input.expectedDepositPusdRaw, "1159502");
+          persistedDirect += 1;
+        },
+      },
+    );
+    await directDriver.pollOperation(pool, target.operationId);
+  }
+  assert.equal(persistedDirect, 1);
+}
 assert.deepEqual(
   await driver.pollOperation(
     pool,

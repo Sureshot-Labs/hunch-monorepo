@@ -8,6 +8,7 @@
  */
 
 import { fundingAttemptHasSafeRetryEvidence } from "../domain/attempt-retry.js";
+import { POLYMARKET_DIRECT_PUSD_RECOVERY_MS } from "../preparation/polymarket-direct-pusd.js";
 
 export type FundingLifecycleOperationStatus =
   | "awaiting_user"
@@ -125,6 +126,8 @@ export type FundingLifecycleActionFact = Readonly<{
   requiresSourceDebitEvidence: boolean;
   /** This immutable action establishes destination-venue readiness. */
   requiresVenueReadiness: boolean;
+  /** A marked client transfer can be recovered after loss of the wallet report. */
+  directPusdChainRecovery?: true;
   /**
    * Live authority fact for a server-delegated Telegram action. It is not a
    * step cache: `blocked` means the sealed intent or its reservation is no
@@ -451,13 +454,17 @@ function hasUnresolvedMovement(action: FundingLifecycleActionFact): boolean {
 // ordinary action deadline passes.
 function hasRecoverableProviderReceiptWait(
   action: FundingLifecycleActionFact,
+  now: Date,
 ): boolean {
   return action.attempts.some(
     (attempt) =>
       unresolvedAttempt(attempt) &&
       attempt.outcome === "ambiguous" &&
       attempt.broadcastMayHaveOccurred &&
-      attempt.referenceKind === "provider_receipt",
+      attempt.referenceKind === "provider_receipt" &&
+      (action.directPusdChainRecovery !== true ||
+        now.getTime() - attempt.startedAt.getTime() <
+          POLYMARKET_DIRECT_PUSD_RECOVERY_MS),
   );
 }
 
@@ -474,7 +481,8 @@ function hasRecoverableBroadcastReference(
       attempt.broadcastMayHaveOccurred &&
       (attempt.referenceKind === "transaction" ||
         attempt.referenceKind === "signature" ||
-        attempt.referenceKind === "provider_receipt" ||
+        (attempt.referenceKind === "provider_receipt" &&
+          action.directPusdChainRecovery !== true) ||
         (attempt.referenceKind === "external_handoff" &&
           attempt.safeSubmissionRecoverable === true)),
   );
@@ -1111,7 +1119,7 @@ function actionState(
   }
   if (unresolvedMovement || execution === "ambiguous") {
     return automaticEvidenceRecoveryRequired &&
-      !hasRecoverableProviderReceiptWait(action)
+      !hasRecoverableProviderReceiptWait(action, now)
       ? "recovery_required"
       : "reconcile_required";
   }
@@ -1214,15 +1222,26 @@ export function deriveFundingLifecycle(
   const evidence = transferFacts(facts);
   const unresolvedActions = facts.actions.filter(hasUnresolvedMovement);
   const unresolvedMovement = unresolvedActions.length > 0;
-  const awaitingProviderReceipt = unresolvedActions.some(
-    hasRecoverableProviderReceiptWait,
+  const awaitingProviderReceipt = unresolvedActions.some((action) =>
+    hasRecoverableProviderReceiptWait(action, facts.now),
   );
   const expiredUnresolvedActions = unresolvedActions.filter(
     (action) => action.expiresAt !== null && action.expiresAt <= facts.now,
   );
   const unresolvedActionExpired = expiredUnresolvedActions.length > 0;
+  const recoveringDirectPusd = (action: FundingLifecycleActionFact) =>
+    action.directPusdChainRecovery === true &&
+    action.attempts.some(
+      (attempt) =>
+        (attempt.outcome === "started" || attempt.outcome === "ambiguous") &&
+        attempt.receipt === null &&
+        facts.now.getTime() <
+          attempt.startedAt.getTime() + POLYMARKET_DIRECT_PUSD_RECOVERY_MS,
+    );
   const unresolvedActionNeedsManualRecovery = expiredUnresolvedActions.some(
-    (action) => !hasRecoverableBroadcastReference(action),
+    (action) =>
+      !hasRecoverableBroadcastReference(action) &&
+      !recoveringDirectPusd(action),
   );
   const actionEvidenceConflict = facts.actions.some(actionCanonicalityConflict);
   const actionManualRecovery = facts.actions.some(actionRequiresManualRecovery);
@@ -1379,6 +1398,11 @@ export function deriveFundingLifecycle(
     });
   const canReleaseUntouchedReservations =
     solanaActionsAwaitingClientReport.length === 0 &&
+    !facts.actions.some(
+      (action) =>
+        action.directPusdChainRecovery === true &&
+        actionExecution(action) === "started",
+    ) &&
     !externalEffectMayHaveOccurred &&
     facts.reservations.every((reservation) => reservation.state !== "consumed");
 

@@ -18,6 +18,7 @@ import {
   fetchEvmBlockHash,
   fetchEvmBlockNumber,
   fetchEvmBlockTimestamp,
+  fetchEvmFinalizedBlockNumber,
   fetchErc20TransferLogs,
   fetchEvmTransactionByHash,
   fetchEvmTransactionReceipt,
@@ -40,6 +41,8 @@ import type {
   SvmTransactionAction,
 } from "../domain/types.js";
 import { isPositiveRawAmount } from "../domain/raw-amount.js";
+import { POLYMARKET_DIRECT_PUSD } from "../preparation/polymarket-direct-pusd.js";
+import { recoverDirectPusdFundingReference } from "./polymarket-direct-pusd-recovery.js";
 import {
   applyFundingStepReceiptEvidence,
   listFundingStepReceiptTargets,
@@ -507,11 +510,19 @@ function exactErc20DestinationCredit(
   }
   const requiresEventIdentity =
     validation.requiresDestinationEventIdentity === true;
+  const directPusdMatch =
+    validation.validatorId !== POLYMARKET_DIRECT_PUSD ||
+    (matchingTransfers.length === 1 &&
+      typeof validation.signerAddress === "string" &&
+      matchingTransfers[0]?.fromAddress.toLowerCase() ===
+        validation.signerAddress.toLowerCase() &&
+      matchingTransfers[0]?.rawAmount === expectedRaw);
   return {
     required: true,
     valid:
       matchingTransferCount > 0 &&
       attributed === BigInt(expectedRaw) &&
+      directPusdMatch &&
       (!requiresEventIdentity ||
         matchingTransfers.length === matchingTransferCount),
     attributedRaw: attributed.toString(),
@@ -2636,7 +2647,7 @@ async function inspectEvmTargetEvidence(
   if (!expectedSignerAddress) {
     throw new Error("committed EVM signer is unavailable");
   }
-  const evaluated = evaluateEvmActionReceipt({
+  let evaluated = evaluateEvmActionReceipt({
     action: target.action,
     actionValidationResult: target.actionValidationResult,
     expectedSignerAddress,
@@ -2646,11 +2657,53 @@ async function inspectEvmTargetEvidence(
     executionEnvelope:
       target.payerRequirement === "privy_sponsor" ? "privy_erc4337" : "direct",
   });
+  if (
+    target.actionValidationResult.validatorId === POLYMARKET_DIRECT_PUSD &&
+    evaluated.actionMatch === true &&
+    evaluated.canonical &&
+    receiptRecord
+  ) {
+    // PREPARE snapshots the head before returning the wallet action. Block
+    // height rejects old matching transfers without rejecting fast confirmations.
+    if (target.directPusdBeforeBlockRaw === undefined)
+      throw new Error("Missing direct pUSD attempt block boundary");
+    if (
+      BigInt(receiptRecord.blockNumber) <=
+      BigInt(target.directPusdBeforeBlockRaw)
+    ) {
+      return {
+        ...evaluated,
+        status: "mismatch",
+        actionMatch: false,
+        failureCode: "direct_pusd_receipt_predates_attempt",
+        evidence: { transactionHash: transactionReference.toLowerCase() },
+      };
+    }
+    // A Polymarket BUY can consume this credit. A tip-only Polygon receipt
+    // cannot unlock it (or authorize a retry from an unfinalized revert).
+    if (evaluated.status === "finalized" || evaluated.status === "failed") {
+      const finalizedBlock = await fetchEvmFinalizedBlockNumber({
+        rpcUrl,
+        timeoutMs,
+        maxAttempts: 1,
+      });
+      if (finalizedBlock < BigInt(receiptRecord.blockNumber)) {
+        evaluated = {
+          ...evaluated,
+          status: "confirmed",
+          evidence: { ...evaluated.evidence, failureFinalized: false },
+        };
+      }
+    }
+  }
   return {
     ...evaluated,
     evidence: {
       ...evaluated.evidence,
-      transactionHash: reference.toLowerCase(),
+      transactionHash:
+        target.actionValidationResult.validatorId === POLYMARKET_DIRECT_PUSD
+          ? transactionReference.toLowerCase()
+          : reference.toLowerCase(),
     },
   };
 }
@@ -2997,6 +3050,17 @@ export class FundingStepReceiptReconciliationDriver {
     }>
   > {
     const skipped = new Set(options.skipSourceKeys ?? []);
+    // Both worker modes can bind already-finalized evidence to the exact
+    // started attempt. The evidence-repair fence prevents a stale apply and
+    // evidence-only mode does not restore Buy consent.
+    if (!this.dependencies.listTargets) {
+      await recoverDirectPusdFundingReference(
+        pool,
+        operationId,
+        this.referenceCodec,
+        now,
+      );
+    }
     const targets = (
       await (this.dependencies.listTargets ?? listFundingStepReceiptTargets)(
         pool,

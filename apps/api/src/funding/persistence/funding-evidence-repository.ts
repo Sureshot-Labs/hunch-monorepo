@@ -1035,6 +1035,7 @@ export async function startFundingStepAttemptInTransaction(
     solanaPreparation?: Readonly<{ version: 1; expiresAt: string }>;
     safeSubmission?: SafeFundingSubmission;
     embeddedSubmission?: EmbeddedFundingSubmission;
+    directPusdBeforeBlockRaw?: string;
     now?: Date;
   }>,
 ): Promise<FundingStepAttempt> {
@@ -1186,6 +1187,9 @@ export async function startFundingStepAttemptInTransaction(
       input.executorId,
       input.now ?? new Date(),
       {
+        ...(input.directPusdBeforeBlockRaw !== undefined
+          ? { directPusdBeforeBlockRaw: input.directPusdBeforeBlockRaw }
+          : {}),
         ...(signingContext ? { solanaSigningContext: signingContext } : {}),
         ...(signingContext && input.solanaPreparation
           ? { solanaPreparation: input.solanaPreparation }
@@ -1214,6 +1218,7 @@ export async function startFundingStepAttemptForUserInTransaction(
     executorId: string;
     solanaSigningContext?: SolanaSigningContext;
     solanaSubmissionProtocol?: true;
+    directPusdBeforeBlockRaw?: string;
     safeSubmissionProtocol?: true;
     embeddedSubmissionProtocol?: {
       signer: string;
@@ -1321,6 +1326,9 @@ export async function startFundingStepAttemptForUserInTransaction(
     canonicalActionFingerprint: input.canonicalActionFingerprint,
     executorId: input.executorId,
     solanaSigningContext: input.solanaSigningContext,
+    ...(input.directPusdBeforeBlockRaw !== undefined
+      ? { directPusdBeforeBlockRaw: input.directPusdBeforeBlockRaw }
+      : {}),
     ...(input.solanaSubmissionProtocol &&
     input.solanaSigningContext &&
     row.executor_id === "wallet_profile_svm_v1"
@@ -1600,6 +1608,41 @@ export async function finishFundingStepAttemptForUserInTransaction(
     );
   }
   const priorAttempt = mapAttempt(priorAttemptRow);
+  if (typeof priorAttempt.actualCosts.directPusdBeforeBlockRaw === "string") {
+    if (
+      priorAttempt.outcome !== "started" &&
+      (priorAttempt.referenceKind === "transaction" ||
+        (priorAttempt.outcome === "failed" &&
+          priorAttempt.actualCosts.reasonCode ===
+            "direct_pusd_transfer_reverted")) &&
+      input.receiptRefLookupHmac !== null &&
+      (priorAttempt.receiptRefLookupHmac === input.receiptRefLookupHmac ||
+        priorAttempt.actualCosts.directPusdHintHmac ===
+          input.receiptRefLookupHmac) &&
+      (priorAttempt.lookupKeyVersion ??
+        priorAttempt.actualCosts.directPusdHintKeyVersion) ===
+        input.lookupKeyVersion &&
+      (input.referenceKind === "transaction" ||
+        input.referenceKind === "provider_receipt") &&
+      input.broadcastMayHaveOccurred
+    ) {
+      // The chain scanner can bind the original hash before the wallet reports.
+      // Acknowledge the same proof without replacing durable attempt facts.
+      return {
+        attempt: priorAttempt,
+        stepState: reportAcknowledgementStepState(priorAttempt.outcome),
+      };
+    }
+    // Keep the server-issued boundary on the initial report and any replay.
+    input = {
+      ...input,
+      actualCosts: {
+        ...input.actualCosts,
+        directPusdBeforeBlockRaw:
+          priorAttempt.actualCosts.directPusdBeforeBlockRaw,
+      },
+    };
+  }
   if (
     priorAttempt.outcome === "cancelled" &&
     priorAttempt.actualCosts.solanaPreparation &&
@@ -1899,10 +1942,23 @@ export async function resolveAmbiguousProviderFundingStepAttemptForUserInTransac
     );
   }
   const prior = mapAttempt(priorRow);
+  const directPusdRevert =
+    input.resolution.kind === "definitive_failure" &&
+    scopedOperation.operation_support_metadata.preparationKind ===
+      "polymarket_direct_pusd_v1" &&
+    input.resolution.actualCosts.reasonCode === "direct_pusd_transfer_reverted";
   const resolvedActualCosts =
     input.resolution.kind === "definitive_failure"
       ? {
           ...input.resolution.actualCosts,
+          ...(directPusdRevert
+            ? {
+                directPusdBeforeBlockRaw:
+                  prior.actualCosts.directPusdBeforeBlockRaw ?? null,
+                directPusdHintHmac: prior.receiptRefLookupHmac,
+                directPusdHintKeyVersion: prior.lookupKeyVersion,
+              }
+            : {}),
           ...(input.retryableDefinitiveFailure
             ? { retryableProviderFailure: true }
             : {}),
@@ -2016,6 +2072,7 @@ export async function resolveAmbiguousProviderFundingStepAttemptForUserInTransac
   }
   const strandedProviderFailure =
     input.resolution.kind === "definitive_failure" &&
+    !directPusdRevert &&
     lifecycleBeforeResolution.status === "recovery_required" &&
     lifecycleBeforeResolution.recoveryMode === "automatic_evidence";
   const hasGenericWindow =
@@ -2130,6 +2187,8 @@ export async function fetchFundingConsumerReservationForUser(
     now?: Date;
     userId: string;
     operationId: string;
+    /** For order submission, bind direct pUSD funding to its exact maker. */
+    expectedVenueAccountRef?: string;
   }>,
 ): Promise<FundingConsumerReservation | null> {
   const result = await db.query<{
@@ -2144,6 +2203,8 @@ export async function fetchFundingConsumerReservationForUser(
     market_id: string | null;
     market_context_snapshot: unknown;
     requested_destination_amount: unknown;
+    preparation_kind: string | null;
+    venue_account_ref: string | null;
   }>(
     `
       select
@@ -2157,7 +2218,9 @@ export async function fetchFundingConsumerReservationForUser(
         operation.venue_id,
         operation.market_id,
         operation.market_context_snapshot,
-        operation.requested_destination_amount
+        operation.requested_destination_amount,
+        operation.support_metadata ->> 'preparationKind' as preparation_kind,
+        operation.venue_binding_snapshot ->> 'accountRef' as venue_account_ref
       from balance_reservations reservation
       join funding_operations operation
         on operation.id = reservation.operation_id
@@ -2179,6 +2242,14 @@ export async function fetchFundingConsumerReservationForUser(
     );
   }
   const row = result.rows[0];
+  if (
+    row?.preparation_kind === "polymarket_direct_pusd_v1" &&
+    input.expectedVenueAccountRef !== undefined &&
+    (!row.venue_account_ref ||
+      row.venue_account_ref.toLowerCase() !==
+        input.expectedVenueAccountRef.toLowerCase())
+  )
+    return null;
   const now = input.now ?? new Date();
   const facts = row
     ? await loadFundingLifecycleFactsForOperationInTransaction(db, {

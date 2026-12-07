@@ -569,6 +569,10 @@ function compileFundingLifecycleFacts(
       safeInternalHandoff: actionIsSafeInternalHandoff(row),
       requiresSourceDebitEvidence: actionRequiresSourceDebitEvidence(row),
       requiresVenueReadiness: row.step_kind === "venue_preparation",
+      ...(row.action_validation_result.validatorId ===
+      "polymarket_direct_pusd_v1"
+        ? { directPusdChainRecovery: true as const }
+        : {}),
       authorization:
         typeof header.support_metadata.evidenceOnlyRecoveryAt === "string"
           ? "blocked"
