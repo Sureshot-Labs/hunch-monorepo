@@ -1,7 +1,10 @@
 #!/usr/bin/env tsx
 
 import assert from "node:assert/strict";
-import { actionIsSafeInternalHandoff } from "../../lifecycle/funding-lifecycle-facts-repository.js";
+import {
+  actionIsClientRelayApproval,
+  actionIsSafeInternalHandoff,
+} from "../../lifecycle/funding-lifecycle-facts-repository.js";
 
 import {
   deriveFundingLifecycle,
@@ -143,6 +146,145 @@ function facts(
     now,
     ...overrides,
   };
+}
+
+{
+  // Two Relay legs delivered cash. In the last leg the wallet approved the
+  // deposit, but the quote expired before the deposit was ever started.
+  const pinnedApproval = {
+    kind: "evm_transaction",
+    valueRaw: "0",
+    data: `0x095ea7b3${"0".repeat(128)}`,
+  };
+  const approvalRow = {
+    step_kind: "transaction" as const,
+    action_kind: "evm_transaction",
+    executor_id: "wallet_profile_evm_v1",
+    action_validation_result: {
+      validatorId: "relay_evm_action_v1",
+      relayStepKind: "approve",
+      action: pinnedApproval,
+    },
+  };
+  const clientRelayApproval = actionIsClientRelayApproval(approvalRow);
+  assert.equal(clientRelayApproval, true);
+  for (const row of [
+    { ...approvalRow, action_kind: "evm_transaction_batch" },
+    { ...approvalRow, executor_id: "delegated_executor" },
+    ...[
+      { validatorId: "relay_evm_atomic_batch_v1" },
+      { relayStepKind: "deposit" },
+      { action: { ...pinnedApproval, valueRaw: "1" } },
+      { action: { ...pinnedApproval, data: "0xe8017952" } },
+    ].map((overrides) => ({
+      ...approvalRow,
+      action_validation_result: {
+        ...approvalRow.action_validation_result,
+        ...overrides,
+      },
+    })),
+  ]) {
+    assert.equal(actionIsClientRelayApproval(row), false);
+  }
+  const finalized = attempt({
+    outcome: "submitted",
+    broadcastMayHaveOccurred: true,
+    referenceKind: "transaction",
+    receipt: {
+      status: "finalized",
+      canonical: true,
+      actionMatched: true,
+      failureFinalized: false,
+    },
+  });
+  const paidLegs = ["first-paid", "second-paid"];
+  const approval = action("relay-approval", {
+    ordinal: 2,
+    routeLegId: "expired",
+    executorId: "wallet_profile_evm_v1",
+    clientRelayApproval,
+    expiresAt: new Date(now.getTime() - 1),
+    attempts: [finalized],
+  });
+  const deposit = action("relay-deposit", {
+    ordinal: 3,
+    routeLegId: "expired",
+    executorId: approval.executorId,
+    dependsOnActionId: approval.actionId,
+    expiresAt: approval.expiresAt,
+  });
+  const partial = facts({
+    plan: {
+      ...facts().plan,
+      requestedDestination: { ...destination, raw: "3000000" },
+      routeLegs: [...paidLegs, "expired"].map((leg) => routeLeg(leg)),
+    },
+    actions: [
+      ...paidLegs.map((leg, ordinal) =>
+        action(leg, { ordinal, routeLegId: leg, attempts: [finalized] }),
+      ),
+      approval,
+      deposit,
+    ],
+    transfers: paidLegs.map((leg) =>
+      transfer("destination_credit", { routeLegId: leg }),
+    ),
+  });
+  const projection = deriveFundingLifecycle(partial);
+  assert.equal(projection.status, "failed");
+  assert.equal(projection.progressStage, "terminal");
+  assert.equal(projection.errorCode, "funding_partial_settled");
+  assert.deepEqual(projection.partialSettledDestination, {
+    ...destination,
+    raw: "2000000",
+  });
+  assert.equal(projection.safety.requiresWorker, false);
+  assert.equal(projection.safety.consumerMayRemainLinked, false);
+  assert.equal(projection.safety.retryAllowed, false);
+
+  const paidActions = partial.actions.slice(0, 2);
+  for (const actions of [
+    [{ ...approval, clientRelayApproval: undefined }, deposit],
+    [{ ...approval, attempts: [{ ...finalized, receipt: null }] }, deposit],
+    [
+      {
+        ...approval,
+        attempts: [finalized, attempt({ attemptNumber: 2 })],
+      },
+      deposit,
+    ],
+    [approval, { ...deposit, expiresAt: new Date(now.getTime() + 1) }],
+    [approval, { ...deposit, dependsOnActionId: null }],
+    [approval, { ...deposit, attempts: [attempt()] }],
+    [
+      approval,
+      {
+        ...deposit,
+        attempts: [
+          attempt({ outcome: "ambiguous", broadcastMayHaveOccurred: true }),
+        ],
+      },
+    ],
+  ]) {
+    const unsafe = deriveFundingLifecycle({
+      ...partial,
+      actions: [...paidActions, ...actions],
+    });
+    assert.equal(unsafe.safety.terminal, false);
+    assert.equal(unsafe.partialSettledDestination, undefined);
+  }
+  for (const unsafeFacts of [
+    { ...partial, consumer: { ...partial.consumer, unresolved: true } },
+    {
+      ...partial,
+      transfers: [
+        ...partial.transfers,
+        transfer("source_debit", { routeLegId: "expired" }),
+      ],
+    },
+  ]) {
+    assert.equal(deriveFundingLifecycle(unsafeFacts).safety.terminal, false);
+  }
 }
 
 {

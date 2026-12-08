@@ -208,6 +208,29 @@ function actionMayMoveMoney(action: LifecycleActionRow): boolean {
   );
 }
 
+export function actionIsClientRelayApproval(
+  action: Pick<
+    LifecycleActionRow,
+    "step_kind" | "executor_id" | "action_kind" | "action_validation_result"
+  >,
+): boolean {
+  const validation = action.action_validation_result;
+  const pinned = validation.action as JsonRecord | undefined | null;
+  // Only a standalone, zero-value approval from a pinned client Relay plan.
+  // An atomic approval+deposit batch can move money and is not an approval here.
+  return (
+    action.step_kind === "transaction" &&
+    action.executor_id === "wallet_profile_evm_v1" &&
+    action.action_kind === "evm_transaction" &&
+    validation.validatorId === "relay_evm_action_v1" &&
+    validation.relayStepKind === "approve" &&
+    pinned?.kind === "evm_transaction" &&
+    pinned.valueRaw === "0" &&
+    typeof pinned.data === "string" &&
+    /^0x095ea7b3[0-9a-f]{128}$/i.test(pinned.data)
+  );
+}
+
 export function actionIsSafeInternalHandoff(
   action: Pick<
     LifecycleActionRow,
@@ -566,6 +589,9 @@ function compileFundingLifecycleFacts(
       independentLane:
         row.segment_id !== null && row.depends_on_step_id === null,
       mayMoveMoney: actionMayMoveMoney(row),
+      ...(actionIsClientRelayApproval(row)
+        ? { clientRelayApproval: true as const }
+        : {}),
       safeInternalHandoff: actionIsSafeInternalHandoff(row),
       requiresSourceDebitEvidence: actionRequiresSourceDebitEvidence(row),
       requiresVenueReadiness: row.step_kind === "venue_preparation",

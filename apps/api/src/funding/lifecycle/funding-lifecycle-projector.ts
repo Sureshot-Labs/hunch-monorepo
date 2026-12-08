@@ -116,6 +116,8 @@ export type FundingLifecycleActionFact = Readonly<{
   independentLane: boolean;
   /** The immutable action can debit, transfer, or otherwise move funding. */
   mayMoveMoney: boolean;
+  /** Standalone approval in an immutable client Relay plan, not a transfer. */
+  clientRelayApproval?: true;
   /**
    * This handoff credits the user's own controller wallet. Once its receipt
    * is final, the cash remains safely reusable even if a later route action
@@ -413,11 +415,18 @@ function unresolvedAttempt(attempt: FundingLifecycleActionAttempt): boolean {
   );
 }
 
-function actionExecution(action: FundingLifecycleActionFact): ActionExecution {
-  const attempts = [...action.attempts].sort(
-    (left, right) => right.attemptNumber - left.attemptNumber,
+function latestActionAttempt(action: FundingLifecycleActionFact) {
+  return action.attempts.reduce<FundingLifecycleActionAttempt | null>(
+    (latest, attempt) =>
+      latest === null || attempt.attemptNumber > latest.attemptNumber
+        ? attempt
+        : latest,
+    null,
   );
-  const latest = attempts[0];
+}
+
+function actionExecution(action: FundingLifecycleActionFact): ActionExecution {
+  const latest = latestActionAttempt(action);
   if (!latest) return "not_started";
   if (hasCanonicalFinalReceipt(latest.receipt)) return "succeeded";
   if (fundingAttemptHasSafeRetryEvidence(latest)) {
@@ -804,8 +813,22 @@ function isSettledPartialBuy(facts: FundingLifecycleFacts): boolean {
     if (actions.length === 0) return false;
     if (
       transfers.length === 0 &&
-      actions.every((action) =>
-        expiredWithoutSourceExecution(action, facts.now),
+      actions.every(
+        (action) =>
+          expiredWithoutSourceExecution(action, facts.now) ||
+          // A finalized client approval does not prevent omitting this leg.
+          // Its dependent transfer must still pass the ordinary expired/non-
+          // execution check, and there must be no money observations.
+          (action.clientRelayApproval === true &&
+            hasCanonicalFinalReceipt(
+              latestActionAttempt(action)?.receipt ?? null,
+            ) &&
+            actions.some(
+              (dependent) =>
+                dependent.dependsOnActionId === action.actionId &&
+                dependent.mayMoveMoney &&
+                dependent.clientRelayApproval !== true,
+            )),
       )
     ) {
       omitted++;
