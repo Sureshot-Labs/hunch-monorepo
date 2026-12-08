@@ -218,3 +218,94 @@ await test("catalog uses only the existing receive/card adapter; ordinary discov
       originalBlockers;
   }
 });
+
+await test("MAR44: a blocked direct MetaMask transfer carries insufficient_gas into the ordinary BUY response", async () => {
+  const marketId = "polymarket:3399468";
+  const runtime = new FundingPlanningRuntime({
+    query: async (sql: string) => ({
+      rows: sql.includes("WHERE m.id =")
+        ? [
+            {
+              id: marketId,
+              venue: "polymarket",
+              status: "ACTIVE",
+              accepting_orders: true,
+            },
+          ]
+        : [{ outcome_side: "NO" }],
+    }),
+  } as unknown as Pool);
+  const account = {
+    runtimePolicy: { ttl: { quoteMs: 30_000 } },
+    policy: { revision: "policy_test_12345678" },
+    ownershipEvidenceRevision: "ownership_test_12345678",
+  } as AccountValueReadModel;
+  const required = { ...request.requestedDestinationAmount!, raw: "1010000" };
+  const buy: FundingDiscoveryRequest = {
+    ...request,
+    requestedDestinationAmount: required,
+    connectedExternalWalletRefs: ["wallet_metamask"],
+    consumerIntent: {
+      venueId: "polymarket",
+      marketId,
+      marketContextId: request.marketContextId!,
+      side: "BUY",
+      spend: required,
+    },
+  };
+  const blocker = {
+    networkId: "evm:137",
+    assetId: required.asset.assetId,
+    walletAddress: "0x0000000000000000000000000000000000000002",
+    availableSourceRaw: "2000000",
+    reason: "insufficient_gas",
+  } as const;
+  const ordinary: IntentLiquidityProjection = {
+    ...projection,
+    venueId: "polymarket",
+    mode: "unavailable",
+    shortfallRaw: required.raw,
+    sourceOptions: [],
+    reasonCodes: ["insufficient_liquidity"],
+  };
+  const originalPlan = FundingPlanner.prototype.discover;
+  let includeBlocker = true;
+  FundingPlanner.prototype.discover = async function () {
+    const dependencies = Reflect.get(
+      this,
+      "dependencies",
+    ) as FundingPlannerDependencies;
+    assert.ok(
+      await dependencies.resolveMarketContext({
+        accountId: "user-1",
+        marketContextId: buy.marketContextId!,
+      }),
+    );
+    if (!dependencies.exactTradeShortfall) return ordinary;
+    return {
+      ...ordinary,
+      liquidityProjectionId: "projection_direct_12345678",
+      ...(includeBlocker
+        ? {
+            reasonCodes: ["insufficient_gas", "insufficient_liquidity"],
+            sourceBlockers: [blocker],
+          }
+        : {}),
+    };
+  };
+  try {
+    const discover = Reflect.get(runtime, "discoverLiquidity").bind(runtime);
+    const preview = { account, store: {} as FundingPlanningStore };
+    const blocked = await discover("user-1", buy, preview);
+    assert.equal(blocked.liquidityProjectionId, ordinary.liquidityProjectionId);
+    assert.deepEqual(blocked.reasonCodes, [
+      "insufficient_liquidity",
+      "insufficient_gas",
+    ]);
+    assert.deepEqual(blocked.sourceBlockers, [blocker]);
+    includeBlocker = false;
+    assert.deepEqual(await discover("user-1", buy, preview), ordinary);
+  } finally {
+    FundingPlanner.prototype.discover = originalPlan;
+  }
+});

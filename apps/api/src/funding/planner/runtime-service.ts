@@ -1123,6 +1123,14 @@ export class FundingPlanningRuntime {
         ];
         discovered = {
           ...discovered,
+          // Clients read the top-level reason before displaying a wallet's
+          // network-fee blocker; keep both views of the same evidence.
+          reasonCodes: [
+            ...new Set([
+              ...discovered.reasonCodes,
+              ...direct.sourceBlockers.map((blocker) => blocker.reason),
+            ]),
+          ],
           sourceBlockers: [
             ...new Map(
               blockers.map((blocker) => [
