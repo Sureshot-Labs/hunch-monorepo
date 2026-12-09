@@ -53,9 +53,15 @@ protect any market from cleanup; titles are looked up at delivery time.
   The worker keeps the key in memory and checks that it matches the expected
   public controller. A separate bundle keeps it out of other workers' startup
   config, but is not an IAM boundary: workloads with the same role can read it.
-- The only House Trader setting in `/opt/hunch/.env` is
-  `HUNCH_HOUSE_TRADER_EXPECTED_CONTROLLER` (the public address derived
-  offline).
+- Set `HUNCH_HOUSE_TRADER_EXPECTED_CONTROLLER` in `/opt/hunch/.env` to the
+  public address derived offline. To delegate full bot operation without
+  promoting an administrator to superadmin, optionally set
+  `HUNCH_HOUSE_TRADER_OPERATOR_ADMIN_IDS` to a comma-separated list of
+  `admin_accounts.id` UUIDs and reload the API. Only active interactive
+  `admin` accounts on that list are admitted; `sadmin` accounts retain access.
+  Remove an ID and reload the API to revoke this delegation. This setting
+  grants bot controls (including sales, withdrawals and Telegram destinations)
+  only; it does not grant admin-account management or shared OpenRouter billing.
 
 Never switch keys for an existing funded controller or to recover an in-flight
 operation. The worker's configuration check uses the immutable image ID of the
@@ -76,7 +82,8 @@ panel to pause trading. For an emergency container stop or manual recovery,
 `bash ops/house-trader-worker.sh stop` and `start` remain available; a subsequent
 normal deploy starts the worker again without changing the saved strategy.
 
-- Finance → Trading Bot (interactive superadmin) creates the account paused.
+- Finance → Trading Bot (interactive superadmin or delegated operator) creates
+  the account paused.
   Setup deploys the canonical Deposit Wallet if needed and verifies its
   controller and approvals at a finalized Polygon block, plus CLOB
   credentials, before showing the deposit address. Order approvals cover
