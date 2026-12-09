@@ -3,6 +3,7 @@ import { tx, type Pool } from "@hunch/infra";
 import { z } from "zod";
 import { createAdminMiddleware } from "../auth.js";
 import { DEFAULT_CATEGORY_NAMES } from "../repos/meta-categories.js";
+import { createHouseTraderOperatorGuard } from "../services/house-trader-admin-access.js";
 import { houseWithdrawalRecipient } from "../services/house-trader-withdrawal.js";
 import {
   readHouseContext,
@@ -106,18 +107,21 @@ const operation = z.discriminatedUnion("kind", [
 ]);
 
 export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
-  const adminOnly = createAdminMiddleware({
-    allowLegacyFallback: false,
-    requiredAdminPermission: "admin:manage",
-  });
+  const houseOperator = [
+    createAdminMiddleware({
+      allowLegacyFallback: false,
+      minAdminRole: "admin",
+    }),
+    createHouseTraderOperatorGuard(
+      process.env.HUNCH_HOUSE_TRADER_OPERATOR_ADMIN_IDS,
+    ),
+  ];
   const path = "/admin/house-trader";
   const billing = billingReader();
   const tgPath = path + "/telegram";
   let botName: { until: number; name: Promise<string | null> } | undefined;
-  app.get(tgPath, { preHandler: adminOnly }, async (request, reply) => {
+  app.get(tgPath, { preHandler: houseOperator }, async (_request, reply) => {
     reply.header("Cache-Control", "no-store");
-    if (request.adminActor?.kind !== "admin_account")
-      return reply.code(403).send({ error: "interactive_admin_required" });
     if (env.telegramBotToken && (!botName || botName.until < Date.now()))
       botName = {
         until: Date.now() + 60_000,
@@ -156,10 +160,8 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
       })
       .strict(),
   ]);
-  app.post(tgPath, { preHandler: adminOnly }, async (request, reply) => {
+  app.post(tgPath, { preHandler: houseOperator }, async (request, reply) => {
     reply.header("Cache-Control", "no-store");
-    if (request.adminActor?.kind !== "admin_account")
-      return reply.code(403).send({ error: "interactive_admin_required" });
     const parsed = tgOp.safeParse(request.body);
     if (!parsed.success)
       return reply.code(400).send({ error: "invalid_destinations" });
@@ -205,7 +207,12 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
   });
   app.get(
     "/admin/openrouter/balances",
-    { preHandler: adminOnly },
+    {
+      preHandler: createAdminMiddleware({
+        allowLegacyFallback: false,
+        requiredAdminPermission: "admin:manage",
+      }),
+    },
     async (_request, reply) => {
       reply.header("Cache-Control", "no-store");
       const dedicated = Boolean(env.houseOpenRouterKey);
@@ -220,7 +227,7 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
       };
     },
   );
-  app.get(path, { preHandler: adminOnly }, async (_request, reply) => {
+  app.get(path, { preHandler: houseOperator }, async (_request, reply) => {
     reply.header("Cache-Control", "no-store");
     const data = await account(pool);
     const actions = data
@@ -250,7 +257,7 @@ export function registerAdminHouseTrader(app: FastifyInstance, pool: Pool) {
       actions,
     };
   });
-  app.post(path, { preHandler: adminOnly }, async (request, reply) => {
+  app.post(path, { preHandler: houseOperator }, async (request, reply) => {
     const parsed = operation.safeParse(request.body);
     if (!parsed.success)
       return reply.code(400).send({ error: "invalid_house_trader_request" });
