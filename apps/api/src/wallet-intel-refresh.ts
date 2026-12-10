@@ -5545,7 +5545,36 @@ async function refreshWalletActivityBaseline(
   }
 }
 
-async function refreshWalletActivityHourly(
+// Keep the values compared on conflict identical to the ones we write.
+// updated_at is the last change, not a heartbeat. Recompute the entire horizon
+// so late fills, corrected prices and changes to market deadlines still apply.
+const hourlyMeasures = [
+  "event_count",
+  "volume_usd",
+  "delta_shares_sum",
+  "price_weighted_sum",
+  "signed_delta_shares",
+  "signed_delta_usd",
+  "abs_delta_usd",
+  "max_abs_delta_usd",
+  "last_occurred_at",
+  "last_price",
+  "last_change_action",
+  "entered_late",
+  "counts_opened",
+  "counts_closed",
+  "counts_increased",
+  "counts_reduced",
+] as const;
+const hourlyColumns = hourlyMeasures.join(", ");
+const incomingMeasures = hourlyMeasures
+  .map((field) => "excluded." + field)
+  .join(", ");
+const storedMeasures = hourlyMeasures
+  .map((field) => "hourly_row." + field)
+  .join(", ");
+
+export async function refreshWalletActivityHourly(
   client: Queryable,
   inputs: {
     walletIds: string[];
@@ -5559,29 +5588,14 @@ async function refreshWalletActivityHourly(
   for (const chunk of chunkArray(walletIds, 100)) {
     await client.query(
       `
-      insert into wallet_activity_hourly (
+      insert into wallet_activity_hourly as hourly_row (
         wallet_id,
         venue,
         market_id,
         outcome_side,
         activity_type,
         hour_bucket,
-        event_count,
-        volume_usd,
-        delta_shares_sum,
-        price_weighted_sum,
-        signed_delta_shares,
-        signed_delta_usd,
-        abs_delta_usd,
-        max_abs_delta_usd,
-        last_occurred_at,
-        last_price,
-        last_change_action,
-        entered_late,
-        counts_opened,
-        counts_closed,
-        counts_increased,
-        counts_reduced
+        ${hourlyColumns}
       )
       select
         e.wallet_id,
@@ -5689,23 +5703,9 @@ async function refreshWalletActivityHourly(
         e.hour_bucket
       on conflict (wallet_id, venue, market_id, outcome_side, activity_type, hour_bucket)
       do update set
-        event_count = excluded.event_count,
-        volume_usd = excluded.volume_usd,
-        delta_shares_sum = excluded.delta_shares_sum,
-        price_weighted_sum = excluded.price_weighted_sum,
-        signed_delta_shares = excluded.signed_delta_shares,
-        signed_delta_usd = excluded.signed_delta_usd,
-        abs_delta_usd = excluded.abs_delta_usd,
-        max_abs_delta_usd = excluded.max_abs_delta_usd,
-        last_occurred_at = excluded.last_occurred_at,
-        last_price = excluded.last_price,
-        last_change_action = excluded.last_change_action,
-        entered_late = excluded.entered_late,
-        counts_opened = excluded.counts_opened,
-        counts_closed = excluded.counts_closed,
-        counts_increased = excluded.counts_increased,
-        counts_reduced = excluded.counts_reduced,
+        (${hourlyColumns}) = row(${incomingMeasures}),
         updated_at = now()
+      where row(${storedMeasures}) is distinct from row(${incomingMeasures})
     `,
       [chunk, inputs.since, inputs.enteredLateHours],
     );
@@ -6359,7 +6359,7 @@ async function refreshWalletInferredOutcomes(
   }
 }
 
-async function refreshSystemTags(
+export async function refreshSystemTags(
   client: Queryable,
   inputs: {
     walletIds: string[];
@@ -6388,20 +6388,22 @@ async function refreshSystemTags(
       select w.id as wallet_id
       from wallets w
       left join lateral (
-        select max(occurred_at) as last_trade
+        select 1 as has_recent_trade
         from wallet_activity_events wa
         left join unified_markets m on m.id = wa.market_id
         left join unified_events e on e.id = m.event_id
         where wa.wallet_id = w.id
+          and wa.occurred_at >= $3::timestamptz - ($2::text || ' days')::interval
           and wa.activity_type in ('delta', 'trade')
           and ${buildSnapshotDeltaTrackableActivitySql({
             activityAlias: "wa",
             marketAlias: "m",
             eventAlias: "e",
           })}
+        limit 1
       ) t on true
       where w.id = any($1::uuid[])
-        and (t.last_trade is null or t.last_trade < $3::timestamptz - ($2::text || ' days')::interval)
+        and t.has_recent_trade is null
     `,
     [inputs.walletIds, inputs.dormantDays, inputs.asOf],
   );
