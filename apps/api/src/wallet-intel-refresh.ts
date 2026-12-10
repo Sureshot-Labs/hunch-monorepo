@@ -36,6 +36,8 @@ import {
   loadWalletIntelPolymarketMarks,
   loadWalletIntelRefreshRefs,
   type ProvenancePass,
+  createFollowedMarkPass,
+  type FollowedMarkPass,
 } from "./services/wallet-intel-polymarket-enrichment.js";
 import { walletIntelProtocolAddresses } from "./services/wallet-intel-protocol-addresses.js";
 import { WALLET_INTEL_AUTO_TRACKED_SQL } from "./services/wallet-intel-auto-tracked-selection.js";
@@ -285,6 +287,7 @@ export type TokenIndexEntry = {
   priceFresh?: boolean;
   priceSource?: "top_of_book" | "legacy_fallback" | "terminal" | null;
   priceUpdatedAt?: string | null;
+  unpricedReason?: string;
 };
 
 type InternalHunchWalletRow = {
@@ -1749,6 +1752,7 @@ export async function snapshotFollowedWalletHoldingsEvm(
     tokenIndex: Map<string, TokenIndexEntry>;
     occurredAt: Date;
     prefetchedBalances?: WalletTokenBalance[] | null;
+    followedPass?: FollowedMarkPass;
     metadataSource?: string;
     ownsTransaction?: boolean;
   },
@@ -1759,7 +1763,9 @@ export async function snapshotFollowedWalletHoldingsEvm(
   const snapshotTokenBalances = async (tokenBalances: WalletTokenBalance[]) => {
     if (inputs.venue === "polymarket") {
       const held = tokenBalances.filter((b) => trackedTokenIds.has(b.tokenId));
-      const marks = await loadPolymarketWalletIntelTokenIndex(client, held);
+      const marks = await loadPolymarketWalletIntelTokenIndex(client, held, {
+        followedPass: inputs.followedPass,
+      });
       const candidates: AutoTrackedSnapshotCandidate[] = [];
       for (const balance of held) {
         const shares = Number(balance.size);
@@ -1774,14 +1780,21 @@ export async function snapshotFollowedWalletHoldingsEvm(
           positionAssetKey(balance.tokenId, positionContract),
         );
         if (!entry) throw Error("Incomplete followed wallet holding");
+        // Resolve each ledger separately, but value all assets that the writer
+        // groups into one outcome at its first observed price for this pass.
+        const prices = inputs.followedPass?.outcomePrices;
+        const outcomeKey = entry.marketId + ":" + entry.side;
+        if (prices && !prices.has(outcomeKey))
+          prices.set(outcomeKey, entry.price);
+        const price = prices ? (prices.get(outcomeKey) ?? null) : entry.price;
         candidates.push({
           walletId: inputs.walletId,
           venue: entry.venue,
           marketId: entry.marketId,
           outcomeSide: entry.side,
           shares,
-          price: entry.price,
-          sizeUsd: entry.price == null ? null : shares * entry.price,
+          price,
+          sizeUsd: price == null ? null : shares * price,
           tokenId: balance.tokenId,
           canonicalTokenId: entry.tokenId,
           onchainTokenId: balance.tokenId,
@@ -2232,6 +2245,7 @@ async function collectFollowedWalletSnapshotRows(
   let rowInserts = 0;
   let activityRows = 0;
 
+  const followedPass = createFollowedMarkPass();
   for (const followed of inputs.followedWallets) {
     processed += 1;
     if (followed.chain === "polygon") {
@@ -2324,6 +2338,7 @@ async function collectFollowedWalletSnapshotRows(
                 contractAddress: env.polymarketConditionalTokensAddress,
                 tokenIds: inputs.tokenIdsByVenue.polymarket,
                 tokenIndex: inputs.tokenIndexByVenue.polymarket,
+                followedPass,
                 occurredAt: inputs.snapshotAt,
                 prefetchedBalances:
                   prefetchedPolymarket?.balancesByOwner.get(
@@ -2361,6 +2376,7 @@ async function collectFollowedWalletSnapshotRows(
         walletAddress: followed.address,
         venue: "polymarket",
         occurredAt: inputs.snapshotAt,
+        followedPass,
       });
       if (positionsInserted > 0) {
         rowInserts += positionsInserted;
@@ -2475,6 +2491,7 @@ async function collectFollowedWalletSnapshotRows(
         walletAddress: followed.address,
         venue: "limitless",
         occurredAt: inputs.snapshotAt,
+        followedPass,
       });
       if (positionsInserted > 0) {
         rowInserts += positionsInserted;
@@ -2552,6 +2569,7 @@ async function collectFollowedWalletSnapshotRows(
         walletAddress: followed.address,
         venue: "kalshi",
         occurredAt: inputs.snapshotAt,
+        followedPass,
       });
       if (positionsInserted > 0) {
         rowInserts += positionsInserted;
@@ -2577,6 +2595,11 @@ async function collectFollowedWalletSnapshotRows(
     "[wallets:intel:refresh] limitless followed snapshot throttled",
     followedSnapshotBaseRetryable,
   );
+  console.log("[wallets:intel:refresh] followed mark reads", {
+    requested: followedPass.requested,
+    reused: followedPass.reused,
+    queried: followedPass.queried,
+  });
   if (followedSnapshotsSkippedAlreadyCollected > 0) {
     console.log(
       "[wallets:intel:refresh] followed public snapshots skipped; already collected this run",
@@ -2968,6 +2991,20 @@ function walletIntelTokenIndexEntry(
     tokenId: row.token_id,
     side: row.side,
     price,
+    // Snapshot-time diagnostics only. A CLOSED book can carry an inferred
+    // outcome, which is not sufficient evidence for a settlement mark.
+    unpricedReason:
+      price != null
+        ? undefined
+        : [
+            row.status ?? "UNKNOWN",
+            terminalPrice == null ? "no_payout" : "unconfirmed_payout",
+            !Number.isFinite(topTsMs)
+              ? "missing_timestamp"
+              : !topIsFresh
+                ? "stale"
+                : "empty",
+          ].join(":"),
     priceFresh: freshPriceMaxAgeMs != null ? price != null : undefined,
     priceSource,
     priceUpdatedAt:
@@ -2984,10 +3021,12 @@ async function loadPolymarketWalletIntelTokenIndex(
     freshPriceMaxAgeMs?: number | null;
     now?: Date;
     isolateBatchErrors?: boolean;
+    followedPass?: FollowedMarkPass;
   } = {},
 ): Promise<Map<string, TokenIndexEntry>> {
   const rows = await loadWalletIntelPolymarketMarks(client, balances, {
     isolateBatchErrors: inputs.isolateBatchErrors,
+    followedPass: inputs.followedPass,
     observe: (diagnostic) =>
       console.log("[wallets:intel:refresh] enrichment batch", diagnostic),
   });
@@ -3828,6 +3867,7 @@ export async function collectAutoTrackedWalletSnapshotRows(
   let pricedRows = 0;
   let freshPricedRows = 0;
   let unpricedRows = 0;
+  const unpricedReasons: Record<string, number> = {};
   for (const result of fetched) {
     const tokenIndex = finalTokenIndexByVenue[result.tracked.venue];
     let completePositiveHoldings = result.inventoryComplete;
@@ -3865,7 +3905,11 @@ export async function collectAutoTrackedWalletSnapshotRows(
         entry.price != null ? Number((shares * entry.price).toFixed(6)) : null;
       if (entry.price != null) pricedRows += 1;
       if (entry.priceFresh === true) freshPricedRows += 1;
-      if (entry.price == null) unpricedRows += 1;
+      if (entry.price == null) {
+        unpricedRows += 1;
+        const reason = entry.unpricedReason ?? "unknown";
+        unpricedReasons[reason] = (unpricedReasons[reason] ?? 0) + 1;
+      }
       walletCandidates.push({
         walletId: result.tracked.wallet_id,
         venue: entry.venue,
@@ -3931,6 +3975,7 @@ export async function collectAutoTrackedWalletSnapshotRows(
     pricedRows,
     freshPricedRows,
     unpricedRows,
+    unpricedReasons,
     pendingPositionDiscovery: progressPending.size,
     coverage: "hunch_catalog",
     skippedOutsideCatalog,
@@ -4232,9 +4277,10 @@ function resolveMidPrice(
   return null;
 }
 
-async function snapshotFollowedWalletPositions(
+export async function snapshotFollowedWalletPositions(
   client: Queryable,
   inputs: {
+    followedPass: FollowedMarkPass;
     userId: string;
     walletId: string;
     walletAddress: string;
@@ -4303,16 +4349,24 @@ async function snapshotFollowedWalletPositions(
       occurredAt: inputs.occurredAt,
       prefetchedBalances: balances,
       metadataSource: "followed_positions",
+      followedPass: inputs.followedPass,
       ownsTransaction: true,
     });
   }
-  const { rows: marks } = await client.query<{
-    token_id: string;
-    best_bid: string | null;
-    best_ask: string | null;
-    mid: string | null;
-  }>(
-    `
+  const markMap = inputs.followedPass[inputs.venue];
+  const uniqueIds = [...new Set(tokenIds)];
+  const missing = uniqueIds.filter((id) => !markMap.has(id));
+  inputs.followedPass.requested += uniqueIds.length;
+  inputs.followedPass.reused += uniqueIds.length - missing.length;
+  if (missing.length) {
+    inputs.followedPass.queried += missing.length;
+    const { rows: marks } = await client.query<{
+      token_id: string;
+      best_bid: string | null;
+      best_ask: string | null;
+      mid: string | null;
+    }>(
+      `
       select
         token_id,
         best_bid,
@@ -4321,14 +4375,14 @@ async function snapshotFollowedWalletPositions(
       from unified_token_top_latest
       where token_id = any($1::text[])
     `,
-    [tokenIds],
-  );
-  const markMap = new Map<string, number | null>();
-  for (const row of marks) {
-    markMap.set(
-      row.token_id,
-      resolveMidPrice(row.best_bid, row.best_ask, row.mid),
+      [missing],
     );
+    for (const row of marks) {
+      markMap.set(
+        row.token_id,
+        resolveMidPrice(row.best_bid, row.best_ask, row.mid),
+      );
+    }
   }
 
   let inserted = 0;
