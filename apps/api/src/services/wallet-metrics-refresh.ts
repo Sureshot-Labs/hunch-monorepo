@@ -17,6 +17,7 @@ import {
 type Queryable = Pick<PoolClient, "query">;
 
 type WalletMetricsAggregateRow = {
+  period_key: WalletMetricPeriod;
   wallet_id: string;
   trades_count: number;
   volume_usd: string | null;
@@ -51,8 +52,7 @@ function parseNumeric(value: unknown): number | null {
   return null;
 }
 
-function periodStart(asOf: Date, days: number | null): Date | null {
-  if (days == null) return null;
+function periodStart(asOf: Date, days: number): Date {
   return new Date(asOf.getTime() - days * 24 * 60 * 60 * 1000);
 }
 
@@ -61,57 +61,72 @@ async function loadWalletMetricsAggregateRows(
   inputs: {
     walletIds: string[];
     asOf: Date;
-    since: Date | null;
+    cutoffs: [Date, Date, Date];
   },
 ): Promise<WalletMetricsAggregateRow[]> {
   if (inputs.walletIds.length === 0) return [];
 
+  // Classify events once, then expand only the (at most four) totals per
+  // wallet. Keep numeric sums and timestamp boundaries in PostgreSQL.
   const { rows } = await client.query<WalletMetricsAggregateRow>(
     `
       with base_events as (
         select
           wa.wallet_id,
-          wa.market_id,
+          m.resolved_outcome,
           wa.outcome_side,
-          upper(coalesce(wa.action, '')) as action,
+          upper(coalesce(wa."action", '')) as activity_action,
           coalesce(
             wa.size_usd,
             abs(coalesce(wa.delta_shares, 0)) * nullif(wa.price, 0)
           ) as notional_usd,
-          wa.occurred_at
+          wa.occurred_at,
+          case when wa.occurred_at >= $3::timestamptz then 1
+               when wa.occurred_at >= $4::timestamptz then 2
+               when wa.occurred_at >= $5::timestamptz then 3
+               else 4 end as age_band
         from wallet_activity_events wa
         left join unified_markets m on m.id = wa.market_id
         left join unified_events e on e.id = m.event_id
         where wa.wallet_id = any($1::uuid[])
           and wa.activity_type in ('delta', 'trade')
           and wa.occurred_at <= $2::timestamptz
-          and ($3::timestamptz is null or wa.occurred_at >= $3::timestamptz)
           and ${buildSnapshotDeltaTrackableActivitySql({
             activityAlias: "wa",
             marketAlias: "m",
             eventAlias: "e",
           })}
+      ), band_totals as (
+        select
+          b.wallet_id, b.age_band,
+          count(*)::int as trades_count,
+          sum(b.notional_usd) as volume_usd,
+          max(b.occurred_at) as last_trade_at,
+          count(*) filter (
+            where upper(coalesce(b.resolved_outcome::text, '')) in ('YES', 'NO')
+              and b.outcome_side in ('YES', 'NO')
+              and ${buildWalletFinalOutcomeSampleActionSql("b.activity_action")}
+          )::int as resolved_count,
+          count(*) filter (
+            where upper(coalesce(b.resolved_outcome::text, '')) in ('YES', 'NO')
+              and b.outcome_side = upper(coalesce(b.resolved_outcome::text, ''))
+              and ${buildWalletFinalOutcomeSampleActionSql("b.activity_action")}
+          )::int as winning_count
+        from base_events b
+        group by b.wallet_id, b.age_band
       )
-      select
-        b.wallet_id,
-        count(*)::int as trades_count,
-        sum(b.notional_usd) as volume_usd,
-        max(b.occurred_at) as last_trade_at,
-        count(*) filter (
-          where upper(coalesce(um.resolved_outcome::text, '')) in ('YES', 'NO')
-            and b.outcome_side in ('YES', 'NO')
-            and ${buildWalletFinalOutcomeSampleActionSql("b.action")}
-        )::int as resolved_count,
-        count(*) filter (
-          where upper(coalesce(um.resolved_outcome::text, '')) in ('YES', 'NO')
-            and b.outcome_side = upper(coalesce(um.resolved_outcome::text, ''))
-            and ${buildWalletFinalOutcomeSampleActionSql("b.action")}
-        )::int as winning_count
-      from base_events b
-      left join unified_markets um on um.id = b.market_id
-      group by b.wallet_id
+      select totals.wallet_id, periods.period_key,
+        sum(totals.trades_count)::int as trades_count,
+        sum(totals.volume_usd) as volume_usd,
+        max(totals.last_trade_at) as last_trade_at,
+        sum(totals.resolved_count)::int as resolved_count,
+        sum(totals.winning_count)::int as winning_count
+      from band_totals totals
+      join (values (1,'1d'),(2,'7d'),(3,'30d'),(4,'all')) as periods(band_max,period_key)
+        on totals.age_band <= periods.band_max
+      group by totals.wallet_id, periods.period_key
     `,
-    [inputs.walletIds, inputs.asOf, inputs.since],
+    [inputs.walletIds, inputs.asOf, ...inputs.cutoffs],
   );
 
   return rows;
@@ -144,7 +159,7 @@ async function loadWalletMetricLedgerRows(
         wa.wallet_id,
         wa.market_id,
         wa.outcome_side,
-        wa.action,
+        wa."action",
         wa.delta_shares::text as delta_shares,
         wa.size_usd::text as size_usd,
         wa.price::text as price,
@@ -245,23 +260,19 @@ async function refreshLedgerWindowMetrics(
     asOf: Date;
     period: WalletMetricPeriod;
     since: Date | null;
+    aggregates: WalletMetricsAggregateRow[];
+    ledgerRows: WalletPositionLedgerRow[];
+    marketMarks: Map<string, WalletMetricMarketMark>;
     logPrefix: string;
   },
 ): Promise<void> {
-  const aggregates = await loadWalletMetricsAggregateRows(client, {
-    walletIds: inputs.walletIds,
-    asOf: inputs.asOf,
-    since: inputs.since,
-  });
-
-  const ledgerRows = await loadWalletMetricLedgerRows(client, {
-    walletIds: inputs.walletIds,
-    asOf: inputs.asOf,
-    since: inputs.since,
-  });
+  const aggregates = inputs.aggregates.filter(
+    (row) => row.period_key === inputs.period,
+  );
 
   const ledgerRowsByKey = new Map<string, WalletPositionLedgerRow[]>();
-  for (const row of ledgerRows) {
+  for (const row of inputs.ledgerRows) {
+    if (inputs.since && row.occurredAt < inputs.since) continue;
     const key = makeWalletPositionLedgerKey(
       row.walletId,
       row.marketId,
@@ -298,10 +309,17 @@ async function refreshLedgerWindowMetrics(
     }
   }
 
-  const marketMarksById = await loadWalletMetricMarketMarkMap(
-    client,
-    Array.from(openMarketIds),
+  const missing = [...openMarketIds].filter(
+    (id) => !inputs.marketMarks.has(id),
   );
+  for (const [id, mark] of await loadWalletMetricMarketMarkMap(client, missing))
+    inputs.marketMarks.set(id, mark);
+  // Keep the original per-window mark set for resolved-edge samples.
+  const marketMarksById = new Map<string, WalletMetricMarketMark>();
+  for (const id of openMarketIds) {
+    const mark = inputs.marketMarks.get(id);
+    if (mark) marketMarksById.set(id, mark);
+  }
 
   const {
     rows: upsertRows,
@@ -501,21 +519,32 @@ export async function refreshWalletMetrics(
 ) {
   if (inputs.walletIds.length === 0) return;
   const logPrefix = inputs.logPrefix ?? "[wallets:metrics]";
+  const cutoffs: [Date, Date, Date] = [
+    periodStart(inputs.asOf, 1),
+    periodStart(inputs.asOf, 7),
+    periodStart(inputs.asOf, 30),
+  ];
+  const aggregates = await loadWalletMetricsAggregateRows(client, {
+    ...inputs,
+    cutoffs,
+  });
+  // The all-time replay already requires this ordered history. Filter before
+  // each independent replay: never carry cost basis or profits across windows.
+  const ledgerRows = await loadWalletMetricLedgerRows(client, {
+    ...inputs,
+    since: null,
+  });
+  const marketMarks = new Map<string, WalletMetricMarketMark>();
   const periods: WalletMetricPeriod[] = ["1d", "7d", "30d", "all"];
-
-  for (const period of periods) {
+  for (const [index, period] of periods.entries()) {
     await refreshLedgerWindowMetrics(client, {
       walletIds: inputs.walletIds,
       asOf: inputs.asOf,
       period,
-      since:
-        period === "1d"
-          ? periodStart(inputs.asOf, 1)
-          : period === "7d"
-            ? periodStart(inputs.asOf, 7)
-            : period === "30d"
-              ? periodStart(inputs.asOf, 30)
-              : null,
+      since: cutoffs[index] ?? null,
+      aggregates,
+      ledgerRows,
+      marketMarks,
       logPrefix,
     });
   }

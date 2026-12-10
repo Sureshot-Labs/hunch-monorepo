@@ -33,6 +33,7 @@ export async function loadPolymarketHoldingMarkRows(
     positionContract?: string;
     assetContext?: PolymarketAssetContext | null;
   }[],
+  options: { skipClosedCtfBook?: boolean } = {},
 ): Promise<Map<string, PolymarketHoldingMarkRow>> {
   const unique = new Map(
     holdings.map((holding) => {
@@ -67,10 +68,12 @@ export async function loadPolymarketHoldingMarkRows(
        left join polymarket_asset_bindings binding_row
          on binding_row.chain_id = 137 and binding_row.asset_id = holding_row.token_id
         and binding_row.position_contract = coalesce(nullif(holding_row.position_contract, ''), '0x4d97dcd97ec945f40cf65f87097ace5ea0476045')
+       -- A join filter alone still probes legacy tokens for resolved assets.
        left join unified_tokens legacy_token
-         on binding_row.market_id is null and holding_row.market_id is null
-        and holding_row.position_contract = '' and legacy_token.venue = 'polymarket'
-        and legacy_token.token_id = holding_row.token_id
+         on legacy_token.venue = 'polymarket'
+        and legacy_token.token_id = case when binding_row.market_id is null
+          and holding_row.market_id is null and holding_row.position_contract = ''
+          then holding_row.token_id end
      )
      select resolved_asset.token_id, resolved_asset.position_contract, resolved_asset.market_id,
        resolved_asset.outcome_side, coalesce(canonical_token.token_id,
@@ -85,9 +88,10 @@ export async function loadPolymarketHoldingMarkRows(
      left join unified_market_tokens canonical_token
        on canonical_token.market_id = resolved_asset.market_id
       and canonical_token.outcome_side = resolved_asset.outcome_side
-     left join unified_token_top_latest top_row on top_row.token_id = coalesce(canonical_token.token_id,
+     left join unified_token_top_latest top_row on top_row.token_id = case
+       when $5::boolean and market_row.status = 'CLOSED' and resolved_asset.position_contract = '' then null else coalesce(canonical_token.token_id,
        market_row.clob_token_ids::jsonb->>(case resolved_asset.outcome_side when 'YES' then 0 else 1 end),
-       case resolved_asset.outcome_side when 'YES' then market_row.token_yes else market_row.token_no end)
+       case resolved_asset.outcome_side when 'YES' then market_row.token_yes else market_row.token_no end) end
      where resolved_asset.outcome_side in ('YES', 'NO')`,
     [
       wanted.map((row) => row.tokenId),
@@ -100,6 +104,7 @@ export async function loadPolymarketHoldingMarkRows(
             : "NO"
           : null,
       ),
+      options.skipClosedCtfBook === true,
     ],
   );
   return new Map(

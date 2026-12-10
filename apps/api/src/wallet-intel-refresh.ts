@@ -3030,6 +3030,7 @@ async function loadPolymarketWalletIntelTokenIndex(
 ): Promise<Map<string, TokenIndexEntry>> {
   const rows = await loadWalletIntelPolymarketMarks(client, balances, {
     isolateBatchErrors: inputs.isolateBatchErrors,
+    verifyClosedV1: inputs.verifyClosedV1,
     followedPass: inputs.followedPass,
     observe: (diagnostic) =>
       console.log("[wallets:intel:refresh] enrichment batch", diagnostic),
@@ -3829,6 +3830,7 @@ export async function collectAutoTrackedWalletSnapshotRows(
     );
   const prePriceIndexDurationMs = Date.now() - indexStartedAt;
 
+  const queueStartedAt = Date.now();
   await requestFreshWalletIntelTokenPrices(client, {
     label: "auto_tracked_wallet",
     tokenEntries: (["polymarket", "limitless", "kalshi"] as Venue[]).flatMap(
@@ -3840,6 +3842,7 @@ export async function collectAutoTrackedWalletSnapshotRows(
     ),
   });
 
+  const queueDurationMs = Date.now() - queueStartedAt;
   const finalTokenIndexByVenue: Record<Venue, Map<string, TokenIndexEntry>> = {
     polymarket: new Map(),
     limitless: new Map(),
@@ -3994,6 +3997,7 @@ export async function collectAutoTrackedWalletSnapshotRows(
     fetchDurationMs,
     backfillDurationMs,
     prePriceIndexDurationMs,
+    queueDurationMs,
     finalIndexDurationMs,
     writeDurationMs,
     candidates: snapshotCandidates.length,

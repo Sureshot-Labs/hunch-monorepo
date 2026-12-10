@@ -255,6 +255,7 @@ export async function loadWalletIntelPolymarketMarks(
     isolateBatchErrors?: boolean;
     observe?: Observe;
     followedPass?: FollowedMarkPass;
+    verifyClosedV1?: boolean;
   } = {},
 ) {
   const unique = new Map<string, Holding>();
@@ -322,7 +323,9 @@ export async function loadWalletIntelPolymarketMarks(
     let failed = true;
     try {
       if (pass) pass.queried += chunk.length;
-      const batch = await loadPolymarketHoldingMarkRows(db, chunk);
+      const batch = await loadPolymarketHoldingMarkRows(db, chunk, {
+        skipClosedCtfBook: options.verifyClosedV1 && !pass,
+      });
       for (const [key, row] of batch) {
         rows.set(key, row);
         const cacheKey = cacheKeys.get(key);

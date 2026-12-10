@@ -45,14 +45,24 @@ export const WALLET_INTEL_MARKET_SCOPE_SQL = `
 
 // Avoid repeatedly detoasting the same market JSON for related assets. The
 // tuple version is an invalidation hint, never a row address for a later read.
+// PostgreSQL 16 fetches TOAST once per -> expression on a stored jsonb.
+// Concatenating an empty object detoasts it once; OFFSET 0 keeps that projection
+// below the five key lookups without materializing a batch of large documents.
+// Non-object metadata still has none of the requested object keys.
 export const WALLET_INTEL_SCOPE_DETAILS_SQL = `
  select market_row.id,market_row.venue,market_row.condition_id,market_row.clob_token_ids,
-   market_row.outcomes,market_row.xmin::text || ':' || market_row.ctid::text as market_revision,
+   market_row.outcomes,market_row.market_revision,
    jsonb_strip_nulls(jsonb_build_object('polymarketProtocol',market_row.metadata->'polymarketProtocol',
      'version',market_row.metadata->'version','positionIds',market_row.metadata->'positionIds',
      'negRisk',market_row.metadata->'negRisk','outcomes',market_row.metadata->'outcomes')) as metadata
- from unnest($1::text[]) as wanted_row(market_id)
- join unified_markets market_row on market_row.id=wanted_row.market_id and market_row.venue='polymarket'`;
+ from (
+   select market_row.id,market_row.venue,market_row.condition_id,market_row.clob_token_ids,
+     market_row.outcomes,market_row.xmin::text || ':' || market_row.ctid::text as market_revision,
+     market_row.metadata || '{}'::jsonb as metadata
+   from unnest($1::text[]) as wanted_row(market_id)
+   join unified_markets market_row on market_row.id=wanted_row.market_id and market_row.venue='polymarket'
+   offset 0
+ ) market_row`;
 
 // Retain unlisted bindings for the ledger read (including old generations),
 // but do not use them to claim local market coverage.
