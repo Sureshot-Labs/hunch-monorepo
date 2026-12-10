@@ -22,6 +22,14 @@ Optional operator Telegram reporting uses the existing API bot credential
 (`HUNCH_TELEGRAM_BOT_TOKEN`). No environment chat list or incoming bot commands.
 Only explicitly verified destinations receive future changes. A separate
 sender drains the journal; no Telegram call runs in a trade transaction.
+Every five seconds it checks for new activity, claiming up to eight journal
+rows per destination in order. Reports include decisions, confirmed fills,
+settlements, controls and attention items, not the queue or routine wallet
+checks. A later position-close marker is not a second trade. After six hours
+without a successful report, the next idle check sends a portfolio snapshot.
+Trading figures are in pUSD; AI spend is billed separately in USD. Realized
+P&L on a sale or settlement uses only the shares exited and their original
+cost. Missing cost or stale marks are unavailable, never assumed zero.
 Known rejections retry with backoff; uncertain deliveries are not replayed.
 Sent entries are discarded, unconfirmed/pending journal rows expire after
 48 hours. Removing a destination drops its queue, not its trading audit.

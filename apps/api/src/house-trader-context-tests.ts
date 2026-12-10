@@ -95,9 +95,13 @@ import { scanHouseSignals } from "./services/house-trader-scan.js";
 import { recordHouseModelUsage } from "./services/house-trader-ai-usage.js";
 import {
   houseChatRef,
-  renderHouseDigest,
   resolveHouseChat,
 } from "./services/house-trader-telegram.js";
+import {
+  houseNotice,
+  visibleHouseEvent,
+  type NoticeFacts,
+} from "./services/house-trader-notices.js";
 
 const wallet = {
   settings: { ...houseTraderDefault, aiHistoryLimit: 1 },
@@ -312,39 +316,273 @@ assert.equal(
   ),
   null,
 );
-const digest = renderHouseDigest(
+const g2 = {
+  id: "action-1",
+  event_title: "Counter-Strike: G2 vs NIP (BO3) - PGL Major Singapore Playoffs",
+  market_title: "Match Winner",
+  outcomes: '["G2","NIP"]',
+  signal_title:
+    "superior30 holds $15.3K on G2 to beat NIP in the Singapore Major quarterfinal",
+  ai_cost: "4891",
+};
+const snapshot = {
+  asOf: "2026-12-10T13:28:21.391Z",
+  pusdRaw: "51417512",
+  controllerPolRaw: "0",
+  pnlUsd: "1.417512",
+  valuation: { openPositions: 0, valuedPositions: 0 },
+  aiChargedRaw: "15651",
+  aiUnconfirmedRaw: "0",
+  secret: "do-not-leak",
+};
+const fill = {
+  recorded_at: new Date("2026-12-10T09:33:31Z"),
+  action_id: g2.id,
+  details: {
+    kind: "buy",
+    state: "filled",
+    side: "YES",
+    cash: "-1460040",
+    shares: "2877552",
+    reason: "supports_signal",
+  },
+};
+const exit = {
+  recorded_at: new Date("2026-12-10T13:27:21Z"),
+  action_id: "exit",
+  details: {
+    kind: "redeem",
+    state: "done",
+    side: "YES",
+    cash: "2877552",
+    shares: "2877552",
+  },
+};
+const facts = new Map<string, NoticeFacts>([
+  [g2.id, g2],
   [
+    exit.action_id,
     {
-      recorded_at: new Date(),
-      action_id: "action-1",
-      title: "Example",
-      details: {
-        kind: "buy",
-        state: "filled",
-        side: "YES",
-        choice: "buy",
-        cost: "12",
-      },
+      ...g2,
+      id: "exit",
+      entry_cash: fill.details.cash,
+      entry_shares: fill.details.shares,
+      ai_cost: null,
     },
   ],
+]);
+const buyAndExit = houseNotice([fill, exit], snapshot, true, facts);
+assert.match(buyAndExit.text, /Bought · G2.*09:33 UTC/);
+assert.match(buyAndExit.text, /Spent 1.46 pUSD · 2.88 shares/);
+assert.match(buyAndExit.text, /AI cost: <\$0\.01/);
+assert.equal(buyAndExit.text.match(/House Trader/g)?.length, 1);
+assert.match(buyAndExit.text, /Signal: superior30/);
+assert.match(buyAndExit.text, /Settled · G2.*13:27 UTC/);
+assert.match(
+  buyAndExit.text,
+  /Cost 1.46 → Received 2.88 pUSD\nRealized P&L: \+1.42 pUSD/,
+);
+assert.doesNotMatch(
+  buyAndExit.text,
+  /Match Winner|YES|position_closed|do-not-leak|action-1|cashDelta|supports_signal/,
+);
+assert.deepEqual(
+  buyAndExit.entities.map((e) =>
+    buyAndExit.text.slice(e.offset, e.offset + e.length),
+  ),
+  [
+    "🟢 Bought · G2",
+    "Spent 1.46 pUSD · 2.88 shares",
+    "🟢 Settled · G2",
+    "Realized P&L: +1.42 pUSD",
+  ],
+);
+const report = houseNotice([], snapshot, true);
+assert.match(
+  report.text,
+  /Cash: 51.42 pUSD\nRealized P&L: \+1.42 pUSD\nNo open positions/,
+);
+assert.match(report.text, /AI spend \(all time\): \$0.02/);
+assert.match(report.text, /10 Dec.*13:28 UTC\n\nCash:/);
+assert.match(report.text, /No open positions\n\nAI spend/);
+assert.doesNotMatch(report.text, /unconfirmed|0\/0|do-not-leak|391Z/);
+const skip = {
+  ...fill,
+  details: {
+    kind: "buy",
+    state: "skipped",
+    reason: "opposing_evidence",
+    side: "NO",
+  },
+};
+assert.match(
+  houseNotice([skip], snapshot, true, facts).text,
+  /Skipped · NIP.*\nCounter-Strike: G2 vs NIP.*\nAI found evidence against this pick\./,
+);
+const partial = {
+  ...exit,
+  details: {
+    ...exit.details,
+    kind: "sell",
+    cash: "500000",
+    shares: "1438776",
+    reason: "manual_sell",
+  },
+};
+const exitFacts = facts.get(exit.action_id);
+assert.ok(exitFacts);
+const hardSale = houseNotice(
+  [{ ...partial, details: { ...partial.details, reason: "supports_signal" } }],
+  snapshot,
+  true,
+  new Map([
+    [
+      exit.action_id,
+      {
+        ...exitFacts,
+        ai_choice: "hold",
+        decision_reason: "stop_loss",
+      },
+    ],
+  ]),
+);
+assert.match(hardSale.text, /stop-loss level was reached/);
+assert.doesNotMatch(hardSale.text, /agreed|Held/);
+assert.equal(
+  visibleHouseEvent({
+    ...exit,
+    details: {
+      kind: "redeem",
+      state: "skipped",
+      reason: "redeem_zero_not_finalized",
+    },
+  }),
+  false,
+);
+assert.match(
+  houseNotice([partial], snapshot, true, facts).text,
+  /Cost 0.73 → Received 0.50 pUSD\nRealized P&L: −0.23 pUSD/,
+);
+assert.match(
+  houseNotice(
+    [{ ...exit, details: { ...exit.details, cash: "0" } }],
+    snapshot,
+    true,
+    facts,
+  ).text,
+  /Realized P&L: −1.46 pUSD/,
+);
+assert.match(houseNotice([exit], snapshot, true).text, /Realized P&L: n\/a/);
+const stale = houseNotice(
+  [],
   {
-    asOf: "2026-12-01",
-    pusdRaw: "1000000",
-    pnlUsd: "-0.25",
-    valuation: { openPositions: 2, pnlRaw: "495000", validUntil: "2020-01-01" },
-    aiChargedRaw: "12",
-    secret: "do-not-leak",
+    ...snapshot,
+    positions: [
+      {
+        id: g2.id,
+        side: "YES",
+        balanceUnavailable: true,
+        valuation: { pnlRaw: "50000", validUntil: "2099-01-01" },
+      },
+    ],
+    valuation: {
+      openPositions: 2,
+      valuedPositions: 1,
+      pnlRaw: "495000",
+      validUntil: "2099-01-01",
+    },
   },
   true,
+  facts,
 );
-assert.match(digest, /charged \$0\.000012/);
-assert.match(digest, /open P&L: n\/a/);
-assert(!digest.includes("do-not-leak"));
-assert.match(digest, /controller\): n\/a POL/);
+assert.match(stale.text, /Est. open P&L: n\/a/);
+assert.match(stale.text, /• G2 · Counter-Strike.*n\/a/);
+assert.doesNotMatch(stale.text, /0\.50|0\.05/);
 assert.match(
-  renderHouseDigest([], { controllerPolRaw: "12345000000000001" }, false),
-  /controller\): 0\.012345000000000001 POL/,
+  houseNotice([], { controllerPolRaw: "12345000000000001" }, false).text,
+  /Withdrawal gas: 0\.0123 POL/,
 );
+assert.match(
+  houseNotice([], { controllerPolRaw: "123" }, false).text,
+  /Withdrawal gas: <0\.0001 POL/,
+);
+assert.match(
+  houseNotice(
+    [skip],
+    snapshot,
+    true,
+    new Map([
+      [
+        g2.id,
+        {
+          ...g2,
+          market_title: "$400m+",
+          event_title: "Avengers opening weekend",
+          outcomes: '["Yes","No"]',
+        },
+      ],
+    ]),
+  ).text,
+  /No on \$400m\+.*\nAvengers opening weekend/,
+);
+assert.doesNotMatch(
+  houseNotice(
+    [skip],
+    snapshot,
+    true,
+    new Map([[g2.id, { ...g2, outcomes: "malformed" }]]),
+  ).text,
+  /Skipped · NIP/,
+);
+const long = "🎮[*<b>&\u202e\n".repeat(80);
+const batch = houseNotice(
+  Array(8).fill(fill),
+  snapshot,
+  true,
+  new Map([
+    [
+      g2.id,
+      {
+        ...g2,
+        side_label: long,
+        event_title: long,
+        signal_title: long,
+        market_title: long,
+      },
+    ],
+  ]),
+);
+assert.equal(batch.text.match(/Bought/g)?.length, 8);
+assert.ok(batch.text.length < 4096);
+assert.doesNotMatch(batch.text, /[\uD800-\uDFFF]|\u202e/u);
+for (const state of ["queued", "working", "submitting", "submitted", "done"]) {
+  assert.equal(
+    visibleHouseEvent({
+      ...fill,
+      details: { kind: "buy", state, reason: "position_closed" },
+    }),
+    false,
+  );
+}
+for (const event of [
+  fill,
+  exit,
+  skip,
+  partial,
+  {
+    ...fill,
+    details: { kind: "sell", state: "review", reason: "confirm_preview" },
+  },
+  {
+    ...fill,
+    details: {
+      kind: "withdraw",
+      state: "submitted",
+      reason: "treasury_step_needs_polygon_gas",
+    },
+  },
+])
+  assert.ok(visibleHouseEvent(event));
 const failingDb = {
   query: async () => {
     throw new Error("offline");

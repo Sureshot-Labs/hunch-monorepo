@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto";
 import { tx, type Pool } from "@hunch/infra";
 import type { TelegramBotApiClient } from "./signal-bot-telegram-client.js";
 import type { DbQuery } from "../db.js";
+import {
+  houseNotice,
+  visibleHouseEvent,
+  type JournalEntry,
+  type NoticeFacts,
+} from "./house-trader-notices.js";
 
 export function houseChatRef(raw: string): string | null {
   const s = raw.trim();
@@ -82,105 +88,46 @@ export async function addHouseChats(pool: Pool, chats: HouseChat[]) {
   });
 }
 
-const txt = (x: unknown, n = 70) =>
-  typeof x === "string"
-    ? x.replace(/[\p{Cc}\p{Bidi_Control}]/gu, " ").slice(0, n)
-    : "";
-const obj = (x: unknown): Record<string, unknown> =>
-  x && typeof x === "object" ? (x as Record<string, unknown>) : {};
-const raw = (x: unknown, decimals = 6) => {
-  if (typeof x !== "string" || !/^[-]?\d{1,78}$/.test(x)) return "n/a";
-  const v = BigInt(x),
-    abs = v < 0n ? -v : v;
-  const divisor = 10n ** BigInt(decimals);
-  const frac = String(abs % divisor)
-    .padStart(decimals, "0")
-    .replace(/0+$/, "");
-  return (v < 0n ? "-" : "") + String(abs / divisor) + (frac ? "." + frac : "");
-};
-type Entry = {
-  recorded_at: Date;
-  details: Record<string, string>;
-  action_id: string | null;
-  title: string | null;
-};
-export function renderHouseDigest(
-  events: Entry[],
-  snapshot: unknown,
-  active: boolean,
-  now = Date.now(),
-) {
-  const s = obj(snapshot),
-    v = obj(s.valuation);
-  const labels = events.map((e) => {
-    const d = e.details;
-    return [
-      e.recorded_at.toISOString().slice(5, 19).replace("T", " "),
-      txt(d.kind),
-      txt(d.state),
-      txt(d.side),
-      txt(e.title, 64),
-      e.action_id && "#" + e.action_id.slice(0, 8),
-      d.choice && "AI " + txt(d.choice),
-      txt(d.reason, 60),
-      txt(d.phase, 24),
-      d.cost && "OpenRouter charged $" + raw(d.cost),
-      d.reserved && "AI reserved $" + raw(d.reserved) + " (not a charge)",
-      d.cash && "action cash total " + raw(d.cash) + " pUSD",
-      d.withdrawn && "withdrawn " + raw(d.withdrawn) + " pUSD",
-      d.shares && raw(d.shares) + " shares",
-    ]
-      .filter(Boolean)
-      .join(" · ");
-  });
-  const positions = Array.isArray(s.positions) ? s.positions.map(obj) : [];
-  const fresh = Date.parse(String(v.validUntil)) > now;
-  return [
-    "Hunch House Trader · " + (active ? "running" : "paused"),
-    events.length ? "Activity · UTC" : "Portfolio update",
-    ...labels,
-    "Portfolio as of " + (txt(s.asOf) || "not available"),
-    "Trading cash: " +
-      raw(s.pusdRaw) +
-      " pUSD · Committed risk budget: " +
-      raw(s.reservedRaw) +
-      " pUSD",
-    "Withdrawal gas (controller): " + raw(s.controllerPolRaw, 18) + " POL",
-    "Realized P&L: " +
-      (txt(s.pnlUsd) || "n/a") +
-      " pUSD · Est. open P&L: " +
-      (fresh ? raw(v.pnlRaw) : "n/a") +
-      " pUSD (" +
-      (fresh ? v.valuedPositions : 0) +
-      "/" +
-      (v.openPositions ?? "?") +
-      " marked)",
-    ...positions.slice(0, 5).map((p) => {
-      const mark = obj(p.valuation);
-      return (
-        "• " +
-        txt(p.title ?? p.market, 70) +
-        " · " +
-        txt(p.side) +
-        " · cost " +
-        raw(p.costRaw) +
-        " · open P&L " +
-        (p.balanceUnavailable !== true &&
-        Date.parse(String(mark.validUntil)) > now
-          ? raw(mark.pnlRaw)
-          : "n/a")
-      );
-    }),
-    ...(positions.length > 5
-      ? ["+" + (positions.length - 5) + " other positions in admin"]
-      : []),
-    "OpenRouter bot lifetime: $" +
-      raw(s.aiChargedRaw) +
-      " charged · $" +
-      raw(s.aiUnconfirmedRaw) +
-      " unconfirmed.",
-  ].join("\n");
-}
+// Load only the actions in this delivery (or the five displayed open lots).
+// Use the original signal, never a later note about the same match.
+const safeUuid = (field: string) =>
+  "case when (" +
+  field +
+  ") ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (" +
+  field +
+  ")::uuid end";
+export const houseNoticeFactsSql = `select act.id,
+    coalesce(note_row.metrics#>>'{telegramMarketIdentityV1,eventTitle}',event_row.title) as event_title,
+    coalesce(mkt.title,note_row.metrics#>>'{telegramMarketIdentityV1,marketQuestion}') as market_title,
+    note_row.metrics#>>'{telegramMarketIdentityV1,selectedSideLabel}' as side_label,
+    case when token_row.token_id is not null then mkt.outcomes end as outcomes,
+    left(note_row.title,180) as signal_title,
+    act.result->>'decisionReason' as decision_reason,
+    act.result->>'aiChargedRaw' as ai_cost,act.result->>'aiChoice' as ai_choice,
+    lot.result->>'cashDeltaRaw' as entry_cash,lot.result->>'fillSharesRaw' as entry_shares
+  from house_trader_actions act
+  left join house_trader_actions lot on lot.id=case when act.kind='buy' then act.id
+    when act.kind in ('redeem','sell') then ${safeUuid("act.request->>'positionId'")} end
+    and lot.account_user_id=act.account_user_id and lot.kind='buy' and lot.market_id=act.market_id
+    and lot.event_id=act.event_id and lot.token_id=act.token_id and lot.outcome=act.outcome
+  left join unified_events event_row on event_row.id=act.event_id
+  left join unified_markets mkt on mkt.id=act.market_id and mkt.event_id=act.event_id and mkt.venue='polymarket'
+  left join unified_market_tokens token_row on token_row.token_id=act.token_id
+    and token_row.market_id=mkt.id and token_row.outcome_side=act.outcome
+  left join ai_notes note_row on note_row.id=${safeUuid("lot.request->>'noteId'")}
+    and note_row.source_id=act.market_id and note_row.source_kind='market'
+    and note_row.note_type='signal' and note_row.producer_type='holder_research'
+    and note_row.lineage->>'revision_kind'='initial'
+    and note_row.metrics#>>'{socialInstrumentV1,marketId}'=act.market_id
+    and note_row.metrics#>>'{socialInstrumentV1,venue}'='polymarket'
+    and note_row.metrics#>>'{socialInstrumentV1,tokenId}'=act.token_id
+    and note_row.metrics#>>'{socialInstrumentV1,generation}'=lot.request->>'generation'
+    and note_row.metrics#>>'{socialInstrumentV1,outcome}'=act.outcome
+    and note_row.metrics#>>'{telegramMarketIdentityV1,version}'='1'
+    and note_row.metrics#>>'{telegramMarketIdentityV1,venue}'='polymarket'
+    and note_row.metrics#>>'{telegramMarketIdentityV1,marketId}'=act.market_id
+    and note_row.metrics#>>'{telegramMarketIdentityV1,selectedSide}'=act.outcome
+  where act.id=any($1::uuid[])`;
 
 export async function deliverHouseJournal(
   pool: Pool,
@@ -215,25 +162,48 @@ export async function deliverHouseJournal(
         );
         if (!d) return null;
         const events = (
-          await db.query<Entry>(
+          await db.query<JournalEntry>(
             `with chosen_events as (
         select journal_id from house_telegram_events where subscription_id=$1 and delivery_attempt is null order by journal_id limit 8
         ), claimed_events as (
         update house_telegram_events evt set delivery_attempt=$2 from chosen_events picks where picks.journal_id=evt.journal_id
-        returning evt.*) select batch.recorded_at,batch.details,batch.action_id,coalesce(market_row.title,action_row.market_id) as title
-        from claimed_events batch left join house_trader_actions action_row on action_row.id=batch.action_id
-        left join unified_markets market_row on market_row.id=action_row.market_id order by batch.journal_id`,
+        returning evt.*) select batch.recorded_at,batch.details,batch.action_id
+        from claimed_events batch order by batch.journal_id`,
             [dest.subscription_id, key],
           )
         ).rows;
-        if (!events.length && !d.due && d.delivery_status !== "sending")
+        const visible = events.filter(visibleHouseEvent);
+        if (!visible.length && !d.due && d.delivery_status !== "sending") {
+          // Acknowledge only this claim. No Telegram call, no reset of the
+          // idle portfolio timer, and no noisy rows blocking later trades.
+          if (events.length)
+            await db.query(
+              "delete from house_telegram_events where subscription_id=$1 and delivery_attempt=$2",
+              [dest.subscription_id, key],
+            );
           return null;
+        }
         const {
           rows: [a],
         } = await db.query(
           "select snapshot,active from house_trader_account where singleton",
         );
         if (!a) throw new Error("account_not_ready");
+        const ids = visible.length
+          ? visible.flatMap((e) => (e.action_id ? [e.action_id] : []))
+          : Array.isArray(a.snapshot?.positions)
+            ? a.snapshot.positions
+                .slice(0, 5)
+                .flatMap((p: { id?: unknown } | null) =>
+                  typeof p?.id === "string" &&
+                  /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(p.id)
+                    ? [p.id]
+                    : [],
+                )
+            : [];
+        const facts = ids.length
+          ? (await db.query<NoticeFacts>(houseNoticeFactsSql, [ids])).rows
+          : [];
         await db.query(
           `update house_telegram_destinations set delivery_status='sending',send_token=$2,uncertain_count=uncertain_count+case when delivery_status='sending' then 1 else 0 end,
         next_attempt_at=now()+interval '2 minutes' where subscription_id=$1`,
@@ -241,7 +211,12 @@ export async function deliverHouseJournal(
         );
         return {
           id: d.chat_id,
-          text: renderHouseDigest(events, a.snapshot, a.active),
+          ...houseNotice(
+            visible,
+            a.snapshot,
+            a.active,
+            new Map(facts.map((f) => [f.id, f])),
+          ),
         };
       });
       if (!item) return;
@@ -253,6 +228,7 @@ export async function deliverHouseJournal(
       const sent = await transport.sendMessage({
         chat_id: item.id,
         text: item.text,
+        entities: item.entities,
         disable_web_page_preview: true,
       });
       const uncertain = !sent.ok && sent.error === "ambiguous";

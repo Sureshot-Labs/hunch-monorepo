@@ -44,6 +44,7 @@ export type TelegramInlineKeyboard = {
 export type TelegramSendMessageInput = {
   chat_id: string;
   disable_web_page_preview: boolean;
+  entities?: Array<{ type: "bold"; offset: number; length: number }>;
   parse_mode?: "MarkdownV2";
   reply_parameters?: {
     allow_sending_without_reply?: boolean;
