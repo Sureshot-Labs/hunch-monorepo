@@ -14,6 +14,13 @@ const migration = readFileSync(
   ),
   "utf8",
 );
+const sixHours = readFileSync(
+  new URL(
+    "../../../packages/db/migrations/0311_raw_book_compression_six_hours.sql",
+    import.meta.url,
+  ),
+  "utf8",
+);
 const target = (
   await db.query(
     "select current_database() as database_name,current_setting('server_version_num')::int as version",
@@ -45,10 +52,10 @@ const compressedCount = async () =>
       )
     ).rows[0].compressed,
   );
-const apply = async () => {
+const apply = async (sql = migration) => {
   await db.query("begin");
   try {
-    await db.query(migration);
+    await db.query(sql);
     await db.query("commit");
   } catch (error) {
     await db.query("rollback");
@@ -58,6 +65,7 @@ const apply = async () => {
 try {
   // Missing optional policy is a no-op, not an availability-blocking assertion.
   await apply();
+  await apply(sixHours);
   await db.query(
     `create table public.unified_book_top(token_id text not null,venue text not null,ts timestamptz not null,best_bid numeric,best_ask numeric,mid numeric,spread numeric,primary key(token_id,ts))`,
   );
@@ -118,6 +126,8 @@ try {
     after,
     "reapplication keeps schedule and job identity",
   );
+  await apply(sixHours);
+  assert.deepEqual(await jobRows(), after, "fixed schedules are not changed");
   // A disabled installed job remains disabled; only its configuration is changed.
   await db.query("select alter_job($1::int,scheduled=>false)", [compId]);
   await apply();
@@ -125,13 +135,54 @@ try {
     (await jobRows()).find((row) => row.job_id === compId).scheduled,
     false,
   );
-  await db.query("select alter_job($1::int,scheduled=>true)", [compId]);
+  await db.query("select alter_job($1::int,fixed_schedule=>false)", [compId]);
+  const disabled = await jobRows();
+  await apply(sixHours);
+  assert.deepEqual(await jobRows(), disabled);
+  await db.query(
+    "select alter_job($1::int,scheduled=>true, next_start=>now()+interval '11 hours')",
+    [compId],
+  );
+  const rolling = await jobRows();
+  await apply(sixHours);
+  const updated = await jobRows();
+  assert.deepEqual(
+    updated,
+    rolling.map((row) =>
+      row.job_id !== compId
+        ? row
+        : {
+            ...row,
+            schedule_interval: "06:00:00",
+            next_start: new Date(row.next_start.getTime() - 6 * 3600000),
+          },
+    ),
+    "only the rolling compression interval and next slot change",
+  );
+  await apply(sixHours);
+  assert.deepEqual(await jobRows(), updated, "idempotent");
+  await db.query(
+    "select alter_job($1::int,schedule_interval=>interval '12 hours',next_start=>now()+interval '2 hours')",
+    [compId],
+  );
+  const imminent = await jobRows();
+  await apply(sixHours);
+  assert.deepEqual(
+    await jobRows(),
+    imminent.map((row) =>
+      row.job_id !== compId ? row : { ...row, schedule_interval: "06:00:00" },
+    ),
+    "an earlier slot stays put",
+  );
 
   await db.query(`insert into public.unified_book_top
  select 'compression-fixture:'||token_number,'polymarket',date_trunc('day',now())-day_number*interval '1 day'+tick_number*interval '86 seconds',
   0.40+tick_number::numeric/100000,0.42+tick_number::numeric/100000,0.41+tick_number::numeric/100000,0.02
  from generate_series(1,100) token_number cross join generate_series(1,10) day_number cross join generate_series(0,999) tick_number`);
   await db.query("analyze public.unified_book_top");
+  await db.query(
+    "create temp table original_quotes as select * from public.unified_book_top",
+  );
   const baseline = (
     await db.query(
       "select count(*)::int as row_count,sum(mid)::text as mid_sum from public.unified_book_top",
@@ -164,6 +215,14 @@ try {
     )
   ).rows[0];
   assert.ok(Date.parse(compressedRow.range_end) < Date.now() - 3 * 86400000);
+  // Check every column against the original rows, including the compressed chunk.
+  const mismatches =
+    await db.query(`select count(*)::int as differing_quotes from (
+    select token_id,venue,ts,best_bid,best_ask,mid,spread from public.unified_book_top
+    except all
+    select token_id,venue,ts,best_bid,best_ask,mid,spread from original_quotes
+  ) as differing_rows`);
+  assert.equal(mismatches.rows[0].differing_quotes, 0);
   const start = compressedRow.range_start;
   // Match the real writer's duplicate-first batch ON CONFLICT DO NOTHING.
   await db.query(
@@ -239,7 +298,7 @@ try {
       postgres: 16,
       timescale: "2.14.2",
       rows: baseline.row_count,
-      scopeAndScheduleUnchanged: true,
+      sixHourScheduleAndRetentionVerified: true,
       boundedCompressionAndRecompression: true,
       lateWritesAndAggregates: true,
       selectorExecutionMs: plan["Execution Time"],

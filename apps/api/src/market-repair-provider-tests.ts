@@ -13,70 +13,108 @@ const candidate = {
   cursor_terminal_at: "2026-01-01 00:00:00+00",
 };
 const originalFetch = globalThis.fetch;
-let marketPayload: unknown = {};
-let marketStatus = 200;
 try {
-  globalThis.fetch = async (url) =>
-    new Response(
-      JSON.stringify(
-        String(url).includes("/events/") ? { markets: [] } : marketPayload,
-      ),
-      {
-        status: String(url).includes("/events/") ? 200 : marketStatus,
-        headers: { "content-type": "application/json" },
-      },
+  const b = {
+    ...candidate,
+    market_id: "kalshi:EVENT-B",
+    venue_market_id: "EVENT-B",
+  };
+  const c = {
+    ...candidate,
+    market_id: "kalshi:EVENT-C",
+    venue_market_id: "EVENT-C",
+  };
+  const active = { ticker: "EVENT-A", status: "active" };
+  const settled = { ticker: "EVENT-B", status: "finalized", result: "no" };
+  const requests: string[] = [];
+  let primary = () => new Response(null, { status: 403 });
+  let current = () => Response.json({ markets: [settled] });
+  let historical = () =>
+    Response.json({
+      markets: [{ ...active, status: "finalized", result: "yes" }],
+    });
+  globalThis.fetch = async (url, init) => {
+    const endpoint = new URL(String(url));
+    if (endpoint.pathname.endsWith("/markets/batch")) {
+      requests.push("dflow");
+      assert.equal(init?.method, "POST");
+      return primary();
+    }
+    assert.equal(new Headers(init?.headers).has("x-api-key"), false);
+    const archive = endpoint.pathname.includes("/historical/");
+    requests.push(
+      (archive ? "archive" : "live") +
+        ":" +
+        endpoint.searchParams.get("tickers"),
     );
-  for (const scenario of [
-    {
-      payload: { market: { ticker: "EVENT-A", status: "active" } },
-      expected: "verified",
-      target: null,
-    },
-    {
-      payload: {
-        market: { ticker: "EVENT-A", status: "finalized", result: "yes" },
-      },
-      expected: "verified",
-      target: "SETTLED",
-    },
-    { payload: {}, expected: "error", target: null },
-    {
-      payload: { market: { ticker: "EVENT-A" } },
-      expected: "error",
-      target: null,
-    },
-    {
-      payload: { market: { ticker: "EVENT-A", status: "made_up" } },
-      expected: "error",
-      target: null,
-    },
-    {
-      payload: { market: { ticker: "OTHER", status: "closed" } },
-      expected: "error",
-      target: null,
-    },
+    return archive ? historical() : current();
+  };
+  const page = await hooks.validateKalshiChunk([candidate, b, c], 1000);
+  assert.deepEqual(requests, [
+    "dflow",
+    "live:EVENT-A,EVENT-B,EVENT-C",
+    "archive:EVENT-A,EVENT-C",
+  ]);
+  assert.deepEqual(
+    page.map((v) => [v.validation_state, v.target_status, v.resolved_outcome]),
+    [
+      ["verified", "SETTLED", "YES"],
+      ["verified", "SETTLED", "NO"],
+      ["deferred", null, null],
+    ],
+  );
+  requests.length = 0;
+  primary = () => Response.json({ markets: [settled, active] });
+  current = () => Response.json({ markets: [active] });
+  historical = () => new Response(null, { status: 503 });
+  const partial = await hooks.validateKalshiChunk([candidate, b, c], 1000);
+  assert.deepEqual(requests, [
+    "dflow",
+    "live:EVENT-A,EVENT-C",
+    "archive:EVENT-C",
+  ]);
+  assert.deepEqual(
+    partial.map((v) => [v.validation_state, v.target_status]),
+    [
+      ["verified", null],
+      ["verified", "SETTLED"],
+      ["error", null],
+    ],
+  );
+  requests.length = 0;
+  primary = () => Response.json({ markets: [settled] });
+  await hooks.validateKalshiChunk([b], 1000);
+  assert.deepEqual(requests, ["dflow"]);
+  for (const bad of [
+    {},
+    { markets: [{}] },
+    { markets: [{ ticker: "OTHER", status: "closed" }] },
+    { markets: [active, active] },
+    { markets: [{ ticker: "EVENT-A", status: "made_up" }] },
+    { markets: [], cursor: "more" },
   ]) {
-    marketPayload = scenario.payload;
-    const [row] = await hooks.applyKalshiPublicFallbacks(
-      [candidate],
-      [hooks.buildValidation(candidate, null, "dflow_active")],
-      1000,
-      1,
-    );
-    assert.equal(row.validation_state, scenario.expected);
-    assert.equal(row.target_status, scenario.target);
-  }
-  for (const status of [404, 503]) {
-    marketStatus = status;
-    const [row] = await hooks.applyKalshiPublicFallbacks(
-      [candidate],
-      [hooks.buildValidation(candidate, null, "dflow_active")],
-      1000,
-      1,
-    );
-    assert.equal(row.validation_state, status === 404 ? "deferred" : "error");
+    primary = () => Response.json({ markets: [] });
+    current = () => Response.json(bad);
+    const [row] = await hooks.validateKalshiChunk([candidate], 1000);
+    assert.equal(row.validation_state, "error");
     assert.equal(row.target_status, null);
   }
+  primary = () => {
+    throw new Error("upstream transport");
+  };
+  current = () => new Response(null, { status: 429 });
+  const [unavailable] = await hooks.validateKalshiChunk([candidate], 1000);
+  assert.equal(unavailable.validation_state, "error");
+  assert.equal(unavailable.target_status, null);
+  assert.equal(unavailable.reason, "kalshi_public_http_429");
+  primary = () =>
+    Response.json({ markets: [{ ...active, status: "unsupported" }] });
+  current = () => Response.json({ markets: [] });
+  historical = () => Response.json({ markets: [] });
+  const [missing] = await hooks.validateKalshiChunk([candidate], 1000);
+  assert.equal(missing.validation_state, "deferred");
+  assert.equal(missing.target_status, null);
+  assert.equal(missing.resolved_outcome, null);
 
   const limitless = {
     ...candidate,
