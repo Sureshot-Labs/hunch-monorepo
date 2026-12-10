@@ -344,20 +344,21 @@ try {
   for (const [sql, params] of captured) {
     const name = `enrichment_probe_${statement++}`;
     await client.query(
-      `prepare ${name}(${params.map(() => "text[]").join(",")}) as ${sql}`,
+      `prepare ${name}(${params.map((v) => (typeof v === "boolean" ? "boolean" : "text[]")).join(",")}) as ${sql}`,
     );
     for (const mode of ["force_custom_plan", "force_generic_plan"]) {
       await client.query(`set local plan_cache_mode=${mode}`);
       for (const count of [0, 1, 1000]) {
         // EXECUTE arguments cannot contain subqueries: use typed array literals.
-        const values = params.map(
-          (p) =>
-            `array[${(p as string[])
-              .slice(0, count)
-              .map((v) =>
-                v === null ? "null" : `'${String(v).replaceAll("'", "''")}'`,
-              )
-              .join(",")}]::text[]`,
+        const values = params.map((p) =>
+          typeof p === "boolean"
+            ? String(p)
+            : `array[${(p as string[])
+                .slice(0, count)
+                .map((v) =>
+                  v === null ? "null" : `'${String(v).replaceAll("'", "''")}'`,
+                )
+                .join(",")}]::text[]`,
         );
         const plan = (
           await client.query(
@@ -671,6 +672,73 @@ try {
     liveHolding,
     liveHolding,
   ]);
+  await client.query("savepoint changing_during_wait");
+  await client.query(`insert into pg_temp.unified_token_top_latest
+    select token_id,now(),0.39,0.41,0.4 from pg_temp.unified_market_tokens
+    where market_id in ('polymarket:fixture-6','polymarket:fixture-7')
+    on conflict (token_id) do nothing`);
+  const holdingsAfterWait = [...legacyAssets, liveHolding];
+  const ordinary = await loadWalletIntelPolymarketMarks(
+    client,
+    holdingsAfterWait,
+  );
+  const readAfterWait = () =>
+    loadWalletIntelPolymarketMarks(client, holdingsAfterWait, {
+      verifyClosedV1: true,
+    });
+  const afterQueue = await readAfterWait();
+  for (const { tokenId } of legacyAssets) {
+    const key = positionAssetKey(tokenId);
+    assert.ok(ordinary.get(key)?.top_ts);
+    assert.equal(afterQueue.get(key)?.top_ts, null);
+    assert.equal(afterQueue.get(key)?.mid, null);
+  }
+  const liveKey = positionAssetKey(
+    liveHolding.tokenId,
+    positionStorageContract({ venue: "polymarket", ...liveHolding }),
+  );
+  assert.ok(ordinary.get(liveKey)?.top_ts);
+  assert.deepEqual(afterQueue.get(liveKey), ordinary.get(liveKey));
+  assert.deepEqual(
+    await loadWalletIntelV1Payouts(client, legacyBalances, afterQueue),
+    confirmed,
+  );
+  // A new settlement or remapping during the queue wait must win over the
+  // pre-queue projection. A stale token must not receive the old payout.
+  await client.query(`update pg_temp.unified_market_tokens set token_id='changed:'||token_id
+    where market_id='polymarket:fixture-6'`);
+  assert.deepEqual(
+    [
+      ...(
+        await loadWalletIntelV1Payouts(
+          client,
+          legacyBalances,
+          await readAfterWait(),
+        )
+      ).values(),
+    ],
+    [null, null, null, null],
+  );
+  await client.query(`update pg_temp.unified_markets set status='SETTLED' where id='polymarket:fixture-6';
+    update pg_temp.unified_markets set status='ACTIVE' where id='polymarket:fixture-7'`);
+  const changedMarkets = await readAfterWait();
+  for (const h of legacyAssets) {
+    const mark = changedMarkets.get(positionAssetKey(h.tokenId));
+    if (h.assetContext.marketId === "polymarket:fixture-6") {
+      assert.equal(mark?.status, "SETTLED");
+      assert.equal(mark.resolved_outcome, "YES");
+    } else {
+      assert.equal(mark?.status, "ACTIVE");
+      assert.ok(mark.top_ts);
+    }
+  }
+  assert.equal(
+    (await loadWalletIntelV1Payouts(client, legacyBalances, changedMarkets))
+      .size,
+    0,
+  );
+  await client.query("rollback to savepoint changing_during_wait");
+  await client.query("release savepoint changing_during_wait");
   assert.deepEqual(
     [...toRefresh.values()].map((item) => item.marketId),
     ["polymarket:fixture-1"],
