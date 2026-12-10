@@ -29,6 +29,10 @@ type EstimateParams = {
   priceOutputPerM: number;
   webSearchCalls?: number;
   xSearchCalls?: number;
+  xPostsFetched?: number;
+  xUsersFetched?: number;
+  cachedInputTokens?: number;
+  priceCachedPerM?: number;
   priceWebPer1k?: number;
   priceXPer1k?: number;
 };
@@ -138,12 +142,26 @@ export function computeEstimatedCostUsd(params: EstimateParams): EstimatedCost {
   const priceWebPer1k = Math.max(0, Number(params.priceWebPer1k) || 0);
   const priceXPer1k = Math.max(0, Number(params.priceXPer1k) || 0);
 
-  const inputCostUsd = (inputTokens / 1_000_000) * priceInputPerM;
+  const cached = Math.min(
+    inputTokens,
+    Math.max(0, params.cachedInputTokens || 0),
+  );
+  const inputCostUsd =
+    ((inputTokens - cached) / 1_000_000) * priceInputPerM +
+    (cached / 1_000_000) *
+      Math.max(0, params.priceCachedPerM ?? priceInputPerM);
   const outputCostUsd = (outputTokens / 1_000_000) * priceOutputPerM;
   const tokenCostUsd = inputCostUsd + outputCostUsd;
   const toolCostUsd =
     (webSearchCalls / 1_000) * priceWebPer1k +
-    (xSearchCalls / 1_000) * priceXPer1k;
+    // Modern X Search bills by retrieved item, not by tool invocation.
+    // Preserve the old estimate only for payloads without item counters.
+    ((params.xPostsFetched == null && params.xUsersFetched == null
+      ? xSearchCalls
+      : Math.max(0, params.xPostsFetched || 0) +
+        2 * Math.max(0, params.xUsersFetched || 0)) /
+      1_000) *
+      priceXPer1k;
   const estimatedCostUsd = tokenCostUsd + toolCostUsd;
 
   return {

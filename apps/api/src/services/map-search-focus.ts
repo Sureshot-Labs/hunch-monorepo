@@ -12,6 +12,48 @@ export type MapSearchFocusOptions = {
   questions: string[];
 };
 
+// Keep suggestions across levels within this search run only. Incoming
+// suggestions have already been validated against their original node.
+export function createMapSearchQuestionIndex() {
+  const index = new Map<string, Map<string, MapSearchFocusQuestion>>();
+  return {
+    add(items: readonly MapSearchFocusQuestion[]) {
+      for (const item of items) {
+        const bucket =
+          index.get(item.marketId) ?? new Map<string, MapSearchFocusQuestion>();
+        bucket.set(
+          mapSearchFocusQuestionKey(item.marketId, item.question),
+          item,
+        );
+        index.set(item.marketId, bucket);
+      }
+    },
+    get(marketIds: readonly string[]) {
+      return marketIds.flatMap((id) => [...(index.get(id)?.values() ?? [])]);
+    },
+    hasPairs() {
+      return [...index.values()].some((bucket) => bucket.size >= 2);
+    },
+  };
+}
+
+export function addQueueItem<T extends { nodeId: string; priority: number }>(
+  queue: T[],
+  queued: Set<string>,
+  item: T,
+) {
+  if (queued.has(item.nodeId)) {
+    const at = queue.findIndex((row) => row.nodeId === item.nodeId);
+    const previous = queue[at];
+    if (previous) {
+      if (item.priority > previous.priority) queue[at] = item;
+      return;
+    }
+  }
+  queue.push(item);
+  queued.add(item.nodeId);
+}
+
 export const MAP_SEARCH_FOCUS_MODEL = DEFAULT_JEV_MODEL;
 export const MAP_SEARCH_FOCUS_RESERVE_USD = 0.02;
 const FOCUS_CALL_RESERVE_USD = MAP_SEARCH_FOCUS_RESERVE_USD / 2;
@@ -28,14 +70,25 @@ export function mapSearchFocusQuestionKey(
     .trim()}`;
 }
 
-/** A proposed focus does not count as searched until a question is selected. */
+/** A Jev selection alone is not a search, including on checkpoint resume. */
 export function rememberSelectedMapSearchFocus(input: {
   marketId: string | null;
   selectedQuestion: string | null;
+  call: {
+    toolAttemptCount: number;
+    successfulToolCount: number;
+    newEvidenceCount: number;
+  };
   focusedMarketIds: Set<string>;
   askedQuestionKeys: Set<string>;
 }): void {
   if (!input.marketId || !input.selectedQuestion) return;
+  const { toolAttemptCount, successfulToolCount, newEvidenceCount } =
+    input.call;
+  if (
+    !(toolAttemptCount > 0 || successfulToolCount > 0 || newEvidenceCount > 0)
+  )
+    return;
   input.focusedMarketIds.add(input.marketId);
   input.askedQuestionKeys.add(
     mapSearchFocusQuestionKey(input.marketId, input.selectedQuestion),
@@ -45,6 +98,7 @@ export function rememberSelectedMapSearchFocus(input: {
 export function normalizeMapSearchFocusQuestions(
   questions: readonly MapSearchFocusQuestion[],
   allowedMarketIds: ReadonlySet<string>,
+  maxQuestions = 8,
 ): MapSearchFocusQuestion[] {
   const seen = new Set<string>();
   const out: MapSearchFocusQuestion[] = [];
@@ -61,7 +115,7 @@ export function normalizeMapSearchFocusQuestions(
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ marketId, question });
-    if (out.length >= 8) break;
+    if (out.length >= maxQuestions) break;
   }
   return out;
 }
@@ -78,6 +132,7 @@ export function selectMapSearchFocusOptions(input: {
   for (const { marketId, question } of normalizeMapSearchFocusQuestions(
     input.suggestions,
     allowedMarketIds,
+    input.suggestions.length,
   )) {
     if (
       input.askedQuestionKeys.has(mapSearchFocusQuestionKey(marketId, question))

@@ -7,6 +7,8 @@ export type AiToolUsageDetails = {
   mcp_calls: number;
   web_search_calls: number;
   x_search_calls: number;
+  x_posts_fetched?: number;
+  x_users_fetched?: number;
 };
 
 export type AiUsageMetrics = {
@@ -142,14 +144,19 @@ export function extractAiSuccessfulToolCount(payload: unknown): number {
   if (!usage) return 0;
   const direct = toPositiveReportedCount(usage.num_server_side_tools_used);
   if (direct > 0) return direct;
-  return Object.values(
+  return Object.entries(
     extractAiServerSideToolUsage(payload) ?? {},
-  ).reduce<number>((sum, value) => sum + toPositiveReportedCount(value), 0);
+  ).reduce<number>(
+    (sum, [key, value]) =>
+      key.endsWith("_fetched") ? sum : sum + toPositiveReportedCount(value),
+    0,
+  );
 }
 
 export function countAiToolAttempts(payload: unknown): number {
   const topToolCalls = asRecord(payload)?.tool_calls;
-  if (Array.isArray(topToolCalls)) return topToolCalls.length;
+  if (Array.isArray(topToolCalls) && topToolCalls.length)
+    return topToolCalls.length;
   return extractOutputItems(payload).filter((output) => {
     const type = output.type;
     return (
@@ -188,6 +195,12 @@ export function extractAiUsageMetrics(payload: unknown): AiUsageMetrics {
   const details = asRecord(usage.server_side_tool_usage_details);
   const topLevelUsage = extractAiServerSideToolUsage(payload) ?? {};
   const toolUsageDetails: AiToolUsageDetails = {
+    ...(details?.x_posts_fetched != null
+      ? { x_posts_fetched: toNonNegativeNumber(details.x_posts_fetched) }
+      : {}),
+    ...(details?.x_users_fetched != null
+      ? { x_users_fetched: toNonNegativeNumber(details.x_users_fetched) }
+      : {}),
     code_interpreter_calls: toNonNegativeNumber(
       details?.code_interpreter_calls,
     ),

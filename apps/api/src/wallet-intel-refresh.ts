@@ -22,6 +22,10 @@ import { polymarketOrderStorageContractSql } from "./lib/polymarket-order-ledger
 
 import { pool } from "./db.js";
 import { serialQueryClient } from "./lib/serial-query-client.js";
+import {
+  followedDiscoveryPass,
+  withPreviousExposure,
+} from "./services/wallet-intel-followed-discovery.js";
 import { discoverWalletIntelPositions } from "./services/wallet-intel-position-discovery.js";
 import {
   loadBackgroundPositionConfig,
@@ -1976,6 +1980,9 @@ type RecentTopHolderTrackingCandidate = {
 };
 
 type FollowedCollectionResult = {
+  discovery: Awaited<ReturnType<typeof followedDiscoveryPass>>["summary"];
+  completed: ReadonlyMap<string, BackgroundPositionResult>;
+  skippedAfterTimeout: number;
   processed: number;
   rowInserts: number;
   activityRows: number;
@@ -2003,6 +2010,22 @@ export function dedupeFollowedWalletRowsForSnapshotWork<
     deduped.push(row);
   }
   return deduped;
+}
+
+// Each writer owns its transaction. A missing binding or failed write for one
+// wallet must count as a coverage gap, not discard the rest of the pass.
+export async function runFollowedPolygonSnapshot(
+  bucket: WalletIntelRetryTelemetry,
+  write: () => Promise<number>,
+  onFailure: (error: unknown) => void,
+  options?: { countActualCall?: boolean },
+): Promise<number> {
+  try {
+    return await runWithTelemetry(bucket, write, options);
+  } catch (error) {
+    onFailure(error);
+    return 0;
+  }
 }
 
 async function collectFollowedWalletSnapshotRows(
@@ -2129,21 +2152,72 @@ async function collectFollowedWalletSnapshotRows(
     );
   }
 
-  const polygonSnapshotWallets = followedSnapshotWallets.filter(
-    (row) => row.chain === "polygon",
+  const discovery = await followedDiscoveryPass({
+    addresses: followedSnapshotWallets
+      .filter((r) => r.chain === "polygon")
+      .map((r) => r.address),
+    concurrency: inputs.followedFetchConcurrency,
+    sliceBudgetMs: loadBackgroundPositionConfig().walletBudgetMs,
+    protocolAddresses: protocolWalletExclusions(),
+    discover: (owner, walletBudgetMs) =>
+      discoverWalletIntelPositions({
+        owner,
+        walletBudgetMs,
+        baseUrl: env.polymarketDataApiBase,
+        protocolAddresses: protocolWalletExclusions(),
+      }),
+  });
+  const subscriptionKey = (row: FollowedWalletRow) =>
+    row.user_id + ":" + row.wallet_id;
+  const polygonSnapshotWallets = inputs.followedWallets.filter(
+    (row) => row.chain === "polygon" && !discovery.excluded(row.address),
   );
+  const priorByOwner = new Map<string, Set<string>>();
+  const ownersById = new Map(
+    polygonSnapshotWallets.map((row) => [
+      row.wallet_id,
+      row.address.toLowerCase(),
+    ]),
+  );
+  const priorRows = await loadAutoTrackedPreviousOpenPositions(client, {
+    wallets: [...ownersById.keys()].map((wallet_id) => ({
+      wallet_id,
+      venue: "polymarket",
+    })),
+  });
+  for (const row of priorRows) {
+    const owner = ownersById.get(row.wallet_id);
+    const id = normalizeOnchainTokenId("polymarket", row.token_id);
+    if (!owner || !id) continue;
+    const ids = priorByOwner.get(owner) ?? new Set<string>();
+    ids.add(id);
+    priorByOwner.set(owner, ids);
+  }
+  const backgroundRead = withPreviousExposure(discovery.read, priorByOwner);
   if (polygonSnapshotWallets.length > 0) {
-    const byUser = new Map<string, FollowedWalletRow[]>();
+    // Only public observations can be shared. Hidden positions and linked
+    // addresses are subscriber-specific. Isolate inventory larger than the
+    // shared tracked universe to avoid an owners x whale tokens RPC product.
+    const groups = new Map<string, FollowedWalletRow[]>();
     for (const followed of polygonSnapshotWallets) {
-      const rows = byUser.get(followed.user_id) ?? [];
+      const key =
+        Math.max(
+          discovery.count(followed.address),
+          priorByOwner.get(followed.address.toLowerCase())?.size ?? 0,
+        ) > Math.max(1, inputs.tokenIdsByVenue.polymarket.length)
+          ? subscriptionKey(followed)
+          : followed.user_id;
+      const rows = groups.get(key) ?? [];
       rows.push(followed);
-      byUser.set(followed.user_id, rows);
+      groups.set(key, rows);
     }
 
     await mapWithConcurrency(
-      Array.from(byUser.entries()),
+      Array.from(groups.values()),
       inputs.followedFetchConcurrency,
-      async ([userId, followedRows]) => {
+      async (followedRows) => {
+        const userId = followedRows[0]?.user_id;
+        if (!userId) throw new Error("Missing followed wallet subscriber");
         const startedAt = Date.now();
         console.log(
           "[wallets:intel:refresh] followed polymarket prefetch start",
@@ -2165,6 +2239,7 @@ async function collectFollowedWalletSnapshotRows(
                     walletAddresses: followedRows.map((row) => row.address),
                     trackedTokenIds: inputs.tokenIdsByVenue.polymarket,
                     balanceCache: polymarketPrefetchBalanceCache,
+                    backgroundRead,
                   }),
                 {
                   userId,
@@ -2178,8 +2253,13 @@ async function collectFollowedWalletSnapshotRows(
           inputs.telemetry.followedPrefetchPolymarket.actualCalls +=
             prefetched.rpcCallCount;
           for (const followed of followedRows) {
-            prefetchedPolymarketBalances.set(followed.wallet_id, prefetched);
-            polymarketPrefetchTimedOutWalletIds.delete(followed.wallet_id);
+            prefetchedPolymarketBalances.set(
+              subscriptionKey(followed),
+              prefetched,
+            );
+            polymarketPrefetchTimedOutWalletIds.delete(
+              subscriptionKey(followed),
+            );
           }
           const durationMs = Date.now() - startedAt;
           const logPayload = {
@@ -2205,11 +2285,13 @@ async function collectFollowedWalletSnapshotRows(
           }
         } catch (error) {
           for (const followed of followedRows) {
-            prefetchedPolymarketBalances.set(followed.wallet_id, null);
+            prefetchedPolymarketBalances.set(subscriptionKey(followed), null);
           }
           if (isWalletIntelStageTimeoutError(error)) {
             for (const followed of followedRows) {
-              polymarketPrefetchTimedOutWalletIds.add(followed.wallet_id);
+              polymarketPrefetchTimedOutWalletIds.add(
+                subscriptionKey(followed),
+              );
             }
             console.warn(
               "[wallets:intel:refresh] followed polymarket prefetch timed out",
@@ -2252,6 +2334,8 @@ async function collectFollowedWalletSnapshotRows(
 
   const followedPass = createFollowedMarkPass();
   for (const followed of inputs.followedWallets) {
+    if (followed.chain === "polygon" && discovery.excluded(followed.address))
+      continue;
     processed += 1;
     if (followed.chain === "polygon") {
       const normalizedFollowedAddress = normalizeAddress(
@@ -2260,9 +2344,9 @@ async function collectFollowedWalletSnapshotRows(
       );
       if (!normalizedFollowedAddress) continue;
       const prefetchedPolymarket =
-        prefetchedPolymarketBalances.get(followed.wallet_id) ?? null;
+        prefetchedPolymarketBalances.get(subscriptionKey(followed)) ?? null;
 
-      if (polymarketPrefetchTimedOutWalletIds.has(followed.wallet_id)) {
+      if (polymarketPrefetchTimedOutWalletIds.has(subscriptionKey(followed))) {
         console.warn(
           "[wallets:intel:refresh] followed polymarket wallet skipped after prefetch timeout",
           {
@@ -2274,8 +2358,9 @@ async function collectFollowedWalletSnapshotRows(
         continue;
       }
 
+      let observedBalances: WalletTokenBalance[];
       try {
-        await runWithTelemetry(
+        const sync = await runWithTelemetry(
           inputs.telemetry.followedPositionsPolymarket,
           () =>
             withWalletIntelDeadline(
@@ -2288,6 +2373,7 @@ async function collectFollowedWalletSnapshotRows(
                   venue: "polymarket",
                   positionScope: "followed",
                   prefetchedPolymarketBalances: prefetchedPolymarket,
+                  backgroundRead,
                 }),
               {
                 userId: followed.user_id,
@@ -2296,6 +2382,7 @@ async function collectFollowedWalletSnapshotRows(
               },
             ),
         );
+        observedBalances = sync.observedBalances ?? [];
       } catch (error) {
         if (isWalletIntelStageTimeoutError(error)) {
           console.warn(
@@ -2321,68 +2408,77 @@ async function collectFollowedWalletSnapshotRows(
             error,
           );
         }
+        // Do not re-date a stale stored position after a failed sync.
+        continue;
       }
 
       const snapshotKey = walletVenueSnapshotKey(
         followed.wallet_id,
         "polymarket",
       );
+      const reportSnapshotFailure = (error: unknown) => {
+        if (
+          !recordRetryableFailure(
+            followedSnapshotPolygonRetryable,
+            followed.address,
+            error,
+          )
+        ) {
+          console.error(
+            "[wallets:intel:refresh] polymarket followed snapshot failed",
+            { walletId: followed.wallet_id },
+            error,
+          );
+        }
+      };
       if (!inputs.snapshottedWalletVenueKeys.has(snapshotKey)) {
         inputs.snapshottedWalletVenueKeys.add(snapshotKey);
-        try {
-          const inserted = await runWithTelemetry(
-            inputs.telemetry.followedSnapshotPolygon,
-            () =>
-              snapshotFollowedWalletHoldingsEvm(client, {
-                walletId: followed.wallet_id,
-                address: normalizedFollowedAddress,
-                ownsTransaction: true,
-                venue: "polymarket",
-                rpcUrl: env.polygonRpcUrl,
-                rpcTimeoutMs: env.polygonRpcTimeoutMs,
-                contractAddress: env.polymarketConditionalTokensAddress,
-                tokenIds: inputs.tokenIdsByVenue.polymarket,
-                tokenIndex: inputs.tokenIndexByVenue.polymarket,
-                followedPass,
-                occurredAt: inputs.snapshotAt,
-                prefetchedBalances:
-                  prefetchedPolymarket?.balancesByOwner.get(
-                    followed.address.toLowerCase(),
-                  ) ?? null,
-              }),
-          );
-          if (inserted > 0) {
-            rowInserts += inserted;
-            inputs.touchedWalletIds.add(followed.wallet_id);
-            activityRows += inserted;
-          }
-        } catch (error) {
-          if (
-            !recordRetryableFailure(
-              followedSnapshotPolygonRetryable,
-              followed.address,
-              error,
-            )
-          ) {
-            console.error(
-              "[wallets:intel:refresh] polymarket followed snapshot failed",
-              { wallet: followed.address },
-              error,
-            );
-          }
+        const inserted = await runFollowedPolygonSnapshot(
+          inputs.telemetry.followedSnapshotPolygon,
+          () =>
+            snapshotFollowedWalletHoldingsEvm(client, {
+              walletId: followed.wallet_id,
+              address: normalizedFollowedAddress,
+              ownsTransaction: true,
+              venue: "polymarket",
+              rpcUrl: env.polygonRpcUrl,
+              rpcTimeoutMs: env.polygonRpcTimeoutMs,
+              contractAddress: env.polymarketConditionalTokensAddress,
+              tokenIds: inputs.tokenIdsByVenue.polymarket,
+              tokenIndex: inputs.tokenIndexByVenue.polymarket,
+              followedPass,
+              occurredAt: inputs.snapshotAt,
+              prefetchedBalances:
+                prefetchedPolymarket?.balancesByOwner.get(
+                  followed.address.toLowerCase(),
+                ) ?? null,
+            }),
+          reportSnapshotFailure,
+        );
+        if (inserted > 0) {
+          rowInserts += inserted;
+          inputs.touchedWalletIds.add(followed.wallet_id);
+          activityRows += inserted;
         }
       } else {
         followedSnapshotsSkippedAlreadyCollected += 1;
       }
 
-      const positionsInserted = await snapshotFollowedWalletPositions(client, {
-        userId: followed.user_id,
-        walletId: followed.wallet_id,
-        walletAddress: followed.address,
-        venue: "polymarket",
-        occurredAt: inputs.snapshotAt,
-        followedPass,
-      });
+      const positionsInserted = await runFollowedPolygonSnapshot(
+        inputs.telemetry.followedSnapshotPolygon,
+        () =>
+          snapshotFollowedWalletPositions(client, {
+            userId: followed.user_id,
+            walletId: followed.wallet_id,
+            walletAddress: followed.address,
+            venue: "polymarket",
+            occurredAt: inputs.snapshotAt,
+            observedBalances,
+            followedPass,
+          }),
+        reportSnapshotFailure,
+        { countActualCall: false },
+      );
       if (positionsInserted > 0) {
         rowInserts += positionsInserted;
         inputs.touchedWalletIds.add(followed.wallet_id);
@@ -2397,6 +2493,7 @@ async function collectFollowedWalletSnapshotRows(
         "base",
       );
       if (!normalizedFollowedAddress) continue;
+      let portfolioRead = true;
       try {
         await runWithTelemetry(
           inputs.telemetry.followedPositionsLimitless,
@@ -2442,6 +2539,7 @@ async function collectFollowedWalletSnapshotRows(
             error,
           );
         }
+        portfolioRead = false;
       }
 
       const snapshotKey = walletVenueSnapshotKey(
@@ -2490,6 +2588,7 @@ async function collectFollowedWalletSnapshotRows(
         followedSnapshotsSkippedAlreadyCollected += 1;
       }
 
+      if (!portfolioRead) continue;
       const positionsInserted = await snapshotFollowedWalletPositions(client, {
         userId: followed.user_id,
         walletId: followed.wallet_id,
@@ -2616,6 +2715,9 @@ async function collectFollowedWalletSnapshotRows(
     processed,
     rowInserts,
     activityRows,
+    discovery: discovery.summary,
+    completed: discovery.completed,
+    skippedAfterTimeout: polymarketPrefetchTimedOutWalletIds.size,
   };
 }
 
@@ -2674,9 +2776,11 @@ export async function loadAutoTrackedWalletRows(
   }));
 }
 
-export async function loadAutoTrackedPreviousOpenPositions(
+export async function loadAutoTrackedPreviousOpenPositions<
+  T extends Pick<AutoTrackedWalletRow, "wallet_id" | "venue">,
+>(
   client: Queryable,
-  inputs: { wallets: AutoTrackedWalletRow[] },
+  inputs: { wallets: T[] },
 ): Promise<AutoTrackedPreviousOpenPositionRow[]> {
   if (inputs.wallets.length === 0) return [];
   const { rows } = await client.query<{
@@ -3628,6 +3732,7 @@ export async function collectAutoTrackedWalletSnapshotRows(
     autoTrackedWalletFetchConcurrency: number;
     touchedWalletIds: Set<string>;
     discoverPolymarketPositions?: typeof discoverWalletIntelPositions;
+    completedDiscovery?: ReadonlyMap<string, BackgroundPositionResult>;
     readPolymarketBalances?: typeof fetchPolymarketOwnerBalancesByLedger;
     scopePolymarketTokens?: typeof scopeWalletIntelPolymarketTokens;
     catalogProgress?: CatalogProgress;
@@ -3663,15 +3768,23 @@ export async function collectAutoTrackedWalletSnapshotRows(
   );
   const discoveryQueue = await runWalletIntelDiscoveryQueue({
     targets: polymarketTargets,
+    repairTransient: true,
     concurrency: Math.min(2, inputs.autoTrackedWalletFetchConcurrency),
     sliceBudgetMs: loadBackgroundPositionConfig().walletBudgetMs,
-    discover: (tracked, walletBudgetMs) =>
-      (inputs.discoverPolymarketPositions ?? discoverWalletIntelPositions)({
+    discover: async (tracked, walletBudgetMs) => {
+      const completed = inputs.completedDiscovery?.get(
+        tracked.address.toLowerCase(),
+      );
+      if (completed?.status === "complete") return completed;
+      return (
+        inputs.discoverPolymarketPositions ?? discoverWalletIntelPositions
+      )({
         owner: tracked.address,
         baseUrl: env.polymarketDataApiBase,
         protocolAddresses: protocolWalletExclusions(),
         walletBudgetMs,
-      }),
+      });
+    },
   });
   console.log(
     "[wallets:intel:refresh] discovery queue",
@@ -3697,7 +3810,18 @@ export async function collectAutoTrackedWalletSnapshotRows(
             const address = normalizeAddress(tracked.address, "polygon");
             if (!address) return null;
             const discovery = discoveryQueue.results.get(tracked);
-            if (!discovery || discoveryQueue.errors.has(tracked)) return null;
+            if (!discovery || discoveryQueue.errors.has(tracked)) {
+              console.warn(
+                "[wallets:intel:refresh] auto-tracked discovery gap",
+                {
+                  walletId: tracked.wallet_id,
+                  reason: discoveryQueue.errors.has(tracked)
+                    ? "discovery_failure"
+                    : "not_attempted",
+                },
+              );
+              return null;
+            }
             const balances = await fetchPolymarketAutoTrackedTokenBalances(
               client,
               {
@@ -4314,6 +4438,7 @@ export async function snapshotFollowedWalletPositions(
   client: Queryable,
   inputs: {
     followedPass: FollowedMarkPass;
+    observedBalances?: WalletTokenBalance[];
     userId: string;
     walletId: string;
     walletAddress: string;
@@ -4351,25 +4476,42 @@ export async function snapshotFollowedWalletPositions(
   if (rows.length === 0) return 0;
   const tokenIds = rows.map((row) => row.token_id);
   if (inputs.venue === "polymarket") {
-    const balances = rows.map((row) => {
-      const context = parsePolymarketAssetContext(row.asset_context);
-      if (
-        (row.asset_context != null && !context) ||
-        (row.position_contract && !context)
-      )
-        throw new Error("Followed holding is missing valid asset provenance.");
-      const balance = {
-        tokenId: row.token_id,
-        size: row.size,
-        assetContext: context ?? undefined,
-      };
-      if (
-        positionStorageContract({ venue: "polymarket", ...balance }) !==
-        row.position_contract
-      )
-        throw new Error("Followed holding has inconsistent asset provenance.");
-      return balance;
-    });
+    // Respect hidden rows, but never refresh stored quantities that were not observed.
+    const visible = new Set(
+      rows.map((row) => positionAssetKey(row.token_id, row.position_contract)),
+    );
+    const balances =
+      inputs.observedBalances?.filter((balance) =>
+        visible.has(
+          positionAssetKey(
+            balance.tokenId,
+            positionStorageContract({ venue: "polymarket", ...balance }),
+          ),
+        ),
+      ) ??
+      rows.map((row) => {
+        const context = parsePolymarketAssetContext(row.asset_context);
+        if (
+          (row.asset_context != null && !context) ||
+          (row.position_contract && !context)
+        )
+          throw new Error(
+            "Followed holding is missing valid asset provenance.",
+          );
+        const balance = {
+          tokenId: row.token_id,
+          size: row.size,
+          assetContext: context ?? undefined,
+        };
+        if (
+          positionStorageContract({ venue: "polymarket", ...balance }) !==
+          row.position_contract
+        )
+          throw new Error(
+            "Followed holding has inconsistent asset provenance.",
+          );
+        return balance;
+      });
     return snapshotFollowedWalletHoldingsEvm(client, {
       walletId: inputs.walletId,
       address: inputs.walletAddress,
@@ -8440,6 +8582,7 @@ async function runSnapshot(
       client,
       {
         autoTrackedWallets,
+        completedDiscovery: followedCollection.completed,
         ownsTransaction: true,
         catalogProgress: parseBackfillSnapshots()
           ? undefined
@@ -8503,9 +8646,42 @@ async function runSnapshot(
     logRefreshTelemetry(telemetry);
 
     const runFinishedAt = new Date();
+    const discovery = followedCollection.discovery;
+    const gapCounts = {
+      discovery: discovery.failed + discovery.partial,
+      skippedAfterTimeout: followedCollection.skippedAfterTimeout,
+      holders: holderRateLimitErrors + holderAbortErrors + holderOtherErrors,
+      followed: telemetryBuckets(telemetry)
+        .filter(
+          (b) =>
+            b.source.startsWith("followed_") &&
+            !b.source.startsWith("followed_prefetch"),
+        )
+        .reduce((n, b) => n + b.failed, 0),
+      autoTracked: Math.max(
+        0,
+        autoTrackedWallets.length -
+          autoTrackedCollection.refreshedWallets.length,
+      ),
+    };
+    const coverageStatus = Object.values(gapCounts).some((n) => n > 0)
+      ? "partial"
+      : "complete";
     console.log(
-      `[wallets:intel:refresh] done finishedAt=${runFinishedAt.toISOString()} durationMs=${runFinishedAt.getTime() - runStartedAt.getTime()} markets=${marketsProcessed} wallets=${touchedWalletIds.size} rows=${activityRows} followed=${followedProcessed} followedRows=${followedRows} autoTracked=${autoTrackedProcessed} autoTrackedRows=${autoTrackedRows} internal=${internalProcessed} internalSnapshotRows=${internalSnapshotRows} internalActivityRows=${internalActivityRows} deltaInserts=${deltaInserts} deltaUpdates=${deltaUpdates} safeLinkSelected=${whaleOwnersLinked.selected} safeLinkInspected=${whaleOwnersLinked.inspected} whaleOwnersLinked=${whaleOwnersLinked.linked} safeLinkErrors=${whaleOwnersLinked.errors} polymarketProxyLinkSelected=${polymarketProxyOwnersLinked.selected} polymarketProxyLinkInspected=${polymarketProxyOwnersLinked.inspected} polymarketProxyOwnersLinked=${polymarketProxyOwnersLinked.linked} polymarketProxyLinkSkipped=${polymarketProxyOwnersLinked.skipped} polymarketProxyLinkErrors=${polymarketProxyOwnersLinked.errors} onchainStateSelected=${onchainStateRefresh.selected} onchainIdentitiesInspected=${onchainStateRefresh.identitiesInspected} onchainIdentityErrors=${onchainStateRefresh.identityErrors} identityNamesSelected=${onchainStateRefresh.identityNamesSelected} identityNamesUpdated=${onchainStateRefresh.identityNamesUpdated} identityNamesPolymarketResolved=${onchainStateRefresh.identityNamesPolymarketResolved} identityNamesPolymarketNotFound=${onchainStateRefresh.identityNamesPolymarketNotFound} identityNamesPolymarketFresh=${onchainStateRefresh.identityNamesPolymarketFresh} identityNamesPolymarketErrors=${onchainStateRefresh.identityNamesPolymarketErrors} identityNamesEnsSkipped=${onchainStateRefresh.identityNamesEnsSkipped} onchainOwnersUpserted=${onchainStateRefresh.ownersUpserted} onchainBalancesFetched=${onchainStateRefresh.balancesFetched} onchainBalanceSubjectsFetched=${onchainStateRefresh.balanceSubjectsFetched} onchainOwnerBalanceSubjects=${onchainStateRefresh.ownerBalanceSubjects} onchainSkippedInvalidAddresses=${onchainStateRefresh.skippedInvalidAddresses} onchainStateUpserts=${onchainStateRefresh.stateUpserts}`,
+      "[wallets:intel:refresh] coverage " +
+        JSON.stringify({
+          status: coverageStatus,
+          startedAt: runStartedAt.toISOString(),
+          snapshotAt: snapshotAt.toISOString(),
+          durationMs: runFinishedAt.getTime() - runStartedAt.getTime(),
+          gapCounts,
+          discovery,
+        }),
     );
+    console.log(
+      `[wallets:intel:refresh] done finishedAt=${runFinishedAt.toISOString()} durationMs=${runFinishedAt.getTime() - runStartedAt.getTime()} markets=${marketsProcessed} wallets=${touchedWalletIds.size} rows=${activityRows} followed=${followedProcessed} followedRows=${followedRows} autoTracked=${autoTrackedProcessed} autoTrackedRows=${autoTrackedRows} internal=${internalProcessed} internalSnapshotRows=${internalSnapshotRows} internalActivityRows=${internalActivityRows} deltaInserts=${deltaInserts} deltaUpdates=${deltaUpdates} safeLinkSelected=${whaleOwnersLinked.selected} safeLinkInspected=${whaleOwnersLinked.inspected} whaleOwnersLinked=${whaleOwnersLinked.linked} safeLinkErrors=${whaleOwnersLinked.errors} polymarketProxyLinkSelected=${polymarketProxyOwnersLinked.selected} polymarketProxyLinkInspected=${polymarketProxyOwnersLinked.inspected} polymarketProxyOwnersLinked=${polymarketProxyOwnersLinked.linked} polymarketProxyLinkSkipped=${polymarketProxyOwnersLinked.skipped} polymarketProxyLinkErrors=${polymarketProxyOwnersLinked.errors} onchainStateSelected=${onchainStateRefresh.selected} onchainIdentitiesInspected=${onchainStateRefresh.identitiesInspected} onchainIdentityErrors=${onchainStateRefresh.identityErrors} identityNamesSelected=${onchainStateRefresh.identityNamesSelected} identityNamesUpdated=${onchainStateRefresh.identityNamesUpdated} identityNamesPolymarketResolved=${onchainStateRefresh.identityNamesPolymarketResolved} identityNamesPolymarketNotFound=${onchainStateRefresh.identityNamesPolymarketNotFound} identityNamesPolymarketFresh=${onchainStateRefresh.identityNamesPolymarketFresh} identityNamesPolymarketErrors=${onchainStateRefresh.identityNamesPolymarketErrors} identityNamesEnsSkipped=${onchainStateRefresh.identityNamesEnsSkipped} onchainOwnersUpserted=${onchainStateRefresh.ownersUpserted} onchainBalancesFetched=${onchainStateRefresh.balancesFetched} onchainBalanceSubjectsFetched=${onchainStateRefresh.balanceSubjectsFetched} onchainOwnerBalanceSubjects=${onchainStateRefresh.ownerBalanceSubjects} onchainSkippedInvalidAddresses=${onchainStateRefresh.skippedInvalidAddresses} onchainStateUpserts=${onchainStateRefresh.stateUpserts} coverage=${coverageStatus}`,
+    );
+    return coverageStatus;
   } finally {
     await serial.drain();
     connection.release();
@@ -8604,6 +8780,7 @@ async function runTargetedWalletIntelRepair(
 }
 
 async function main() {
+  const jobStartedAt = Date.now();
   const repair = parseWalletIntelRepairArgs(process.argv.slice(2), (path) => {
     if (statSync(path).size > 65536)
       throw new Error("Repair manifest exceeds64KiB.");
@@ -8725,8 +8902,10 @@ async function main() {
       );
     }
 
+    let coverage = "complete";
     for (const snapshotAt of snapshots) {
-      await runSnapshot(snapshotAt, liveIntelScope);
+      if ((await runSnapshot(snapshotAt, liveIntelScope)) === "partial")
+        coverage = "partial";
     }
 
     if (aiWhaleProfilesPolicy.autoRun) {
@@ -8752,6 +8931,18 @@ async function main() {
     } else {
       console.log("[wallets:intel:refresh] cleanup skipped (no retention)");
     }
+    // Measure lock wait, optional profiles and cleanup too; the snapshot
+    // finish line alone is not the time the job becomes available again.
+    console.log(
+      "[wallets:intel:refresh] cycle " +
+        JSON.stringify({
+          startedAt: new Date(jobStartedAt).toISOString(),
+          finishedAt: new Date().toISOString(),
+          durationMs: Date.now() - jobStartedAt,
+          coverage,
+          snapshots: snapshots.length,
+        }),
+    );
   } finally {
     try {
       await releaseRefreshAdvisoryLock(lockClient, lockAcquired);

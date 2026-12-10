@@ -1,5 +1,6 @@
 import { tx, type Pool } from "@hunch/infra";
 import { storePolymarketFillEvidence } from "./verified-buy-fill-wake.js";
+import type { FollowedDiscoveryRead } from "./wallet-intel-followed-discovery.js";
 import type { Position } from "../order-types.js";
 import {
   expandPolymarketWallets,
@@ -733,6 +734,7 @@ export async function fetchPolymarketDataApiSnapshotsForOwnersForTests(
 
 async function fetchPolymarketDataApiSnapshotsForOwners(
   owners: string[],
+  backgroundRead?: FollowedDiscoveryRead,
 ): Promise<Map<string, Map<string, PolymarketDataApiPositionSnapshot>>> {
   const normalizedOwners = Array.from(
     new Map(
@@ -749,6 +751,12 @@ async function fetchPolymarketDataApiSnapshotsForOwners(
     normalizedOwners,
     4,
     async (owner) => {
+      if (backgroundRead) {
+        const snapshots = await backgroundRead(owner);
+        // The pass accounts for each gap. Continue verifying previously known
+        // tokens against Polygon; absence from discovery is never a sale.
+        return { owner, snapshots: snapshots ?? [] };
+      }
       try {
         return {
           owner,
@@ -1030,6 +1038,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
     walletAddresses: string[];
     trackedTokenIds?: string[];
     balanceCache?: PolymarketErc1155BalanceCache | null;
+    backgroundRead?: FollowedDiscoveryRead;
   },
 ): Promise<PrefetchedPolymarketOwnerBalances> {
   const totalStartedAt = Date.now();
@@ -1059,7 +1068,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
 
     const dbCandidateStartedAt = Date.now();
     const dbCandidateTokenIds =
-      owners.length > 0
+      owners.length > 0 && !inputs.backgroundRead
         ? await fetchPolymarketCandidateTokenIds(pool, {
             userId: inputs.userId,
             walletAddresses: owners,
@@ -1072,7 +1081,10 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
     const dataApiStartedAt = Date.now();
     const dataApiSnapshotsByOwner =
       owners.length > 0
-        ? await fetchPolymarketDataApiSnapshotsForOwners(owners)
+        ? await fetchPolymarketDataApiSnapshotsForOwners(
+            owners,
+            inputs.backgroundRead,
+          )
         : new Map<string, Map<string, PolymarketDataApiPositionSnapshot>>();
     const dataApiMs = Date.now() - dataApiStartedAt;
     const dataApiTokenIds = flattenPolymarketDataApiTokenIds(
@@ -1104,6 +1116,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
     const holdingLedgers = await loadPolymarketHoldingLedgers(
       pool,
       unionTokenIds,
+      { boundedTokenLookups: Boolean(inputs.backgroundRead) },
     );
     rpcCallEstimate = holdingLedgers.reduce(
       (total, ledger) =>
@@ -1778,16 +1791,26 @@ async function syncPolymarketStoredPositionsFromPolygon(
     walletAddress: string;
     positionScope: PositionScope;
     prefetchedBalances?: PrefetchedPolymarketOwnerBalances | null;
+    backgroundRead?: FollowedDiscoveryRead;
   },
 ): Promise<PositionsSyncResult> {
   const totalStartedAt = Date.now();
-  const prefetched = inputs.prefetchedBalances ?? null;
+  let prefetched = inputs.prefetchedBalances ?? null;
   const expandStartedAt = Date.now();
   const ownerCandidates = await expandPolymarketWallets(pool, {
     userId: inputs.userId,
     walletAddresses: [inputs.walletAddress],
   });
   const expandMs = Date.now() - expandStartedAt;
+  if (inputs.backgroundRead && prefetched) {
+    const verifiedOwners = new Set(
+      prefetched.owners.map((owner) => owner.toLowerCase()),
+    );
+    if (
+      ownerCandidates.some((owner) => !verifiedOwners.has(owner.toLowerCase()))
+    )
+      prefetched = null;
+  }
   const owners =
     prefetched != null
       ? (() => {
@@ -1803,7 +1826,10 @@ async function syncPolymarketStoredPositionsFromPolygon(
   const dataApiStartedAt = Date.now();
   const dataApiSnapshotsByOwner =
     prefetched == null
-      ? await fetchPolymarketDataApiSnapshotsForOwners(owners)
+      ? await fetchPolymarketDataApiSnapshotsForOwners(
+          owners,
+          inputs.backgroundRead,
+        )
       : null;
   const dataApiMs = Date.now() - dataApiStartedAt;
   const candidateStartedAt = Date.now();
@@ -1813,12 +1839,14 @@ async function syncPolymarketStoredPositionsFromPolygon(
       userId: inputs.userId,
       walletAddresses: owners,
       tokenIds: [
-        ...(await fetchPolymarketCandidateTokenIds(pool, {
-          userId: inputs.userId,
-          walletAddresses: owners,
-          limit: 1000,
-          mode: "active",
-        })),
+        ...(inputs.backgroundRead
+          ? []
+          : await fetchPolymarketCandidateTokenIds(pool, {
+              userId: inputs.userId,
+              walletAddresses: owners,
+              limit: 1000,
+              mode: "active",
+            })),
         ...flattenPolymarketDataApiTokenIds(
           dataApiSnapshotsByOwner ?? new Map(),
         ),
@@ -1848,7 +1876,9 @@ async function syncPolymarketStoredPositionsFromPolygon(
 
   const holdingLedgers =
     prefetched?.holdingLedgers ??
-    (await loadPolymarketHoldingLedgers(pool, tokenIds));
+    (await loadPolymarketHoldingLedgers(pool, tokenIds, {
+      boundedTokenLookups: Boolean(inputs.backgroundRead),
+    }));
   const balanceStartedAt = Date.now();
   const ownerHeldResults =
     prefetched != null
@@ -1900,6 +1930,7 @@ async function syncPolymarketStoredPositionsFromPolygon(
   let persistMs = 0;
   let postSyncMs = 0;
 
+  const syncedTokens = inputs.backgroundRead ? new Set(tokenIds) : null;
   for (const owner of owners) {
     const held = heldByOwner.get(owner) ?? [];
     const persistStartedAt = Date.now();
@@ -1917,7 +1948,9 @@ async function syncPolymarketStoredPositionsFromPolygon(
               ledger.storageContract,
           ),
           positionContract: ledger.storageContract,
-          flattenMissingTokenIds: [...ledger.tokenContexts.keys()],
+          flattenMissingTokenIds: [...ledger.tokenContexts.keys()].filter(
+            (id) => !syncedTokens || syncedTokens.has(id),
+          ),
           // Short grace avoids flattening fresh matched BUYs before Polygon state
           // catches up, while still converging quickly.
           flattenGraceSec: env.positionsSyncFlattenGraceSec,
@@ -1984,6 +2017,15 @@ async function syncPolymarketStoredPositionsFromPolygon(
   return {
     venue: "polymarket",
     walletAddress: inputs.walletAddress,
+    ...(inputs.backgroundRead
+      ? {
+          observedBalances:
+            ownerHeldResults.find(
+              (row) =>
+                row.owner.toLowerCase() === inputs.walletAddress.toLowerCase(),
+            )?.held ?? [],
+        }
+      : {}),
     heldTokens,
     knownTokens,
     upsertedPositions,
@@ -2572,6 +2614,7 @@ export const POLYMARKET_FILL_NOTIFICATION_ORDERS_SQL = `
 `;
 
 export type PositionsSyncResult = {
+  observedBalances?: WalletTokenBalance[];
   venue: Position["venue"];
   walletAddress: string;
   heldTokens: number;
@@ -2704,6 +2747,7 @@ async function syncPolymarketPositionsFromPolygon(
     walletAddress: string;
     positionScope: PositionScope;
     prefetchedBalances?: PrefetchedPolymarketOwnerBalances | null;
+    backgroundRead?: FollowedDiscoveryRead;
   },
 ): Promise<PositionsSyncResult> {
   return syncPolymarketStoredPositionsFromPolygon(pool, inputs);
@@ -2961,6 +3005,7 @@ export async function syncPositionsForUserWallet(
     positionScope?: PositionScope;
     prefetchedSolanaBalances?: SolanaTokenBalance[] | null;
     prefetchedPolymarketBalances?: PrefetchedPolymarketOwnerBalances | null;
+    backgroundRead?: FollowedDiscoveryRead;
   },
 ): Promise<PositionsSyncResult> {
   const requestedVenue = inputs.venue;
@@ -3002,6 +3047,8 @@ export async function syncPositionsForUserWallet(
       walletAddress: inputs.walletAddress,
       positionScope,
       prefetchedBalances: inputs.prefetchedPolymarketBalances ?? null,
+      backgroundRead:
+        positionScope === "followed" ? inputs.backgroundRead : undefined,
     });
   }
 

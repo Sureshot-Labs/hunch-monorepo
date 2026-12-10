@@ -36,6 +36,9 @@ import {
 import { resolveVerifiedExternalSourceUrl } from "./services/holder-research-source-url.js";
 import {
   buildXaiReasoningOptions,
+  searchEffort,
+  xaiSearchModel,
+  xSearchDates,
   xaiReasoningEffortSchema,
   type XaiReasoningEffort,
 } from "./lib/xai-reasoning.js";
@@ -85,6 +88,8 @@ import {
   chooseMapSearchFocus,
   MAP_SEARCH_FOCUS_RESERVE_USD,
   normalizeMapSearchFocusQuestions,
+  createMapSearchQuestionIndex,
+  addQueueItem,
   rememberSelectedMapSearchFocus,
   selectMapSearchFocusOptions,
   type MapSearchFocusDecision,
@@ -669,10 +674,9 @@ function resolveArgs(argv: string[]): Args {
       parseFlag(argv, "--same-run-novelty-boost"),
       0.25,
     ),
-    model:
-      parseFlag(argv, "--model") ??
-      process.env.XAI_SEARCH_MODEL?.trim() ??
-      "grok-4-1-fast-reasoning",
+    model: xaiSearchModel(
+      parseFlag(argv, "--model")?.trim() || process.env.XAI_SEARCH_MODEL,
+    ),
     reasoningEffort:
       parseFlag(argv, "--reasoning-effort") == null
         ? null
@@ -840,12 +844,12 @@ function resolveArgs(argv: string[]): Args {
     priceInputPerM: parseNonNegativeFloat(
       parseFlag(argv, "--price-input-per-m") ??
         process.env.XAI_PRICE_INPUT_PER_M,
-      0.2,
+      1.25,
     ),
     priceOutputPerM: parseNonNegativeFloat(
       parseFlag(argv, "--price-output-per-m") ??
         process.env.XAI_PRICE_OUTPUT_PER_M,
-      0.5,
+      2.5,
     ),
     priceWebPer1k: parseNonNegativeFloat(
       parseFlag(argv, "--price-web-per-1k") ?? process.env.XAI_PRICE_WEB_PER_1K,
@@ -863,8 +867,8 @@ function usage(context: MapSearchRunContext, exitCode = 1): never {
 
 Core:
   --run-id <id>                       Optional map snapshot run id (default: active)
-  --model <id>                        xAI responses model (default: XAI_SEARCH_MODEL or grok-4-1-fast-reasoning)
-  --reasoning-effort <level>          xAI effort: low, medium, high, xhigh; omitted keeps provider default
+  --model <id>                        xAI responses model (default: XAI_SEARCH_MODEL or grok-4.3)
+  --reasoning-effort <level>          xAI effort: low, medium, high, xhigh; default low on Grok 4.3
   --embed-model <id>                  Compatibility check only; must match the map snapshot generation
   --tool-mode <both|web|x|none>       Tool surface (default: both)
   --out <path>                        JSON report output path
@@ -941,10 +945,10 @@ Output shape:
   --verbose-output                    Include prompt/output previews and evidence arrays per call
 
 Pricing (for estimated cost):
-  --price-input-per-m <usd>           Input token $/1M (default: 0.2)
-  --price-output-per-m <usd>          Output token $/1M (default: 0.5)
+  --price-input-per-m <usd>           Input token $/1M (default: 1.25)
+  --price-output-per-m <usd>          Output token $/1M (default: 2.5)
   --price-web-per-1k <usd>            web_search $/1k calls (default: 5)
-  --price-x-per-1k <usd>              x_search $/1k calls (default: 5)
+  --price-x-per-1k <usd>              x_search $/1k posts (profiles count twice) (default: 5)
 `);
   process.exit(exitCode);
 }
@@ -972,6 +976,14 @@ function computeEstimatedCost(args: Args, usage: UsageMetrics): CostEstimate {
     priceOutputPerM: args.priceOutputPerM,
     webSearchCalls: usage.toolUsageDetails.web_search_calls,
     xSearchCalls: usage.toolUsageDetails.x_search_calls,
+    cachedInputTokens: usage.cachedInputTokens,
+    priceCachedPerM:
+      ["grok-4.3", "grok-4.3-latest"].includes(args.model) &&
+      args.priceInputPerM === 1.25
+        ? 0.2
+        : undefined,
+    xPostsFetched: usage.toolUsageDetails.x_posts_fetched,
+    xUsersFetched: usage.toolUsageDetails.x_users_fetched,
     priceWebPer1k: args.priceWebPer1k,
     priceXPer1k: args.priceXPer1k,
     providerCostUsd: usage.providerCostUsd,
@@ -1587,10 +1599,6 @@ function serializeCallRecord(
   return compactBase;
 }
 
-function toDateOnly(value: Date): string {
-  return value.toISOString().slice(0, 10);
-}
-
 async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1641,7 +1649,9 @@ async function callXaiOnce(
           "map_search_v2",
           mapSearchAgentOutputV2Schema,
         ),
-        ...buildXaiReasoningOptions({ effort: args.reasoningEffort }),
+        ...buildXaiReasoningOptions({
+          effort: searchEffort(args.model, args.reasoningEffort),
+        }),
         max_output_tokens: args.maxOutputTokens,
         max_turns: args.maxTurns,
         input: [
@@ -1888,16 +1898,6 @@ async function loadSnapshot(
   };
 }
 
-function addQueueItem(
-  queue: NodeQueueItem[],
-  queued: Set<string>,
-  item: NodeQueueItem,
-): void {
-  if (queued.has(item.nodeId)) return;
-  queue.push(item);
-  queued.add(item.nodeId);
-}
-
 function popHighestPriority(queue: NodeQueueItem[]): NodeQueueItem | null {
   if (queue.length === 0) return null;
   let bestIndex = 0;
@@ -1960,19 +1960,14 @@ function getRouteMinMarginForLevel(level: number, args: Args): number {
 function buildXTools(
   args: Args,
   windowHours: number,
+  now = new Date(),
 ): Array<Record<string, unknown>> {
   const tools: Array<Record<string, unknown>> = [];
   if (args.includeWebTool) {
     tools.push({ type: "web_search" });
   }
   if (args.includeXTool) {
-    const now = new Date();
-    const from = new Date(now.getTime() - windowHours * 3_600_000);
-    tools.push({
-      type: "x_search",
-      from_date: toDateOnly(from),
-      to_date: toDateOnly(now),
-    });
+    tools.push({ type: "x_search", ...xSearchDates(now, windowHours) });
   }
   return tools;
 }
@@ -2243,9 +2238,18 @@ async function runMapSearchWithSnapshot({
     );
     nodeEvidenceBriefs.set(nodeId, briefs.slice(-20));
   }
-  const focusSuggestionsByNode = new Map<string, MapSearchFocusQuestion[]>();
+  const focusSuggestions = createMapSearchQuestionIndex();
+  const reservedFocusMarkets = new Set<string>();
   const focusedMarketIds = new Set<string>();
   const askedFocusQuestionKeys = new Set<string>();
+  const rememberFocus = (call: NodeCallRecord) =>
+    rememberSelectedMapSearchFocus({
+      marketId: call.focus?.marketId ?? null,
+      selectedQuestion: call.focus?.selectedQuestion ?? null,
+      call,
+      focusedMarketIds,
+      askedQuestionKeys: askedFocusQuestionKeys,
+    });
   const leafEvidenceIds = new Map<string, Set<string>>();
   const evidenceById = new Map<string, MapEvidence>();
   const callRecords: NodeCallRecord[] = [];
@@ -2406,18 +2410,12 @@ async function runMapSearchWithSnapshot({
       }
       for (const record of resumed.resume.callRecords) {
         callRecords.push(record);
-        if (Array.isArray(record.generatedFocusQuestions)) {
-          focusSuggestionsByNode.set(
-            record.nodeId,
-            record.generatedFocusQuestions,
-          );
-        }
-        rememberSelectedMapSearchFocus({
-          marketId: record.focus?.marketId ?? null,
-          selectedQuestion: record.focus?.selectedQuestion ?? null,
-          focusedMarketIds,
-          askedQuestionKeys: askedFocusQuestionKeys,
-        });
+        if (
+          !readMoonshotSearchNode(record.nodeId) &&
+          Array.isArray(record.generatedFocusQuestions)
+        )
+          focusSuggestions.add(record.generatedFocusQuestions);
+        rememberFocus(record);
       }
 
       budgetState.callsExecuted = resumed.resume.budgetState.callsExecuted ?? 0;
@@ -3223,13 +3221,22 @@ async function runMapSearchWithSnapshot({
           try {
             const previousId = await redis.get(MAP_SEARCH_LATEST_KEY);
             const previousReport = previousId
-              ? safeJsonParse<{ calls?: { nodeId: string }[] }>(
-                  await redis.get(mapSearchArtifactKey(previousId)),
-                )
+              ? safeJsonParse<{
+                  calls?: {
+                    nodeId: string;
+                    toolAttemptCount?: number;
+                    successfulToolCount?: number;
+                    newEvidenceCount?: number;
+                  }[];
+                }>(await redis.get(mapSearchArtifactKey(previousId)))
               : null;
             const recentMarkets = new Set(
-              (previousReport?.calls ?? []).flatMap(
-                (call) => readMoonshotSearchNode(call.nodeId)?.marketId ?? [],
+              (previousReport?.calls ?? []).flatMap((call) =>
+                call.toolAttemptCount === 0 &&
+                !call.successfulToolCount &&
+                !call.newEvidenceCount
+                  ? []
+                  : (readMoonshotSearchNode(call.nodeId)?.marketId ?? []),
               ),
             );
             return await readMoonshotSearchTargets(
@@ -3291,17 +3298,12 @@ async function runMapSearchWithSnapshot({
       const reserveCostUsd = Math.max(0, budgetState.expectedNextCallCostUsd);
       const moonTarget = moonTargets[0];
       const nextNodeId = moonTarget ? null : peekHighestPriority(queue)?.nodeId;
-      const nextParentId = nextNodeId
-        ? nodeById.get(nextNodeId)?.parentId
-        : null;
       const reserveJev =
         args.jevFocusEnabled &&
         !jevUnavailableForRun &&
         Boolean(openRouterKey) &&
-        Boolean(
-          nextParentId &&
-          (focusSuggestionsByNode.get(nextParentId)?.length ?? 0) >= 2,
-        ) &&
+        Boolean(nextNodeId) &&
+        focusSuggestions.hasPairs() &&
         budgetState.totalChargedCostUsd +
           batchReservedCostUsd +
           reserveCostUsd +
@@ -3426,9 +3428,11 @@ async function runMapSearchWithSnapshot({
           ]),
         ).slice(-4);
         const focusOptions = selectMapSearchFocusOptions({
-          suggestions: node.parentId
-            ? (focusSuggestionsByNode.get(node.parentId) ?? [])
-            : [],
+          suggestions: moonTarget
+            ? []
+            : focusSuggestions.get(
+                sampledMarketIds.filter((id) => !reservedFocusMarkets.has(id)),
+              ),
           marketIds: sampledMarketIds,
           focusedMarketIds,
           askedQuestionKeys: askedFocusQuestionKeys,
@@ -3448,6 +3452,7 @@ async function runMapSearchWithSnapshot({
           const selected = sampledMarketRows.find(
             ({ market }) => market.marketId === focusOptions.marketId,
           );
+          reservedFocusMarkets.add(focusOptions.marketId);
           const jev = await chooseMapSearchFocus({
             apiKey: openRouterKey,
             options: focusOptions,
@@ -3460,12 +3465,6 @@ async function runMapSearchWithSnapshot({
           focus.jev = jev;
           focus.reason = jev.reason;
           focus.selectedQuestion = jev.selectedQuestion;
-          rememberSelectedMapSearchFocus({
-            marketId: focusOptions.marketId,
-            selectedQuestion: jev.selectedQuestion,
-            focusedMarketIds,
-            askedQuestionKeys: askedFocusQuestionKeys,
-          });
         } else if (focusOptions) {
           focus.reason = args.jevFocusEnabled
             ? "jev_unavailable_or_budget"
@@ -3486,7 +3485,8 @@ async function runMapSearchWithSnapshot({
           requireDistinctDomains: args.requireDistinctDomains,
           disallowedSourceDomains: args.sourceDenyDomains,
         });
-        const userPrompt = moonTarget
+        const searchAt = new Date();
+        const queryPrompt = moonTarget
           ? moonshotSearchPrompt(moonTarget, softToolCapThisCall)
           : buildMapSearchUserPromptV2(
               {
@@ -3530,7 +3530,16 @@ async function runMapSearchWithSnapshot({
                 disallowedSourceDomains: args.sourceDenyDomains,
               },
             );
-        const tools = buildXTools(args, nodeWindowHours);
+        const userPrompt =
+          "Search as of " +
+          searchAt.toISOString() +
+          "; publication window starts at " +
+          new Date(
+            searchAt.getTime() - nodeWindowHours * 3_600_000,
+          ).toISOString() +
+          ".\n" +
+          queryPrompt;
+        const tools = buildXTools(args, nodeWindowHours, searchAt);
 
         console.log(
           `${logPrefix()} call_start #${launchOrder} node="${nodeDisplayLabel(node)}" level=${node.level} queue=${queue.length} evidence=${evidenceById.size} in_flight=${inFlightAtLaunch}`,
@@ -3693,6 +3702,17 @@ async function runMapSearchWithSnapshot({
       let fallbackSuppressed = false;
 
       const agentData = parseResult.data;
+      if (
+        !args.dryRun &&
+        agentData?.status === "NO_EVIDENCE" &&
+        rawCall.toolAttemptCount === 0 &&
+        !rawCall.successfulToolCount &&
+        (args.includeWebTool || args.includeXTool)
+      ) {
+        console.warn(logPrefix(), "no_search_observed", { nodeId: node.id });
+      }
+      if (task.focus.jev && task.focus.marketId)
+        reservedFocusMarkets.delete(task.focus.marketId);
       const generatedFocusQuestions = normalizeMapSearchFocusQuestions(
         agentData?.focus_questions.map((item) => ({
           marketId: item.market_id,
@@ -3700,8 +3720,7 @@ async function runMapSearchWithSnapshot({
         })) ?? [],
         new Set(task.sampledMarketIds),
       );
-      if (!moonFocus)
-        focusSuggestionsByNode.set(node.id, generatedFocusQuestions);
+      if (!moonFocus) focusSuggestions.add(generatedFocusQuestions);
       const newEvidence: MapEvidence[] = [];
       if (agentData) {
         const focusSources = moonFocus
@@ -3996,7 +4015,9 @@ async function runMapSearchWithSnapshot({
         for (const route of rankedChildren) {
           routeCandidates.push(route);
         }
-        for (const route of rankedChildren.slice(0, args.branchPerCall)) {
+        for (const route of rankedChildren
+          .filter((route) => !visited.has(route.childId))
+          .slice(0, args.branchPerCall)) {
           const child = nodeById.get(route.childId);
           if (!child) continue;
           if (visited.has(child.id)) continue;
@@ -4091,7 +4112,7 @@ async function runMapSearchWithSnapshot({
         !fallbackSuppressed
       ) {
         const fallbackChildren = children
-          .slice()
+          .filter((child) => !visited.has(child.id))
           .sort(
             (a, b) =>
               b.sumVolume24h - a.sumVolume24h ||
@@ -4180,6 +4201,7 @@ async function runMapSearchWithSnapshot({
         focus: task.focus,
         generatedFocusQuestions,
       };
+      rememberFocus(record);
       callRecords.push(record);
 
       if (!args.verbose) {
@@ -4667,6 +4689,7 @@ const isDirectRun = (() => {
 })();
 
 export const mapSearchModelTestHooks = {
+  buildXTools,
   parseAgentOutput,
   resolveArgs,
   callXaiOnce,

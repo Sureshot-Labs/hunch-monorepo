@@ -27,7 +27,10 @@ import {
   resolveSpecialistAttributionPolicyHash,
   walletMatchesFilters,
 } from "./services/wallet-attribution.js";
-import { walletIntelRetryConfig } from "./services/wallet-intel-retry.js";
+import {
+  createWalletIntelRetryTelemetry,
+  walletIntelRetryConfig,
+} from "./services/wallet-intel-retry.js";
 import { discoverBackgroundPolymarketPositions } from "./services/polymarket-background-positions.js";
 import {
   computeApproxLegPnlUsd,
@@ -103,6 +106,7 @@ import {
   markAutoTrackedWalletsRefreshed,
   parseWalletIntelRefreshCliArgs,
   releaseRefreshAdvisoryLock,
+  runFollowedPolygonSnapshot,
   snapshotFollowedWalletHoldingsEvm,
   upsertRecentTopHolderTrackingSubjects,
   upsertWhaleTrackingSubjects,
@@ -4312,6 +4316,36 @@ const tests: TestCase[] = [
         sql,
         /coalesce\(payout\.potential_payout_usd, 0\) >= \$7::numeric/,
       );
+    },
+  },
+  {
+    name: "one failed followed position snapshot leaves a coverage gap and the next wallet can still write",
+    run: async () => {
+      const bucket = createWalletIntelRetryTelemetry(
+        "followed_snapshot_polygon",
+      );
+      const failures: unknown[] = [];
+      const record = (err: unknown) => failures.push(err);
+      const missing = new Error("Incomplete followed wallet holding");
+      assert.equal(
+        await runFollowedPolygonSnapshot(
+          bucket,
+          async () => {
+            throw missing;
+          },
+          record,
+          { countActualCall: false },
+        ),
+        0,
+      );
+      assert.equal(
+        await runFollowedPolygonSnapshot(bucket, async () => 3, record),
+        3,
+      );
+      assert.deepEqual(failures, [missing]);
+      assert.equal(bucket.failed, 1);
+      assert.equal(bucket.succeeded, 1);
+      assert.equal(bucket.actualCalls, 1);
     },
   },
   {

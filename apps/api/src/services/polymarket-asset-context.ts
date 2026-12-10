@@ -385,7 +385,9 @@ export function completePolymarketHoldingLedgers(
     ledger.tokenContexts.set(tokenId, existing ?? context);
     ledgers.set(contract, ledger);
   };
+  const durable = new Set<string>();
   for (const binding of bindings) {
+    durable.add(binding.asset_id + ":" + binding.position_contract);
     const context = polymarketContextFromBinding(binding);
     if (!context)
       throw new PolymarketAssetContextError("Holding binding is invalid.");
@@ -394,13 +396,7 @@ export function completePolymarketHoldingLedgers(
   for (const market of currentMarkets)
     for (const binding of buildPolymarketAssetBindings(market)) {
       // Never let a newer projection replace a durable identity.
-      if (
-        bindings.some(
-          (old) =>
-            old.asset_id === binding.asset_id &&
-            old.position_contract === binding.position_contract,
-        )
-      )
+      if (durable.has(binding.asset_id + ":" + binding.position_contract))
         continue;
       add(
         binding.asset_id,

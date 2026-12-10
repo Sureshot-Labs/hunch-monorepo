@@ -1,3 +1,9 @@
+import { computeEstimatedCostUsd } from "./lib/ai-cost.js";
+import {
+  searchEffort,
+  xaiSearchModel,
+  buildXaiReasoningOptions,
+} from "./lib/xai-reasoning.js";
 import { readFile, writeFile } from "fs/promises";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -45,14 +51,7 @@ type SearchMode = "combined" | "web_only" | "internal_only";
 type Tier = "A" | "B" | "C";
 type QueryType = "combined" | "web_only" | "internal_only";
 
-type ToolUsageDetails = {
-  web_search_calls: number;
-  x_search_calls: number;
-  code_interpreter_calls: number;
-  file_search_calls: number;
-  mcp_calls: number;
-  document_search_calls: number;
-};
+type ToolUsageDetails = import("./lib/ai-response.js").AiToolUsageDetails;
 
 type UsageMetrics = {
   inputTokens: number;
@@ -370,7 +369,7 @@ function usage(exitCode = 1): never {
       "  --mode <combined|web_only|internal_only>  Query mode (default: combined)",
       "  --tiers <csv>               Topic tiers to include, e.g. A,B (default: A,B,C)",
       "  --max-topics <n>            Max topics to test (default: 8)",
-      "  --model <name>              xAI model (default: grok-4-1-fast-reasoning)",
+      "  --model <name>              xAI model (default: grok-4.3)",
       "  --max-output-tokens <n>     Max output tokens per call (default: 600)",
       "  --timeout-sec <n>           Per-call timeout seconds (default: 120)",
       "  --concurrency <n>           Max in-flight calls (default: 2)",
@@ -383,10 +382,10 @@ function usage(exitCode = 1): never {
       "  --strict-provenance <bool>  Fail when OK/PARTIAL outputs miss provenance/evidence checks (default: true)",
       "  --sample-seed <n>           Deterministic topic sampling seed (optional)",
       "  --save-raw                  Save raw response payloads in output JSON",
-      "  --price-input-per-m <usd>   Input token price per 1M tokens (default: 0.20)",
-      "  --price-output-per-m <usd>  Output token price per 1M tokens (default: 0.50)",
+      "  --price-input-per-m <usd>   Input token price per 1M tokens (default: 1.25)",
+      "  --price-output-per-m <usd>  Output token price per 1M tokens (default: 2.50)",
       "  --price-web-per-1k <usd>    Web search tool price per 1k calls (default: 5)",
-      "  --price-x-per-1k <usd>      X search tool price per 1k calls (default: 5)",
+      "  --price-x-per-1k <usd>      X search per 1k posts (profiles count twice; default: 5)",
       "  --base-url <url>            Responses endpoint base (default: https://api.x.ai/v1)",
       "  --out <path>                Write JSON report to file",
       "  --dry-run                   Print planned calls only (no API requests)",
@@ -416,10 +415,9 @@ function resolveArgs(argv: string[]): Args {
 
   return {
     topicsFile,
-    model:
-      parseFlag(argv, "--model")?.trim() ||
-      process.env.XAI_SEARCH_MODEL?.trim() ||
-      "grok-4-1-fast-reasoning",
+    model: xaiSearchModel(
+      parseFlag(argv, "--model")?.trim() || process.env.XAI_SEARCH_MODEL,
+    ),
     mode: parseMode(parseFlag(argv, "--mode")),
     tiers: parseTiers(parseFlag(argv, "--tiers")),
     maxTopics: parsePositiveInt(parseFlag(argv, "--max-topics"), 8),
@@ -468,12 +466,12 @@ function resolveArgs(argv: string[]): Args {
     priceInputPerM: parseNonNegativeFloat(
       parseFlag(argv, "--price-input-per-m") ??
         process.env.XAI_PRICE_INPUT_PER_M,
-      0.2,
+      1.25,
     ),
     priceOutputPerM: parseNonNegativeFloat(
       parseFlag(argv, "--price-output-per-m") ??
         process.env.XAI_PRICE_OUTPUT_PER_M,
-      0.5,
+      2.5,
     ),
     priceWebPer1k: parseNonNegativeFloat(
       parseFlag(argv, "--price-web-per-1k") ?? process.env.XAI_PRICE_WEB_PER_1K,
@@ -523,19 +521,25 @@ function extractUsageMetrics(payload: unknown): UsageMetrics {
 }
 
 function computeEstimatedCost(args: Args, usage: UsageMetrics): CostEstimate {
-  const inputCostUsd = (usage.inputTokens / 1_000_000) * args.priceInputPerM;
-  const outputCostUsd = (usage.outputTokens / 1_000_000) * args.priceOutputPerM;
-  const tokenCostUsd = inputCostUsd + outputCostUsd;
-  const toolCostUsd =
-    (usage.toolUsageDetails.web_search_calls / 1_000) * args.priceWebPer1k +
-    (usage.toolUsageDetails.x_search_calls / 1_000) * args.priceXPer1k;
-  return {
-    inputCostUsd,
-    outputCostUsd,
-    tokenCostUsd,
-    toolCostUsd,
-    totalCostUsd: tokenCostUsd + toolCostUsd,
-  };
+  const estimated = computeEstimatedCostUsd({
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    priceInputPerM: args.priceInputPerM,
+    priceOutputPerM: args.priceOutputPerM,
+    priceWebPer1k: args.priceWebPer1k,
+    priceXPer1k: args.priceXPer1k,
+    webSearchCalls: usage.toolUsageDetails.web_search_calls,
+    xSearchCalls: usage.toolUsageDetails.x_search_calls,
+    cachedInputTokens: usage.cachedInputTokens,
+    priceCachedPerM:
+      ["grok-4.3", "grok-4.3-latest"].includes(args.model) &&
+      args.priceInputPerM === 1.25
+        ? 0.2
+        : undefined,
+    xPostsFetched: usage.toolUsageDetails.x_posts_fetched,
+    xUsersFetched: usage.toolUsageDetails.x_users_fetched,
+  });
+  return { ...estimated, totalCostUsd: estimated.estimatedCostUsd };
 }
 
 function normalizeDomain(raw: string): string {
@@ -880,6 +884,7 @@ async function callXaiOnce(
       },
       body: JSON.stringify({
         model: args.model,
+        ...buildXaiReasoningOptions({ effort: searchEffort(args.model) }),
         max_output_tokens: args.maxOutputTokens,
         max_turns: maxTurns,
         input: [
@@ -1300,6 +1305,12 @@ async function main(): Promise<void> {
           raw.usage.toolUsageDetails.web_search_calls;
         usageAcc.toolUsageDetails.x_search_calls +=
           raw.usage.toolUsageDetails.x_search_calls;
+        for (const key of ["x_posts_fetched", "x_users_fetched"] as const) {
+          const value = raw.usage.toolUsageDetails[key];
+          if (value != null)
+            usageAcc.toolUsageDetails[key] =
+              (usageAcc.toolUsageDetails[key] ?? 0) + value;
+        }
         usageAcc.toolUsageDetails.code_interpreter_calls +=
           raw.usage.toolUsageDetails.code_interpreter_calls;
         usageAcc.toolUsageDetails.file_search_calls +=
