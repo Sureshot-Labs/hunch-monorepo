@@ -11,7 +11,10 @@ import {
   loadPolymarketHoldingProvenance,
   type HoldingProvenance,
 } from "./polymarket-asset-context.js";
-import { loadPolymarketHoldingMarkRows } from "./polymarket-holding-marks.js";
+import {
+  loadPolymarketHoldingMarkRows,
+  type PolymarketHoldingMarkRow,
+} from "./polymarket-holding-marks.js";
 
 export const WALLET_INTEL_ENRICHMENT_BATCH = 1000;
 type Db = Pick<Pool, "query">;
@@ -220,10 +223,29 @@ export async function loadWalletIntelRefreshRefs(
   return refs;
 }
 
+// Only the sequential followed-wallet snapshot loop shares these first reads.
+// Never carry a mark across refreshes or into the post-queue auto-tracked read.
+export function createFollowedMarkPass() {
+  return {
+    polymarket: new Map<string, PolymarketHoldingMarkRow>(),
+    outcomePrices: new Map<string, number | null>(),
+    limitless: new Map<string, number | null>(),
+    kalshi: new Map<string, number | null>(),
+    requested: 0,
+    reused: 0,
+    queried: 0,
+  };
+}
+export type FollowedMarkPass = ReturnType<typeof createFollowedMarkPass>;
+
 export async function loadWalletIntelPolymarketMarks(
   db: Db,
   holdings: readonly Holding[],
-  options: { isolateBatchErrors?: boolean; observe?: Observe } = {},
+  options: {
+    isolateBatchErrors?: boolean;
+    observe?: Observe;
+    followedPass?: FollowedMarkPass;
+  } = {},
 ) {
   const unique = new Map<string, Holding>();
   const conflicting = new Set<string>();
@@ -231,6 +253,15 @@ export async function loadWalletIntelPolymarketMarks(
     const contract = holding.assetContext
       ? positionStorageContract({ venue: "polymarket", ...holding })
       : (holding.positionContract ?? "");
+    // A hit must not bypass the storage-ledger check in the SQL loader.
+    if (
+      options.followedPass &&
+      holding.positionContract != null &&
+      holding.positionContract !== contract
+    )
+      throw new Error(
+        "Holding mark context does not match its storage ledger.",
+      );
     const key = positionAssetKey(holding.tokenId, contract);
     const previous = unique.get(key);
     if (
@@ -247,7 +278,30 @@ export async function loadWalletIntelPolymarketMarks(
   for (const key of conflicting) unique.delete(key);
   const rows: Awaited<ReturnType<typeof loadPolymarketHoldingMarkRows>> =
     new Map();
-  const wanted = [...unique.values()];
+  const pass = options.followedPass;
+  const wanted: Holding[] = [];
+  const cacheKeys = new Map<string, string>();
+  for (const [key, holding] of unique) {
+    if (pass) {
+      // All four inputs of the marks SELECT, including frozen outcome and
+      // storage namespace: a numeric ID can be reused by another generation.
+      const context = holding.assetContext;
+      const cacheKey = JSON.stringify([
+        key,
+        context?.marketId,
+        context?.outcomeIndex,
+      ]);
+      pass.requested++;
+      const cached = pass.polymarket.get(cacheKey);
+      if (cached) {
+        rows.set(key, cached);
+        pass.reused++;
+        continue;
+      }
+      cacheKeys.set(key, cacheKey);
+    }
+    wanted.push(holding);
+  }
   for (
     let start = 0;
     start < wanted.length;
@@ -257,8 +311,13 @@ export async function loadWalletIntelPolymarketMarks(
     const at = Date.now();
     let failed = true;
     try {
+      if (pass) pass.queried += chunk.length;
       const batch = await loadPolymarketHoldingMarkRows(db, chunk);
-      for (const [key, row] of batch) rows.set(key, row);
+      for (const [key, row] of batch) {
+        rows.set(key, row);
+        const cacheKey = cacheKeys.get(key);
+        if (cacheKey) pass?.polymarket.set(cacheKey, row);
+      }
       failed = false;
     } catch (error) {
       if (!options.isolateBatchErrors) throw error;

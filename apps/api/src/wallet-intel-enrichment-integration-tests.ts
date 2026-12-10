@@ -9,6 +9,7 @@ import {
   positionStorageContract,
 } from "./lib/position-asset-context.js";
 import {
+  createFollowedMarkPass,
   loadWalletIntelPolymarketLedgers,
   loadWalletIntelPolymarketMarks,
   loadWalletIntelRefreshRefs,
@@ -18,6 +19,7 @@ import type { Pool } from "@hunch/infra";
 import {
   collectAutoTrackedWalletSnapshotRows,
   snapshotFollowedWalletHoldingsEvm,
+  snapshotFollowedWalletPositions,
 } from "./wallet-intel-refresh.js";
 import { env } from "./env.js";
 
@@ -227,6 +229,96 @@ try {
     () => loadWalletIntelPolymarketMarks(client, [bad]),
     /ledger|storage/,
   );
+  // A followed pass can reuse a price, not a balance or another ledger.
+  const followedPass = createFollowedMarkPass();
+  const requested: number[] = [];
+  const readFollowed = (batch: typeof holdings) =>
+    loadWalletIntelPolymarketMarks(client, batch, {
+      followedPass,
+      observe: (d) => requested.push(d.requested),
+    });
+  await readFollowed([firstHolding]);
+  const mixed = await readFollowed(pair);
+  assert.deepEqual([...mixed.values()].map((row) => row.outcome_side).sort(), [
+    "NO",
+    "YES",
+  ]);
+  assert.deepEqual(await readFollowed(holdings), rows);
+  assert.deepEqual(await readFollowed([...holdings].reverse()), rows);
+  assert.deepEqual(requested, [1, 1, 1000, 1000, 398]);
+  assert.equal(followedPass.reused, 2403);
+  assert.equal(followedPass.requested, 4803);
+  await assert.rejects(
+    () => loadWalletIntelPolymarketMarks(client, [bad], { followedPass }),
+    /ledger|storage/,
+  );
+  const changed = {
+    ...firstHolding,
+    assetContext: {
+      ...firstHolding.assetContext,
+      marketId: "polymarket:other",
+    },
+  };
+  await assert.rejects(
+    () => readFollowed([firstHolding, changed]),
+    /Conflicting/,
+  );
+  await readFollowed([changed]);
+  assert.equal(requested.length, 6, "different frozen fallback must miss");
+  const original = [...mixed.values()][0];
+  assert.ok(original?.current_token_id);
+  await client.query(
+    "update pg_temp.unified_token_top_latest set mid=0.73 where token_id=$1",
+    [original.current_token_id],
+  );
+  assert.deepEqual(await readFollowed(pair), mixed);
+  for (const pass of [undefined, createFollowedMarkPass()]) {
+    const next = await loadWalletIntelPolymarketMarks(client, pair, {
+      followedPass: pass,
+    });
+    assert.ok(
+      [...next.values()].some((row) => row.mid === "0.73"),
+      "fresh read for auto and next pass",
+    );
+  }
+  await client.query(
+    "update pg_temp.unified_token_top_latest set mid=0.4 where token_id=$1",
+    [original.current_token_id],
+  );
+  const recovery = createFollowedMarkPass();
+  batches = 0;
+  await assert.rejects(
+    () =>
+      loadWalletIntelPolymarketMarks(failing, holdings, {
+        followedPass: recovery,
+      }),
+    /timeout/,
+  );
+  assert.equal(recovery.polymarket.size, 1000);
+  assert.equal(recovery.queried, 2000);
+  assert.deepEqual(
+    await loadWalletIntelPolymarketMarks(failing, holdings, {
+      followedPass: recovery,
+    }),
+    rows,
+  );
+  assert.equal(recovery.reused, 1000);
+  assert.equal(recovery.queried, 3400);
+  const noRows = { query: async () => ({ rows: [] }) } as unknown as Pick<
+    Pool,
+    "query"
+  >;
+  const empty = createFollowedMarkPass();
+  await loadWalletIntelPolymarketMarks(noRows, pair, { followedPass: empty });
+  assert.equal(
+    (
+      await loadWalletIntelPolymarketMarks(client, pair, {
+        followedPass: empty,
+      })
+    ).size,
+    2,
+  );
+  assert.equal(empty.reused, 0);
   // Exact production SELECTs, both prepared-plan modes. No synthetic copy of SQL.
   const captured = new Map<string, readonly unknown[]>();
   const capture = {
@@ -344,10 +436,12 @@ try {
       return client.query(sql, params);
     },
   } as typeof client;
+  const snapshotPass = createFollowedMarkPass();
   const followed = () =>
     snapshotFollowedWalletHoldingsEvm(writer, {
       walletId: large.wallet_id,
       address: large.address,
+      followedPass: snapshotPass,
       venue: "polymarket",
       rpcUrl: "unused",
       rpcTimeoutMs: 1,
@@ -371,6 +465,11 @@ try {
     [sameId, large.address],
   );
   assert.equal(await followed(), 1200);
+  assert.equal(
+    snapshotPass.reused,
+    2400,
+    "snapshot retry reads marks once but checks hidden positions again",
+  );
   assert.equal(pageWrites, 3);
   const aggregated = await client.query(
     "select sum(shares)::int as total_shares,sum(jsonb_array_length(metadata->'assets'))::int as assets_count from pg_temp.wallet_position_snapshots where metadata->>'source'='followed_wallet' and snapshot_at=$1",
@@ -379,6 +478,98 @@ try {
   assert.deepEqual(aggregated.rows, [
     { total_shares: 2399, assets_count: 2399 },
   ]);
+  // One wallet warms CTF. A second holds both generations of the same
+  // outcome after the book moves. Do not mix the hit and the later lookup.
+  const dual = holdings.filter(
+    (h) =>
+      h.assetContext.marketId === "polymarket:fixture-2" &&
+      h.assetContext.outcomeIndex === 0,
+  );
+  assert.equal(dual.length, 2);
+  assert.equal(
+    new Set(dual.map((h) => h.assetContext.positionContract)).size,
+    2,
+  );
+  const ctf = dual.find((h) => h.assetContext.assetKind === "ctf");
+  assert.ok(ctf);
+  const dualPass = createFollowedMarkPass();
+  const dualAt = new Date("2026-01-03T00:00:00.000Z");
+  const writeDual = (wallet: typeof large, assets: typeof holdings) =>
+    snapshotFollowedWalletHoldingsEvm(client, {
+      walletId: wallet.wallet_id,
+      address: wallet.address,
+      venue: "polymarket",
+      rpcUrl: "unused",
+      rpcTimeoutMs: 1,
+      contractAddress: "unused",
+      tokenIds: assets.map((h) => h.tokenId),
+      tokenIndex: new Map(),
+      occurredAt: dualAt,
+      followedPass: dualPass,
+      prefetchedBalances: assets.map((h) => ({ ...h, size: "1" })),
+    });
+  assert.equal(await writeDual(large, [ctf]), 1);
+  await client.query(
+    "update pg_temp.unified_token_top_latest set mid=0.73 where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-2' and outcome_side='YES')",
+  );
+  assert.equal(await writeDual(small, dual), 1);
+  assert.equal(dualPass.reused, 1);
+  assert.equal(dualPass.queried, 2);
+  assert.deepEqual(
+    (
+      await client.query(
+        "select price::float as mark_price, size_usd::float as marked_value from pg_temp.wallet_position_snapshots where wallet_id=$1 and snapshot_at=$2",
+        [small.wallet_id, dualAt],
+      )
+    ).rows,
+    [{ mark_price: 0.4, marked_value: 0.8 }],
+  );
+  // Stored positions still use their own balances and venue-specific marks.
+  await client.query(`alter table pg_temp.positions add column user_id text, add column size numeric;
+    insert into pg_temp.unified_tokens values ('shared-id','limitless:example','limitless','YES');
+    insert into pg_temp.unified_token_top_latest values ('shared-id',now(),0.25,0.35,0.3);`);
+  const spotPass = createFollowedMarkPass();
+  for (const [wallet, shares] of [
+    [large, "2"],
+    [small, "7"],
+  ] as const) {
+    await client.query(
+      "insert into pg_temp.positions(token_id,venue,position_scope,wallet_address,user_id,size) values ('shared-id','limitless','followed',$1,'owner',$2)",
+      [wallet.address, shares],
+    );
+    assert.equal(
+      await snapshotFollowedWalletPositions(client, {
+        userId: "owner",
+        walletId: wallet.wallet_id,
+        walletAddress: wallet.address,
+        venue: "limitless",
+        occurredAt: snapshotAt,
+        followedPass: spotPass,
+      }),
+      1,
+    );
+    await client.query(
+      "update pg_temp.unified_token_top_latest set mid=0.5 where token_id='shared-id'",
+    );
+  }
+  assert.equal(spotPass.reused, 1);
+  assert.equal(spotPass.queried, 1);
+  assert.equal(spotPass.kalshi.size, 0);
+  assert.deepEqual(
+    (
+      await client.query(
+        "select shares::int as size_count,price::float as mark_price from pg_temp.wallet_position_snapshots where venue='limitless' order by shares",
+      )
+    ).rows,
+    [
+      { size_count: 2, mark_price: 0.3 },
+      { size_count: 7, mark_price: 0.3 },
+    ],
+  );
+  await client.query(`update pg_temp.unified_markets set status='CLOSED',resolved_outcome='YES' where id='polymarket:fixture-3';
+    update pg_temp.unified_token_top_latest set ts=now()-interval '1 day' where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-3');
+    update pg_temp.unified_token_top_latest set best_bid=null,best_ask=null,mid=null where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-4');
+    delete from pg_temp.unified_token_top_latest where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-5');`);
   const badToken = ids[55000];
   assert.ok(badToken);
   const oldMarket = "polymarket:fixture-27501";
@@ -400,9 +591,12 @@ try {
   env.priceRefreshQueueEnabled = false;
   const priorLog = console.log;
   let batchDiagnostics = 0;
+  let unpricedReasons: unknown;
   console.log = (message, ...rest) => {
     if (message === "[wallets:intel:refresh] enrichment batch")
       batchDiagnostics++;
+    else if (message === "[wallets:intel:refresh] auto-tracked wallets")
+      unpricedReasons = rest[0].unpricedReasons;
     else priorLog(message, ...rest);
   };
   try {
@@ -508,6 +702,11 @@ try {
     assert.ok(!touchedWalletIds.has(badWallet.wallet_id));
     assert.ok(!output.marketIds.includes(oldMarket));
     assert.ok(batchDiagnostics > 100);
+    assert.deepEqual(unpricedReasons, {
+      "CLOSED:unconfirmed_payout:stale": 2,
+      "ACTIVE:no_payout:empty": 2,
+      "ACTIVE:no_payout:missing_timestamp": 2,
+    });
     priorLog(
       "[collector PG16] 55K complete holdings, unrelated wallet refreshed, failed wallet baseline retained/no exit",
     );
