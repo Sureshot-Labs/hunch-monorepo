@@ -137,6 +137,12 @@ await asyncTest(
   "DFlow runtime mode honors env off and DB lifecycle",
   async () => {
     clearDflowRuntimeModeLastKnownGood();
+    const noPolicy = await resolveDflowRuntimeMode(
+      { query: async () => ({ rows: [] }) },
+      { dflowEnabled: true },
+    );
+    assert.equal(noPolicy.mode, "off");
+    assert.equal(noPolicy.policy.venues.kalshi.lifecycle, "exit-only");
     const db = {
       async query<T extends Record<string, unknown>>() {
         return {

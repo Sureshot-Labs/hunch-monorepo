@@ -77,7 +77,7 @@ export async function resolveDflowRuntimeMode(
       return { ...lastKnownGood, source: "last_known_good" };
     }
     return {
-      mode: "maintenance",
+      mode: DEFAULT_VENUE_LIFECYCLE_POLICY.venues.kalshi.indexerMode,
       policy: DEFAULT_VENUE_LIFECYCLE_POLICY,
       revision: "defaults-v1",
       source: "default",

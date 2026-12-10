@@ -791,6 +791,38 @@ await test("requestFreshMarketPrices enqueues only stale tokens", async () => {
   );
 });
 
+await test("disabled DFlow does not enqueue or suppress Polymarket refresh", async () => {
+  const redis = new FakeRedis();
+  const result = await requestFreshMarketPrices({
+    db: new SingleClientFreshPriceDb(),
+    redis,
+    canRefresh: async (venue) => venue !== "dflow",
+    tokenRefs: [
+      { marketId: "kalshi:old", tokenId: "sol:old", venue: "kalshi" },
+      { marketId: "polymarket:open", tokenId: "12345", venue: "polymarket" },
+    ],
+    venueAdapters: {
+      dflow: async () => assert.fail("no external source when disabled"),
+    },
+    timeoutMs: 0,
+  });
+  assert.equal(result.enqueued, 1);
+  assert.equal(await getPriceRefreshQueueBacklog(redis, "dflow"), 0);
+  assert.equal(await getPriceRefreshQueueBacklog(redis, "polymarket"), 1);
+  assert.equal(result.freshTokenIds.includes("sol:old"), false);
+  const disabled = await requestFreshMarketPrices({
+    db: new SingleClientFreshPriceDb(),
+    redis,
+    canRefresh: async () => false,
+    tokenRefs: [
+      { marketId: "kalshi:old", tokenId: "sol:old", venue: "kalshi" },
+    ],
+    timeoutMs: 1000,
+  });
+  assert.equal(disabled.timedOut, false);
+  assert.deepEqual(disabled.freshTokenIds, []);
+});
+
 await test("requestFreshMarketPrices sends only stale tokens to venue adapters", async () => {
   const db = new SingleClientFreshPriceDb();
   db.tokenTopRows = [

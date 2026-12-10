@@ -1,4 +1,4 @@
-import type { PoolClient } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { pathToFileURL } from "node:url";
 import { fetchGammaEntityById, normalizeGammaLifecycle } from "@hunch/shared";
 import { createClient } from "redis";
@@ -17,6 +17,7 @@ import {
   type RepairCursor,
 } from "./lib/market-repair-sweep.js";
 import { pool } from "./db.js";
+import { priceRefreshAllowed } from "./lib/kalshi-indexing.js";
 import { env } from "./env.js";
 import {
   hasCliFlag as hasFlag,
@@ -76,7 +77,7 @@ type CandidateRow = {
 
 type ValidationRow = CandidateRow & {
   validation_state: RepairValidationState;
-  current_status: "ACTIVE";
+  current_status: UnifiedStatus;
   target_status: Exclude<UnifiedStatus, "ACTIVE"> | null;
   reason: string;
   resolved_outcome: "YES" | "NO" | null;
@@ -158,6 +159,7 @@ Options:
   --batch-size <count>          Validate/commit per page (default 500, maximum 1000).
   --from-start                  Ignore saved progress for this run.
   --sample <count>              Sample row count. Default: ${DEFAULT_SAMPLE_LIMIT}
+  --force-kalshi                Explicit maintenance override when the Kalshi indexer is off.
   --venue <venue[,venue]>       Optional venue filter: polymarket, limitless, kalshi. Repeatable.
   --concurrency <count>         Live API request concurrency. Default: ${DEFAULT_CONCURRENCY}
   --api-timeout-sec <sec>       Live API timeout per request. Default: ${DEFAULT_API_TIMEOUT_SEC}
@@ -510,12 +512,14 @@ async function fetchRepairBatch(
 async function validateKalshiChunk(
   candidates: CandidateRow[],
   timeoutMs: number,
+  positionsOnly = false,
 ): Promise<ValidationRow[]> {
   // DFlow owns ingestion. For stale ACTIVE rows only, verify exceptions using
   // the venue's current catalog, then the archive for missing tickers only.
   const results = new Map<string, ValidationRow>();
   const causes = new Map<string, number>();
   for (const source of ["dflow", "kalshi_public", "kalshi_history"] as const) {
+    if (positionsOnly && source === "dflow") continue;
     const pending = candidates.filter((c) => !results.has(c.market_id));
     if (!pending.length) break;
     const batch = await fetchRepairBatch(
@@ -549,6 +553,22 @@ async function validateKalshiChunk(
       if (!market) continue;
       const rawStatus = stringValue(market.status);
       const target = mapDflowStatusToUnified(rawStatus);
+      if (positionsOnly && target !== "ACTIVE") {
+        // Closing, pausing, a contested result or an incomplete settlement
+        // must not remove the market from the next active-position check.
+        const result = stringValue(market.result)?.toLowerCase();
+        if (
+          rawStatus?.toLowerCase() !== "finalized" ||
+          (result !== "yes" && result !== "no") ||
+          resolveDflowOutcome(market).resolvedOutcomePct !== null
+        ) {
+          results.set(candidate.market_id, {
+            ...buildValidation(candidate, null, "kalshi_awaiting_final_result"),
+            validation_state: "deferred",
+          });
+          continue;
+        }
+      }
       if (target === "ACTIVE") {
         if (source !== "dflow")
           results.set(candidate.market_id, {
@@ -1107,9 +1127,10 @@ async function runUpdates(client: PoolClient): Promise<{
 }
 
 async function executeRepair(
-  args: Args,
+  args: Pick<Args, "statementTimeoutSec">,
   validations: ValidationRow[],
   client: PoolClient,
+  heldChanges?: HeldChange[],
 ): Promise<{
   outcomeMarketIds: string[];
   outcomeMarketRefs: RepairMarketRef[];
@@ -1128,7 +1149,10 @@ async function executeRepair(
       throw new Error("ACTIVE status repair aborted: another run is active");
     }
 
-    const selectionCounts = await materializeRepairSet(client, validations);
+    const selectionCounts = await materializeRepairSet(
+      client,
+      heldChanges ? await prepareHeldChanges(client, heldChanges) : validations,
+    );
     const { outcomeMarketIds, outcomeMarketRefs, updateCounts } =
       await runUpdates(client);
 
@@ -1279,6 +1303,23 @@ async function main(): Promise<void> {
   }
   const args = parseArgs(rawArgs);
   assertExecutionFlags(args);
+  if (
+    (!args.venues.length || args.venues.includes("kalshi")) &&
+    !hasFlag(rawArgs, "force-kalshi") &&
+    !(await priceRefreshAllowed(pool, "dflow"))
+  ) {
+    args.venues = (
+      args.venues.length ? args.venues : [...ALLOWED_VENUES]
+    ).filter((v) => v !== "kalshi");
+    if (!args.venues.length) {
+      console.log(
+        args.json
+          ? JSON.stringify({ skipped: "kalshi_indexer_off", batches: [] })
+          : "[market:active-status-repair] skipped: Kalshi indexer off",
+      );
+      return;
+    }
+  }
   if (args.execute && !env.redisUrl)
     throw new Error("REDIS_URL required to checkpoint repair progress");
   const client = await pool.connect();
@@ -1385,6 +1426,192 @@ async function main(): Promise<void> {
     client.release(true);
     if (redis?.isOpen) redis.destroy();
   }
+}
+
+export const HELD_KALSHI_SQL = `
+SELECT m.id AS market_id, m.venue::text AS venue, m.venue_market_id,
+       m.slug, m.event_id, m.title, coalesce(m.close_time, m.expiration_time) AS terminal_at,
+       ''::text AS cursor_terminal_at, m.status AS held_status, m.market_ledger,
+       m.redemption_status, m.resolved_outcome AS previous_result,
+       held.yes_ids, held.no_ids
+FROM (
+  SELECT t.market_id, array_agg(DISTINCT t.token_id) FILTER (WHERE t.side = 'YES') AS yes_ids,
+         array_agg(DISTINCT t.token_id) FILTER (WHERE t.side = 'NO') AS no_ids
+  FROM positions p
+  JOIN unified_tokens t ON t.token_id = p.token_id AND t.venue = 'kalshi'
+  WHERE p.venue = 'kalshi' AND p.position_scope = 'own' AND p.size > 0
+  GROUP BY t.market_id
+) AS held
+JOIN unified_markets m ON m.id = held.market_id AND m.venue = 'kalshi'
+WHERE m.status IN ('ACTIVE','CLOSED','SETTLED') AND m.venue_market_id IS NOT NULL
+  AND m.resolved_outcome_pct IS NULL
+  AND (m.resolved_outcome IS NULL OR (m.resolved_outcome IN ('YES','NO') AND m.redemption_status = 'pending'))
+ORDER BY m.id`;
+
+type HeldMarket = CandidateRow & {
+  held_status: UnifiedStatus;
+  market_ledger: string | null;
+  redemption_status: string | null;
+  previous_result: string | null;
+  yes_ids: string[] | null;
+  no_ids: string[] | null;
+};
+
+// A public outcome cannot open Solana redemption. Ask only for contracts
+// with confirmed results; a missing/denied batch is retried on the next pass.
+function hasOpenRedemption(
+  held: HeldMarket,
+  result: string,
+  batch: KalshiBatch,
+) {
+  if (!("byTicker" in batch)) return false;
+  const market = batch.byTicker.get(held.venue_market_id.trim().toUpperCase());
+  if (
+    !market ||
+    !isRecord(market.accounts) ||
+    !["finalized", "settled", "determined", "resolved"].includes(
+      stringValue(market.status)?.toLowerCase() ?? "",
+    ) ||
+    stringValue(market.result)?.toUpperCase() !== result ||
+    resolveDflowOutcome(market).resolvedOutcomePct !== null
+  )
+    return false;
+  const instrument = market.accounts[env.solanaUsdcMint];
+  if (
+    !isRecord(instrument) ||
+    !held.market_ledger ||
+    instrument.marketLedger !== held.market_ledger ||
+    stringValue(instrument.redemptionStatus)?.toLowerCase() !== "open"
+  )
+    return false;
+  const yes = stringValue(instrument.yesMint);
+  const no = stringValue(instrument.noMint);
+  return Boolean(
+    yes &&
+    no &&
+    yes !== no &&
+    (held.yes_ids?.length || held.no_ids?.length) &&
+    (held.yes_ids ?? []).every((id) => id === "sol:" + yes) &&
+    (held.no_ids ?? []).every((id) => id === "sol:" + no),
+  );
+}
+
+type HeldChange = {
+  held: HeldMarket;
+  validation: ValidationRow;
+};
+
+// Lock and compare before including a held contract in the existing atomic
+// market + event repair. Never overwrite newer results / ledger transitions.
+async function prepareHeldChanges(client: PoolClient, changes: HeldChange[]) {
+  const validated: ValidationRow[] = [];
+  for (const { held, validation } of changes) {
+    const changed = await client.query(
+      `
+      UPDATE unified_markets m SET redemption_status = $1, updated_at_db = now()
+      WHERE m.id = $2 AND m.venue = 'kalshi' AND m.venue_market_id = $3
+        AND m.status = $4::unified_status AND m.market_ledger IS NOT DISTINCT FROM $5
+        AND m.redemption_status IS NOT DISTINCT FROM $6
+        AND m.resolved_outcome IS NOT DISTINCT FROM $7 AND m.resolved_outcome_pct IS NULL
+      RETURNING m.id`,
+      [
+        "open",
+        held.market_id,
+        held.venue_market_id,
+        held.held_status,
+        held.market_ledger,
+        held.redemption_status,
+        held.previous_result,
+      ],
+    );
+    if (changed.rowCount)
+      validated.push({ ...validation, current_status: held.held_status });
+  }
+  return validated;
+}
+
+export async function checkHeldKalshiMarkets(db: Pool, apply = false) {
+  const reader = await db.connect();
+  let rows: HeldMarket[];
+  try {
+    await reader.query("BEGIN READ ONLY");
+    await reader.query("SET LOCAL statement_timeout = '15s'");
+    rows = (await reader.query<HeldMarket>(HELD_KALSHI_SQL)).rows;
+  } finally {
+    try {
+      await reader.query("ROLLBACK");
+    } finally {
+      reader.release();
+    }
+  }
+  const summary = {
+    checked: rows.length,
+    active: 0,
+    finalized: 0,
+    redemptionPending: 0,
+    deferred: 0,
+    errors: 0,
+    updated: 0,
+  };
+  for (const batch of chunkArray(rows, DFLOW_BATCH_SIZE)) {
+    const validated = await validateKalshiChunk(batch, 8000, true);
+    const confirmed: ValidationRow[] = [];
+    for (const row of validated) {
+      if (row.validation_state === "error") summary.errors++;
+      else if (row.validation_state === "deferred") summary.deferred++;
+      else if (row.target_status === null) summary.active++;
+      else {
+        summary.finalized++;
+        confirmed.push(row);
+      }
+    }
+    if (!confirmed.length) continue;
+    const native = await fetchRepairBatch(
+      confirmed.map((row) => row.venue_market_id),
+      8000,
+      "dflow",
+    );
+    const changes: HeldChange[] = [];
+    for (const validation of confirmed) {
+      const held = batch.find(
+        (item) => item.market_id === validation.market_id,
+      );
+      const result = validation.resolved_outcome;
+      if (
+        !held ||
+        !result ||
+        (held.previous_result && held.previous_result !== result) ||
+        (held.redemption_status &&
+          !["pending", "closed", "open"].includes(
+            held.redemption_status.toLowerCase(),
+          ))
+      ) {
+        summary.deferred++;
+        continue;
+      }
+      // Loss-close also consumes resolved_outcome. Do not write even a
+      // provisional result until the native instrument independently agrees.
+      if (!hasOpenRedemption(held, result, native)) {
+        summary.redemptionPending++;
+        continue;
+      }
+      changes.push({ held, validation });
+    }
+    if (!apply || !changes.length) continue;
+    const client = await db.connect();
+    try {
+      const result = await executeRepair(
+        { statementTimeoutSec: 15 },
+        [],
+        client,
+        changes,
+      );
+      summary.updated += result.outcomeMarketIds.length;
+    } finally {
+      client.release();
+    }
+  }
+  return summary;
 }
 
 export const marketRepairValidationTestHooks = {

@@ -66,7 +66,7 @@ export const DEFAULT_VENUE_LIFECYCLE_POLICY: VenueLifecyclePolicy = {
   venues: {
     polymarket: { lifecycle: "active", indexerMode: "full" },
     limitless: { lifecycle: "active", indexerMode: "full" },
-    kalshi: { lifecycle: "exit-only", indexerMode: "maintenance" },
+    kalshi: { lifecycle: "exit-only", indexerMode: "off" },
     hyperliquid: { lifecycle: "unreleased", indexerMode: "off" },
   },
 };

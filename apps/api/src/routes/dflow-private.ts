@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { env } from "../env.js";
 import { getRedis } from "../redis.js";
 import { markHotTokens } from "../lib/hot-tokens.js";
+import { priceRefreshAllowed } from "../lib/kalshi-indexing.js";
 import { requestPriceRefreshForTokens } from "../lib/price-refresh.js";
 import {
   buildGeoFenceResponse,
@@ -128,6 +129,9 @@ function buildClearedTopTick(tokenId: string, tsMs: number): string {
 }
 
 async function markDflowRouteUnavailable(mints: string[]): Promise<void> {
+  // Without a background indexer a single unavailable route must not disable
+  // every holder's next SELL. Each retry still requires a real DFlow quote.
+  if (!(await priceRefreshAllowed(pool, "dflow"))) return;
   const tokenIds = Array.from(
     new Set(
       mints

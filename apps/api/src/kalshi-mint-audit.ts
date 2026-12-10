@@ -1,5 +1,6 @@
 import { isAbortError, isRpcRateLimit, sleep } from "@hunch/shared";
 import { pool } from "./db.js";
+import { priceRefreshAllowed } from "./lib/kalshi-indexing.js";
 import { env } from "./env.js";
 import { fetchSolanaMintDecimals } from "./services/solana-rpc.js";
 
@@ -43,6 +44,10 @@ function isMintNotFound(error: unknown): boolean {
 }
 
 async function main() {
+  if (!hasFlag("force-kalshi") && !(await priceRefreshAllowed(pool, "dflow"))) {
+    console.log("[kalshi:mint-audit] skipped: indexer off");
+    return;
+  }
   const limit = Math.max(1, Number(parseArgValue("limit") ?? "500"));
   const batch = Math.max(
     1,
@@ -261,7 +266,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error("[kalshi:mint-audit] failed", error);
-  process.exitCode = 1;
-});
+main()
+  .catch((error) => {
+    console.error("[kalshi:mint-audit] failed", error);
+    process.exitCode = 1;
+  })
+  .finally(() => pool.end());

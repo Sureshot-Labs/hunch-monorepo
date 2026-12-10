@@ -6,6 +6,8 @@ import {
 } from "@hunch/infra";
 
 import { env } from "../env.js";
+import { pool } from "../db.js";
+import { filterIndexedTokens } from "./kalshi-indexing.js";
 import { getRedis } from "../redis.js";
 
 export type RequestPriceRefreshInputs = {
@@ -22,11 +24,17 @@ export async function requestPriceRefreshForTokens(
   if (!inputs.tokenIds.length) return;
 
   try {
+    const tokenIds = await filterIndexedTokens(
+      pool,
+      inputs.tokenIds,
+      inputs.venue,
+    );
+    if (!tokenIds.length) return;
     const redis = await getRedis();
     if (!redis) return;
 
     await enqueuePriceRefreshTokens(redis as unknown as PriceRefreshRedis, {
-      tokenIds: inputs.tokenIds,
+      tokenIds,
       venue: inputs.venue,
       maxQueueSize: env.priceRefreshQueueMax,
       maxTokens: inputs.maxTokens ?? env.priceRefreshEnqueueMaxPerRequest,
