@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   chooseMapSearchFocus,
+  addQueueItem,
+  createMapSearchQuestionIndex,
   mapSearchFocusQuestionKey,
   normalizeMapSearchFocusQuestions,
   rememberSelectedMapSearchFocus,
@@ -42,6 +44,38 @@ function jevReply(choice: string, confidence = 0.8): Response {
     }),
   );
 }
+
+test("exact focus crosses levels but never contracts; queue upgrades in place", () => {
+  const index = createMapSearchQuestionIndex();
+  const add = (marketId: string, question: string) =>
+    index.add([{ marketId, question }]);
+  const [first, second] = questions;
+  assert.ok(first && second);
+  add("a", first);
+  add("b", second);
+  add("a", first);
+  assert.equal(index.hasPairs(), false);
+  add("a", second);
+  assert.equal(index.hasPairs(), true);
+  const choose = (ids: string[]) =>
+    selectMapSearchFocusOptions({
+      suggestions: index.get(ids),
+      marketIds: ids,
+      focusedMarketIds: new Set(),
+      askedQuestionKeys: new Set(),
+    });
+  assert.equal(choose(["b"]), null);
+  assert.equal(choose(["b", "a"])?.marketId, "a");
+  const queue: { nodeId: string; priority: number; reason: string }[] = [];
+  const queued = new Set<string>();
+  for (const priority of [1, 4, 2])
+    addQueueItem(queue, queued, {
+      nodeId: "child",
+      priority,
+      reason: String(priority),
+    });
+  assert.deepEqual(queue, [{ nodeId: "child", priority: 4, reason: "4" }]);
+});
 
 const baseDecision = {
   apiKey: "fixture",
@@ -93,9 +127,22 @@ test("focus candidates stay on exact market and prefer an uncovered contract", (
 test("failed or uncertain focus does not mark a market searched, including resume", () => {
   const focusedMarketIds = new Set<string>();
   const askedQuestionKeys = new Set<string>();
+  const idle = {
+    toolAttemptCount: 0,
+    successfulToolCount: 0,
+    newEvidenceCount: 0,
+  };
   rememberSelectedMapSearchFocus({
     marketId: "market-1",
     selectedQuestion: null,
+    call: { ...idle, toolAttemptCount: 1 },
+    focusedMarketIds,
+    askedQuestionKeys,
+  });
+  rememberSelectedMapSearchFocus({
+    marketId: "market-1",
+    selectedQuestion: questions[0],
+    call: idle,
     focusedMarketIds,
     askedQuestionKeys,
   });
@@ -104,6 +151,7 @@ test("failed or uncertain focus does not mark a market searched, including resum
   rememberSelectedMapSearchFocus({
     marketId: "market-1",
     selectedQuestion: questions[0],
+    call: { ...idle, successfulToolCount: 1 },
     focusedMarketIds,
     askedQuestionKeys,
   });
@@ -272,7 +320,8 @@ test("focused prompt starts with exact question but retains other directions", (
     /rank up to 3 candidate directions and pick the best one first/,
   );
   assert.match(prompt, /Trading close is not necessarily/);
-  assert.match(prompt, /do not invent missing contract terms/);
+  assert.match(prompt, /SAME market_id/);
+  assert.match(prompt, /Never invent missing terms/);
   const broadPrompt = buildMapSearchUserPromptV2(
     { ...input, focusedQuestion: null },
     config,

@@ -28,6 +28,8 @@ import {
 import type { DbQuery } from "../db.js";
 import {
   xaiReasoningEffortSchema,
+  searchEffort,
+  xaiSearchModel,
   type XaiReasoningEffort,
 } from "../lib/xai-reasoning.js";
 import { env } from "../env.js";
@@ -1841,7 +1843,8 @@ function getDefaults(): IntelPolicyMap {
       statusTtlSec: 60 * 60 * 24 * 7,
       reuseMode: "auto",
       persistenceMode: "normalized_keys",
-      model: process.env.XAI_SEARCH_MODEL?.trim() || "grok-4-1-fast-reasoning",
+      model: xaiSearchModel(process.env.XAI_SEARCH_MODEL),
+      // Resolve the default after merging a saved model override.
       reasoningEffort: null,
       embedModel:
         process.env.OPENROUTER_EMBED_MODEL ||
@@ -1970,7 +1973,7 @@ function getDefaults(): IntelPolicyMap {
       signalBotFollowthroughMinDataQuality: "any",
       signalBotTerminalInitialCutoff: null,
       externalSearchEnabled: false,
-      externalSearchModel: process.env.XAI_SEARCH_MODEL?.trim() || "grok-4.3",
+      externalSearchModel: xaiSearchModel(process.env.XAI_SEARCH_MODEL),
       externalSearchReasoningEffort: null,
       maxExternalSearchCallsPerRun: 2,
       forceExternalSearchForInvestigations: true,
@@ -2751,7 +2754,8 @@ function normalizeMapSearchPolicy(policy: MapSearchPolicy): MapSearchPolicy {
       policy.persistenceMode === "normalized_keys"
         ? policy.persistenceMode
         : "normalized_keys",
-    model: policy.model.trim(),
+    model: xaiSearchModel(policy.model),
+    reasoningEffort: searchEffort(policy.model, policy.reasoningEffort),
     embedModel: policy.embedModel.trim(),
     toolMode:
       policy.toolMode === "none" ||
@@ -2996,7 +3000,11 @@ function normalizeHolderResearchPolicy(
         ? new Date(policy.signalBotTerminalInitialCutoff).toISOString()
         : null,
     externalSearchEnabled: Boolean(policy.externalSearchEnabled),
-    externalSearchModel: policy.externalSearchModel.trim() || "grok-4.3",
+    externalSearchModel: xaiSearchModel(policy.externalSearchModel),
+    externalSearchReasoningEffort: searchEffort(
+      policy.externalSearchModel,
+      policy.externalSearchReasoningEffort,
+    ),
     maxExternalSearchCallsPerRun: clamp(
       Math.trunc(policy.maxExternalSearchCallsPerRun),
       0,

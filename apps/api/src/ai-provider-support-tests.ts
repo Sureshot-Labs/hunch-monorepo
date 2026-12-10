@@ -161,6 +161,39 @@ for (const key of [
     );
 }
 
+for (const key of ["map_search", "holder_research"] as const) {
+  const payload =
+    key === "map_search"
+      ? { model: "grok-4-1-fast-reasoning", reasoningEffort: null }
+      : {
+          externalSearchModel: "grok-4-1-fast-reasoning",
+          externalSearchReasoningEffort: null,
+        };
+  const db = {
+    query: async () => ({
+      rows: [
+        {
+          policy_key: key,
+          payload,
+          effective_at: new Date(),
+          created_at: new Date(),
+        },
+      ],
+    }),
+  } as unknown as Parameters<typeof resolveIntelPolicy>[0];
+  if (key === "map_search") {
+    const policy = await resolveIntelPolicy(db, key);
+    assert.equal(policy.source, "db");
+    assert.equal(policy.effective.model, "grok-4.3");
+    assert.equal(policy.effective.reasoningEffort, "low");
+  } else {
+    const policy = await resolveIntelPolicy(db, key);
+    assert.equal(policy.source, "db");
+    assert.equal(policy.effective.externalSearchModel, "grok-4.3");
+    assert.equal(policy.effective.externalSearchReasoningEffort, "low");
+  }
+}
+
 const truncated = {
   choices: [{ finish_reason: "length", message: { content: "{}" } }],
   usage: {
@@ -292,8 +325,31 @@ try {
   assert.equal(incomplete.ok, false);
   assert.equal(incomplete.usage.outputTokens, 100);
   assert.match(incomplete.error ?? "", /incomplete/);
+  const legacySearch = mapSearchModelTestHooks.resolveArgs([
+    "--model=grok-4-1-fast-reasoning",
+    "--tool-mode=both",
+  ]);
+  const before = Date.parse("2026-12-10T18:35:10Z");
+  const tools = mapSearchModelTestHooks.buildXTools(
+    legacySearch,
+    3,
+    new Date(before),
+  );
   await mapSearchModelTestHooks.callXaiOnce(
-    mapSearchModelTestHooks.resolveArgs([]),
+    legacySearch,
+    "unit-test",
+    { system: "test", user: "test" },
+    tools,
+  );
+  assert.equal(requests.at(-1)?.model, "grok-4.3");
+  assert.deepEqual(requests.at(-1)?.reasoning, { effort: "low" });
+  assert.equal(
+    tools.find((t) => t.type === "x_search")?.to_date,
+    new Date(before + 86400000).toISOString().slice(0, 10),
+  );
+  assert.deepEqual(requests.at(-1)?.tools, tools);
+  await mapSearchModelTestHooks.callXaiOnce(
+    mapSearchModelTestHooks.resolveArgs(["--model=custom"]),
     "unit-test",
     { system: "test", user: "test" },
     [],

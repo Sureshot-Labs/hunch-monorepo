@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import {
+  followedDiscoveryPass,
+  withPreviousExposure,
+} from "./services/wallet-intel-followed-discovery.js";
+import { walletIntelProtocolAddresses } from "./services/wallet-intel-protocol-addresses.js";
 import { runWalletIntelDiscoveryQueue as queue } from "./services/wallet-intel-discovery-queue.js";
 import {
   discoverBackgroundPolymarketPositions as discover,
@@ -29,6 +34,104 @@ const result = (
   ...extra,
 });
 const order: string[] = [];
+const burn = "0xa5ef39c3d3e10d0b270233af41cac69796b12966";
+const reads: string[] = [];
+const pass = await followedDiscoveryPass({
+  addresses: [
+    burn,
+    "first",
+    "FIRST",
+    "healthy",
+    "partial",
+    "bad",
+    "limited",
+    "outage",
+    "unavailable",
+  ],
+  concurrency: 1,
+  sliceBudgetMs: 15000,
+  protocolAddresses: walletIntelProtocolAddresses(),
+  discover: async (address) => {
+    reads.push(address);
+    if (address === "first" && reads.length === 1)
+      return result({
+        status: "deferred",
+        reason: "upstream_timeout",
+        retries: 1,
+      });
+    if (address === "partial")
+      return result({
+        status: "deferred",
+        reason: "invalid_response",
+        pages: 2,
+        tokens: [{ tokenId: "2", averagePrice: null }],
+      });
+    if (address === "bad")
+      return result({
+        status: "deferred",
+        reason: "invalid_request",
+        httpStatus: 400,
+        pages: 0,
+      });
+    if (address === "limited")
+      return result({
+        status: "deferred",
+        reason: "upstream_error",
+        httpStatus: 503,
+        retryAfterMs: 5000,
+        pages: 0,
+      });
+    if (address === "outage")
+      return result({
+        status: "deferred",
+        reason: "upstream_error",
+        httpStatus: 502,
+        pages: 0,
+      });
+    if (address === "unavailable") throw Error("offline");
+    return result({
+      tokens:
+        address === "healthy" ? [] : [{ tokenId: "1", averagePrice: "0.1" }],
+    });
+  },
+});
+assert.equal(pass.excluded(burn), true);
+assert.deepEqual(reads, [
+  "first",
+  "healthy",
+  "partial",
+  "bad",
+  "limited",
+  "outage",
+  "unavailable",
+  "first",
+  "outage",
+]);
+assert.equal(pass.summary.recovered, 1);
+assert.equal(pass.summary.partial, 1);
+assert.equal(pass.summary.failed, 4);
+assert.equal(pass.summary.retries, 1);
+assert.equal(pass.summary.empty, 1);
+assert.deepEqual([...pass.completed.keys()].sort(), ["first", "healthy"]);
+assert.equal(pass.count("FIRST"), 1);
+assert.equal(await pass.read("partial"), null);
+const readTargets = withPreviousExposure(
+  pass.read,
+  new Map([
+    ["partial", new Set(["5"])],
+    ["first", new Set(["1", "5"])],
+  ]),
+);
+assert.deepEqual(await readTargets("PARTIAL"), [
+  { tokenId: "5", averagePrice: null },
+]);
+assert.deepEqual(await readTargets("first"), [
+  { tokenId: "1", averagePrice: "0.1" },
+  { tokenId: "5", averagePrice: null },
+]);
+assert.deepEqual(await pass.read("healthy"), []);
+await Promise.all([pass.read("Linked"), pass.read("linked")]);
+assert.equal(reads.filter((owner) => owner === "linked").length, 1);
 let clock = 0;
 const completed = await queue({
   targets: ["large", "small", "other"],

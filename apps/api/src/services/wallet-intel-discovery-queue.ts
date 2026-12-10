@@ -13,7 +13,7 @@ export function canContinueWalletDiscovery(
 
 /** First pass for everyone, then FIFO rounds of proven checkpoint progress.
  * Unused slice time is shared, not a larger per-page/per-wallet allowance.
- * No provider error, capacity failure or lost checkpoint is retried here.
+ * Opt-in tail repair shares the same budget and respects provider backoff.
  */
 export async function runWalletIntelDiscoveryQueue<T>(input: {
   targets: readonly T[];
@@ -21,6 +21,7 @@ export async function runWalletIntelDiscoveryQueue<T>(input: {
   sliceBudgetMs: number;
   discover: (target: T, budgetMs: number) => Promise<BackgroundPositionResult>;
   now?: () => number;
+  repairTransient?: boolean;
 }) {
   const now = input.now ?? Date.now;
   if (
@@ -32,6 +33,8 @@ export async function runWalletIntelDiscoveryQueue<T>(input: {
     throw new Error("Invalid discovery queue bounds");
   const results = new Map<T, BackgroundPositionResult>();
   const errors = new Set<T>();
+  const repairs = new Set<T>();
+  let pageRetries = 0;
   const budgetMs = input.targets.length * input.sliceBudgetMs;
   let remainingMs = budgetMs,
     slices = 0,
@@ -60,6 +63,21 @@ export async function runWalletIntelDiscoveryQueue<T>(input: {
             try {
               const result = await input.discover(target, allowance);
               results.set(target, result);
+              pageRetries += result.retries;
+              if (
+                input.repairTransient &&
+                !repairs.has(target) &&
+                result.status === "deferred" &&
+                !result.retryAfterMs &&
+                result.rateLimitSource !== "shared_limiter" &&
+                (result.reason === "upstream_timeout" ||
+                  (result.reason === "upstream_error" &&
+                    (result.httpStatus ?? 0) >= 500)) &&
+                (result.pages === 0 || result.checkpointAvailable)
+              ) {
+                repairs.add(target);
+                next.add(target);
+              }
               if (
                 canContinueWalletDiscovery(result) &&
                 result.pages > (previous?.pages ?? 0)
@@ -82,10 +100,17 @@ export async function runWalletIntelDiscoveryQueue<T>(input: {
   return {
     results,
     errors,
+    repairs,
     summary: {
       selected: input.targets.length,
       slices,
       continuations,
+      pageRetries,
+      repairsScheduled: repairs.size,
+      repairsRecovered: [...repairs].filter(
+        (target) =>
+          !errors.has(target) && results.get(target)?.status === "complete",
+      ).length,
       budgetMs,
       chargedMs: budgetMs - remainingMs,
       completed: [...results.values()].filter((r) => r.status === "complete")

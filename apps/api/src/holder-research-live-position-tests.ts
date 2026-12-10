@@ -7,6 +7,7 @@ import {
   buildHolderResearchDecisionFeaturesV2,
   buildHolderResearchWalletTargets,
   enrichHolderResearchLivePositions,
+  holderEvidenceFreshness,
   type HolderResearchCandidate,
   type HolderResearchHolder,
   type HolderResearchMarketInput,
@@ -193,6 +194,28 @@ function actor(input: HolderResearchCandidate) {
 const original = candidate();
 const initialHolder = original.market.holders[0];
 assert.ok(initialHolder);
+const citedId = "holder:" + initialHolder.walletId + ":" + initialHolder.side;
+const observed = await refresh(original, [{ shares: 100, usd: 200 }]);
+const auditAt = (hours: number) =>
+  holderEvidenceFreshness(
+    observed,
+    [citedId],
+    2,
+    snapshotAt.getTime() + hours * 3600000,
+  );
+assert.equal(auditAt(2).observations[0]?.ageMinutes, 120);
+assert.equal(auditAt(2).staleOnly, false);
+assert.equal(auditAt(3).staleOnly, true);
+assert.equal(auditAt(-1).observations[0]?.state, "future");
+assert.equal(
+  holderEvidenceFreshness(observed, ["holder:unrelated:YES"], 2).observations
+    .length,
+  0,
+);
+assert.equal(
+  holderEvidenceFreshness(original, [citedId], 2).observations[0]?.state,
+  "unknown",
+);
 initialHolder.latestSupportingActivityAt = snapshotAt.toISOString();
 original.market.latestSharpSideActivityAt = snapshotAt.toISOString();
 const closed = await refresh(original, [

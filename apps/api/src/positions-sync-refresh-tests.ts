@@ -232,6 +232,7 @@ await test("reuses run-local Polymarket ERC1155 balance cache", async () => {
   const owner = "0x0000000000000000000000000000000000000001";
   const originalFetch = globalThis.fetch;
   let rpcCalls = 0;
+  let activeReads = 0;
   resetPolymarketDataApiSnapshotCachesForTests();
 
   const pool = {
@@ -246,8 +247,11 @@ await test("reuses run-local Polymarket ERC1155 balance cache", async () => {
         return { rows: [] };
       }
       if (sql.includes("with recent_order_tokens")) {
+        activeReads++;
         return { rows: [{ token_id: "1" }] };
       }
+      if (sql.includes("with wanted_tokens as materialized"))
+        return { rows: [] };
       if (sql.includes("and is_hidden = true")) {
         return { rows: [] };
       }
@@ -316,6 +320,22 @@ await test("reuses run-local Polymarket ERC1155 balance cache", async () => {
     assert.equal(second.rpcCallCount, 0);
     assert.equal(second.rpcBalanceCacheHits, 2);
     assert.equal(second.rpcBalanceCacheMisses, 0);
+    const observed = await prefetchPolymarketOwnerBalancesForWallets(pool, {
+      userId: "user-2",
+      walletAddresses: [owner],
+      trackedTokenIds: ["2"],
+      balanceCache,
+      backgroundRead: async (address) => {
+        assert.equal(address.toLowerCase(), owner);
+        return [{ tokenId: "1", averagePrice: "0.25" }];
+      },
+    });
+    assert.equal(activeReads, 2);
+    assert.equal(observed.rpcCallCount, 0);
+    assert.equal(
+      observed.balancesByOwner.get(owner)?.[0]?.averagePrice,
+      "0.25",
+    );
     assert.deepEqual(
       second.balancesByOwner.get(owner)?.map((balance) => balance.tokenId),
       ["1"],

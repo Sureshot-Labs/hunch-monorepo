@@ -1,4 +1,10 @@
 import assert from "node:assert/strict";
+import {
+  xSearchDates,
+  searchEffort,
+  xaiSearchModel,
+} from "./lib/xai-reasoning.js";
+import { resolveAiCost } from "./lib/ai-cost.js";
 
 import {
   countAiCitations,
@@ -19,6 +25,54 @@ function test(name: string, fn: () => void) {
     throw error;
   }
 }
+
+test("X search includes today across UTC day and year boundaries", () => {
+  assert.deepEqual(xSearchDates(new Date("2026-12-10T18:35:10Z"), 6), {
+    from_date: "2026-12-10",
+    to_date: "2026-12-11",
+  });
+  assert.deepEqual(xSearchDates(new Date("2026-12-31T00:00:00Z"), 24), {
+    from_date: "2026-12-30",
+    to_date: "2027-01-01",
+  });
+  assert.equal(xaiSearchModel(" grok-4-1-fast-reasoning "), "grok-4.3");
+  assert.equal(searchEffort("grok-4.3"), "low");
+  assert.equal(searchEffort("grok-4.3", "high"), "high");
+  assert.equal(searchEffort("custom"), null);
+});
+test("X retrieved objects affect estimated cost, not attempts or provider charges", () => {
+  const payload = {
+    tool_calls: [],
+    output: [{ type: "x_search_call" }],
+    usage: {
+      server_side_tool_usage_details: {
+        x_search_calls: 1,
+        x_posts_fetched: 6,
+        x_users_fetched: 2,
+      },
+    },
+  };
+  assert.equal(countAiToolAttempts(payload), 1);
+  assert.equal(extractAiSuccessfulToolCount(payload), 1);
+  const tools = extractAiUsageMetrics(payload).toolUsageDetails;
+  const estimated = resolveAiCost({
+    inputTokens: 20123,
+    cachedInputTokens: 3968,
+    outputTokens: 1586,
+    priceInputPerM: 1.25,
+    priceCachedPerM: 0.2,
+    priceOutputPerM: 2.5,
+    webSearchCalls: 3,
+    priceWebPer1k: 5,
+    xSearchCalls: tools.x_search_calls,
+    xPostsFetched: tools.x_posts_fetched,
+    xUsersFetched: tools.x_users_fetched,
+    priceXPer1k: 5,
+    providerCostUsd: 0.08,
+  });
+  assert.ok(Math.abs(estimated.estimatedCostUsd - 0.08995235) < 1e-10);
+  assert.equal(estimated.chargedCostUsd, 0.08);
+});
 
 test("AI output text falls back from blank aggregate text to message blocks", () => {
   assert.equal(

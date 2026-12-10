@@ -1,7 +1,12 @@
 #!/usr/bin/env tsx
 
 import { randomUUID } from "node:crypto";
-import { buildXaiReasoningOptions } from "./lib/xai-reasoning.js";
+import {
+  buildXaiReasoningOptions,
+  searchEffort,
+  xaiSearchModel,
+  xSearchDates,
+} from "./lib/xai-reasoning.js";
 import {
   buildXaiSearchResponseFormat,
   searchSchemaIssues,
@@ -105,6 +110,7 @@ import {
   buildHolderResearchObservationPool,
   buildHolderResearchMarketSideCopy,
   buildHolderResearchWalletTargets,
+  holderEvidenceFreshness,
   isSharpHolder,
   buildHolderResearchTriageCandidatePromptJson,
   buildHolderResearchTriageCandidatePromptJsonV2,
@@ -519,6 +525,7 @@ type HolderResearchRunReport = {
   }>;
   decisions: Array<{
     key: string;
+    holderFreshness: ReturnType<typeof holderEvidenceFreshness>;
     rawStatus: string;
     status: string;
     qualityGateReason: string | null;
@@ -735,10 +742,6 @@ function compactPerformanceAuditReport(
     aggregates: result.aggregates,
     items: [],
   };
-}
-
-function dateOnly(date: Date): string {
-  return date.toISOString().slice(0, 10);
 }
 
 function extractResponseText(payload: unknown): string {
@@ -1129,9 +1132,7 @@ export async function runExternalResearch(params: {
   }
 
   const now = new Date();
-  const from = new Date(
-    now.getTime() - params.policy.externalSearchWindowHours * 3_600_000,
-  );
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 90_000);
   const baseUrl = (
@@ -1147,7 +1148,7 @@ export async function runExternalResearch(params: {
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: params.policy.externalSearchModel,
+        model: xaiSearchModel(params.policy.externalSearchModel),
         ...buildXaiSearchResponseFormat(
           "holder_research_search_v2",
           holderResearchExternalSearchResponseSchema,
@@ -1155,12 +1156,10 @@ export async function runExternalResearch(params: {
         // Pin the effort previously selected by xAI's retired-model redirect.
         // Other explicit model overrides keep their own supported defaults.
         ...buildXaiReasoningOptions({
-          effort: params.policy.externalSearchReasoningEffort,
-          legacyEffort: ["grok-4.3", "grok-4.3-latest"].includes(
+          effort: searchEffort(
             params.policy.externalSearchModel,
-          )
-            ? "low"
-            : undefined,
+            params.policy.externalSearchReasoningEffort,
+          ),
         }),
         max_output_tokens: params.policy.externalSearchMaxOutputTokens,
         max_turns: params.policy.externalSearchMaxTurns,
@@ -1195,8 +1194,7 @@ export async function runExternalResearch(params: {
           { type: "web_search" },
           {
             type: "x_search",
-            from_date: dateOnly(from),
-            to_date: dateOnly(now),
+            ...xSearchDates(now, params.policy.externalSearchWindowHours),
           },
         ],
       }),
@@ -3709,6 +3707,17 @@ export async function runHolderResearch(
         eventPublicationHistory,
       });
       finalModelCalls += 1;
+      const freshness = holderEvidenceFreshness(
+        candidate,
+        rawDecision.output.evidence_ids,
+        policy.candidateLookbackHours,
+      );
+      if (freshness.observations.length) {
+        console.log(
+          "[holder-research] cited positions " +
+            JSON.stringify({ key: candidate.key, ...freshness }),
+        );
+      }
       const duplicateCheckedOutput = applyEditorialDuplicate(
         rawDecision.output,
         eventPublicationHistory,
@@ -3721,6 +3730,14 @@ export async function runHolderResearch(
         policy,
         publishedRunDecisions: publicationProgress.publishedDecisions,
       });
+      const staleHolderEvidence =
+        gatedOutput.status === "PUBLISH" && freshness.staleOnly;
+      if (staleHolderEvidence) {
+        gatedOutput = asContextHolderResearchOutput(
+          gatedOutput,
+          "Cited holder observations are outside the configured lookback or future-dated; retry after refresh.",
+        );
+      }
       const publicComparison = assessHolderCandidateSideChange(
         candidate,
         gatedOutput,
@@ -3741,6 +3758,7 @@ export async function runHolderResearch(
       });
       const modelMeta = {
         ...rawDecision.modelMeta,
+        holder_freshness: freshness,
         public_thesis_comparison: {
           ...publicComparison,
           comparison: rawDecision.output.publicationComparison ?? null,
@@ -3865,7 +3883,7 @@ export async function runHolderResearch(
           publicationProgress.stats?.outcomesByKey[candidate.key],
         ),
         modelMeta: decision.modelMeta,
-        technicalFailure: contextSaveFailed,
+        technicalFailure: contextSaveFailed || staleHolderEvidence,
         decisionCache,
       });
     }
@@ -4285,6 +4303,9 @@ export async function runHolderResearch(
       })),
       decisions: decisions.map((decision) => ({
         key: decision.candidate.key,
+        holderFreshness: decision.modelMeta.holder_freshness as ReturnType<
+          typeof holderEvidenceFreshness
+        >,
         rawStatus: decision.rawStatus ?? decision.output.status,
         status: decision.output.status,
         qualityGateReason: decision.qualityGateReason ?? null,

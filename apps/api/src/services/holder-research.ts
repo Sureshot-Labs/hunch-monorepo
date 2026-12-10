@@ -956,6 +956,52 @@ function buildHolderEvidenceId(
   return `holder:${holder.walletId}:${holder.side}`;
 }
 
+// Inspect the exact evidence the decision cites, not the newest row for
+// another wallet, the other side or the wall clock of the refresh job.
+export function holderEvidenceFreshness(
+  candidate: HolderResearchCandidate,
+  evidenceIds: readonly string[],
+  lookbackHours: number,
+  nowMs = Date.now(),
+) {
+  const cited = new Set(evidenceIds);
+  const observations = candidate.market.holders
+    .filter(
+      (holder) =>
+        (!candidate.side || holder.side === candidate.side) &&
+        cited.has(buildHolderEvidenceId(holder)),
+    )
+    .map((holder) => {
+      const observedAt =
+        holder.livePositionConfirmedAt ?? holder.positionSnapshotAt;
+      const ageMs = nowMs - Date.parse(observedAt ?? "");
+      const state = !Number.isFinite(ageMs)
+        ? "unknown"
+        : ageMs < 0
+          ? "future"
+          : ageMs > lookbackHours * 3_600_000
+            ? "expired"
+            : "within_policy";
+      return {
+        evidenceId: buildHolderEvidenceId(holder),
+        observedAt,
+        sharesAt: holder.positionSnapshotAt,
+        ageMinutes: Number.isFinite(ageMs) ? Math.floor(ageMs / 60000) : null,
+        state,
+      };
+    });
+  return {
+    checkedAt: new Date(nowMs).toISOString(),
+    lookbackHours,
+    observations,
+    staleOnly:
+      observations.length > 0 &&
+      observations.every(
+        (row) => row.state === "expired" || row.state === "future",
+      ),
+  };
+}
+
 function bestHolderForSide(
   market: HolderResearchMarketInput,
   side: HolderResearchSideKey,

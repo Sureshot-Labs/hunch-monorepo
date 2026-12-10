@@ -1,3 +1,4 @@
+import { xSearchDates } from "./lib/xai-reasoning.js";
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { pool } from "./db.js";
@@ -2978,12 +2979,6 @@ function lookbackHoursForTier(tier: "A" | "B" | "C", args: Args): number {
   return args.tierCLookbackHours;
 }
 
-function isoDateDaysAgo(daysAgo: number): string {
-  const now = new Date();
-  now.setUTCDate(now.getUTCDate() - daysAgo);
-  return now.toISOString().slice(0, 10);
-}
-
 function buildSearchQueries(
   topic: TopicSummaryRow,
   tier: "A" | "B" | "C",
@@ -3034,9 +3029,10 @@ function buildSearchQueries(
     aliasTerms,
   );
   const lookbackHours = lookbackHoursForTier(tier, args);
-  const lookbackDays = Math.max(1, Math.ceil(lookbackHours / 24));
-  const fromDate = isoDateDaysAgo(lookbackDays);
-  const toDate = isoDateDaysAgo(0);
+  const { from_date: fromDate, to_date: toDate } = xSearchDates(
+    new Date(),
+    lookbackHours,
+  );
   const webFilters =
     args.webExcludedDomains.length > 0
       ? { excluded_domains: args.webExcludedDomains.slice(0, 5) }
@@ -3434,12 +3430,8 @@ function windowForTier(
   args: Args,
 ): { lookbackHours: number; fromDate: string; toDate: string } {
   const lookbackHours = lookbackHoursForTier(tier, args);
-  const lookbackDays = Math.max(1, Math.ceil(lookbackHours / 24));
-  return {
-    lookbackHours,
-    fromDate: isoDateDaysAgo(lookbackDays),
-    toDate: isoDateDaysAgo(0),
-  };
+  const dates = xSearchDates(new Date(), lookbackHours);
+  return { lookbackHours, fromDate: dates.from_date, toDate: dates.to_date };
 }
 
 async function main(): Promise<void> {
