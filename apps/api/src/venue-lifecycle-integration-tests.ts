@@ -141,7 +141,7 @@ try {
   assert.equal(invalid.invalidOverride, true);
   assert.equal(invalid.revision, "defaults-v1");
   assert.equal(invalid.effective.venues.kalshi.lifecycle, "exit-only");
-  assert.equal(invalid.effective.venues.kalshi.indexerMode, "maintenance");
+  assert.equal(invalid.effective.venues.kalshi.indexerMode, "off");
   const invalidLiveIntelScope = await resolveLiveIntelVenueScope(db);
   assert.deepEqual(invalidLiveIntelScope.venues, ["polymarket", "limitless"]);
   assert.equal(invalidLiveIntelScope.invalidOverride, true);

@@ -106,6 +106,7 @@ import { loadWalletIntelV1Payouts } from "./services/wallet-intel-v1-payouts.js"
 import { markHotTokens } from "./lib/hot-tokens.js";
 import { normalizeLimitlessScopedTokenId } from "./lib/limitless-token.js";
 import { requestPriceRefreshForTokens } from "./lib/price-refresh.js";
+import { priceRefreshAllowed } from "./lib/kalshi-indexing.js";
 import {
   normalizeOutcomeSideForStorage,
   shouldSuppressLegacySideTransitionDelta,
@@ -1112,6 +1113,7 @@ async function requestFreshWalletIntelMarketPrices(
     const result = await requestFreshMarketPrices({
       db: client,
       enqueue: true,
+      canRefresh: (venue) => priceRefreshAllowed(pool, venue),
       marketIds: marketRows.map((row) => row.id),
       maxFreshAgeMs: walletIntelRefreshPolicy.freshPriceMaxAgeMs,
       maxTokens,
@@ -1186,6 +1188,7 @@ async function requestFreshWalletIntelTokenPrices(
     const result = await requestFreshMarketPrices({
       db: client,
       enqueue: true,
+      canRefresh: (venue) => priceRefreshAllowed(pool, venue),
       maxFreshAgeMs: walletIntelRefreshPolicy.freshPriceMaxAgeMs,
       maxTokens: tokenRefs.length,
       minFreshAt: requestedAt,

@@ -107,6 +107,9 @@ async function readRuntimeMode(): Promise<DflowRuntimeMode> {
 
 async function writeLifecycleStats(runtime: DflowRuntimeMode): Promise<void> {
   await writeStats({
+    ...(runtime.mode === "off"
+      ? { ws: { started: false, desiredTickers: 0 } }
+      : {}),
     lifecycle: {
       mode: runtime.mode,
       source: runtime.source,
@@ -271,7 +274,13 @@ async function periodicWsRefresh() {
 }
 
 async function periodicPriceRefresh() {
-  if (!env.priceRefreshQueueEnabled || priceRefreshRunning) return;
+  // Bootstrap and WS sync still poll the policy and can re-enable the queue.
+  if (
+    lastMode === "off" ||
+    !env.priceRefreshQueueEnabled ||
+    priceRefreshRunning
+  )
+    return;
   priceRefreshRunning = true;
   const startedAt = Date.now();
   try {

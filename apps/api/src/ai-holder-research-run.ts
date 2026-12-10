@@ -34,6 +34,7 @@ import {
 } from "@hunch/infra";
 
 import { pool } from "./db.js";
+import { priceRefreshAllowed } from "./lib/kalshi-indexing.js";
 import { env } from "./env.js";
 import {
   extractProviderCostUsd,
@@ -2427,6 +2428,7 @@ async function applyFreshPriceChecksToCandidates(params: {
   );
   try {
     const result = await requestFreshMarketPrices({
+      canRefresh: (venue) => priceRefreshAllowed(pool, venue),
       db: params.client,
       enqueue: Boolean(params.redis),
       marketIds: candidatesToCheck.map(

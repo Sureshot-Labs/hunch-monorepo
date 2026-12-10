@@ -403,6 +403,7 @@ async function loadSnapshot(input: {
 }
 
 export async function requestFreshMarketPrices(input: {
+  canRefresh?: (venue: PriceRefreshVenue) => Promise<boolean>;
   db: FreshMarketPriceDb;
   enqueue?: boolean;
   marketIds?: string[];
@@ -476,9 +477,15 @@ export async function requestFreshMarketPrices(input: {
     return Boolean(tokenId && staleTokenIds.has(tokenId));
   });
   const groupedStale = groupTokensByVenue(staleTokenRefs);
+  // A disabled venue must not block other venues, or count as a fresh quote.
+  const skipped = new Set<string>();
 
   await Promise.all(
     Array.from(groupedStale.entries()).map(async ([venue, venueTokenIds]) => {
+      if (input.canRefresh && !(await input.canRefresh(venue))) {
+        for (const id of venueTokenIds) skipped.add(id);
+        return;
+      }
       const adapter = input.venueAdapters?.[venue];
       if (adapter) {
         const venueMarketIds = Array.from(
@@ -525,7 +532,9 @@ export async function requestFreshMarketPrices(input: {
     tokenRefs,
   });
 
-  while (timeoutMs > 0 && !allFresh() && Date.now() < deadline) {
+  const waiting = () =>
+    tokenIds.some((id) => !skipped.has(id) && !snapshot.freshTokenIds.has(id));
+  while (timeoutMs > 0 && waiting() && Date.now() < deadline) {
     await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())));
     snapshot = await loadSnapshot({
       db: input.db,
@@ -545,6 +554,6 @@ export async function requestFreshMarketPrices(input: {
     freshTokenIds: Array.from(snapshot.freshTokenIds),
     marketStates: snapshot.marketStates,
     requestedTokenIds: tokenIds,
-    timedOut: tokenIds.length > 0 && !allFresh(),
+    timedOut: waiting(),
   };
 }

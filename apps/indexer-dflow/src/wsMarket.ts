@@ -34,6 +34,7 @@ let redisBound = false;
 let shutdownBound = false;
 let currentWs: WebSocket | null = null;
 let reconnectEnabled = true;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let desiredTickers: string[] = [];
 let tickerTokens = new Map<string, TickerTokens>();
 const missingTickers = new Set<string>();
@@ -385,12 +386,17 @@ export function startMarketWS(initialTickers: string[], attempt = 0) {
     if (pingInterval) clearInterval(pingInterval);
     clearMsgLogger();
     log.warn("WS closed", code, reason.toString());
+    if (currentWs !== ws) return;
     currentWs = null;
     if (!reconnectEnabled) return;
     const max = 30_000;
     const base = 1000 * 2 ** Math.min(attempt, 5);
     const delay = Math.min(max, base) + Math.floor(Math.random() * 500);
-    setTimeout(() => startMarketWS(desiredTickers, attempt + 1), delay);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (reconnectEnabled && !currentWs)
+        startMarketWS(desiredTickers, attempt + 1);
+    }, delay);
   });
 
   ws.on("error", (err) => log.err("WS error", err));
@@ -407,6 +413,8 @@ export function updateMarketWSSubscriptions(nextTickers: string[]): void {
 
 export function stopMarketWS(): void {
   reconnectEnabled = false;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
   desiredTickers = [];
   state.subscribed = new Set();
   state.all = false;

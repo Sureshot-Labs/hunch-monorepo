@@ -4621,6 +4621,10 @@ async function loadSignalBotPriceGuardBlockers(input: {
         ? (input.redis as unknown as PriceRefreshRedis)
         : null;
     const result = await requestFreshMarketPrices({
+      canRefresh: async (venue) =>
+        venue !== "dflow" ||
+        (await resolveSignalBotVenueLifecycle(input.db)).policy.venues.kalshi
+          .indexerMode !== "off",
       db: input.db,
       enqueue: Boolean(priceRedis),
       marketIds: [input.note.marketId],
