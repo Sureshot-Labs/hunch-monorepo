@@ -73,6 +73,10 @@ import {
   runEmbeddedExecutionSingleFlight,
 } from "../services/embedded-execution-singleflight.js";
 import {
+  embeddedLimitlessConnectFailure,
+  observeEmbeddedLimitlessConnect,
+} from "../services/limitless-connect-diagnostics.js";
+import {
   limitlessAuthLoginBodySchema,
   limitlessAccountQuerySchema,
   limitlessAmmQuoteQuerySchema,
@@ -666,88 +670,84 @@ export const limitlessPrivateRoutes: FastifyPluginAsync = async (app) => {
         const result = await runEmbeddedExecutionSingleFlight({
           key: singleFlightKey,
           redis: await getRedis(),
-          run: async () => {
-            const context = await resolveEmbeddedPrivyWalletContext({
-              user,
-              signer,
-              venueLabel: "Limitless",
-            });
+          run: () =>
+            observeEmbeddedLimitlessConnect(
+              (stage) => request.log.info({ stage }, "Limitless Connect stage"),
+              async (observeStage) => {
+                observeStage("wallet_resolution");
+                const context = await resolveEmbeddedPrivyWalletContext({
+                  user,
+                  signer,
+                  venueLabel: "Limitless",
+                });
 
-            const connectRequest = buildEmbeddedPersonalSignRequest({
-              context,
-              id: "limitless-connect",
-              label: "Limitless connect",
-              message: request.body.signingMessage,
-            });
-            const authorizationSignature = findEmbeddedAuthorizationSignature(
-              request.body.signedRequests,
-              connectRequest.id,
-            );
-            const signature = await executePreparedPrivySignatureRequest({
-              request: connectRequest,
-              authorizationSignature,
-            });
+                observeStage("authorization_validation");
+                const connectRequest = buildEmbeddedPersonalSignRequest({
+                  context,
+                  id: "limitless-connect",
+                  label: "Limitless connect",
+                  message: request.body.signingMessage,
+                });
+                const authorizationSignature =
+                  findEmbeddedAuthorizationSignature(
+                    request.body.signedRequests,
+                    connectRequest.id,
+                  );
+                observeStage("privy_personal_sign");
+                const signature = await executePreparedPrivySignatureRequest({
+                  request: connectRequest,
+                  authorizationSignature,
+                });
 
-            const connectResult = await connectLimitlessPartnerAccountRoute({
-              pool,
-              log: app.log,
-              userId: user.id,
-              signer,
-              account: context.signer,
-              signingMessage: request.body.signingMessage,
-              signature,
-              clientType: "eoa",
-            });
+                const connectResult = await connectLimitlessPartnerAccountRoute(
+                  {
+                    pool,
+                    observeStage,
+                    userId: user.id,
+                    signer,
+                    account: context.signer,
+                    signingMessage: request.body.signingMessage,
+                    signature,
+                    clientType: "eoa",
+                  },
+                );
 
-            if (!connectResult.ok) {
-              throw Object.assign(new Error(connectResult.error), {
-                responseStatus: connectResult.httpStatus,
-                responsePayload: {
-                  ...(connectResult.status != null
-                    ? { status: connectResult.status }
-                    : {}),
-                  ...(connectResult.payload !== undefined
-                    ? { payload: connectResult.payload }
-                    : {}),
-                },
-              });
-            }
+                if (!connectResult.ok) {
+                  throw Object.assign(new Error(connectResult.error), {
+                    responseStatus: connectResult.httpStatus,
+                    upstreamStatus:
+                      connectResult.upstreamStatus ?? connectResult.status,
+                    responsePayload: {
+                      ...(connectResult.status != null
+                        ? { status: connectResult.status }
+                        : {}),
+                      ...(connectResult.payload !== undefined
+                        ? { payload: connectResult.payload }
+                        : {}),
+                    },
+                  });
+                }
 
-            return {
-              ok: true,
-              signer: context.signer,
-              connected: true,
-              authMode: connectResult.authMode,
-              profile: connectResult.profile,
-            };
-          },
+                return {
+                  ok: true,
+                  signer: context.signer,
+                  connected: true,
+                  authMode: connectResult.authMode,
+                  profile: connectResult.profile,
+                };
+              },
+            ),
         });
 
         reply.header("Content-Type", "application/json; charset=utf-8");
         return reply.send(result);
       } catch (error) {
-        const status =
-          typeof (error as { responseStatus?: unknown })?.responseStatus ===
-          "number"
-            ? ((error as { responseStatus: number }).responseStatus ?? 500)
-            : 500;
-        const payload =
-          (error as { responsePayload?: unknown })?.responsePayload ??
-          undefined;
-        app.log.error(
-          { error, userId: user.id, signer },
+        const failure = embeddedLimitlessConnectFailure(error);
+        request.log.error(
+          failure.diagnostics,
           "Failed to execute embedded Limitless readiness",
         );
-        reply.code(status);
-        return reply.send({
-          error:
-            error instanceof Error
-              ? error.message
-              : "Embedded Limitless setup execution failed",
-          ...(payload !== undefined
-            ? (payload as Record<string, unknown>)
-            : {}),
-        });
+        return reply.code(failure.status).send(failure.body);
       }
     },
   );

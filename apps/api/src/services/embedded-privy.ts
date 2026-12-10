@@ -201,7 +201,9 @@ export async function executePreparedPrivyAuthorizationRequest(
         payload.message.trim().length > 0 &&
         payload.message) ||
       `Privy wallet request failed (${response.status})`;
-    throw new Error(message);
+    throw Object.assign(new Error(message), {
+      upstreamStatus: response.status,
+    });
   }
   return payload ?? {};
 }

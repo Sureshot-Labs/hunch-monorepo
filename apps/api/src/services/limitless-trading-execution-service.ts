@@ -120,6 +120,7 @@ import {
   type LimitlessCollateralBuyCheck,
 } from "./limitless-collateral-buy.js";
 import { isLimitlessAmmMarketMetadata } from "./limitless-market-mode.js";
+import type { LimitlessPartnerConnectStage } from "./limitless-connect-diagnostics.js";
 import { readLimitlessAmmMarketAddress } from "./limitless-amm-address.js";
 import {
   deterministicLimitlessClientOrderId,
@@ -502,6 +503,7 @@ export type LimitlessConnectResult =
       httpStatus: number;
       error: string;
       status?: number;
+      upstreamStatus?: number;
       payload?: unknown;
     };
 
@@ -905,6 +907,7 @@ export async function connectLimitlessPartnerAccountRoute(input: {
   clientType: LimitlessConnectClientType;
   forceReconnect?: boolean;
   log?: LimitlessRouteLogger | null;
+  observeStage?: (stage: LimitlessPartnerConnectStage) => void;
   pool: ApiTradingApplicationServiceInput["pool"];
   signature: string;
   signer: string;
@@ -920,6 +923,7 @@ export async function connectLimitlessPartnerAccountRoute(input: {
     };
   }
 
+  input.observeStage?.("partner_lock");
   return withLimitlessConnectAdvisoryLock({
     pool: input.pool,
     log: input.log,
@@ -931,6 +935,7 @@ export async function connectLimitlessPartnerAccountRoute(input: {
         logMessage: string,
         clientError = "Failed to store recovered Limitless credentials",
       ): Promise<LimitlessConnectResult> => {
+        input.observeStage?.("profile_persistence");
         try {
           await persistLimitlessProfileForWallet({
             userId: input.userId,
@@ -958,6 +963,7 @@ export async function connectLimitlessPartnerAccountRoute(input: {
       };
 
       if (!input.forceReconnect) {
+        input.observeStage?.("profile_verification");
         const authContext = await resolveLimitlessAuthContext(
           input.userId,
           checksumAccount,
@@ -969,11 +975,15 @@ export async function connectLimitlessPartnerAccountRoute(input: {
             walletAddress: checksumAccount,
           });
           if (!verification.ok && isLimitlessAuthUnavailable(verification)) {
+            const upstreamStatus = isRecord(verification.payload)
+              ? verification.payload.upstreamStatus
+              : undefined;
             return {
               ok: false,
               httpStatus: 503,
               error:
                 verification.message ?? "Limitless is temporarily unavailable.",
+              ...(typeof upstreamStatus === "number" ? { upstreamStatus } : {}),
               payload: verification.payload,
             };
           }
@@ -1005,6 +1015,7 @@ export async function connectLimitlessPartnerAccountRoute(input: {
       const encodedSigningMessage = encodeLimitlessSigningMessageHeader(
         input.signingMessage,
       );
+      input.observeStage?.("partner_registration");
       const upstream = await limitlessRequest({
         method: "POST",
         requestPath: "/profiles/partner-accounts",
@@ -1021,6 +1032,7 @@ export async function connectLimitlessPartnerAccountRoute(input: {
 
       if (!upstream.ok) {
         if (upstream.status === 409) {
+          input.observeStage?.("profile_recovery");
           const partnerAccountLookup =
             await inspectLimitlessPartnerAccountProfile({
               account: checksumAccount,
