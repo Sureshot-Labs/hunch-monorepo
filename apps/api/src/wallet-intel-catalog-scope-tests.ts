@@ -8,6 +8,8 @@ import {
 import {
   scopeWalletIntelPolymarketTokens as scope,
   WALLET_INTEL_MARKET_SCOPE_SQL,
+  WALLET_INTEL_SCOPE_DETAILS_SQL,
+  createCatalogPass,
   WALLET_INTEL_SCOPE_BINDINGS_SQL,
   WALLET_INTEL_SCOPE_REPAIR_SQL,
   WALLET_INTEL_CATALOG_SQL_BATCH,
@@ -38,8 +40,15 @@ function fixture(
   let race: PolymarketAssetBinding | null = null;
   const db = {
     query: async (sql: string, params: unknown[]) => {
-      if (sql === WALLET_INTEL_MARKET_SCOPE_SQL) return { rows: sources };
-      if (sql === WALLET_INTEL_SCOPE_BINDINGS_SQL) return { rows: [...frozen] };
+      if (
+        sql === WALLET_INTEL_MARKET_SCOPE_SQL ||
+        sql === WALLET_INTEL_SCOPE_DETAILS_SQL
+      )
+        return {
+          rows: sources.map((s) => ({ ...s, market_revision: "1:(0,1)" })),
+        };
+      if (sql === WALLET_INTEL_SCOPE_BINDINGS_SQL)
+        return { rows: frozen.map((row) => ({ ...row, listed: true })) };
       if (sql === WALLET_INTEL_SCOPE_REPAIR_SQL) {
         writes++;
         if (race) frozen.push(race);
@@ -140,6 +149,79 @@ try {
   );
 
   const historical = buildPolymarketAssetBindings(market).slice(0, 1);
+  const shared = fixture([{ ...market, requested_token_id: "11" }], historical);
+  let reads = 0,
+    details = 0;
+  const db = {
+    query: async (sql: string, params: unknown[]) => {
+      if (sql === WALLET_INTEL_MARKET_SCOPE_SQL) reads++;
+      if (sql === WALLET_INTEL_SCOPE_DETAILS_SQL) details++;
+      return shared.db.query(sql, params);
+    },
+  } as typeof shared.db;
+  const receipts = new Set<string>();
+  const progress = {
+    checked: async (ids: string[]) => ids.map((id) => receipts.has(id)),
+    remember: async (ids: string[]) => {
+      for (const id of ids) receipts.add(id);
+    },
+  };
+  const pass = createCatalogPass(progress);
+  const scan = (p = pass) =>
+    scope(db, [{ tokenId: "11", conditionIds: [condition] }], [], p);
+  const twins = await Promise.all([scan(), scan()]);
+  assert.deepEqual(twins[0], twins[1]);
+  assert.equal(reads, 1);
+  assert.equal(details, 1);
+  assert.equal((await scan(createCatalogPass(progress))).complete, true);
+  assert.equal(reads, 2, "restart checks live catalog");
+  assert.equal(details, 1, "restart skips verified metadata");
+  assert.equal(
+    (
+      await scan(
+        createCatalogPass({
+          checked: async () => {
+            throw Error("cache down");
+          },
+          remember: async () => {
+            throw Error("cache down");
+          },
+        }),
+      )
+    ).complete,
+    true,
+  );
+  assert.equal(details, 2);
+  receipts.clear();
+  const duringUpdate = {
+    query: async (sql: string, params: unknown[]) => {
+      if (sql === WALLET_INTEL_SCOPE_DETAILS_SQL)
+        return { rows: [{ ...market, market_revision: "2:(0,2)" }] };
+      return shared.db.query(sql, params);
+    },
+  } as typeof shared.db;
+  const fresh = await scope(
+    duringUpdate,
+    [{ tokenId: "11", conditionIds: [condition] }],
+    [],
+    createCatalogPass(progress),
+  );
+  assert.equal(fresh.complete, true);
+  assert.equal(
+    receipts.size,
+    0,
+    "a concurrent update must not certify the old revision",
+  );
+  assert.equal((await scan(createCatalogPass(progress))).complete, true);
+  const binding = shared.frozen[0];
+  assert.ok(binding);
+  shared.frozen[0] = { ...binding, condition_id: unknownCondition };
+  assert.equal(
+    (await scan(createCatalogPass(progress))).complete,
+    false,
+    "changed binding cannot use a previous receipt",
+  );
+  assert.equal(details, 4);
   const frozen = fixture(
     [{ ...market, clob_token_ids: '["98","99"]', requested_token_id: "11" }],
     historical,

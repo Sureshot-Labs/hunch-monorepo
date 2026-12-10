@@ -4808,7 +4808,10 @@ const tests: TestCase[] = [
           }
           if (sql.includes("insert into wallet_position_snapshots")) {
             snapshotParams.push(params);
-            return { rows: [], rowCount: 1 };
+            return {
+              rows: [{ inserted: 1, market_ids: ["polymarket:market-1"] }],
+              rowCount: 1,
+            };
           }
           return { rows: [], rowCount: 1 };
         },
@@ -4844,7 +4847,7 @@ const tests: TestCase[] = [
 
       assert.equal(inserted, 1);
       assert.equal(
-        (snapshotParams[0]?.[7] as Record<string, unknown>).source,
+        JSON.parse(String(snapshotParams[0]?.[0]))[0].metadata.source,
         "auto_tracked_wallet",
       );
       assert.equal(

@@ -11,10 +11,14 @@ import {
 import {
   loadWalletIntelPolymarketLedgers,
   loadWalletIntelPolymarketMarks,
+  loadWalletIntelRefreshRefs,
 } from "./services/wallet-intel-polymarket-enrichment.js";
 import { WALLET_INTEL_SCOPE_REPAIR_SQL } from "./services/wallet-intel-market-scope.js";
 import type { Pool } from "@hunch/infra";
-import { collectAutoTrackedWalletSnapshotRows } from "./wallet-intel-refresh.js";
+import {
+  collectAutoTrackedWalletSnapshotRows,
+  snapshotFollowedWalletHoldingsEvm,
+} from "./wallet-intel-refresh.js";
 import { env } from "./env.js";
 
 const pool = await createIntegrationTestPool({ max: 1 });
@@ -128,6 +132,46 @@ try {
   await client.query(
     "insert into positions(token_id,venue) select 'other:'||fixture_row,'polymarket' from generate_series(1,20000) fixture_row; analyze positions",
   );
+  const sharedPass = new Map();
+  let storedReads = 0;
+  const sharedDb = {
+    query: async (sql: string, params: unknown[]) => {
+      assert.match(sql, /from positions/);
+      storedReads++;
+      return client.query(sql, params);
+    },
+  } as typeof client;
+  const [scopedLedgers, smallLedgers] = await Promise.all([
+    loadWalletIntelPolymarketLedgers(
+      sharedDb,
+      ids.slice(0, 1200),
+      undefined,
+      bindings.slice(0, 2400),
+      sharedPass,
+    ),
+    loadWalletIntelPolymarketLedgers(
+      sharedDb,
+      ids.slice(0, 2),
+      undefined,
+      bindings.slice(0, 4),
+      sharedPass,
+    ),
+  ]);
+  assert.equal(storedReads, 2, "overlapping wallets share batches");
+  assert.deepEqual(
+    smallLedgers.map((l) => l.tokenContexts.size),
+    [2, 2],
+  );
+  for (const ledger of scopedLedgers) {
+    const original = ledgers.find(
+      (l) => l.contractAddress === ledger.contractAddress,
+    );
+    assert.ok(original);
+    assert.equal(ledger.tokenContexts.size, 1200);
+    for (const [id, context] of ledger.tokenContexts)
+      assert.deepEqual(context, original.tokenContexts.get(id));
+  }
+  assert.equal(scopedLedgers.length, 2);
   const rows = await loadWalletIntelPolymarketMarks(client, holdings);
   assert.equal(
     rows.size,
@@ -193,6 +237,15 @@ try {
   } as unknown as Pick<Pool, "query">;
   await loadWalletIntelPolymarketLedgers(capture, ids.slice(-1000));
   await loadWalletIntelPolymarketMarks(capture, holdings.slice(0, 1000));
+  const refs = await loadWalletIntelRefreshRefs(
+    capture,
+    holdings.slice(0, 2000),
+  );
+  assert.equal(refs.size, 1000);
+  for (const row of rows.values()) {
+    const entry = refs.get(row.market_id + ":" + row.outcome_side);
+    if (entry) assert.equal(entry.tokenId, row.current_token_id);
+  }
   let statement = 0;
   const timings: object[] = [];
   for (const [sql, params] of captured) {
@@ -270,6 +323,62 @@ try {
     badWallet = wallets[1],
     small = wallets[2];
   assert.ok(large && badWallet && small);
+  // Exercise the real grouped followed write and rollback without leaving
+  // the outer transaction that owns our disposable tables.
+  const snapshotAt = new Date("2026-01-02T00:00:00.000Z");
+  let pageWrites = 0,
+    failSecond = true;
+  const writer = {
+    query: async (sql: string, params: unknown[]) => {
+      if (sql === "BEGIN") return client.query("savepoint intel_pages");
+      if (sql === "ROLLBACK")
+        return client.query("rollback to savepoint intel_pages");
+      if (sql === "COMMIT")
+        return client.query("release savepoint intel_pages");
+      if (
+        sql.includes("insert into wallet_position_snapshots") &&
+        ++pageWrites === 2 &&
+        failSecond
+      )
+        throw Error("broken second page");
+      return client.query(sql, params);
+    },
+  } as typeof client;
+  const followed = () =>
+    snapshotFollowedWalletHoldingsEvm(writer, {
+      walletId: large.wallet_id,
+      address: large.address,
+      venue: "polymarket",
+      rpcUrl: "unused",
+      rpcTimeoutMs: 1,
+      contractAddress: "unused",
+      tokenIds: ids.slice(0, 1200),
+      tokenIndex: new Map(),
+      occurredAt: snapshotAt,
+      ownsTransaction: true,
+      prefetchedBalances: holdings.map((h) => ({ ...h, size: "1" })),
+    });
+  await assert.rejects(followed, /broken second page/);
+  assert.equal(
+    (await client.query("select 1 from pg_temp.wallet_position_snapshots"))
+      .rowCount,
+    0,
+  );
+  failSecond = false;
+  pageWrites = 0;
+  await client.query(
+    "insert into pg_temp.positions(token_id,position_contract,position_scope,venue,is_hidden,wallet_address) values($1,'','own','polymarket',true,$2)",
+    [sameId, large.address],
+  );
+  assert.equal(await followed(), 1200);
+  assert.equal(pageWrites, 3);
+  const aggregated = await client.query(
+    "select sum(shares)::int as total_shares,sum(jsonb_array_length(metadata->'assets'))::int as assets_count from pg_temp.wallet_position_snapshots where metadata->>'source'='followed_wallet' and snapshot_at=$1",
+    [snapshotAt],
+  );
+  assert.deepEqual(aggregated.rows, [
+    { total_shares: 2399, assets_count: 2399 },
+  ]);
   const badToken = ids[55000];
   assert.ok(badToken);
   const oldMarket = "polymarket:fixture-27501";
@@ -298,6 +407,7 @@ try {
   };
   try {
     const at = new Date();
+    const touchedWalletIds = new Set<string>();
     const output = await collectAutoTrackedWalletSnapshotRows(faultDb, {
       autoTrackedWallets: wallets,
       previousOpenPositions: [
@@ -319,7 +429,7 @@ try {
       },
       telemetry: {} as never,
       autoTrackedWalletFetchConcurrency: 2,
-      touchedWalletIds: new Set(),
+      touchedWalletIds,
       discoverPolymarketPositions: async ({ owner }) => {
         const selected =
           owner === large.address
@@ -348,18 +458,6 @@ try {
           responseFormat: null,
         };
       },
-      scopePolymarketTokens: async (_db, discovered) => ({
-        tokenIds: discovered.map((h) => h.tokenId),
-        complete: true,
-        summary: {
-          scope: "hunch_catalog",
-          discoveredTokens: discovered.length,
-          inScopeTokens: discovered.length,
-          skippedOutsideCatalog: 0,
-          pendingTokens: 0,
-          repairedBindings: 0,
-        },
-      }),
       readPolymarketBalances: async (_db, input) => {
         const actualLedgers = input.ledgers;
         assert.ok(actualLedgers);
@@ -407,6 +505,8 @@ try {
       ).rows[0].shares,
       "10",
     );
+    assert.ok(!touchedWalletIds.has(badWallet.wallet_id));
+    assert.ok(!output.marketIds.includes(oldMarket));
     assert.ok(batchDiagnostics > 100);
     priorLog(
       "[collector PG16] 55K complete holdings, unrelated wallet refreshed, failed wallet baseline retained/no exit",

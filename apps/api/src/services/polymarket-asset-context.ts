@@ -318,24 +318,55 @@ export async function loadPolymarketHoldingLedgers(
      where market_row.venue = 'polymarket' and token_row.token_id = any($1::text[])`,
       [tokens],
     );
-  const { rows: stored } = await db.query<{
-    token_id: string;
-    position_contract: string;
-    asset_context: unknown;
-  }>(
-    options.boundedTokenLookups
+  const stored = await loadPolymarketHoldingProvenance(
+    db,
+    tokens,
+    options.boundedTokenLookups,
+  );
+  return completePolymarketHoldingLedgers(
+    tokens,
+    bindings,
+    currentMarkets,
+    stored,
+  );
+}
+
+export type HoldingProvenance = {
+  token_id: string;
+  position_contract: string;
+  asset_context: unknown;
+};
+export async function loadPolymarketHoldingProvenance(
+  db: Pick<Pool, "query">,
+  tokens: string[],
+  boundedTokenLookups: boolean | undefined,
+) {
+  const { rows } = await db.query<HoldingProvenance>(
+    boundedTokenLookups
       ? POLYMARKET_LEDGER_POSITIONS_BOUNDED_SQL
       : `select distinct token_id, position_contract, asset_context from positions
      where venue = 'polymarket' and token_id = any($1::text[])`,
     [tokens],
   );
+  return rows;
+}
+
+// Frozen bindings, current projections, and stored holdings are independent
+// sources of ledger identity. Always run the same consistency checks.
+export function completePolymarketHoldingLedgers(
+  tokens: string[],
+  bindings: PolymarketAssetBinding[],
+  currentMarkets: PolymarketBindingMarketSource[],
+  stored: HoldingProvenance[],
+): PolymarketHoldingLedger[] {
+  const requested = new Set(tokens);
   const ledgers = new Map<string, PolymarketHoldingLedger>();
   const add = (
     tokenId: string,
     contractAddress: string,
     context: PolymarketAssetContext | null,
   ) => {
-    if (!tokens.includes(tokenId)) return;
+    if (!requested.has(tokenId)) return;
     const contract = contractAddress.toLowerCase();
     const storageContract =
       contract === POLYMARKET_PROTOCOL_CONTRACTS.conditionalTokens.toLowerCase()

@@ -4,7 +4,13 @@ import {
   positionAssetKey,
   positionStorageContract,
 } from "../lib/position-asset-context.js";
-import { loadPolymarketHoldingLedgers } from "./polymarket-asset-context.js";
+import type { PolymarketAssetBinding } from "@hunch/db";
+import {
+  loadPolymarketHoldingLedgers,
+  completePolymarketHoldingLedgers,
+  loadPolymarketHoldingProvenance,
+  type HoldingProvenance,
+} from "./polymarket-asset-context.js";
 import { loadPolymarketHoldingMarkRows } from "./polymarket-holding-marks.js";
 
 export const WALLET_INTEL_ENRICHMENT_BATCH = 1000;
@@ -19,10 +25,42 @@ type Diagnostic = {
 };
 type Observe = (diagnostic: Diagnostic) => void;
 
+// Per collection only. Hold no owner, balance, mark or cached decision here.
+// Read each token once even if two wallets arrive before the first SELECT ends.
+export type ProvenancePass = Map<
+  string,
+  Promise<Map<string, HoldingProvenance[]>>
+>;
+async function readProvenance(db: Db, ids: string[], pass: ProvenancePass) {
+  const missing = ids.filter((id) => !pass.has(id));
+  if (missing.length) {
+    const page = loadPolymarketHoldingProvenance(db, missing, true).then(
+      (rows) => {
+        const groups = new Map<string, HoldingProvenance[]>();
+        for (const row of rows) {
+          const group = groups.get(row.token_id) ?? [];
+          group.push(row);
+          groups.set(row.token_id, group);
+        }
+        return groups;
+      },
+    );
+    for (const id of missing) pass.set(id, page);
+    void page.catch(() => {
+      for (const id of missing) pass.delete(id);
+    });
+  }
+  const pages = ids.map((id) => pass.get(id));
+  const results = await Promise.all(pages);
+  return ids.flatMap((id, i) => results[i]?.get(id) ?? []);
+}
+
 export async function loadWalletIntelPolymarketLedgers(
   db: Db,
   ids: readonly string[],
   observe?: Observe,
+  verifiedBindings?: readonly PolymarketAssetBinding[],
+  provenance: ProvenancePass = new Map(),
 ) {
   const tokens = [
     ...new Set(
@@ -31,6 +69,16 @@ export async function loadWalletIntelPolymarketLedgers(
         .filter((id): id is string => id !== null),
     ),
   ];
+  const scoped = new Map<string, PolymarketAssetBinding[]>();
+  if (verifiedBindings) {
+    for (const binding of verifiedBindings) {
+      const group = scoped.get(binding.asset_id) ?? [];
+      group.push(binding);
+      scoped.set(binding.asset_id, group);
+    }
+    if (tokens.some((id) => !scoped.has(id)))
+      throw Error("incomplete wallet Intel binding coverage");
+  }
   const ledgers = new Map<string, Ledger>();
   for (
     let start = 0;
@@ -41,9 +89,17 @@ export async function loadWalletIntelPolymarketLedgers(
     const at = Date.now();
     let failed = true;
     try {
-      for (const ledger of await loadPolymarketHoldingLedgers(db, chunk, {
-        boundedTokenLookups: true,
-      })) {
+      const page = verifiedBindings
+        ? completePolymarketHoldingLedgers(
+            chunk,
+            chunk.flatMap((id) => scoped.get(id) ?? []),
+            [],
+            await readProvenance(db, chunk, provenance),
+          )
+        : await loadPolymarketHoldingLedgers(db, chunk, {
+            boundedTokenLookups: true,
+          });
+      for (const ledger of page) {
         const existing = ledgers.get(ledger.contractAddress);
         if (!existing) ledgers.set(ledger.contractAddress, ledger);
         else
@@ -70,6 +126,98 @@ export async function loadWalletIntelPolymarketLedgers(
   return [...ledgers.values()].sort((a, b) =>
     a.contractAddress.localeCompare(b.contractAddress),
   );
+}
+
+// The refresh queue only needs the current tradable token, not bids or
+// valuations. Resolve each underlying side once even across ledger generations.
+export const WALLET_INTEL_REFRESH_REFS_SQL = `
+ select wanted_row.market_id,wanted_row.outcome_side,canonical_token.token_id
+ from unnest($1::text[],$2::text[]) as wanted_row(market_id,outcome_side)
+ join unified_market_tokens canonical_token
+   on canonical_token.market_id=wanted_row.market_id
+   and canonical_token.outcome_side=wanted_row.outcome_side`;
+
+export async function loadWalletIntelRefreshRefs(
+  db: Db,
+  holdings: readonly Holding[],
+) {
+  const wanted = new Map<
+    string,
+    { marketId: string; side: "YES" | "NO"; holdings: Holding[] }
+  >();
+  const legacy: Holding[] = [];
+  const refs = new Map<
+    string,
+    {
+      marketId: string;
+      side: "YES" | "NO";
+      tokenId: string;
+      venue: "polymarket";
+      price: null;
+    }
+  >();
+  for (const holding of holdings) {
+    const context = holding.assetContext;
+    if (!context) {
+      legacy.push(holding);
+      continue;
+    }
+    const side = context.outcomeIndex === 0 ? "YES" : "NO";
+    const marketId = context.marketId;
+    const key = marketId + ":" + side;
+    const group = wanted.get(key) ?? {
+      marketId,
+      side,
+      holdings: [] as Holding[],
+    };
+    group.holdings.push(holding);
+    wanted.set(key, group);
+  }
+  const groups = [...wanted.values()];
+  for (let i = 0; i < groups.length; i += WALLET_INTEL_ENRICHMENT_BATCH) {
+    const page = groups.slice(i, i + WALLET_INTEL_ENRICHMENT_BATCH);
+    try {
+      const { rows } = await db.query<{
+        market_id: string;
+        outcome_side: "YES" | "NO";
+        token_id: string;
+      }>(WALLET_INTEL_REFRESH_REFS_SQL, [
+        page.map((g) => g.marketId),
+        page.map((g) => g.side),
+      ]);
+      for (const row of rows)
+        if (row.token_id)
+          refs.set(row.market_id + ":" + row.outcome_side, {
+            marketId: row.market_id,
+            side: row.outcome_side,
+            venue: "polymarket",
+            tokenId: row.token_id,
+            price: null,
+          });
+    } catch {
+      console.warn(
+        "[wallets:intel:refresh] canonical price lookup failed; falling back to marks",
+      );
+    }
+    for (const group of page)
+      if (!refs.has(group.marketId + ":" + group.side))
+        legacy.push(...group.holdings);
+  }
+  // Old markets without a canonical projection still use the full resolver.
+  if (legacy.length) {
+    const rows = await loadWalletIntelPolymarketMarks(db, legacy, {
+      isolateBatchErrors: true,
+    });
+    for (const row of rows.values())
+      refs.set(row.market_id + ":" + row.outcome_side, {
+        marketId: row.market_id,
+        side: row.outcome_side,
+        venue: "polymarket",
+        tokenId: row.current_token_id ?? row.token_id,
+        price: null,
+      });
+  }
+  return refs;
 }
 
 export async function loadWalletIntelPolymarketMarks(
