@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { createIntegrationTestPool } from "./test-database-target.js";
 import {
   scopeWalletIntelPolymarketTokens,
+  createCatalogPass,
   WALLET_INTEL_MARKET_SCOPE_SQL,
+  WALLET_INTEL_SCOPE_DETAILS_SQL,
   WALLET_INTEL_SCOPE_BINDINGS_SQL,
   WALLET_INTEL_SCOPE_REPAIR_SQL,
 } from "./services/wallet-intel-market-scope.js";
@@ -168,8 +170,53 @@ try {
       count,
       "all token batches are covered",
     );
-    assert.equal(statements, 2 * Math.ceil(count / 1000));
+    assert.equal(statements, 3 * Math.ceil(count / 1000));
   }
+  const remembered = new Set<string>();
+  const progress = {
+    checked: async (digests: string[]) =>
+      digests.map((id) => remembered.has(id)),
+    remember: async (digests: string[]) => {
+      for (const id of digests) remembered.add(id);
+    },
+  };
+  const restartHints = Array.from({ length: 1001 }, (_, i) => ({
+    tokenId: String((i + 1) * 2),
+    conditionIds: [source(i + 1).condition_id],
+  }));
+  const detailCounts: number[] = [];
+  let interrupt = true;
+  const checkpointDb = {
+    query: async (sql: string, params: unknown[]) => {
+      if (sql === WALLET_INTEL_SCOPE_DETAILS_SQL) {
+        const size = (params[0] as string[]).length;
+        if (interrupt && size === 1) throw Error("interrupt second page");
+        detailCounts.push(size);
+      }
+      return client.query(sql, params);
+    },
+  } as typeof client;
+  const resume = () =>
+    scopeWalletIntelPolymarketTokens(
+      checkpointDb,
+      restartHints,
+      [],
+      createCatalogPass(progress),
+    );
+  await assert.rejects(resume, /interrupt second page/);
+  assert.equal(remembered.size, 1000);
+  interrupt = false;
+  assert.equal((await resume()).verifiedBindings?.length, 1001);
+  assert.deepEqual(detailCounts, [1000, 1]);
+  await client.query(
+    "update pg_temp.unified_markets set metadata=metadata where id='polymarket:1'",
+  );
+  assert.equal((await resume()).complete, true);
+  assert.deepEqual(
+    detailCounts,
+    [1000, 1, 1],
+    "a rewritten row invalidates only its own receipt",
+  );
   const requested = [
     "00000000-0000-0000-0000-000000000001",
     "00000000-0000-0000-0000-000000200001",
@@ -211,8 +258,9 @@ try {
     WALLET_INTEL_MARKET_SCOPE_SQL,
     WALLET_INTEL_SCOPE_BINDINGS_SQL,
     WALLET_INTEL_REPAIR_TARGETS_SQL,
+    WALLET_INTEL_SCOPE_DETAILS_SQL,
   ];
-  const types = ["text[],text[],text[]", "text[]", "uuid[],text[]"];
+  const types = ["text[],text[],text[]", "text[]", "uuid[],text[]", "text[]"];
   for (let i = 0; i < prepared.length; i++)
     await client.query(
       `prepare catalog_scope_${i}(${types[i]}) as ${prepared[i]}`,
@@ -232,6 +280,7 @@ try {
         `${arrayLiteral(ids)}::text[],${arrayLiteral(ids)}::text[],${arrayLiteral(hints)}::text[]`,
         `${arrayLiteral(ids)}::text[]`,
         `${arrayLiteral(walletIds)}::uuid[],array[]::text[]`,
+        `${arrayLiteral(ids.map((id) => "polymarket:" + Number(id) / 2))}::text[]`,
       ];
       for (let i = 0; i < prepared.length; i++) {
         const explained = (
