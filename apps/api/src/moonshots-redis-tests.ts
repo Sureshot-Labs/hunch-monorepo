@@ -1,4 +1,5 @@
 // @requires-redis
+import { RENEW_MAP_SIGNAL_LEASE } from "./lib/map-signal-lease.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createClient } from "redis";
@@ -48,6 +49,32 @@ const prefix = "test:moonshots:" + randomUUID() + ":",
       arguments: s === ADMIT ? [...args, "pass-1", "sweep-1"] : args,
     });
 try {
+  const leaseKeys: [string, string, string] = [
+    k("ms-lock"),
+    k("ms-state"),
+    k("ms-run"),
+  ];
+  await r.set(leaseKeys[0], "owner", { EX: 30 });
+  for (const key of leaseKeys.slice(1)) {
+    await r.hSet(key, { runnerRunId: "owner", state: "running" });
+    await r.expire(key, 30);
+  }
+  const heartbeat = (owner: string) =>
+    r.eval(RENEW_MAP_SIGNAL_LEASE, {
+      keys: leaseKeys,
+      arguments: [owner, "120"],
+    });
+  assert.equal(await heartbeat("other"), 0);
+  assert.ok((await r.ttl(leaseKeys[0])) <= 30);
+  await r.hSet(leaseKeys[1], "state", "completed");
+  assert.equal(await heartbeat("owner"), 1);
+  assert.ok((await r.ttl(leaseKeys[1])) <= 30);
+  assert.ok((await r.ttl(leaseKeys[2])) > 90);
+  await r.hSet(leaseKeys[2], "runnerRunId", "newer");
+  await r.expire(leaseKeys[2], 25);
+  await heartbeat("owner");
+  assert.ok((await r.ttl(leaseKeys[2])) <= 25);
+  await r.del(leaseKeys);
   await r.zAdd(k("news-order"), [
     { value: "future", score: 101 },
     { value: "hot-b", score: 100 },

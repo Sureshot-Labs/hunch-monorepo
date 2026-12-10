@@ -20,7 +20,9 @@ export type WalletOpenPositionStats = {
   avgOpenEntryApprox: boolean | null;
 };
 
-type OpenPositionSnapshotRow = {
+export type OpenPositionSnapshotRow = {
+  venue: string;
+  snapshot_at: string;
   wallet_id: string;
   market_id: string;
   outcome_side: string | null;
@@ -75,17 +77,21 @@ function createAccumulator(): WalletOpenPositionAccumulator {
 export async function loadWalletOpenPositionStatsMap(
   client: Queryable,
   walletIds: string[],
-  options?: { asOf?: Date | null },
+  options?: {
+    asOf?: Date | null;
+    onSnapshot?: (rows: OpenPositionSnapshotRow[]) => void;
+  },
 ): Promise<Map<string, WalletOpenPositionStats>> {
   const byWallet = new Map<string, WalletOpenPositionStats>();
   if (walletIds.length === 0) return byWallet;
 
-  const { rows } = await client.query<OpenPositionSnapshotRow>(
+  const asOf = options?.asOf ?? new Date();
+  const { rows: observations } = await client.query<OpenPositionSnapshotRow>(
     `
       with wallet_set as (
         select unnest($1::uuid[]) as wallet_id
       ),
-      latest as (
+      latest as materialized (
         select
           wallet_set.wallet_id,
           latest_venue_snapshot.venue,
@@ -97,67 +103,68 @@ export async function loadWalletOpenPositionStatsMap(
             ws.snapshot_at
           from wallet_position_snapshots ws
           where ws.wallet_id = wallet_set.wallet_id
-            and ($2::timestamptz is null or ws.snapshot_at <= $2::timestamptz)
+            and ws.snapshot_at <= coalesce($2::timestamptz, 'infinity'::timestamptz)
           order by ws.venue, ws.snapshot_at desc
         ) latest_venue_snapshot on true
       ),
-      latest_rows as (
-        select
-          ws.wallet_id,
-          ws.market_id,
-          case
-            when ws.outcome_side in ('YES', 'NO')
-              then ws.outcome_side
-            else null
-          end as outcome_side,
-          greatest(coalesce(ws.shares, 0), 0) as shares,
-          greatest(
-            coalesce(
-              ws.size_usd,
-              abs(coalesce(ws.shares, 0) * coalesce(ws.price, 0)),
-              0
-            ),
-            0
-          ) as size_usd,
-          case
-            when ws.price is null then null
-            when ws.price < 0 then 0::numeric
-            when ws.price > 1 then least(1::numeric, ws.price / 100::numeric)
-            else least(1::numeric, ws.price)
-          end as observed_price,
-          upper(coalesce(um.resolved_outcome::text, '')) as resolved_outcome,
-          upper(coalesce(um.status::text, '')) as market_status,
-          coalesce(um.close_time, um.expiration_time) as market_end_time
-        from wallet_position_snapshots ws
-        join latest l
-          on l.wallet_id = ws.wallet_id
-         and l.venue = ws.venue
-         and l.snapshot_at = ws.snapshot_at
-        left join unified_markets um on um.id = ws.market_id
-        left join unified_events ue on ue.id = um.event_id
+      -- Pin snapshot reads to the wallet/venue/time index.
+      snapshot_rows as materialized (
+        select ws.*
+        from latest l
+        join lateral (
+          select w.wallet_id, w.venue, w.snapshot_at, w.market_id, w.outcome_side,
+                 greatest(coalesce(w.shares,0),0) as shares,
+                 greatest(coalesce(w.size_usd,abs(coalesce(w.shares,0)*coalesce(w.price,0)),0),0) as size_usd,
+                 case when w.price is null then null
+                      when w.price < 0 then 0::numeric
+                      when w.price > 1 then least(1::numeric,w.price/100::numeric)
+                      else least(1::numeric,w.price) end as observed_price
+          from wallet_position_snapshots w
+          where w.wallet_id=l.wallet_id and w.venue=l.venue and w.snapshot_at=l.snapshot_at
+          offset 0
+        ) ws on true
+        where ws.shares > ${OPEN_POSITION_EPSILON} or ws.size_usd > 0
+      )
+      select s.wallet_id, s.market_id, s.venue, s.snapshot_at::text as snapshot_at,
+             case when s.outcome_side in ('YES','NO') then s.outcome_side else null end as outcome_side,
+             s.shares::text as shares, s.size_usd::text as size_usd, s.observed_price::text as observed_price
+      from snapshot_rows s
+    `,
+    [walletIds, options?.asOf ?? null],
+  );
+
+  // A single large wallet can hold 48k historical market IDs, nearly
+  // all closed. Bound random PK probes per statement, not wallets per page.
+  // Never publish a partial batch: any failed lookup aborts the whole chunk.
+  const marketIds = [
+    ...new Set(observations.map((row) => row.market_id)),
+  ].sort();
+  const eligible = new Set<string>();
+  const batchSize = 1024;
+  for (let i = 0; i < marketIds.length; i += batchSize) {
+    const matches = await client.query<{ market_id: string }>(
+      `
+        select mk.market_id
+        from unnest($1::text[]) as mk(market_id)
+        join lateral (
+          select id, event_id, status, resolved_outcome, close_time, expiration_time
+          from unified_markets where id=mk.market_id offset 0
+        ) um on true
+        left join lateral (
+          select id, status, end_date from unified_events where id=um.event_id offset 0
+        ) ue on true
         where ${buildWalletIntelTrackableMarketSql({
           marketAlias: "um",
           eventAlias: "ue",
           asOfSql: "coalesce($2::timestamptz, now())",
         })}
-      )
-      select
-        wallet_id,
-        market_id,
-        outcome_side,
-        shares::text as shares,
-        size_usd::text as size_usd,
-        observed_price::text as observed_price
-      from latest_rows
-      where (
-        coalesce(shares, 0) > ${OPEN_POSITION_EPSILON}
-        or coalesce(size_usd, 0) > 0
-      )
-        and resolved_outcome not in ('YES', 'NO')
     `,
-    [walletIds, options?.asOf ?? null],
-  );
-
+      [marketIds.slice(i, i + batchSize), asOf],
+    );
+    for (const row of matches.rows) eligible.add(row.market_id);
+  }
+  const rows = observations.filter((row) => eligible.has(row.market_id));
+  options?.onSnapshot?.(rows);
   const ledgerByKey = await loadWalletPositionLedgerMap(
     client,
     rows.map((row) => ({
