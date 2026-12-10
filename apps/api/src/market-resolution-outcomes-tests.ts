@@ -37,6 +37,35 @@ import {
 }
 
 {
+  const proof = {
+    version: "v1",
+    id: "123",
+    conditionId: "condition",
+    closed: true,
+    acceptingOrders: false,
+    outcomePrices: '["1","0"]',
+    clobTokenIds: '["7","8"]',
+    umaResolutionStatus: "resolved",
+  };
+  assert.deepEqual(buildPolymarketSourceRepair(proof).raw, proof);
+  for (const field of Object.keys(proof).filter(
+    (k) => k !== "umaResolutionStatus",
+  )) {
+    const partial = { ...proof, [field]: null };
+    assert.equal(
+      buildPolymarketSourceRepair(partial).raw.umaResolutionStatus,
+      undefined,
+    );
+    assert.equal(partial.umaResolutionStatus, "resolved");
+  }
+  assert.equal(
+    buildPolymarketSourceRepair({ umaResolutionStatus: "disputed" }).raw
+      .umaResolutionStatus,
+    "disputed",
+  );
+}
+
+{
   const outcome = resolvePolymarketGammaOutcome({
     outcomePrices: ["0", "1"],
     closed: true,

@@ -127,6 +127,64 @@ try {
           ).rows[0];
           assert.equal(sourceRow.raw.preserveOptional, 42);
           assert.deepEqual(sourceRow.raw.positionIds, raw.positionIds);
+
+          // Reuse the transactional venue row for a V1 proof cycle on both
+          // repair paths. Old optional fields may survive, proof may not.
+          if (
+            resolutionStatus === "resolved" &&
+            outcomePrices === '["1","0"]'
+          ) {
+            const updateSource = ordered.find((sql) =>
+              sql.startsWith("update polymarket_markets pm"),
+            );
+            assert.ok(updateSource);
+            const v1Proof = {
+              id: raw.id,
+              version: "v1",
+              conditionId: "condition",
+              closed: true,
+              acceptingOrders: false,
+              outcomePrices,
+              clobTokenIds: '["10","11"]',
+              umaResolutionStatus: "resolved",
+            };
+            const applyProof = async (input: Record<string, unknown>) => {
+              const repair = buildPolymarketSourceRepair(input);
+              const materializedRow =
+                cli === "market-active-status-repair.ts"
+                  ? "pg_temp.tmp_market_active_status_repair"
+                  : "pg_temp.tmp_market_resolution_outcome_repair";
+              await db.query(
+                `update ${materializedRow} set polymarket_source_raw=$1::jsonb,
+                 polymarket_source_outcome_prices=$2 where venue_market_id=$3`,
+                [JSON.stringify(repair.raw), repair.outcome_prices, raw.id],
+              );
+              await db.query(updateSource);
+              return (
+                await db.query(
+                  "select raw from polymarket_markets where id=$1",
+                  [raw.id],
+                )
+              ).rows[0].raw;
+            };
+            assert.equal(
+              (await applyProof(v1Proof)).umaResolutionStatus,
+              "resolved",
+            );
+            const partial = await applyProof({
+              id: raw.id,
+              closed: true,
+              clobTokenIds: null,
+              umaResolutionStatus: "resolved",
+              outcomePrices,
+            });
+            assert.equal(partial.preserveOptional, 42);
+            assert.equal(partial.umaResolutionStatus, undefined);
+            assert.equal(
+              (await applyProof(v1Proof)).umaResolutionStatus,
+              "resolved",
+            );
+          }
         } finally {
           await db.query("rollback");
         }

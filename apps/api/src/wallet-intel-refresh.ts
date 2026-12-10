@@ -102,6 +102,7 @@ import {
 } from "./lib/position-asset-context.js";
 import { POSITION_MARKET_JOIN_SQL } from "./lib/pnl-sql.js";
 import type { PolymarketHoldingMarkRow } from "./services/polymarket-holding-marks.js";
+import { loadWalletIntelV1Payouts } from "./services/wallet-intel-v1-payouts.js";
 import { markHotTokens } from "./lib/hot-tokens.js";
 import { normalizeLimitlessScopedTokenId } from "./lib/limitless-token.js";
 import { requestPriceRefreshForTokens } from "./lib/price-refresh.js";
@@ -288,6 +289,7 @@ export type TokenIndexEntry = {
   priceSource?: "top_of_book" | "legacy_fallback" | "terminal" | null;
   priceUpdatedAt?: string | null;
   unpricedReason?: string;
+  marketStatus?: string | null;
 };
 
 type InternalHunchWalletRow = {
@@ -2990,6 +2992,7 @@ function walletIntelTokenIndexEntry(
     venue: inputs.venue,
     tokenId: row.token_id,
     side: row.side,
+    marketStatus: row.status,
     price,
     // Snapshot-time diagnostics only. A CLOSED book can carry an inferred
     // outcome, which is not sufficient evidence for a settlement mark.
@@ -3021,6 +3024,7 @@ async function loadPolymarketWalletIntelTokenIndex(
     freshPriceMaxAgeMs?: number | null;
     now?: Date;
     isolateBatchErrors?: boolean;
+    verifyClosedV1?: boolean;
     followedPass?: FollowedMarkPass;
   } = {},
 ): Promise<Map<string, TokenIndexEntry>> {
@@ -3030,19 +3034,36 @@ async function loadPolymarketWalletIntelTokenIndex(
     observe: (diagnostic) =>
       console.log("[wallets:intel:refresh] enrichment batch", diagnostic),
   });
-  return new Map(
-    [...rows].map(([key, row]) => [
-      key,
-      walletIntelTokenIndexEntry(
-        {
-          ...row,
-          token_id: row.current_token_id ?? row.token_id,
-          side: row.outcome_side,
-        },
-        { ...inputs, venue: "polymarket" },
-      ),
-    ]),
-  );
+  const payouts = inputs.verifyClosedV1
+    ? await loadWalletIntelV1Payouts(client, balances, rows)
+    : new Map<string, number | null>();
+  if (payouts.size)
+    console.log("[wallets:intel:refresh] closed V1 verification", {
+      assets: payouts.size,
+      confirmed: [...payouts.values()].filter((price) => price != null).length,
+    });
+  const result = new Map<string, TokenIndexEntry>();
+  for (const [key, row] of rows) {
+    const entry = walletIntelTokenIndexEntry(
+      {
+        ...row,
+        token_id: row.current_token_id ?? row.token_id,
+        side: row.outcome_side,
+      },
+      { ...inputs, venue: "polymarket" },
+    );
+    const payout = payouts.get(key);
+    if (payout !== undefined) {
+      entry.price = payout;
+      entry.priceSource = payout == null ? null : "terminal";
+      entry.priceFresh = payout != null;
+      entry.priceUpdatedAt = null;
+      entry.unpricedReason =
+        payout == null ? "CLOSED:v1_payout_unverified" : undefined;
+    }
+    result.set(key, entry);
+  }
+  return result;
 }
 
 type AutoTrackedSnapshotCandidate = {
@@ -3811,7 +3832,11 @@ export async function collectAutoTrackedWalletSnapshotRows(
   await requestFreshWalletIntelTokenPrices(client, {
     label: "auto_tracked_wallet",
     tokenEntries: (["polymarket", "limitless", "kalshi"] as Venue[]).flatMap(
-      (venue) => Array.from(prePriceTokenIndexByVenue[venue].values()),
+      // Polymarket refs already exclude inactive projections and legacy rows.
+      (venue) =>
+        Array.from(prePriceTokenIndexByVenue[venue].values()).filter(
+          (entry) => venue === "polymarket" || entry.marketStatus === "ACTIVE",
+        ),
     ),
   });
 
@@ -3836,6 +3861,7 @@ export async function collectAutoTrackedWalletSnapshotRows(
                     : null,
                 now: priceFreshAsOf,
                 isolateBatchErrors: true,
+                verifyClosedV1: true,
               },
             )
           : await loadTokenIndexEntriesForVenue(client, {

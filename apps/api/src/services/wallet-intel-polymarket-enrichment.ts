@@ -134,8 +134,9 @@ export async function loadWalletIntelPolymarketLedgers(
 // The refresh queue only needs the current tradable token, not bids or
 // valuations. Resolve each underlying side once even across ledger generations.
 export const WALLET_INTEL_REFRESH_REFS_SQL = `
- select wanted_row.market_id,wanted_row.outcome_side,canonical_token.token_id
+ select wanted_row.market_id,wanted_row.outcome_side,canonical_token.token_id,market_row.status
  from unnest($1::text[],$2::text[]) as wanted_row(market_id,outcome_side)
+ join unified_markets market_row on market_row.id=wanted_row.market_id
  join unified_market_tokens canonical_token
    on canonical_token.market_id=wanted_row.market_id
    and canonical_token.outcome_side=wanted_row.outcome_side`;
@@ -179,31 +180,38 @@ export async function loadWalletIntelRefreshRefs(
   const groups = [...wanted.values()];
   for (let i = 0; i < groups.length; i += WALLET_INTEL_ENRICHMENT_BATCH) {
     const page = groups.slice(i, i + WALLET_INTEL_ENRICHMENT_BATCH);
+    const classified = new Set<string>();
     try {
       const { rows } = await db.query<{
         market_id: string;
         outcome_side: "YES" | "NO";
         token_id: string;
+        status: string;
       }>(WALLET_INTEL_REFRESH_REFS_SQL, [
         page.map((g) => g.marketId),
         page.map((g) => g.side),
       ]);
-      for (const row of rows)
-        if (row.token_id)
-          refs.set(row.market_id + ":" + row.outcome_side, {
+      for (const row of rows) {
+        const key = row.market_id + ":" + row.outcome_side;
+        // A known inactive side is not a projection miss. Do not send it
+        // through the legacy fallback and back into the urgent refresh lane.
+        if (row.status !== "ACTIVE" || row.token_id) classified.add(key);
+        if (row.status === "ACTIVE" && row.token_id)
+          refs.set(key, {
             marketId: row.market_id,
             side: row.outcome_side,
             venue: "polymarket",
             tokenId: row.token_id,
             price: null,
           });
+      }
     } catch {
       console.warn(
         "[wallets:intel:refresh] canonical price lookup failed; falling back to marks",
       );
     }
     for (const group of page)
-      if (!refs.has(group.marketId + ":" + group.side))
+      if (!classified.has(group.marketId + ":" + group.side))
         legacy.push(...group.holdings);
   }
   // Old markets without a canonical projection still use the full resolver.
@@ -211,7 +219,8 @@ export async function loadWalletIntelRefreshRefs(
     const rows = await loadWalletIntelPolymarketMarks(db, legacy, {
       isolateBatchErrors: true,
     });
-    for (const row of rows.values())
+    for (const row of rows.values()) {
+      if (row.status !== "ACTIVE") continue;
       refs.set(row.market_id + ":" + row.outcome_side, {
         marketId: row.market_id,
         side: row.outcome_side,
@@ -219,6 +228,7 @@ export async function loadWalletIntelRefreshRefs(
         tokenId: row.current_token_id ?? row.token_id,
         price: null,
       });
+    }
   }
   return refs;
 }

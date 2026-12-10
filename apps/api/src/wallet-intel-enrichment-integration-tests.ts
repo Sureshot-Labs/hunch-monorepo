@@ -22,6 +22,7 @@ import {
   snapshotFollowedWalletPositions,
 } from "./wallet-intel-refresh.js";
 import { env } from "./env.js";
+import { loadWalletIntelV1Payouts } from "./services/wallet-intel-v1-payouts.js";
 
 const pool = await createIntegrationTestPool({ max: 1 });
 const client = await pool.connect();
@@ -570,6 +571,119 @@ try {
     update pg_temp.unified_token_top_latest set ts=now()-interval '1 day' where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-3');
     update pg_temp.unified_token_top_latest set best_bid=null,best_ask=null,mid=null where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-4');
     delete from pg_temp.unified_token_top_latest where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-5');`);
+  // Two V1 markets with identical, near-terminal-looking books. Only one
+  // has an explicit resolution in the current venue record.
+  const legacyAssets = holdings.filter(
+    (h) =>
+      h.assetContext.protocolVersion === "v1" &&
+      ["polymarket:fixture-6", "polymarket:fixture-7"].includes(
+        h.assetContext.marketId,
+      ),
+  );
+  assert.equal(legacyAssets.length, 4);
+  const legacyById = new Map(
+    legacyAssets.map((h) => [h.tokenId, h.assetContext]),
+  );
+  await client.query(`alter table pg_temp.unified_markets add column venue_market_id text;
+    create temp table polymarket_markets(id text primary key,condition_id text,closed boolean,archived boolean,accepting_orders boolean,outcome_prices text,raw jsonb);
+    update pg_temp.unified_markets set venue_market_id=split_part(id,':',2),status='CLOSED',resolved_outcome='YES',metadata='{"version":"v1"}' where id in ('polymarket:fixture-6','polymarket:fixture-7');
+    update pg_temp.unified_market_tokens t set token_id=b.asset_id from pg_temp.polymarket_asset_bindings b
+       where t.market_id=b.market_id and b.protocol_version='v1' and t.outcome_side=case b.outcome_index when 0 then 'YES' else 'NO' end
+       and t.market_id in ('polymarket:fixture-6','polymarket:fixture-7');
+    insert into pg_temp.polymarket_markets
+      select u.venue_market_id,u.condition_id,true,false,false,'["1","0"]',jsonb_build_object('id',u.venue_market_id,'version','v1','conditionId',u.condition_id,'acceptingOrders',false,'closed',true,
+        'umaResolutionStatus',case when u.venue_market_id='fixture-6' then 'resolved' else 'proposed' end,'umaResolutionStatuses','["resolved"]','outcomePrices','["1","0"]',
+        'clobTokenIds',jsonb_build_array(yt.token_id,nt.token_id))
+      from pg_temp.unified_markets u
+      join pg_temp.unified_market_tokens yt on yt.market_id=u.id and yt.outcome_side='YES'
+      join pg_temp.unified_market_tokens nt on nt.market_id=u.id and nt.outcome_side='NO'
+      where u.venue_market_id is not null;`);
+  const legacyBalances = legacyAssets.map((h) => ({ ...h, size: "1" }));
+  const closedMarks = await loadWalletIntelPolymarketMarks(
+    client,
+    legacyBalances,
+  );
+  const verify = () =>
+    loadWalletIntelV1Payouts(client, legacyBalances, closedMarks);
+  const confirmed = await verify();
+  for (const h of legacyAssets)
+    assert.equal(
+      confirmed.get(positionAssetKey(h.tokenId)),
+      h.assetContext.marketId === "polymarket:fixture-6"
+        ? 1 - h.assetContext.outcomeIndex
+        : null,
+    );
+  const noContext = await loadWalletIntelV1Payouts(
+    client,
+    legacyBalances.map(({ tokenId, size }) => ({ tokenId, size })),
+    closedMarks,
+  );
+  assert.deepEqual([...noContext.values()], [null, null, null, null]);
+  await client.query("savepoint current_prices");
+  await client.query(
+    `update pg_temp.polymarket_markets set outcome_prices='["0.999","0.001"]'`,
+  );
+  assert.deepEqual([...(await verify()).values()], [null, null, null, null]);
+  await client.query("rollback to savepoint current_prices");
+  await client.query(
+    `update pg_temp.polymarket_markets set raw=jsonb_set(raw, '{clobTokenIds}', to_jsonb(raw->>'clobTokenIds'))`,
+  );
+  assert.deepEqual(await verify(), confirmed);
+  await client.query("rollback to savepoint current_prices");
+  await client.query("release savepoint current_prices");
+  const outage = await loadWalletIntelV1Payouts(
+    {
+      query: async () => {
+        throw Error("timeout");
+      },
+    } as unknown as Pick<Pool, "query">,
+    legacyBalances,
+    closedMarks,
+  );
+  assert.deepEqual([...outage.values()], [null, null, null, null]);
+  for (const mismatch of [
+    { umaResolutionStatus: "disputed" },
+    { conditionId: "wrong" },
+    { version: "v2" },
+    { outcomePrices: "[" },
+    { outcomePrices: '["0","1"]' },
+    { outcomePrices: '["0.999","0.001"]' },
+    { clobTokenIds: ["9", "8"] },
+    { clobTokenIds: "[" },
+    { acceptingOrders: true },
+  ]) {
+    await client.query("savepoint evidence_case");
+    await client.query(
+      "update pg_temp.polymarket_markets set raw=raw || $1::jsonb where id='fixture-6'",
+      [JSON.stringify(mismatch)],
+    );
+    assert.deepEqual([...(await verify()).values()], [null, null, null, null]);
+    await client.query("rollback to savepoint evidence_case");
+    await client.query("release savepoint evidence_case");
+  }
+  assert.deepEqual(await verify(), confirmed);
+  const liveHolding = holdings.find(
+    (h) => h.assetContext.marketId === "polymarket:fixture-1",
+  );
+  assert.ok(liveHolding);
+  const toRefresh = await loadWalletIntelRefreshRefs(client, [
+    ...legacyAssets,
+    liveHolding,
+    liveHolding,
+  ]);
+  assert.deepEqual(
+    [...toRefresh.values()].map((item) => item.marketId),
+    ["polymarket:fixture-1"],
+  );
+  assert.equal(
+    (
+      await loadWalletIntelRefreshRefs(
+        client,
+        legacyAssets.map(({ tokenId }) => ({ tokenId })),
+      )
+    ).size,
+    0,
+  );
   const badToken = ids[55000];
   assert.ok(badToken);
   const oldMarket = "polymarket:fixture-27501";
@@ -664,7 +778,11 @@ try {
               owner,
               Array.from(current.tokenContexts).map(([tokenId, context]) => {
                 assert.ok(context);
-                return { tokenId, size: "1", assetContext: context };
+                return {
+                  tokenId,
+                  size: "1",
+                  assetContext: legacyById.get(tokenId) ?? context,
+                };
               }),
             ]),
           ),
@@ -704,9 +822,20 @@ try {
     assert.ok(batchDiagnostics > 100);
     assert.deepEqual(unpricedReasons, {
       "CLOSED:unconfirmed_payout:stale": 2,
+      "CLOSED:v1_payout_unverified": 2,
       "ACTIVE:no_payout:empty": 2,
       "ACTIVE:no_payout:missing_timestamp": 2,
     });
+    const v1Rows = await client.query(
+      "select price::float as mark_price,metadata->>'priceSource' as mark_source from pg_temp.wallet_position_snapshots where snapshot_at=$1 and market_id in ('polymarket:fixture-6','polymarket:fixture-7') order by market_id,outcome_side",
+      [at],
+    );
+    assert.deepEqual(v1Rows.rows, [
+      { mark_price: 0, mark_source: "terminal" },
+      { mark_price: 1, mark_source: "terminal" },
+      { mark_price: null, mark_source: null },
+      { mark_price: null, mark_source: null },
+    ]);
     priorLog(
       "[collector PG16] 55K complete holdings, unrelated wallet refreshed, failed wallet baseline retained/no exit",
     );

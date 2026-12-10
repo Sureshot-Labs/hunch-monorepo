@@ -86,6 +86,9 @@ function marketRawBusinessProjectionSql(alias: string): string {
     'version', ${alias}.raw->'version',
     'positionIds', ${alias}.raw->'positionIds',
     'resolutionStatus', ${alias}.raw->'resolutionStatus',
+    'umaResolutionStatus', ${alias}.raw->'umaResolutionStatus',
+    'closedV1Prices', case when ${alias}.closed and ${alias}.raw->>'version' = 'v1'
+      then ${alias}.raw->'outcomePrices' end,
     'makerBaseFee', ${alias}.raw->'makerBaseFee',
     'takerBaseFee', ${alias}.raw->'takerBaseFee',
     'maker_fee_bps', ${alias}.raw->'maker_fee_bps',

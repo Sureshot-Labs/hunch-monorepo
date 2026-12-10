@@ -96,6 +96,22 @@ export function resolvePolymarketGammaOutcome(
 export function buildPolymarketSourceRepair(
   market: Record<string, unknown>,
 ): PolymarketSourceRepair {
+  // Both repair jobs overlay partial Gamma responses onto older raw data.
+  // Never combine a new positive V1 proof with identity or prices inherited
+  // from that older payload. The SQL removes the prior status before merging.
+  const raw = { ...market };
+  if (
+    raw.umaResolutionStatus === "resolved" &&
+    raw.version !== "v2" &&
+    (raw.version !== "v1" ||
+      raw.id == null ||
+      raw.conditionId == null ||
+      raw.closed !== true ||
+      raw.acceptingOrders !== false ||
+      raw.clobTokenIds == null ||
+      raw.outcomePrices == null)
+  )
+    delete raw.umaResolutionStatus;
   return {
     accepting_orders: boolValue(market, [
       "acceptingOrders",
@@ -105,7 +121,7 @@ export function buildPolymarketSourceRepair(
     archived: boolValue(market, ["archived"]),
     closed: boolValue(market, ["closed"]),
     outcome_prices: polymarketOutcomePricesValue(market),
-    raw: market,
+    raw,
     resolution_source: stringValue(
       market.resolutionSource ?? market.resolution_source,
     ),
