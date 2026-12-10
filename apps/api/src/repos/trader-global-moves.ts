@@ -37,6 +37,8 @@ export const MOVE_OWNERS_SQL = `SELECT w.id::text AS wallet,w.address,
 
 // One indexed range per requested wallet/market/side plus its opening observation.
 // Do not filter out synthetic zeroes here: they invalidate continuity.
+// Keep the time bounds on the full market/side suffix. A bare timestamp
+// range can walk every position of the wallet once per requested side.
 export const MOVE_BALANCES_SQL = `WITH pairs AS MATERIALIZED (
  SELECT p.w,p.m,sd.side_code FROM jsonb_to_recordset($1::jsonb) AS p(w uuid,m text)
  CROSS JOIN (VALUES ('YES'),('NO')) AS sd(side_code))
@@ -48,7 +50,9 @@ export const MOVE_BALANCES_SQL = `WITH pairs AS MATERIALIZED (
  AND s.venue='polymarket' AND s.outcome_side=p.side_code AND s.snapshot_at<=$2::timestamptz ORDER BY s.snapshot_at DESC LIMIT 1)
  UNION ALL
  (SELECT s.snapshot_at,s.shares,s.metadata FROM wallet_position_snapshots s WHERE s.wallet_id=p.w AND s.market_id=p.m
- AND s.venue='polymarket' AND s.outcome_side=p.side_code AND s.snapshot_at>$2::timestamptz AND s.snapshot_at<=$3::timestamptz OFFSET 0)
+ AND s.venue='polymarket' AND s.outcome_side=p.side_code
+ AND (s.market_id,s.outcome_side,s.snapshot_at) > (p.m,p.side_code,$2::timestamptz)
+ AND (s.market_id,s.outcome_side,s.snapshot_at) <= (p.m,p.side_code,$3::timestamptz) OFFSET 0)
  ) b ORDER BY p.w,p.m,b.snapshot_at,p.side_code`;
 export type Delta = {
   wallet: string;
@@ -84,9 +88,9 @@ export class GlobalMoveRepository {
   constructor(private pool: Pick<Pool, "connect">) {}
   deltas(lo: number, hi: number, end: number) {
     return discoveryReadOnly(this.pool, async (c) => {
-      // The generic estimate can walk the market/time B-tree for seconds.
-      // Let PG see this exact 3h BRIN range, only for this read transaction.
-      await c.query("SET LOCAL plan_cache_mode = force_custom_plan");
+      // Even custom plans sometimes walk the entire market-first B-tree.
+      // Prefer a bitmap scan of the occurred_at BRIN for this 3h read only.
+      await c.query("SET LOCAL enable_indexscan = off");
       return (
         await c.query<Delta>(MOVE_DAY_SQL, [
           new Date(lo * 1000),

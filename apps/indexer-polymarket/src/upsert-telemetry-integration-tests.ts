@@ -605,6 +605,46 @@ async function main(): Promise<void> {
       blocker.release();
     }
 
+    // A changed (or withdrawn) current UMA status is not raw noise.
+    // Closed V1 proof must recover even if the historical list never changes.
+    const closedMarket = PolymarketMarket.parse({
+      ...market,
+      version: "v1",
+      closed: true,
+      acceptingOrders: false,
+      umaResolutionStatuses: '["resolved"]',
+      outcomePrices: '["1","0"]',
+      umaResolutionStatus: "resolved",
+    });
+    await upsertSourceMarket(closedMarket);
+    for (const [status, prices] of [
+      ["disputed", '["1","0"]'],
+      [undefined, '["1","0"]'],
+      ["resolved", '["1","0"]'],
+      ["resolved", '["0.999","0.001"]'],
+      ["resolved", '["1","0"]'],
+    ] as const) {
+      const updated = await upsertSourceMarket({
+        ...closedMarket,
+        umaResolutionStatus: status,
+        outcomePrices: prices,
+      });
+      assert.equal(updated.changedRows, 1);
+      const proof = await pool.query(
+        `select raw->>'umaResolutionStatus' as uma_status,
+                raw->>'outcomePrices' as raw_prices, outcome_prices
+         from polymarket_markets where id=$1`,
+        [sourceMarketId],
+      );
+      assert.deepEqual(proof.rows, [
+        {
+          uma_status: status ?? null,
+          raw_prices: prices,
+          outcome_prices: prices,
+        },
+      ]);
+    }
+
     const { rows } = await pool.query<{
       source_event_count: number;
       source_market_count: number;

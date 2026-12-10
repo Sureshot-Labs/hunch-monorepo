@@ -135,6 +135,37 @@ try {
     "update wallet_activity_events set delta_shares=1000,price=0.499999999999 where id=md5('global')::uuid",
   );
   assert.deepEqual(await allMoves.deltas(end - 3600, end, end), []);
+  // Inclusive opening, exclusive lower range, inclusive upper range.
+  // Synthetic zero and opposite-side snapshots must both survive.
+  await pool.query(`insert into wallet_position_snapshots(wallet_id,venue,market_id,outcome_side,snapshot_at,shares,metadata) values
+    (md5('1')::uuid,'polymarket','bounds','YES','2026-11-12T10:59Z',1,'{}'),
+    (md5('1')::uuid,'polymarket','bounds','YES','2026-11-12T11:00Z',2,'{}'),
+    (md5('1')::uuid,'polymarket','bounds','NO','2026-11-12T11:30Z',3,'{}'),
+    (md5('1')::uuid,'polymarket','bounds','YES','2026-11-12T12:00Z',0,'{"source":"synthetic"}'),
+    (md5('1')::uuid,'polymarket','bounds','NO','2026-11-12T12:01Z',4,'{}'),
+    (md5('2')::uuid,'polymarket','bounds','YES','2026-11-12T11:30Z',5,'{}'),
+    (md5('1')::uuid,'limitless','bounds','YES','2026-11-12T11:30Z',6,'{}')`);
+  const bounded = await allMoves.balances(
+    [
+      { w: owner(1).id, m: "bounds" },
+      { w: owner(1).id, m: "absent" },
+    ],
+    end - 3600,
+    end,
+  );
+  assert.deepEqual(
+    bounded.map((r) => [r.side, r.shares]),
+    [
+      ["YES", "2"],
+      ["NO", "3"],
+      ["YES", "0"],
+    ],
+  );
+  assert.equal(bounded.at(-1)?.observed, false);
+  assert.equal(
+    (await pool.query("show enable_indexscan")).rows[0].enable_indexscan,
+    "on",
+  );
   const inventory = await allMoves.balances(
     [{ w: owner(1).id, m: "global" }],
     end - 3600,

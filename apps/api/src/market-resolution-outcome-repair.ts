@@ -772,7 +772,7 @@ async function runSourceUpdate(client: PoolClient): Promise<CountRow[]> {
           accepting_orders = coalesce(r.polymarket_source_accepting_orders, pm.accepting_orders),
           resolution_source = coalesce(r.polymarket_source_resolution_source, pm.resolution_source),
           resolved_by = coalesce(r.polymarket_source_resolved_by, pm.resolved_by),
-          raw = coalesce(pm.raw, '{}'::jsonb) || jsonb_strip_nulls(r.polymarket_source_raw),
+          raw = (coalesce(pm.raw, '{}'::jsonb) - 'umaResolutionStatus') || jsonb_strip_nulls(r.polymarket_source_raw),
           updated_at_db = now()
       from tmp_market_resolution_outcome_repair r
       where r.venue = 'polymarket'
@@ -786,7 +786,7 @@ async function runSourceUpdate(client: PoolClient): Promise<CountRow[]> {
           or pm.accepting_orders is distinct from coalesce(r.polymarket_source_accepting_orders, pm.accepting_orders)
           or pm.resolution_source is distinct from coalesce(r.polymarket_source_resolution_source, pm.resolution_source)
           or pm.resolved_by is distinct from coalesce(r.polymarket_source_resolved_by, pm.resolved_by)
-          or pm.raw is distinct from (coalesce(pm.raw, '{}'::jsonb) || jsonb_strip_nulls(r.polymarket_source_raw))
+          or pm.raw is distinct from ((coalesce(pm.raw, '{}'::jsonb) - 'umaResolutionStatus') || jsonb_strip_nulls(r.polymarket_source_raw))
         )
     `,
   );
