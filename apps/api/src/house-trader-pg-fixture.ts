@@ -43,6 +43,7 @@ import { recordHouseModelUsage } from "./services/house-trader-ai-usage.js";
 import {
   addHouseChats,
   deliverHouseJournal,
+  houseNoticeFactsSql,
   listHouseChats,
 } from "./services/house-trader-telegram.js";
 import {
@@ -939,6 +940,28 @@ try {
     null,
   );
   await db.query(await migration("0310_house_trader_telegram.sql"));
+  await db.query("create table unified_events(id text primary key,title text)");
+  await db.query("insert into unified_events values ('event:1','G2 vs NIP')");
+  await db.query("alter table unified_markets add column outcomes text");
+  await db.query(
+    `update unified_markets set title='Match Winner',outcomes='["G2","NIP"]' where id='polymarket:1'`,
+  );
+  await db.query(
+    `update ai_notes set title='Signal from the original match',metrics=metrics || $2::jsonb where id=$1`,
+    [
+      firstNote,
+      {
+        telegramMarketIdentityV1: {
+          version: 1,
+          venue: "polymarket",
+          marketId: "polymarket:1",
+          selectedSide: "YES",
+          selectedSideLabel: "G2",
+          eventTitle: "Counter-Strike: G2 vs NIP",
+        },
+      },
+    ],
+  );
   const chat = { id: "-100012345", title: "Fixture ops", type: "supergroup" };
   assert.equal((await listHouseChats(db)).rowCount, 0);
   assert.equal(await addHouseChats(db, [chat, chat]), true);
@@ -949,8 +972,12 @@ try {
   );
   const newAction = (
     await db.query(
-      "insert into house_trader_actions(account_user_id,action_key,kind,state,revision) values($1,'tg-test','buy','queued',1) returning id",
-      [user],
+      `insert into house_trader_actions(account_user_id,action_key,kind,state,revision,market_id,event_id,token_id,outcome,request)
+       values($1,'tg-test','buy','queued',1,'polymarket:1','event:1','100','YES',$2) returning id`,
+      [
+        user,
+        { noteId: firstNote, generation: frozen.socialInstrumentV1.generation },
+      ],
     )
   ).rows[0].id;
   await db.query(
@@ -1022,18 +1049,38 @@ try {
     deliverHouseJournal(db, sender),
   ]);
   assert.equal(notices.length, 1);
-  assert.match(notices[0], /charged \$0\.000125/);
-  assert.match(notices[0], /strategy · saved/);
+  assert.doesNotMatch(notices[0], /Bought|working|AI |reserved/);
+  assert.match(notices[0], /Strategy saved/);
+  await db.query(
+    "update house_trader_actions set state='submitting' where id=$1",
+    [newAction],
+  );
+  await deliverHouseJournal(db, sender);
+  assert.equal(
+    notices.length,
+    1,
+    "internal transitions alone must not trigger a report",
+  );
+  assert.equal(
+    (await db.query("select journal_id from house_telegram_events")).rowCount,
+    0,
+  );
   await db.query(
     "update house_trader_actions set state='filled',result=result || jsonb_build_object('cashDeltaRaw','-1000001','fillSharesRaw','2000000') where id=$1",
     [newAction],
   );
   await deliverHouseJournal(db, {
-    sendMessage: async () => ({
-      ok: false,
-      error: "ambiguous",
-      message: "lost reply",
-    }),
+    sendMessage: async (message) => {
+      assert.match(message.text, /Bought · G2.*\nCounter-Strike: G2 vs NIP/);
+      assert.match(message.text, /Signal: Signal from the original match/);
+      assert.match(message.text, /AI cost: <\$0\.01/);
+      assert.equal(message.entities?.[0].type, "bold");
+      return {
+        ok: false,
+        error: "ambiguous",
+        message: "lost reply",
+      };
+    },
   });
   assert.equal((await listHouseChats(db)).rows[0].uncertain_count, 1);
   await db.query(
@@ -1057,6 +1104,34 @@ try {
     "update house_telegram_events set recorded_at=now()-interval '3 days'",
   );
   await deliverHouseJournal(db, null, true);
+  assert.equal(
+    (await db.query("select journal_id from house_telegram_events")).rowCount,
+    0,
+  );
+  const redeemed = (
+    await db.query(
+      `insert into house_trader_actions(account_user_id,action_key,kind,state,revision,market_id,event_id,token_id,outcome,request,result)
+    values($1,'tg-redeem','redeem','done',1,'polymarket:1','event:1','100','YES',$2,'{"cashDeltaRaw":"2000000","fillSharesRaw":"2000000"}') returning id`,
+      [user, { positionId: newAction }],
+    )
+  ).rows[0].id;
+  const noticePlan = await readPlan(houseNoticeFactsSql, [
+    [newAction, redeemed],
+  ]);
+  console.info("PG16 Telegram lookup", noticePlan);
+  assert.equal(noticePlan.returned, 2);
+  assert.ok(noticePlan.indexes.includes("house_trader_actions_pkey"));
+  await db.query(
+    `insert into house_trader_actions(account_user_id,action_key,kind,state,revision,market_id,event_id,token_id,outcome,reason,request)
+    select $1,'tg-skip-'||n,'buy','skipped',1,'polymarket:1','event:1','101','NO','price','{"noteId":"bad"}' from generate_series(1,9) as seq(n)`,
+    [user],
+  );
+  await deliverHouseJournal(db, sender);
+  await deliverHouseJournal(db, sender);
+  assert.equal(notices.length, 3);
+  assert.match(notices[1], /Settled · G2.*\nCounter-Strike: G2 vs NIP/);
+  assert.match(notices[1], /Realized P&L: \+1.00 pUSD/);
+  assert.equal(notices.join("\n").match(/Skipped · NIP/g)?.length, 9);
   assert.equal(
     (await db.query("select journal_id from house_telegram_events")).rowCount,
     0,
