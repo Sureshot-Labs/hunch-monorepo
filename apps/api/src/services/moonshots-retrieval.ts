@@ -1,3 +1,4 @@
+import { evidenceDateIssue } from "../lib/map-evidence-date.js";
 import { createHash } from "node:crypto";
 import {
   embeddingCachePrefix,
@@ -299,7 +300,22 @@ function sourceFact(raw: string | null, now: number) {
     url: d.sourceUrl,
     publishedAt: new Date(at).toISOString(),
   });
-  return fact.success ? (cleanFacts([fact.data], now)[0] ?? null) : null;
+  if (
+    !fact.success ||
+    evidenceDateIssue(
+      {
+        ...fact.data,
+        sourceUrl: fact.data.url,
+        providerPublishedAt:
+          typeof d.providerPublishedAt === "string"
+            ? d.providerPublishedAt
+            : null,
+      },
+      now,
+    )
+  )
+    return null;
+  return cleanFacts([fact.data], now)[0] ?? null;
 }
 function currentRevision(raw: string | null | undefined, id: string) {
   return raw == null || json(raw).id === id;

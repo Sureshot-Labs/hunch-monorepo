@@ -2626,6 +2626,73 @@ for (const [dry, calls, expected] of [
     );
   assert.equal(make().status, expected ? "checking" : "no_qualifying_picks");
 }
+{
+  const bad = {
+    headline: "Donald Trump Is Time Magazine’s Person of the Year",
+    sourceUrl: "https://news.example.com/old",
+    assignedNodeId: "tech",
+    confirmation: "confirmed",
+    publishedAt: iso(now - 1000),
+    summary:
+      "TIME named Donald Trump Person of the Year for " +
+      new Date(now - 1000).getUTCFullYear() +
+      ".",
+  };
+  const clean = {
+    ...bad,
+    headline: "Company launches a new product",
+    summary: "It is available now.",
+    sourceUrl: "https://news.example.com/fresh",
+  };
+  const note = {
+    headline: bad.headline,
+    confirmation: "confirmed",
+    published_at: bad.publishedAt,
+    source_url: bad.sourceUrl + "#test",
+  };
+  const src = await trendSources(
+    {
+      get: async (k) =>
+        k.endsWith(":latest")
+          ? "r"
+          : JSON.stringify({
+              run: { runId: "r" },
+              generatedAt: iso(now),
+              config: { dryRun: false },
+              evidence: [bad, clean],
+            }),
+      mGet: async () => [null],
+    },
+    {
+      query: async () => [
+        {
+          event_id: "polymarket:123",
+          refs: [
+            note,
+            { ...note, source_url: "https://news.example.com/archived" },
+            { ...note, source_url: clean.sourceUrl },
+            {
+              ...note,
+              source_url: "https://news.example.com/new-note",
+              headline: "Congress votes on a new bill",
+              summary: "Lawmakers approved the measure.",
+            },
+          ],
+        },
+      ],
+    },
+    now,
+  );
+  assert.deepEqual(src.rawFacts.map((f) => f.url).sort(), [
+    clean.sourceUrl,
+    "https://news.example.com/new-note",
+  ]);
+  assert.equal(
+    src.events.get("polymarket:123")?.find((f) => f.url === clean.sourceUrl)
+      ?.summary,
+    clean.summary,
+  );
+}
 const listingSrc: Sources = {
   run: "r",
   at: now,

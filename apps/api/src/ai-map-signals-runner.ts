@@ -1,3 +1,4 @@
+import { RENEW_MAP_SIGNAL_LEASE } from "./lib/map-signal-lease.js";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -125,6 +126,8 @@ const signalsReportSignalSchema = z
       .array(
         z.object({
           evidenceId: z.string().min(1),
+          summary: z.string().optional(),
+          providerPublishedAt: z.string().nullable().optional(),
           headline: z.string().min(1),
           sourceUrl: z.string().min(1),
           sourceDomain: z.string().min(1),
@@ -368,6 +371,8 @@ function buildModelEvidenceRefs(
   refs: SignalsReportSignal["evidenceRefs"],
 ): Array<{
   evidence_id: string;
+  summary: string;
+  providerPublishedAt: string | null;
   headline: string | null;
   source_url: string | null;
   source_domain: string | null;
@@ -378,6 +383,8 @@ function buildModelEvidenceRefs(
     .slice(0, 6)
     .map((ref) => ({
       evidence_id: normalizeText(ref.evidenceId, 160),
+      summary: normalizeText(ref.summary, 750),
+      providerPublishedAt: ref.providerPublishedAt ?? null,
       headline: normalizeText(ref.headline, 240) || null,
       source_url: normalizeText(ref.sourceUrl, 1024) || null,
       source_domain: normalizeText(ref.sourceDomain, 120) || null,
@@ -770,8 +777,11 @@ async function setStatus(
   const cleaned = Object.fromEntries(
     Object.entries(payload).map(([key, value]) => [key, value ?? ""]),
   );
-  await redis.hSet(STATUS_KEY, cleaned);
-  await redis.expire(STATUS_KEY, ttlSec);
+  await redis
+    .multi()
+    .hSet(STATUS_KEY, cleaned)
+    .expire(STATUS_KEY, ttlSec)
+    .exec();
 }
 
 async function setRunStatus(
@@ -784,8 +794,7 @@ async function setRunStatus(
   const cleaned = Object.fromEntries(
     Object.entries(payload).map(([key, value]) => [key, value ?? ""]),
   );
-  await redis.hSet(key, cleaned);
-  await redis.expire(key, ttlSec);
+  await redis.multi().hSet(key, cleaned).expire(key, ttlSec).exec();
 }
 
 function installSignalHandlers(
@@ -912,7 +921,18 @@ async function main() {
         }
         return;
       }
-      await redis.expire(LOCK_KEY, config.lockTtlSec);
+      // A killed process cannot run signal handlers. Expire only this owner's
+      // running status with its lease, never shorten a completed/newer run.
+      await redis.eval(RENEW_MAP_SIGNAL_LEASE, {
+        keys: [
+          LOCK_KEY,
+          STATUS_KEY,
+          ...(activeMapRunIdForSignal
+            ? [signalsRunStatusKey(activeMapRunIdForSignal)]
+            : []),
+        ],
+        arguments: [lockValue, String(config.lockTtlSec)],
+      });
     } catch {
       // best effort
     } finally {
@@ -1233,7 +1253,7 @@ async function main() {
       });
     }
 
-    await setStatus(redis, config.statusTtlSec, {
+    await setStatus(redis, config.lockTtlSec, {
       state: "running",
       reason: "started",
       runnerRunId,
@@ -1242,7 +1262,7 @@ async function main() {
       inputDigest,
       at: new Date(nowMs).toISOString(),
     });
-    await setRunStatus(redis, activeMapRunIdForSignal, config.statusTtlSec, {
+    await setRunStatus(redis, activeMapRunIdForSignal, config.lockTtlSec, {
       state: "running",
       reason: "started",
       runnerRunId,

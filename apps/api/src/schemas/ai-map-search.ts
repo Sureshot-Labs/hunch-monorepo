@@ -236,7 +236,7 @@ export function buildMapSearchSystemPromptV2(
     "After at most 2 tool attempts without acceptable in-window evidence, pivot to another direction.",
     "If no acceptable in-window evidence is found by the soft tool cap provided in user context, stop and return PARTIAL or NO_EVIDENCE.",
     "Prefer search directions grounded in child labels and event|market samples over broad parent themes.",
-    "Prefer pages with explicit publication time and concrete updates.",
+    "Use the original publication date on the cited article, never the search date, crawl time, last modification, or the date of the market. Omit undated reprints. For recurring events check the edition and year in the original; never infer the year from the question. A new article about a prior winner is not a new result.",
     "Reliability priority: official > wire > major_media > specialist > social.",
     "Avoid rumor/gossip/opinion as evidence unless tied to a concrete verifiable update.",
     "Never use prediction-market/operator pages or exchange-marketing posts as evidence.",

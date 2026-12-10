@@ -1,3 +1,7 @@
+import {
+  sweepExpiredPages,
+  type RetentionTable,
+} from "./services/wallet-intel-retention.js";
 import { performance } from "node:perf_hooks";
 import { readFileSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -42,7 +46,7 @@ import {
 } from "./services/wallet-intel-repair.js";
 import { WALLET_INTEL_WHALE_MARKETS_SQL } from "./services/wallet-intel-whale-selection.js";
 import { env } from "./env.js";
-import { getRedis } from "./redis.js";
+import { getRedis, getDedicatedRedis, discardDedicatedRedis } from "./redis.js";
 import { fetchMarketHolderDataBatch } from "./services/holders-core.js";
 import { isRecord } from "./lib/type-guards.js";
 import { limitlessRequest } from "./services/limitless-client.js";
@@ -99,7 +103,10 @@ import {
   buildSnapshotDeltaTrackableActivitySql,
   buildWalletIntelTrackableMarketSql,
 } from "./services/wallet-intel-market-eligibility.js";
-import { loadWalletOpenPositionStatsMap } from "./services/wallet-open-position-stats.js";
+import {
+  loadWalletOpenPositionStatsMap,
+  type OpenPositionSnapshotRow,
+} from "./services/wallet-open-position-stats.js";
 import {
   createWalletIntelRetryTelemetry,
   type WalletIntelRetryTelemetry,
@@ -855,17 +862,6 @@ export function applyWalletIntelRefreshCliArgs(
   };
 }
 
-const WALLET_INTEL_CLEANUP_DELETE_BATCH_SIZE = 25_000;
-
-type WalletIntelCleanupTarget = {
-  table:
-    | "wallet_position_snapshots"
-    | "wallet_activity_events"
-    | "wallet_activity_hourly"
-    | "wallet_metrics_snapshots";
-  timestampColumn: "snapshot_at" | "occurred_at" | "hour_bucket" | "as_of";
-};
-
 function parseOptionalArgInt(prefix: string): number | undefined {
   const arg = process.argv.find((entry) => entry.startsWith(prefix));
   if (!arg) return undefined;
@@ -1397,91 +1393,95 @@ function retentionCutoff(now: Date, days: number): Date {
   return new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
 }
 
-async function deleteOldWalletIntelRowsInBatches(
-  client: Queryable,
-  target: WalletIntelCleanupTarget,
-  cutoff: Date,
-): Promise<number> {
-  let total = 0;
-  for (;;) {
-    const result = await client.query(
-      `
-        with doomed as (
-          select ctid
-          from ${target.table}
-          where ${target.timestampColumn} < $1
-          limit $2
-        )
-        delete from ${target.table} target_rows
-        using doomed
-        where target_rows.ctid = doomed.ctid
-      `,
-      [cutoff, WALLET_INTEL_CLEANUP_DELETE_BATCH_SIZE],
-    );
-    const deleted = result.rowCount ?? 0;
-    total += deleted;
-    if (deleted < WALLET_INTEL_CLEANUP_DELETE_BATCH_SIZE) return total;
-  }
+async function progressStore() {
+  const name = "intel-refresh-progress";
+  const redis = await getDedicatedRedis(name, {
+    connectDeadlineMs: 1000,
+  }).catch(() => null);
+  if (!redis) return null;
+  let disabled = false;
+  const use = async <T>(action: () => Promise<T>) => {
+    if (disabled) throw Error("intel_progress_unavailable");
+    try {
+      return await withWalletIntelDeadline("progress", 1000, action);
+    } catch (error) {
+      disabled = true;
+      discardDedicatedRedis(name, redis);
+      throw error;
+    }
+  };
+  return {
+    get: (key: string) => use(() => redis.get(key)),
+    del: (key: string) => use(() => redis.del(key)),
+    set: (key: string, value: string, options?: { EX: number }) =>
+      use(() => redis.set(key, value, options)),
+  };
 }
 
-async function cleanupWalletIntel(
-  config: RetentionConfig,
-  now: Date,
-): Promise<{ snapshots: number; activity: number; metrics: number }> {
+async function cleanupWalletIntel(config: RetentionConfig, now: Date) {
   const client = await pool.connect();
+  const totals = { snapshots: 0, activity: 0, metrics: 0 };
   try {
-    let snapshots = 0;
-    let activity = 0;
-    let metrics = 0;
-
-    if (config.snapshotsDays) {
-      const cutoff = retentionCutoff(now, config.snapshotsDays);
-      snapshots = await deleteOldWalletIntelRowsInBatches(
-        client,
-        {
-          table: "wallet_position_snapshots",
-          timestampColumn: "snapshot_at",
-        },
-        cutoff,
+    const progress = config.cleanupOnly ? null : await progressStore();
+    if (progress)
+      await client.query(
+        "SET statement_timeout = '15s'; SET lock_timeout = '2s'",
       );
+    if (!config.cleanupOnly && !progress) {
+      console.warn(
+        "[wallets:intel:refresh] cleanup deferred: cursor store unavailable",
+      );
+      return totals;
     }
-
-    if (config.activityDays) {
-      const cutoff = retentionCutoff(now, config.activityDays);
-      activity = await deleteOldWalletIntelRowsInBatches(
-        client,
-        {
-          table: "wallet_activity_events",
-          timestampColumn: "occurred_at",
-        },
-        cutoff,
-      );
-
-      await deleteOldWalletIntelRowsInBatches(
-        client,
-        {
-          table: "wallet_activity_hourly",
-          timestampColumn: "hour_bucket",
-        },
-        cutoff,
-      );
-    }
-
-    if (config.metricsDays) {
-      const cutoff = retentionCutoff(now, config.metricsDays);
-      metrics = await deleteOldWalletIntelRowsInBatches(
-        client,
-        {
-          table: "wallet_metrics_snapshots",
-          timestampColumn: "as_of",
-        },
-        cutoff,
-      );
-    }
-
-    return { snapshots, activity, metrics };
+    // Give each table its own slice so a slow snapshot sweep cannot starve
+    // activity/metrics. Do not retain the main refresh lease past the next slot.
+    const deadline = config.cleanupOnly
+      ? Infinity
+      : now.getTime() + 54 * 60_000;
+    const sweep = async (
+      table: RetentionTable,
+      days: number | null,
+      share: number,
+    ) => {
+      if (!days || Date.now() >= deadline) return 0;
+      const stopAt = Math.min(deadline, Date.now() + share);
+      try {
+        return await sweepExpiredPages(
+          client,
+          table,
+          retentionCutoff(now, days),
+          progress,
+          config.cleanupOnly ? Infinity : stopAt,
+        );
+      } catch (error) {
+        if (config.cleanupOnly) throw error;
+        console.warn("[wallets:intel:refresh] retention deferred", {
+          table,
+          reason: error instanceof Error ? error.name : "unknown",
+        });
+        return 0;
+      }
+    };
+    totals.activity = await sweep(
+      "wallet_activity_events",
+      config.activityDays,
+      10_000,
+    );
+    await sweep("wallet_activity_hourly", config.activityDays, 10_000);
+    totals.metrics = await sweep(
+      "wallet_metrics_snapshots",
+      config.metricsDays,
+      20_000,
+    );
+    totals.snapshots = await sweep(
+      "wallet_position_snapshots",
+      config.snapshotsDays,
+      120_000,
+    );
+    return totals;
   } finally {
-    client.release();
+    // Do not leak housekeeping timeouts into subsequent users of the pool.
+    client.release(true);
   }
 }
 
@@ -1634,24 +1634,24 @@ async function upsertWalletPositionSnapshot(
   return true;
 }
 
-async function clearSelectedMarketHolderSnapshots(
+export async function clearSelectedMarketHolderSnapshots(
   client: Queryable,
   inputs: {
-    marketIds: string[];
+    markets: { id: string; venue: string }[];
     snapshotAt: Date;
   },
 ): Promise<number> {
-  const marketIds = Array.from(new Set(inputs.marketIds));
+  const marketIds = inputs.markets.map((row) => row.id);
   if (marketIds.length === 0) return 0;
 
   const { rowCount } = await client.query(
     `
-      delete from wallet_position_snapshots
-      where snapshot_at = $1
-        and market_id = any($2::text[])
-        and coalesce(metadata->>'source', '') in ('polymarket', 'alchemy', 'solana')
+      delete from wallet_position_snapshots w
+      using unnest($2::text[], $3::text[]) as picked(market_id,venue)
+      where w.snapshot_at = $1 and w.venue=picked.venue and w.market_id=picked.market_id
+        and coalesce(w.metadata->>'source', '') in ('polymarket', 'alchemy', 'solana')
     `,
-    [inputs.snapshotAt, marketIds],
+    [inputs.snapshotAt, marketIds, inputs.markets.map((row) => row.venue)],
   );
   return rowCount ?? 0;
 }
@@ -3965,6 +3965,8 @@ async function refreshTouchedWalletArtifacts(
       refreshWalletPositionExposure(client, {
         walletIds: aggregateWalletIds,
         asOf: inputs.snapshotAt,
+        resumeScheduled:
+          inputs.includeGlobalWhales !== false && !parseBackfillSnapshots(),
       }),
   );
   await runWalletIntelArtifactStage(
@@ -5530,19 +5532,45 @@ export async function refreshWalletPositionExposure(
   inputs: {
     walletIds: string[];
     asOf: Date;
+    resumeScheduled?: boolean;
   },
 ) {
   const walletIds = Array.from(new Set(inputs.walletIds));
   if (walletIds.length === 0) return;
-
+  // The global refresh already owns the advisory lock. Resume on the current
+  // data, never reapply an old generation or widen explicit repairs.
+  let progress = inputs.resumeScheduled ? await progressStore() : null;
+  const key = "wallet-intel:position-exposure:v1:after";
+  if (progress) {
+    walletIds.sort();
+    const last = await progress.get(key).catch(() => null);
+    if (last) {
+      const next = walletIds.findIndex((id) => id > last);
+      // Complete the unfinished tail; the next scheduled sweep starts fresh.
+      if (next > 0) walletIds.splice(0, next);
+      console.log("[wallets:intel:refresh] exposure resumed", {
+        next,
+        total: walletIds.length,
+      });
+    }
+  }
+  let completed = 0;
   for (const chunk of chunkArray(
     walletIds,
     WALLET_POSITION_EXPOSURE_CHUNK_SIZE,
   )) {
+    // Reuse the same observation for stats and exposure. Keep decimals and
+    // snapshot timestamps as Postgres text until the final numeric rollup.
+    let snapshotRows: OpenPositionSnapshotRow[] = [];
     const openPositionStats = await loadWalletOpenPositionStatsMap(
       client,
       chunk,
-      { asOf: inputs.asOf },
+      {
+        asOf: inputs.asOf,
+        onSnapshot: (rows) => {
+          snapshotRows = rows;
+        },
+      },
     );
     const openPositionStatsPayload = chunk.map((walletId) => {
       const stats = openPositionStats.get(walletId);
@@ -5584,59 +5612,15 @@ export async function refreshWalletPositionExposure(
           avg_open_entry_approx boolean
         )
       ),
-      latest as (
-        select
-          input.wallet_id,
-          latest_snapshot.venue,
-          latest_snapshot.snapshot_at
-        from wallet_set input
-        join lateral (
-          select distinct on (ws.venue)
-            ws.venue,
-            ws.snapshot_at
-          from wallet_position_snapshots ws
-          where ws.wallet_id = input.wallet_id
-            and ws.snapshot_at <= $2::timestamptz
-          order by ws.venue, ws.snapshot_at desc
-        ) latest_snapshot on true
-      ),
       latest_rows as (
-        select
-          ws.wallet_id,
-          ws.venue,
-          ws.market_id,
-          case
-            when ws.outcome_side in ('YES', 'NO') then ws.outcome_side
-            else '__OTHER__'
-          end as outcome_side,
-          greatest(coalesce(ws.shares, 0), 0) as shares,
-          greatest(
-            coalesce(
-              ws.size_usd,
-              abs(coalesce(ws.shares, 0) * coalesce(ws.price, 0)),
-              0
-            ),
-            0
-          ) as leg_notional_usd,
-          case
-            when ws.price is null then null
-            when ws.price < 0 then 0::numeric
-            when ws.price > 1 then least(1::numeric, ws.price / 100::numeric)
-            else least(1::numeric, ws.price)
-          end as price,
-          ws.snapshot_at
-        from wallet_position_snapshots ws
-        join latest l
-          on l.wallet_id = ws.wallet_id
-         and l.venue = ws.venue
-         and l.snapshot_at = ws.snapshot_at
-        join unified_markets m on m.id = ws.market_id
-        left join unified_events e on e.id = m.event_id
-        where ${buildWalletIntelTrackableMarketSql({
-          marketAlias: "m",
-          eventAlias: "e",
-          asOfSql: "$2::timestamptz",
-        })}
+        select r.wallet_id, r.venue, r.market_id,
+               coalesce(r.outcome_side,'__OTHER__') as outcome_side,
+               r.shares, r.size_usd as leg_notional_usd,
+               r.observed_price as price, r.snapshot_at
+        from jsonb_to_recordset($4::jsonb) as r(
+          wallet_id uuid, venue text, market_id text, outcome_side text,
+          shares numeric, size_usd numeric, observed_price numeric, snapshot_at timestamptz
+        )
       ),
       market_rollup as (
         select
@@ -5757,8 +5741,28 @@ export async function refreshWalletPositionExposure(
         as_of = excluded.as_of,
         updated_at = now()
     `,
-      [chunk, inputs.asOf, JSON.stringify(openPositionStatsPayload)],
+      [
+        chunk,
+        inputs.asOf,
+        JSON.stringify(openPositionStatsPayload),
+        JSON.stringify(snapshotRows),
+      ],
     );
+    completed += chunk.length;
+    if (progress) {
+      try {
+        if (completed === walletIds.length) await progress.del(key);
+        else {
+          const lastWallet = chunk.at(-1);
+          if (lastWallet) await progress.set(key, lastWallet, { EX: 86400 });
+        }
+      } catch {
+        progress = null;
+        console.warn(
+          "[wallets:intel:refresh] exposure cursor store unavailable",
+        );
+      }
+    }
   }
 }
 
@@ -7890,7 +7894,7 @@ async function runSnapshot(
     const clearedHolderSnapshots = await clearSelectedMarketHolderSnapshots(
       client,
       {
-        marketIds: selectedMarketIds,
+        markets: marketRows,
         snapshotAt,
       },
     );

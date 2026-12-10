@@ -1,0 +1,21 @@
+# Separate project: production compose stop/rm --remove-orphans must never
+# select a running job. No service ports or "api" alias on this network.
+services:
+  intel:
+    image: ${HUNCH_INTEL_JOB_IMAGE:?missing running API image}
+    init: true
+    restart: "no"
+    networks:
+      - data
+    env_file:
+      - /opt/hunch/.env
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      HUNCH_SECRET_BUNDLES: ${HUNCH_SECRET_BUNDLES_API:-aws-sm:/hunch/prod/shared,aws-sm:/hunch/prod/api,aws-sm:/hunch/prod/polymarket-builder,aws-sm:/hunch/prod/rewards,aws-sm:/hunch/prod/ai,aws-sm:/hunch/prod/ops}${HUNCH_SECRET_BUNDLES_CONTENT_SUFFIX:-}
+    volumes:
+      - /opt/hunch/.env:/app/.env:ro
+
+networks:
+  data:
+    external: true
+    name: hunch-monorepo_hunch-net

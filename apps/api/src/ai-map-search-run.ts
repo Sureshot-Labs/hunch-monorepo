@@ -1,4 +1,5 @@
 import { writeFile } from "fs/promises";
+import { citationDates, evidenceDateIssue } from "./lib/map-evidence-date.js";
 import {
   embeddingKey,
   embeddingCachePrefix,
@@ -185,6 +186,7 @@ type RouteCandidate = {
 };
 
 type MapEvidence = {
+  providerPublishedAt?: string | null;
   id: string;
   headline: string;
   summary: string;
@@ -218,6 +220,7 @@ type MapEvidence = {
 };
 
 type EvidencePreview = {
+  providerPublishedAt?: string | null;
   headline: string;
   summary: string;
   sourceUrl: string;
@@ -347,6 +350,7 @@ type BudgetState = {
 };
 
 type PersistedEvidence = {
+  providerPublishedAt?: string | null;
   id: string;
   headline: string;
   summary: string;
@@ -1417,6 +1421,7 @@ function toEvidencePreviewFromMapEvidence(
     sourceUrl: evidence.sourceUrl,
     sourceDomain: evidence.sourceDomain,
     publishedAt: evidence.publishedAt,
+    providerPublishedAt: evidence.providerPublishedAt,
     confirmation: evidence.confirmation,
     sourceTier: evidence.sourceTier,
     relevance: evidence.relevance,
@@ -1441,6 +1446,7 @@ function toPersistedEvidence(evidence: MapEvidence): PersistedEvidence {
     sourceUrl: evidence.sourceUrl,
     sourceDomain: evidence.sourceDomain,
     publishedAt: evidence.publishedAt,
+    providerPublishedAt: evidence.providerPublishedAt,
     authorHandle: evidence.authorHandle,
     confirmation: evidence.confirmation,
     sourceTier: evidence.sourceTier,
@@ -1482,6 +1488,7 @@ function fromPersistedEvidence(
     sourceUrl: evidence.sourceUrl,
     sourceDomain: evidence.sourceDomain,
     publishedAt: evidence.publishedAt,
+    providerPublishedAt: evidence.providerPublishedAt,
     authorHandle: evidence.authorHandle,
     confirmation: evidence.confirmation,
     sourceTier: evidence.sourceTier,
@@ -2305,9 +2312,21 @@ async function runMapSearchWithSnapshot({
     }
   };
 
+  const invalidPrior = (
+    prior: PersistedEvidence,
+    level = nodeById.get(prior.nodeId)?.level ?? 1,
+  ) =>
+    evidenceDateIssue(
+      prior,
+      startedAt,
+      args.enforceFreshness
+        ? startedAt - getWindowHoursForLevel(level, args) * 3_600_000
+        : undefined,
+    );
   const loadSameRunCoverage = (priorEvidence: PersistedEvidence[]): number => {
     sameRunCoverageByNode.clear();
     for (const prior of priorEvidence) {
+      if (invalidPrior(prior)) continue;
       const assigned =
         prior.assignedNodeId && nodeById.has(prior.assignedNodeId)
           ? prior.assignedNodeId
@@ -2366,7 +2385,16 @@ async function runMapSearchWithSnapshot({
       }
       for (const evidenceRaw of resumed.resume.evidence) {
         const restored = fromPersistedEvidence(evidenceRaw, nodeById);
-        if (!restored) continue;
+        if (
+          !restored ||
+          invalidPrior(
+            restored,
+            resumed.resume.callRecords.find(
+              (record) => record.callIndex === restored.callIndex,
+            )?.level,
+          )
+        )
+          continue;
         evidenceById.set(restored.id, restored);
         restoredEvidence.add(restored.id);
         if (readMoonshotSearchNode(restored.nodeId)) continue;
@@ -2457,6 +2485,7 @@ async function runMapSearchWithSnapshot({
     let assigned = 0;
     const rootById = new Map(rootNodes.map((node) => [node.id, node]));
     for (const prior of priorEvidence) {
+      if (invalidPrior(prior)) continue;
       generationPin?.assertHeld();
       const sourceText = `${prior.headline} ${prior.summary}`.trim();
       const cachedEmbeddingRaw = await redis.get(
@@ -3678,6 +3707,7 @@ async function runMapSearchWithSnapshot({
         const focusSources = moonFocus
           ? extractAiSourceUrls(rawCall.rawResponse)
           : null;
+        const sourceDate = citationDates(rawCall.rawResponse);
         const callStartedMs = Date.now();
         const freshnessCutoffMs = callStartedMs - nodeWindowHours * 3_600_000;
         const acceptedDomainCounts = new Map<string, number>();
@@ -3699,12 +3729,25 @@ async function runMapSearchWithSnapshot({
             itemEvidence.source_url,
             itemEvidence.source_domain,
           );
-          if (args.enforceFreshness) {
-            const publishedAt = parseDateIso(itemEvidence.published_at);
-            if (!publishedAt || publishedAt.getTime() < freshnessCutoffMs) {
-              droppedByFreshnessCount += 1;
-              continue;
-            }
+          const providerPublishedAt = sourceDate(itemEvidence.source_url);
+          const issue = evidenceDateIssue(
+            {
+              headline: itemEvidence.headline,
+              summary: itemEvidence.summary,
+              sourceUrl: itemEvidence.source_url,
+              publishedAt: itemEvidence.published_at,
+              providerPublishedAt,
+            },
+            callStartedMs,
+            args.enforceFreshness ? freshnessCutoffMs : undefined,
+          );
+          if (issue) {
+            droppedByFreshnessCount++;
+            console.log(logPrefix(), "evidence date rejected", {
+              issue,
+              sourceDomain,
+            });
+            continue;
           }
           const domainCount = acceptedDomainCounts.get(sourceDomain) ?? 0;
           const xSource =
@@ -3754,6 +3797,7 @@ async function runMapSearchWithSnapshot({
             sourceUrl: itemEvidence.source_url,
             sourceDomain,
             publishedAt: itemEvidence.published_at,
+            providerPublishedAt,
             authorHandle: itemEvidence.author_handle,
             confirmation: reliability.confirmation,
             sourceTier: reliability.sourceTier,

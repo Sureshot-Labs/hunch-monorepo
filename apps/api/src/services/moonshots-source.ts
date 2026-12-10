@@ -1,3 +1,4 @@
+import { evidenceDateIssue, pathDate } from "../lib/map-evidence-date.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { DiscoveryRepository } from "../repos/discovery.js";
@@ -158,7 +159,20 @@ function asFact(x: Record<string, unknown> | null, now: number): Fact[] {
     summary: typeof x.summary === "string" ? x.summary.slice(0, 750) : "",
     publishedAt: new Date(ms).toISOString(),
   });
-  return f.success ? cleanFacts([f.data], now) : [];
+  return f.success &&
+    !evidenceDateIssue(
+      {
+        ...f.data,
+        sourceUrl: f.data.url,
+        providerPublishedAt:
+          typeof x.providerPublishedAt === "string"
+            ? x.providerPublishedAt
+            : null,
+      },
+      now,
+    )
+    ? cleanFacts([f.data], now)
+    : [];
 }
 const evidence = z.record(z.string(), z.unknown());
 function add(map: Map<string, Fact[]>, id: unknown, fs: Fact[]) {
@@ -195,8 +209,13 @@ export async function trendSources(
     nodes = new Map<string, Fact[]>(),
     all: Fact[] = [];
   const searchGaps = mapSearchGaps(a.config.dryRun, a.calls ?? []);
+  // A note is a secondary reference. Never let it resurrect a rejected
+  // source or override a correction in the live article.
+  const current = new Map<string, Fact[]>();
   for (const x of a.config.dryRun ? [] : a.evidence) {
     const fs = asFact(x, now);
+    if (typeof x.sourceUrl === "string")
+      current.set(x.sourceUrl.split("#")[0], fs);
     if (!fs.length) continue;
     const n = x.assignedNodeId ?? x.nodeId;
     if (typeof n !== "string") continue;
@@ -227,7 +246,20 @@ export async function trendSources(
     2500,
   )) {
     if (!Array.isArray(n.refs)) continue;
-    const facts = n.refs.flatMap((x) => asFact(x, now));
+    const facts = n.refs.flatMap((x) => {
+      if (x?.confirmation !== "confirmed" || typeof x.source_url !== "string")
+        return [];
+      const live = current.get(x.source_url.split("#")[0]);
+      if (live) return live;
+      // Legacy notes had no summary or provider timestamp. An undated
+      // URL alone cannot establish that the model got the edition right.
+      if (
+        !(typeof x.summary === "string" && x.summary.trim()) &&
+        pathDate(x.source_url) === null
+      )
+        return [];
+      return asFact(x, now);
+    });
     all.push(...facts);
     add(events, n.event_id, facts);
   }

@@ -1,3 +1,4 @@
+import { evidenceDateIssue } from "./lib/map-evidence-date.js";
 import { readFile, writeFile } from "fs/promises";
 import {
   embeddingKey,
@@ -108,6 +109,7 @@ type MapSearchEvidence = {
   sourceUrl: string;
   sourceDomain: string;
   publishedAt: string | null;
+  providerPublishedAt?: string | null;
   confirmation: Confirmation;
   sourceTier: SourceTier;
   relevance: number;
@@ -132,6 +134,12 @@ type MapSearchRun = {
 };
 
 type MapSearchArtifactFile = {
+  config?: {
+    enforceFreshness?: boolean;
+    windowHoursL1?: number;
+    windowHoursL2?: number;
+    windowHoursL3?: number;
+  };
   run: MapSearchRun;
   totals: {
     callsExecuted: number;
@@ -304,6 +312,8 @@ type SignalCandidate = {
   };
   evidenceRefs: Array<{
     evidenceId: string;
+    summary?: string;
+    providerPublishedAt?: string | null;
     headline: string;
     sourceUrl: string;
     sourceDomain: string;
@@ -944,7 +954,30 @@ function extractNodeBuckets(
   nodeLevelById: Map<string, number>,
 ): NodeBucket[] {
   const grouped = new Map<string, MapSearchEvidence[]>();
+  const sourceLevels = new Map(
+    input.calls.map((call) => [call.callIndex, call.level]),
+  );
+  const now = Date.now();
   for (const item of input.evidence) {
+    const level = sourceLevels.get(item.callIndex) ?? 1;
+    const hours =
+      input.config?.[
+        level <= 1
+          ? "windowHoursL1"
+          : level === 2
+            ? "windowHoursL2"
+            : "windowHoursL3"
+      ];
+    if (
+      evidenceDateIssue(
+        item,
+        now,
+        input.config?.enforceFreshness && hours
+          ? now - hours * 3_600_000
+          : undefined,
+      )
+    )
+      continue;
     const bucketNodeId = item.assignedNodeId ?? item.nodeId;
     const list = grouped.get(bucketNodeId);
     if (list) {
@@ -1452,6 +1485,8 @@ function summarizeDeterministic(
       bestMarketAffinity,
     },
     evidenceRefs: evidence.slice(0, 6).map((item) => ({
+      summary: item.summary,
+      providerPublishedAt: item.providerPublishedAt,
       evidenceId: item.id,
       headline: item.headline,
       sourceUrl: item.sourceUrl,
@@ -1519,6 +1554,8 @@ async function evaluateNodeWithModel(params: {
 
   const signalId = buildSignalId(runId, bucket.nodeId);
   const baseRefs = evidence.slice(0, 6).map((item) => ({
+    summary: item.summary,
+    providerPublishedAt: item.providerPublishedAt,
     evidenceId: item.id,
     headline: item.headline,
     sourceUrl: item.sourceUrl,
