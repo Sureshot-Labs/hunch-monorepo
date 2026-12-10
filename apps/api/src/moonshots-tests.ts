@@ -3961,6 +3961,69 @@ const mock =
   };
 const abort = new AbortController().signal;
 const MODEL = DEFAULT_MOONSHOTS_POLICY.model;
+// Copy guidance travels in the system prompt. Concise copy still uses the
+// existing decision and card fields, including attribution and invalidation.
+{
+  const copy: Decision = {
+    ...dec,
+    trend: "The delegations accepted an invitation to meet.",
+    next: "If both leaders make the guest list, the summit could be a chance for them to meet face to face.",
+    invalidatedBy: "Either leader rules out attending.",
+  };
+  const { decision } = await evaluateMoonshot(
+    idea,
+    now,
+    "fake",
+    abort,
+    MODEL,
+    async (url, opt) => {
+      const request = JSON.parse(String(opt?.body));
+      const [editor, evidence] = request.messages;
+      assert.equal(editor.role, "system");
+      // The input gate counts prompt bytes alongside evidence. Keep the same
+      // room for contract rules and source facts in this copy-only revision.
+      assert.equal(Buffer.byteLength(editor.content), 2_549);
+      assert.match(
+        editor.content,
+        /trend: one short sentence with one sourced fact/,
+      );
+      assert.match(
+        editor.content,
+        /next: one short sentence naming one concrete thing to watch/,
+      );
+      assert.match(editor.content, /Make it conditional/);
+      assert.equal(evidence.role, "user");
+      assert.equal(evidence.content, modelInput(idea, now));
+      assert.equal(request.response_format.json_schema.name, "moonshot_v1");
+      return mock(copy)(url, opt);
+    },
+  );
+  assert.ok(decision);
+  const [{ reason }] = makeMoonSnapshot(
+    [idea],
+    books,
+    live,
+    [JSON.stringify(decision)],
+    now,
+    now,
+    1,
+  ).items;
+  assert.deepEqual(reason, {
+    kind: "moonshot",
+    driver: copy.driver,
+    trend: copy.trend,
+    next: copy.next,
+    invalidatedBy: copy.invalidatedBy,
+    reviewBy: copy.reviewBy,
+    sources: [
+      {
+        url: facts[0].url,
+        headline: facts[0].headline,
+        publishedAt: facts[0].publishedAt,
+      },
+    ],
+  });
+}
 assert.ok(
   (
     await evaluateMoonshot(
