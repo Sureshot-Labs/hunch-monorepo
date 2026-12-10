@@ -24,10 +24,7 @@ import {
   readPositiveInt,
 } from "./lib/cli-args.js";
 import { isRecord } from "./lib/type-guards.js";
-import {
-  dflowRequest,
-  extractDflowErrorMessage,
-} from "./services/dflow-client.js";
+import { dflowRequest } from "./services/dflow-client.js";
 import { limitlessRequest } from "./services/limitless-client.js";
 import {
   buildPolymarketSourceRepair,
@@ -86,11 +83,6 @@ type ValidationRow = CandidateRow & {
   resolved_outcome_pct: number | null;
   polymarket_source: PolymarketSourceRepair | null;
 };
-
-type KalshiPublicLookup =
-  | { kind: "found"; market: Record<string, unknown>; source: string }
-  | { kind: "not_found"; source: string }
-  | { kind: "error"; reason: string };
 
 type SummaryRow = {
   section: string;
@@ -188,7 +180,7 @@ Live sources:
   polymarket: Gamma markets API
   limitless: Limitless /markets/:slug API
   kalshi: DFlow /api/v1/markets/batch API, then Kalshi public API fallback
-          for stale/missing DFlow rows
+          for stale, omitted or unavailable DFlow rows (current + historical)
 
 Update mode also fills safe resolved outcomes from the same validated live
 payloads, refreshes Polymarket source rows touched by Gamma validation, and
@@ -198,8 +190,8 @@ Dry-run is the default. Update mode only runs when both --execute and
 --confirm-update are present. Progress is stored in Redis per venue filter and
 cutoff; dry-run reads but never advances it. A completed sweep resets progress
 for the NEXT run. Missing Gamma/Limitless/public-Kalshi records are reported as
-deferred (unchanged), not as verified closures. Existing DFlow batch omission
-handling is unchanged. API failures are PARTIAL errors; an all-error page
+deferred (unchanged), not as verified closures. Unrecovered API failures
+are PARTIAL errors; an all-error page
 stops without advancing its checkpoint. Deferred records are retried next sweep.
 Each page commits separately; a later failure does not undo previous pages.
 --json emits one object with per-page reports under batches and a sweep summary.`);
@@ -260,16 +252,6 @@ function firstRecord(value: unknown): Record<string, unknown> | null {
   }
   if (isRecord(value.data)) return value.data;
   return value;
-}
-
-function recordArray(value: unknown): Array<Record<string, unknown>> {
-  if (Array.isArray(value)) {
-    return value.filter(isRecord);
-  }
-  if (!isRecord(value)) return [];
-  if (Array.isArray(value.markets)) return value.markets.filter(isRecord);
-  if (Array.isArray(value.data)) return value.data.filter(isRecord);
-  return [];
 }
 
 async function fetchJsonWithTimeout(
@@ -449,41 +431,6 @@ function mapDflowStatusToUnified(value: unknown): UnifiedStatus {
   return "ACTIVE";
 }
 
-function mapDflowReason(
-  status: UnifiedStatus,
-  rawStatus: string | null,
-): string {
-  if (status === "ACTIVE") return "dflow_active";
-  const suffix = rawStatus?.toLowerCase() || status.toLowerCase();
-  return `dflow_${suffix}`;
-}
-
-function findDflowMarket(
-  markets: Array<Record<string, unknown>>,
-  ticker: string,
-): Record<string, unknown> | null {
-  const normalized = ticker.trim().toLowerCase();
-  return (
-    markets.find((market) => {
-      const candidate =
-        stringValue(market.ticker) ??
-        stringValue(market.marketTicker) ??
-        stringValue(market.market_ticker);
-      return candidate?.toLowerCase() === normalized;
-    }) ?? null
-  );
-}
-
-function mapKalshiPublicReason(
-  status: UnifiedStatus,
-  rawStatus: string | null,
-  source: string,
-): string {
-  if (status === "ACTIVE") return `${source}_active`;
-  const suffix = rawStatus?.toLowerCase() || status.toLowerCase();
-  return `${source}_${suffix}`;
-}
-
 function kalshiPublicBaseUrl(): string {
   return (
     process.env.KALSHI_PUBLIC_API_BASE?.trim() ||
@@ -491,319 +438,148 @@ function kalshiPublicBaseUrl(): string {
   ).replace(/\/+$/, "");
 }
 
-function kalshiEventTicker(candidate: CandidateRow): string | null {
-  const value = candidate.event_id.trim();
-  if (!value.length) return null;
-  return value.startsWith("kalshi:") ? value.slice("kalshi:".length) : value;
-}
+type KalshiBatch =
+  | { error: string }
+  | { byTicker: Map<string, Record<string, unknown>> };
 
-function kalshiPublicMarketArray(
+// Never match by array position. An omitted ticker is not a terminal status.
+function indexKalshiBatch(
   payload: unknown,
-): Array<Record<string, unknown>> {
-  if (!isRecord(payload)) return [];
-
-  const topLevel = Array.isArray(payload.markets)
-    ? payload.markets.filter(isRecord)
-    : [];
-  const nested =
-    isRecord(payload.event) && Array.isArray(payload.event.markets)
-      ? payload.event.markets.filter(isRecord)
-      : [];
-
-  return [...topLevel, ...nested];
+  tickers: string[],
+  source: string,
+): KalshiBatch {
+  const values = isRecord(payload)
+    ? (payload.markets ?? payload.data)
+    : payload;
+  if (!Array.isArray(values)) return { error: source + "_invalid_payload" };
+  const expected = new Set(tickers.map((t) => t.trim().toUpperCase()));
+  const byTicker = new Map<string, Record<string, unknown>>();
+  for (const value of values) {
+    if (!isRecord(value)) return { error: source + "_invalid_payload" };
+    const ticker = stringValue(
+      value.ticker ?? value.marketTicker ?? value.market_ticker,
+    )?.toUpperCase();
+    if (!ticker || !expected.has(ticker) || byTicker.has(ticker))
+      return { error: source + "_identity_mismatch" };
+    byTicker.set(ticker, value);
+  }
+  return { byTicker };
 }
 
-function firstKalshiPublicMarketRecord(
-  payload: unknown,
-): Record<string, unknown> | null {
-  if (isRecord(payload) && isRecord(payload.market)) return payload.market;
-  return firstRecord(payload);
-}
-
-function findKalshiPublicMarket(
-  markets: Array<Record<string, unknown>>,
-  ticker: string,
-): Record<string, unknown> | null {
-  const normalized = ticker.trim().toLowerCase();
-  return (
-    markets.find((market) => {
-      const candidate =
-        stringValue(market.ticker) ??
-        stringValue(market.marketTicker) ??
-        stringValue(market.market_ticker);
-      return candidate?.toLowerCase() === normalized;
-    }) ?? null
-  );
-}
-
-async function fetchKalshiPublicEventMarkets(
-  eventTicker: string,
+async function fetchRepairBatch(
+  tickers: string[],
   timeoutMs: number,
-): Promise<
-  | { ok: true; markets: Array<Record<string, unknown>> }
-  | { ok: false; notFound: boolean; reason: string }
-> {
-  const url = `${kalshiPublicBaseUrl()}/trade-api/v2/events/${encodeURIComponent(
-    eventTicker,
-  )}?with_nested_markets=true`;
+  source: "dflow" | "kalshi_public" | "kalshi_history",
+): Promise<KalshiBatch> {
   try {
-    const res = await fetchJsonWithTimeout(url, timeoutMs);
-    if (!res.ok) {
-      return {
-        ok: false,
-        notFound: res.status === 404,
-        reason: `kalshi_public_event_${res.status}`,
-      };
-    }
-    return { ok: true, markets: kalshiPublicMarketArray(res.payload) };
-  } catch (error) {
-    return {
-      ok: false,
-      notFound: false,
-      reason: `kalshi_public_event_error:${errorMessage(error)}`,
-    };
-  }
-}
-
-async function fetchKalshiPublicMarket(
-  ticker: string,
-  timeoutMs: number,
-): Promise<KalshiPublicLookup> {
-  const url = `${kalshiPublicBaseUrl()}/trade-api/v2/markets/${encodeURIComponent(
-    ticker,
-  )}`;
-  try {
-    const res = await fetchJsonWithTimeout(url, timeoutMs);
-    if (!res.ok) {
-      if (res.status === 404) {
-        return { kind: "not_found", source: "kalshi_public_market" };
-      }
-      return { kind: "error", reason: `kalshi_public_market_${res.status}` };
-    }
-
-    const market = firstKalshiPublicMarketRecord(res.payload);
-    if (!market)
-      return { kind: "error", reason: "kalshi_public_invalid_payload" };
-    return { kind: "found", market, source: "kalshi_public_market" };
-  } catch (error) {
-    return {
-      kind: "error",
-      reason: `kalshi_public_market_error:${errorMessage(error)}`,
-    };
-  }
-}
-
-async function lookupKalshiPublicMarket(
-  candidate: CandidateRow,
-  eventMarketsByEvent: Map<string, Array<Record<string, unknown>>>,
-  eventFailuresByEvent: Map<string, string>,
-  timeoutMs: number,
-): Promise<KalshiPublicLookup> {
-  const eventTicker = kalshiEventTicker(candidate);
-  if (eventTicker) {
-    const eventMarkets = eventMarketsByEvent.get(eventTicker);
-    if (eventMarkets) {
-      const market = findKalshiPublicMarket(
-        eventMarkets,
-        candidate.venue_market_id,
-      );
-      if (market) {
-        return { kind: "found", market, source: "kalshi_public_event" };
-      }
-    }
-  }
-
-  const marketLookup = await fetchKalshiPublicMarket(
-    candidate.venue_market_id,
-    timeoutMs,
-  );
-  if (marketLookup.kind !== "error") return marketLookup;
-
-  const eventReason = eventTicker
-    ? eventFailuresByEvent.get(eventTicker)
-    : null;
-  if (!eventReason) return marketLookup;
-  return {
-    kind: "error",
-    reason: `${eventReason};${marketLookup.reason}`,
-  };
-}
-
-async function applyKalshiPublicFallbacks(
-  candidates: CandidateRow[],
-  rows: ValidationRow[],
-  timeoutMs: number,
-  concurrency: number,
-): Promise<ValidationRow[]> {
-  const fallbackRows = rows.filter((row) => row.reason === "dflow_active");
-  if (fallbackRows.length === 0) return rows;
-
-  const fallbackIds = new Set(fallbackRows.map((row) => row.market_id));
-  const candidatesById = new Map(
-    candidates.map((candidate) => [candidate.market_id, candidate]),
-  );
-  const fallbackCandidates = fallbackRows
-    .map((row) => candidatesById.get(row.market_id))
-    .filter((candidate): candidate is CandidateRow => Boolean(candidate));
-
-  const uniqueEventTickers = [
-    ...new Set(
-      fallbackCandidates
-        .map(kalshiEventTicker)
-        .filter((ticker): ticker is string => Boolean(ticker)),
-    ),
-  ];
-  const eventResults = await mapWithConcurrency(
-    uniqueEventTickers,
-    Math.max(1, Math.min(concurrency, 2)),
-    async (eventTicker) => ({
-      eventTicker,
-      result: await fetchKalshiPublicEventMarkets(eventTicker, timeoutMs),
-    }),
-  );
-
-  const eventMarketsByEvent = new Map<string, Array<Record<string, unknown>>>();
-  const eventFailuresByEvent = new Map<string, string>();
-  for (const { eventTicker, result } of eventResults) {
-    if (result.ok) {
-      eventMarketsByEvent.set(eventTicker, result.markets);
-    } else if (!result.notFound) {
-      eventFailuresByEvent.set(eventTicker, result.reason);
-    }
-  }
-
-  const previousById = new Map(rows.map((row) => [row.market_id, row]));
-  const lookups = await mapWithConcurrency(
-    fallbackCandidates,
-    Math.max(1, Math.min(concurrency, 4)),
-    async (candidate) => ({
-      candidate,
-      lookup: await lookupKalshiPublicMarket(
-        candidate,
-        eventMarketsByEvent,
-        eventFailuresByEvent,
+    if (source === "dflow") {
+      const res = await dflowRequest({
+        baseUrl: env.dflowPredictionMarketsBase,
         timeoutMs,
-      ),
-    }),
-  );
-
-  const fallbackById = new Map<string, ValidationRow>();
-  for (const { candidate, lookup } of lookups) {
-    const previous = previousById.get(candidate.market_id);
-    if (!previous) continue;
-
-    if (lookup.kind === "found") {
-      const payloadError = kalshiRepairPayloadError(
-        lookup.market,
-        candidate.venue_market_id,
-      );
-      if (payloadError) {
-        fallbackById.set(
-          candidate.market_id,
-          buildValidation(candidate, null, payloadError),
-        );
-        continue;
-      }
-      const rawStatus = stringValue(lookup.market.status);
-      const targetStatus = mapDflowStatusToUnified(rawStatus);
-      if (targetStatus === "ACTIVE") {
-        fallbackById.set(candidate.market_id, {
-          ...buildValidation(
-            candidate,
-            null,
-            `${previous.reason}_${lookup.source}_active`,
-          ),
-          validation_state: "verified",
-        });
-      } else {
-        fallbackById.set(
-          candidate.market_id,
-          buildValidation(
-            candidate,
-            targetStatus,
-            mapKalshiPublicReason(targetStatus, rawStatus, lookup.source),
-            resolveDflowOutcome(lookup.market),
-          ),
-        );
-      }
-      continue;
-    }
-
-    if (lookup.kind === "not_found") {
-      fallbackById.set(candidate.market_id, {
-        ...buildValidation(
-          candidate,
-          null,
-          `${previous.reason}_${lookup.source}_not_found`,
-        ),
-        validation_state: "deferred",
+        method: "POST",
+        requestPath: "/api/v1/markets/batch",
+        apiKey: env.dflowApiKey,
+        body: { mints: null, tickers },
       });
-      continue;
+      return res.ok
+        ? indexKalshiBatch(res.payload, tickers, source)
+        : { error: "dflow_http_" + res.status };
     }
-
-    fallbackById.set(
-      candidate.market_id,
-      buildValidation(candidate, null, `${previous.reason}_${lookup.reason}`),
+    const path = source === "kalshi_history" ? "historical/markets" : "markets";
+    const query = new URLSearchParams({
+      tickers: tickers.join(","),
+      limit: String(DFLOW_BATCH_SIZE),
+    });
+    const res = await fetchJsonWithTimeout(
+      `${kalshiPublicBaseUrl()}/trade-api/v2/${path}?${query}`,
+      timeoutMs,
     );
+    if (!res.ok) return { error: source + "_http_" + res.status };
+    if (
+      !isRecord(res.payload) ||
+      !Array.isArray(res.payload.markets) ||
+      res.payload.cursor
+    )
+      return { error: source + "_invalid_or_incomplete_page" };
+    return indexKalshiBatch(res.payload, tickers, source);
+  } catch {
+    return { error: source + "_request_failed" };
   }
-
-  return rows.map((row) =>
-    fallbackIds.has(row.market_id)
-      ? (fallbackById.get(row.market_id) ?? row)
-      : row,
-  );
 }
 
 async function validateKalshiChunk(
   candidates: CandidateRow[],
   timeoutMs: number,
-  concurrency: number,
 ): Promise<ValidationRow[]> {
-  const tickers = candidates.map((candidate) => candidate.venue_market_id);
-  try {
-    const res = await dflowRequest({
-      baseUrl: env.dflowPredictionMarketsBase,
+  // DFlow owns ingestion. For stale ACTIVE rows only, verify exceptions using
+  // the venue's current catalog, then the archive for missing tickers only.
+  const results = new Map<string, ValidationRow>();
+  const causes = new Map<string, number>();
+  for (const source of ["dflow", "kalshi_public", "kalshi_history"] as const) {
+    const pending = candidates.filter((c) => !results.has(c.market_id));
+    if (!pending.length) break;
+    const batch = await fetchRepairBatch(
+      pending.map((c) => c.venue_market_id),
       timeoutMs,
-      method: "POST",
-      requestPath: "/api/v1/markets/batch",
-      apiKey: env.dflowApiKey,
-      body: {
-        mints: null,
-        tickers,
-      },
-    });
-    if (!res.ok) {
-      const message = extractDflowErrorMessage(res.payload);
-      const reason = `dflow_error:${res.status}${message ? `:${message}` : ""}`;
-      return candidates.map((candidate) =>
-        buildValidation(candidate, null, reason),
+      source,
+    );
+    for (const candidate of pending) {
+      const ticker = candidate.venue_market_id;
+      const market =
+        "byTicker" in batch
+          ? batch.byTicker.get(ticker.trim().toUpperCase())
+          : undefined;
+      const invalid =
+        "error" in batch
+          ? batch.error
+          : market
+            ? kalshiRepairPayloadError(market, ticker)
+            : null;
+      if (invalid) {
+        if (source === "dflow") {
+          const reason = invalid.replace(/^kalshi_public_/, "dflow_");
+          causes.set(reason, (causes.get(reason) ?? 0) + 1);
+        } else
+          results.set(
+            candidate.market_id,
+            buildValidation(candidate, null, invalid),
+          );
+        continue;
+      }
+      if (!market) continue;
+      const rawStatus = stringValue(market.status);
+      const target = mapDflowStatusToUnified(rawStatus);
+      if (target === "ACTIVE") {
+        if (source !== "dflow")
+          results.set(candidate.market_id, {
+            ...buildValidation(candidate, null, source + "_active"),
+            validation_state: "verified",
+          });
+        continue;
+      }
+      results.set(
+        candidate.market_id,
+        buildValidation(
+          candidate,
+          target,
+          source + "_" + (rawStatus ?? target).toLowerCase(),
+          resolveDflowOutcome(market),
+        ),
       );
     }
-
-    const markets = recordArray(res.payload);
-    const rows = candidates.map((candidate) => {
-      const market = findDflowMarket(markets, candidate.venue_market_id);
-      if (!market) {
-        return buildValidation(candidate, "ARCHIVED", "dflow_not_found");
-      }
-      const rawStatus = stringValue(market.status);
-      const targetStatus = mapDflowStatusToUnified(rawStatus);
-      if (targetStatus === "ACTIVE") {
-        return buildValidation(candidate, null, "dflow_active");
-      }
-      return buildValidation(
-        candidate,
-        targetStatus,
-        mapDflowReason(targetStatus, rawStatus),
-        resolveDflowOutcome(market),
-      );
-    });
-    return applyKalshiPublicFallbacks(candidates, rows, timeoutMs, concurrency);
-  } catch (error) {
-    return candidates.map((candidate) =>
-      buildValidation(candidate, null, `dflow_error:${errorMessage(error)}`),
-    );
   }
+  if (causes.size)
+    console.warn(
+      "[market:active-status-repair] Kalshi fallback",
+      Object.fromEntries(causes),
+    );
+  return candidates.map(
+    (c) =>
+      results.get(c.market_id) ?? {
+        ...buildValidation(c, null, "kalshi_not_found"),
+        validation_state: "deferred" as const,
+      },
+  );
 }
 
 function buildValidation(
@@ -888,7 +664,7 @@ async function validateCandidates(
     mapWithConcurrency(
       chunkArray(kalshi, DFLOW_BATCH_SIZE),
       Math.max(1, Math.min(args.concurrency, 2)),
-      (chunk) => validateKalshiChunk(chunk, timeoutMs, args.concurrency),
+      (chunk) => validateKalshiChunk(chunk, timeoutMs),
     ).then((chunks) => chunks.flat()),
   ]);
 
@@ -1549,6 +1325,16 @@ async function main(): Promise<void> {
         const counts = summarizeRepairValidations(validations);
         deferred += counts.deferred;
         errors += counts.errors;
+        if (counts.errors && args.venues.includes("kalshi")) {
+          const failed = validations.filter(
+            (row) => row.venue === "kalshi" && row.validation_state === "error",
+          );
+          if (failed.length)
+            console.warn("[market:active-status-repair] Kalshi unverified", {
+              count: failed.length,
+              reasons: [...new Set(failed.map((row) => row.reason))],
+            });
+        }
         if (counts.errors === validations.length) {
           throw new Error(
             "Entire repair page failed validation; stopped without advancing its checkpoint",
@@ -1603,7 +1389,7 @@ async function main(): Promise<void> {
 
 export const marketRepairValidationTestHooks = {
   validateLimitless,
-  applyKalshiPublicFallbacks,
+  validateKalshiChunk,
   buildValidation,
 };
 

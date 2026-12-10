@@ -11,7 +11,18 @@ This is historical top-of-book data, not full orderbooks or the live quote cache
 The 30-day raw retention, minute/hour aggregates, indexes, trading and quote
 slippage rules are unchanged. No data is intentionally deleted/downsampled.
 
-## Effect and initial backlog
+## Six-hour schedule
+
+Migration `0311_raw_book_compression_six_hours.sql` changes the normal rolling
+12-hour interval to six hours after completion. The next slot moves forward
+by six hours only when it is more than six and at most twelve hours away.
+An imminent start is kept. Paused, fixed, absent, or differently configured
+age/volume policies are skipped. The job still processes at most one eligible
+chunk; the 30-day retention job is separate. To roll back the cadence only,
+restore the interval to twelve hours on this compression job with `alter_job`;
+do not remove the policy or rewrite the data.
+
+## Original effect and initial backlog (0293)
 
 The November 3 production read-only snapshot measured 43.1 GiB of raw-book
 storage. Four newly eligible daily chunks occupy 22.7 GiB; the historical 96.9%
@@ -39,8 +50,8 @@ Minute refresh covers 24 hours, hourly refresh seven days; compressed raw source
 is distinct from compressing the aggregate's own active storage. Broad repair
 deletes and uniqueness checks can cause extra decompression work.
 
-The integration test executes the exact migration, tests missing/idempotent and
-disabled policy behavior, preserves unrelated jobs/retention/scheduling, and
+The integration test executes both migrations, tests missing/idempotent and
+disabled policy behavior, preserves unrelated jobs and retention, and
 runs the actual capped policy on one million quotes. It checks lossless values,
 late duplicate-first batches, update/delete, aggregate reconciliation and bounded
 recompression/backlog continuation on PG16/Timescale2.14.2. Synthetic timings are
