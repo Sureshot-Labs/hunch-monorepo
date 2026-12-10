@@ -7,6 +7,15 @@ import { env } from "./env.js";
 import { PrivyService } from "./privy-service.js";
 import { limitlessPrivateRoutes } from "./routes/limitless-private.js";
 import {
+  clearEmbeddedExecutionSingleFlightState,
+  EmbeddedExecutionInProgressError,
+  runEmbeddedExecutionSingleFlight,
+} from "./services/embedded-execution-singleflight.js";
+import {
+  embeddedLimitlessConnectFailure,
+  observeEmbeddedLimitlessConnect,
+} from "./services/limitless-connect-diagnostics.js";
+import {
   extractLimitlessPartnerAccountProfile,
   extractLimitlessPartnerAccountProfiles,
   buildLimitlessWalletRequestAuthInputs,
@@ -398,7 +407,7 @@ test("timeout leaves the stored delegation intact and retryable", async () => {
   });
 });
 
-test("embedded preparation never requests a reconnect signature for an unavailable lookup", async () => {
+async function limitlessPostHandler(path: string) {
   type Handler = (request: unknown, reply: unknown) => Promise<unknown>;
   const handlers = new Map<string, Handler>();
   const app = {
@@ -413,8 +422,13 @@ test("embedded preparation never requests a reconnect signature for an unavailab
     log: { error() {}, warn() {}, info() {} },
   };
   await limitlessPrivateRoutes(app as never, {});
-  const handler = handlers.get("/embedded/ensure-ready/prepare");
+  const handler = handlers.get(path);
   assert.ok(handler);
+  return handler;
+}
+
+test("embedded preparation never requests a reconnect signature for an unavailable lookup", async () => {
+  const handler = await limitlessPostHandler("/embedded/ensure-ready/prepare");
 
   const originalFetch = globalThis.fetch;
   const originalCredentials = AuthService.getVenueCredentials;
@@ -521,6 +535,249 @@ test("embedded preparation never requests a reconnect signature for an unavailab
     PrivyService.classifyWallets = originalClassification;
     env.limitlessHmacTokenId = originalToken;
     env.limitlessHmacSecret = originalSecret;
+  }
+});
+
+test("embedded Connect proves only pre-registration failures and keeps partner uncertainty", async () => {
+  const handler = await limitlessPostHandler("/embedded/ensure-ready/execute");
+  // This route unit test replaces the pool's connect method before invoking
+  // the handler. It never uses a database (including the advisory lock).
+  const { pool } = await import("./db.js");
+  const original = {
+    fetch: globalThis.fetch,
+    connect: pool.connect,
+    credentials: AuthService.getVenueCredentials,
+    persist: AuthService.createOrUpdateVenueCredentials,
+    privyUser: PrivyService.getUserById,
+    classifyWallets: PrivyService.classifyWallets,
+    tokenId: env.limitlessHmacTokenId,
+    hmacSecret: env.limitlessHmacSecret,
+    redisUrl: env.redisUrl,
+  };
+  try {
+    env.redisUrl = "";
+    env.limitlessHmacTokenId = "fixture-token";
+    env.limitlessHmacSecret = Buffer.from("fixture-secret").toString("base64");
+    PrivyService.getUserById = async () => ({}) as never;
+    PrivyService.classifyWallets = () =>
+      [
+        {
+          walletType: "ethereum",
+          address: delegatedWallet,
+          isInternalWallet: true,
+          walletId: "fixture-wallet",
+        },
+      ] as never;
+    pool.connect = (async () => ({
+      query: async (sql: string) => {
+        assert.match(sql, /select pg_advisory_(?:lock|unlock)\(/);
+        return { rows: [] };
+      },
+      release() {},
+    })) as unknown as typeof pool.connect;
+
+    for (const fixture of [
+      {
+        kind: "missing_signature",
+        stage: "authorization_validation",
+        calls: [],
+      },
+      {
+        kind: "privy_rejected",
+        stage: "privy_personal_sign",
+        calls: ["privy"],
+      },
+      { kind: "lock_failed", stage: "partner_lock", calls: ["privy"] },
+      {
+        kind: "profile_lookup_rejected",
+        stage: "profile_verification",
+        calls: ["privy", "lookup"],
+      },
+      {
+        kind: "profile_lookup_timeout",
+        stage: "profile_verification",
+        calls: ["privy", "lookup"],
+      },
+      {
+        kind: "partner_timeout",
+        stage: "partner_registration",
+        calls: ["privy", "partner"],
+      },
+      {
+        kind: "partner_rejected",
+        stage: "partner_registration",
+        calls: ["privy", "partner"],
+      },
+      {
+        kind: "persist_failed",
+        stage: "profile_persistence",
+        calls: ["privy", "partner"],
+      },
+      { kind: "success", stage: null, calls: ["privy", "partner"] },
+    ] as const) {
+      clearEmbeddedExecutionSingleFlightState();
+      const calls: string[] = [];
+      const events: Array<Record<string, unknown>> = [];
+      let persistCount = 0;
+      const fixtureSecret = "fixture raw signature or private provider payload";
+      const connect = pool.connect;
+      const lookup = fixture.stage === "profile_verification";
+      AuthService.getVenueCredentials = async () =>
+        lookup
+          ? buildAuthContext({ id: 17, account: delegatedWallet }).creds
+          : null;
+      if (fixture.kind === "lock_failed") {
+        pool.connect = (async () => {
+          throw new Error(fixtureSecret);
+        }) as typeof pool.connect;
+      }
+      AuthService.createOrUpdateVenueCredentials = async () => {
+        persistCount++;
+        if (fixture.kind === "persist_failed") throw new Error(fixtureSecret);
+        return buildAuthContext(null).creds;
+      };
+      globalThis.fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/api/v1/wallets/fixture-wallet/rpc") {
+          calls.push("privy");
+          return fixture.kind === "privy_rejected"
+            ? Response.json({ error: fixtureSecret }, { status: 403 })
+            : Response.json({ data: { signature: "fixture-signature" } });
+        }
+        assert.equal(path, "/profiles/partner-accounts");
+        if (lookup) {
+          assert.equal(init?.method, "GET");
+          calls.push("lookup");
+          if (fixture.kind === "profile_lookup_timeout")
+            throw new DOMException(fixtureSecret, "TimeoutError");
+          return Response.json({ error: fixtureSecret }, { status: 429 });
+        }
+        assert.equal(init?.method, "POST");
+        calls.push("partner");
+        if (fixture.kind === "partner_timeout")
+          throw new DOMException(fixtureSecret, "TimeoutError");
+        if (fixture.kind === "partner_rejected")
+          return Response.json({ error: "fixture rejection" }, { status: 401 });
+        return Response.json({ id: 17, account: delegatedWallet });
+      };
+      let status = 200;
+      let payload: Record<string, unknown> = {};
+      await handler(
+        {
+          user: { id: "fixture-user", privyUserId: "fixture-privy" },
+          walletAddress: delegatedWallet,
+          body: {
+            signingMessage: "fixture challenge",
+            signedRequests:
+              fixture.kind === "missing_signature"
+                ? []
+                : [{ id: "limitless-connect", signature: fixtureSecret }],
+          },
+          log: {
+            info: (event: Record<string, unknown>) => events.push(event),
+            error: (event: Record<string, unknown>) => events.push(event),
+          },
+        },
+        {
+          code(value: number) {
+            status = value;
+            return this;
+          },
+          header() {
+            return this;
+          },
+          send(value: Record<string, unknown>) {
+            payload = value;
+            return this;
+          },
+        },
+      );
+      pool.connect = connect;
+      assert.deepEqual(calls, fixture.calls);
+      assert.equal(
+        persistCount,
+        fixture.kind === "persist_failed" || fixture.kind === "success" ? 1 : 0,
+      );
+      assert.ok(!JSON.stringify(events).includes(fixtureSecret));
+      if (fixture.kind === "success") {
+        assert.equal(status, 200);
+        assert.equal(payload.connected, true);
+        assert.equal(payload.authMode, "partner_hmac");
+        assert.equal((payload.profile as { id: number }).id, 17);
+      } else {
+        const last = events.at(-1);
+        const notSent = !calls.includes("partner");
+        assert.equal(
+          status,
+          lookup ? 503 : fixture.kind === "partner_rejected" ? 401 : 500,
+        );
+        assert.equal(last?.stage, fixture.stage);
+        assert.equal(last?.partnerDispatch, notSent ? "not_sent" : "possible");
+        assert.equal(payload.nonDispatchProven, notSent ? true : undefined);
+        if (notSent) {
+          assert.equal(payload.code, "limitless_connect_not_dispatched");
+          assert.ok(!JSON.stringify(payload).includes(fixtureSecret));
+        }
+        if (fixture.kind === "privy_rejected")
+          assert.equal(last?.upstreamStatus, 403);
+        if (fixture.kind === "partner_rejected")
+          assert.equal(last?.upstreamStatus, 401);
+        if (fixture.kind === "profile_lookup_rejected")
+          assert.equal(last?.upstreamStatus, 429);
+        if (fixture.kind === "profile_lookup_timeout")
+          assert.equal(last?.upstreamStatus, undefined);
+      }
+    }
+  } finally {
+    clearEmbeddedExecutionSingleFlightState();
+    globalThis.fetch = original.fetch;
+    pool.connect = original.connect;
+    AuthService.getVenueCredentials = original.credentials;
+    AuthService.createOrUpdateVenueCredentials = original.persist;
+    PrivyService.getUserById = original.privyUser;
+    PrivyService.classifyWallets = original.classifyWallets;
+    env.limitlessHmacTokenId = original.tokenId;
+    env.limitlessHmacSecret = original.hmacSecret;
+    env.redisUrl = original.redisUrl;
+  }
+});
+
+test("Connect followers use the leader's dispatch evidence, while other in-progress callers do not claim non-dispatch", async () => {
+  const key = "test-limitless-connect-coalescing";
+  let executions = 0;
+  const run = () =>
+    runEmbeddedExecutionSingleFlight({
+      key,
+      run: () =>
+        observeEmbeddedLimitlessConnect(
+          () => {},
+          async (observe) => {
+            executions++;
+            observe("partner_registration");
+            throw new Error("fixture response lost");
+          },
+        ),
+    });
+  try {
+    const results = await Promise.allSettled([run(), run()]);
+    assert.equal(executions, 1);
+    for (const result of results) {
+      assert.equal(result.status, "rejected");
+      if (result.status !== "rejected") throw new Error("expected rejection");
+      const failure = embeddedLimitlessConnectFailure(result.reason);
+      assert.equal(failure.diagnostics.partnerDispatch, "possible");
+      assert.equal(failure.body.nonDispatchProven, undefined);
+    }
+
+    const inProgress = embeddedLimitlessConnectFailure(
+      new EmbeddedExecutionInProgressError(),
+    );
+    assert.equal(inProgress.status, 409);
+    assert.equal(inProgress.body.code, "embedded_execution_in_progress");
+    assert.equal(inProgress.diagnostics.partnerDispatch, "unknown");
+    assert.equal(inProgress.body.nonDispatchProven, undefined);
+  } finally {
+    clearEmbeddedExecutionSingleFlightState();
   }
 });
 
