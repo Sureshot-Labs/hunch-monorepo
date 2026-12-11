@@ -323,6 +323,65 @@ const pending = {
   side: "YES" as const,
 };
 assert.equal(validatePendingHolderPublication(pending).allowed, false); // Falcons NO singleton after 1-1
+const specialistProof = {
+  version: 1,
+  qualification: defaults.specialistQualification,
+  walletId: "sharp",
+  marketId: "polymarket:7653230",
+  side: "YES",
+  segment: "sports_esports_game",
+};
+const proved = {
+  ...note,
+  holderWalletId: "sharp",
+  marketId: specialistProof.marketId,
+  holderSide: "YES" as const,
+  metrics: { sportsSpecialistV1: specialistProof },
+};
+assert.equal(
+  validatePendingHolderPublication({ ...pending, note: proved }).allowed,
+  true,
+);
+for (const updated of [
+  { singleGameSportsMinHolderUsd: 50_000 },
+  { minResolvedEdgeSampleCount30d: 100 },
+]) {
+  assert.equal(
+    validatePendingHolderPublication({
+      ...pending,
+      note: proved,
+      policy: parseHolderPublicationPolicy(updated),
+    }).allowed,
+    false,
+  );
+}
+for (const invalid of [
+  { qualification: undefined },
+  { walletId: "other" },
+  { marketId: "other" },
+  { side: "NO" },
+  { version: 2 },
+  { segment: "sports_soccer_game" },
+]) {
+  assert.equal(
+    validatePendingHolderPublication({
+      ...pending,
+      note: {
+        ...proved,
+        metrics: { sportsSpecialistV1: { ...specialistProof, ...invalid } },
+      },
+    }).allowed,
+    false,
+  );
+}
+assert.equal(
+  validatePendingHolderPublication({
+    ...pending,
+    note: proved,
+    history: { status: "ok", items: [{ ...baseline, side: "NO" }] },
+  }).allowed,
+  false,
+);
 assert.equal(
   validatePendingHolderPublication({
     ...pending,

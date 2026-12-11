@@ -100,6 +100,43 @@ const sibling = buildEventPublicationHistory({
   committed: [{ ...eventRow, market_id: "polymarket:3", note_id: null }],
   selectedHolderIds: [],
 });
+const identity = {
+  version: 1,
+  source: "canonical_market",
+  asOf: "2026-11-18T12:00Z",
+  marketId: eventRow.market_id,
+  eventId: "event",
+  venue: "polymarket",
+  subject: "Bitcoin price in 2026",
+  predicate: "Touch $40,000 or lower",
+  marketQuestion: "Touch $40,000 or lower",
+  selectedSide: "YES",
+  selectedSideLabel: "Yes",
+};
+const legacyHistory = (frozen_identity: unknown) =>
+  buildEventPublicationHistory({
+    enabled: true,
+    available: true,
+    eventId: "event",
+    loaded: [{ ...eventRow, win_condition: null, frozen_identity }],
+    committed: [],
+    selectedHolderIds: [],
+  });
+assert.equal(legacyHistory(identity).status, "complete");
+assert.match(
+  legacyHistory(identity).items[0]?.selectedOutcomeIdentity ?? "",
+  /40,000/,
+);
+assert.equal(legacyHistory(identity).items[0]?.selectedOutcomeCondition, null);
+for (const invalid of [
+  { eventId: "other" },
+  { marketId: "bad" },
+  { selectedSide: "NO" },
+  { venue: "other" },
+  { predicate: "" },
+]) {
+  assert.equal(legacyHistory({ ...identity, ...invalid }).status, "partial");
+}
 assert.equal(
   classifyHolderEditorialRepeat({
     ...base,

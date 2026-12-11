@@ -17,6 +17,7 @@ import { holderResearchExternalSearchResponseSchema } from "./schemas/holder-res
 import { holderResearchPersistenceTotals } from "./services/holder-research-publication-progress.js";
 import { holderResearchPriceCheckDiagnostics } from "./services/holder-research-price-check-diagnostics.js";
 import { classifyHolderEditorialRepeat } from "./services/holder-research-editorial-repeat.js";
+import { diverseFirst } from "./services/holder-research-discovery.js";
 import {
   applyEditorialDuplicate,
   buildEventPublicationHistory,
@@ -424,6 +425,9 @@ type HolderResearchRunReport = {
     telemetry: HolderResearchObservationCandidate["selectionTelemetry"];
   }>;
   candidateFunnel: {
+    freshSides?: number;
+    newSides?: number;
+    earlyExclusions?: Array<{ key: string; reasons: string[] }>;
     loaded: number;
     directional: number;
     ordinaryEligible: number;
@@ -474,7 +478,7 @@ type HolderResearchRunReport = {
   decisionCacheSkipped: Array<{
     key: string;
     status: string | null;
-    reason: "decision_cache";
+    reason: "decision_cache" | "editorial_cooldown";
     lastCheckedAt: string | null;
     nextEligibleAt: string | null;
     meaningfulDeltaReasons: string[];
@@ -535,6 +539,7 @@ type HolderResearchRunReport = {
       status: EventPublicationHistory["status"];
       hasMore: boolean;
       comparedTheses: number;
+      missingOutcomeCount?: number;
       modelFlag: boolean;
     } | null;
     persistenceOutcome:
@@ -2506,6 +2511,7 @@ function decisionCacheReportEntry(
 }
 
 export async function maybeWriteDecisionCache(params: {
+  duplicateUpdate?: boolean;
   redis: HolderResearchDecisionCacheRedis | null | undefined;
   policy: HolderResearchPolicy;
   callModel: boolean;
@@ -2549,6 +2555,9 @@ export async function maybeWriteDecisionCache(params: {
       return;
     }
     const cacheRecord = buildHolderResearchDecisionCacheRecord({
+      editorialDuplicate:
+        params.modelMeta?.editorial_duplicate === true ||
+        params.duplicateUpdate === true,
       candidate: params.candidate,
       output: params.output,
       model: params.policy.model,
@@ -2709,17 +2718,25 @@ export async function runHolderResearch(
               buildHolderResearchDecisionCacheKey(candidate.thesisKey),
             );
             const cached = parseHolderResearchCachedDecision(raw);
+            const evaluation = evaluateHolderResearchDecisionCache({
+              candidate,
+              cachedDecision: cached,
+              policy,
+            });
             if (
-              evaluateHolderResearchDecisionCache({
-                candidate,
-                cachedDecision: cached,
-                policy,
-              }).action === "skip" &&
+              evaluation.action === "skip" &&
+              !(
+                cached?.editorialDuplicate && policy.backgroundContextEnabled
+              ) &&
               candidate.publicationHistory?.status === "ok" &&
               !candidate.comparisonPositionsUnavailable
             ) {
               continue;
             }
+            cacheFiltered.push(
+              applyHolderResearchPreviousDecisionContext(candidate, evaluation),
+            );
+            continue;
           } catch {
             // The normal post-price-check cache path remains authoritative.
           }
@@ -3120,7 +3137,10 @@ export async function runHolderResearch(
             decisionCache.skipped += 1;
             decisionCacheSkipped.push({
               ...decisionCacheReportEntry(candidate, cacheEvaluation),
-              reason: "decision_cache",
+              reason:
+                cacheEvaluation.reason === "editorial_cooldown"
+                  ? "editorial_cooldown"
+                  : "decision_cache",
             });
             continue;
           }
@@ -3148,7 +3168,10 @@ export async function runHolderResearch(
       );
     }
     const triageInputCandidates: HolderResearchCandidate[] = [];
-    for (const candidate of cacheEligibleCandidates) {
+    for (const candidate of diverseFirst(
+      cacheEligibleCandidates,
+      policy.selectionEventDiversityEnabled,
+    )) {
       if (triageInputCandidates.length >= policy.maxCandidatesPerRun) break;
       // Lookahead replacements outside the bounded initial refresh were not
       // checked, not shown to lack a price. The final research step refreshes
@@ -3497,10 +3520,19 @@ export async function runHolderResearch(
       );
     }
 
-    const finalCandidates = selectHolderResearchTriageInvestigations(
+    const rankedFinal = selectHolderResearchTriageInvestigations(
       rankedCandidates,
       { limit: rankedCandidates.length, useV2: useV2Triage },
-    ).map(({ candidate }) => candidate);
+    );
+    const finalCandidates = (["investigate", "watch"] as const).flatMap(
+      (action) =>
+        diverseFirst(
+          rankedFinal
+            .filter((entry) => entry.decision.action === action)
+            .map((entry) => entry.candidate),
+          policy.selectionEventDiversityEnabled,
+        ),
+    );
 
     const shouldPersist =
       !policy.dryRun && policy.persistNotes && args.callModel;
@@ -3771,6 +3803,7 @@ export async function runHolderResearch(
           status: eventPublicationHistory.status,
           hasMore: eventPublicationHistory.hasMore,
           comparedTheses: eventPublicationHistory.items.length,
+          missingOutcomeCount: eventPublicationHistory.missingOutcomeCount,
           modelFlag: rawDecision.output.editorial_duplicate === true,
         },
         external_research: canonicalExternalResearchV2(externalResearch),
@@ -3825,6 +3858,9 @@ export async function runHolderResearch(
         candidate.market.eventId
       ) {
         committedEventPublications.push({
+          frozen_identity:
+            publicationProgress.stats.outcomesByKey[candidate.key]
+              ?.frozenIdentity,
           event_id: candidate.market.eventId,
           market_id: candidate.market.marketId,
           side: candidate.side,
@@ -3873,15 +3909,17 @@ export async function runHolderResearch(
           });
         }
       }
+      const saved = publicationProgress.stats?.outcomesByKey[candidate.key];
       await maybeWriteDecisionCache({
         redis: options.decisionCacheRedis,
         policy,
         callModel: args.callModel,
         candidate,
-        output: holderResearchCacheOutputAfterPersistence(
-          decision,
-          publicationProgress.stats?.outcomesByKey[candidate.key],
-        ),
+        output: holderResearchCacheOutputAfterPersistence(decision, saved),
+        duplicateUpdate:
+          saved?.status === "rejected" &&
+          (saved.reason === "no_meaningful_delta" ||
+            saved.reason === "duplicate_delta"),
         modelMeta: decision.modelMeta,
         technicalFailure: contextSaveFailed || staleHolderEvidence,
         decisionCache,
@@ -4246,6 +4284,41 @@ export async function runHolderResearch(
         telemetry: entry.selectionTelemetry,
       })),
       candidateFunnel: {
+        freshSides: new Set(
+          candidates
+            .filter((c) => c.discovery?.freshSupport)
+            .map((c) => c.thesisKey),
+        ).size,
+        newSides: new Set(
+          candidates
+            .filter((c) => c.discovery?.unseen24h)
+            .map((c) => c.thesisKey),
+        ).size,
+        earlyExclusions: candidates
+          .filter(
+            (c) =>
+              c.side &&
+              !selection.selected.some((s) => s.thesisKey === c.thesisKey),
+          )
+          .slice(0, policy.maxCandidatePool)
+          .map((c) => {
+            const reasons = buildHolderResearchCandidateActionability(
+              c,
+              policy,
+            ).likelyFinalGateBlockers;
+            return {
+              key: c.key,
+              reasons: reasons.length
+                ? reasons
+                : [
+                    ...new Set(
+                      selection.skipped
+                        .filter((s) => s.candidate.key === c.key)
+                        .map((s) => s.reason),
+                    ),
+                  ],
+            };
+          }),
         loaded: candidates.length,
         directional: candidates.filter(
           (candidate) =>

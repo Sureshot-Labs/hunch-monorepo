@@ -1,5 +1,17 @@
 import assert from "node:assert/strict";
 import {
+  parseHolderPublicationPolicy,
+  validatePendingHolderPublication,
+} from "./services/holder-publication-policy.js";
+import {
+  diverseFirst,
+  holderDiscovery,
+} from "./services/holder-research-discovery.js";
+import {
+  sportsSpecialistProof,
+  holderChangeBrief,
+} from "./services/holder-research.js";
+import {
   embeddingKey,
   embeddingVectorBuffer,
   LEGACY_EMBEDDING_GENERATION,
@@ -418,6 +430,208 @@ function longHorizonCandidate(p: HolderResearchPolicy) {
 }
 
 const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
+  {
+    name: "fresh exact-side movements rank before repeats without overriding market gates, losing siblings or aging the cache",
+    run: async () => {
+      const p = policy();
+      const old = sharpMinorityCandidate(p);
+      const fresh = sharpMinorityCandidate(p, { marketId: "polymarket:fresh" });
+      const other = sharpMinorityCandidate(p, {
+        marketId: "polymarket:other",
+        eventId: "polymarket:other-event",
+      });
+      const asOf = new Date("2026-12-10T12:30Z");
+      const items = [old, fresh, other].map((c, i) => {
+        c.market.holders[0].discoveryActivity = {
+          lastSeen: "2026-12-10T11:30Z",
+          action: i === 1 ? "BUY" : "SELL",
+          at: "2026-12-10T12:00Z",
+          usd: 6000,
+        };
+        return { ...c, discovery: holderDiscovery(c, p) };
+      });
+      const mixed = sharpMinorityCandidate(p);
+      mixed.market.holders = [
+        holder("NO", {
+          discoveryActivity: {
+            lastSeen: "2026-12-10T11:30Z",
+            action: "BUY",
+            at: "2026-12-10T10:00Z",
+            usd: 10000,
+          },
+        }),
+        holder("NO", {
+          walletId: "other",
+          discoveryActivity: {
+            lastSeen: "2026-12-10T11:30Z",
+            action: "BUY",
+            at: "2026-12-10T12:00Z",
+            usd: 1,
+          },
+        }),
+      ];
+      assert.equal(holderDiscovery(mixed, p)?.freshSupport, false);
+      assert.equal(items[1].discovery?.freshSupport, true);
+      assert.equal(items[0].discovery?.freshSupport, false);
+      assert.deepEqual(diverseFirst(items, true), [
+        items[0],
+        items[2],
+        items[1],
+      ]);
+      assert.deepEqual(diverseFirst(items, false), items);
+      assert.equal(
+        selectHolderResearchCandidates(items, p, asOf).selected[0]?.key,
+        fresh.key,
+      );
+      assert.ok(
+        !selectHolderResearchCandidates(
+          [{ ...items[1], cooldownUntil: "2026-12-11T00:00Z" }],
+          p,
+          asOf,
+        ).selected.length,
+      );
+    },
+  },
+  {
+    name: "only confirmed duplicates defer price noise; shares, new support, missing data and expiry reopen",
+    run: () => {
+      const p = policy();
+      const c = sharpMinorityCandidate(p);
+      c.publicationHistory = { status: "ok", items: [] };
+      const position = {
+        walletId: holder("NO").walletId,
+        side: "NO" as const,
+        positionShares: 40000,
+        strong: true,
+        observedAt: "2026-10-01T10:00Z",
+        currentPrice: 0.5,
+      };
+      c.comparisonPositions = [position];
+      const record = buildHolderResearchDecisionCacheRecord({
+        candidate: c,
+        policy: p,
+        model: p.model,
+        output: { status: "SKIP", rationale: "duplicate" },
+        editorialDuplicate: true,
+        now: new Date("2026-10-01T10:30Z"),
+      });
+      const cachedDecision = parseHolderResearchCachedDecision(
+        JSON.stringify(record),
+      );
+      const moved = { ...c, market: { ...c.market, yesProbability: 0.71 } };
+      const evalAt = (candidate: typeof c, at = "2026-10-01T12:30Z") =>
+        evaluateHolderResearchDecisionCache({
+          candidate,
+          policy: p,
+          cachedDecision,
+          now: new Date(at),
+        });
+      assert.equal(evalAt(moved).reason, "editorial_cooldown");
+      const markOnly = {
+        ...moved,
+        market: {
+          ...moved.market,
+          holders: moved.market.holders.map((h) => ({
+            ...h,
+            positionUsd: h.positionUsd * 2,
+          })),
+        },
+      };
+      assert.equal(evalAt(markOnly).reason, "editorial_cooldown");
+      assert.equal(
+        evaluateHolderResearchDecisionCache({
+          candidate: markOnly,
+          cachedDecision: { ...record, forceEligibleAt: "2026-10-01T11:30Z" },
+          policy: p,
+          now: new Date("2026-10-01T12:30Z"),
+        }).action,
+        "analyze",
+      );
+      assert.equal(
+        evalAt({
+          ...markOnly,
+          comparisonPositions: [
+            {
+              ...position,
+              positionShares: position.positionShares + 1,
+              observedAt: "2026-10-01T11:30Z",
+            },
+          ],
+        }).reason,
+        "editorial_cooldown",
+      );
+      assert.equal(evalAt({ ...c, comparisonPositions: [] }).action, "analyze");
+      assert.equal(
+        evalAt({
+          ...moved,
+          comparisonPositions: [
+            {
+              ...position,
+              positionShares: 20000,
+              currentPrice: null,
+              observedAt: "2026-10-01T11:00Z",
+            },
+          ],
+        }).action,
+        "analyze",
+      );
+      assert.equal(evalAt(moved, "2026-10-01T16:30Z").action, "analyze");
+      assert.equal(
+        evalAt({ ...moved, comparisonPositions: [] }).action,
+        "analyze",
+      );
+      assert.equal(
+        evalAt({ ...moved, comparisonPositionsUnavailable: true }).action,
+        "analyze",
+      );
+      const increased = {
+        ...moved,
+        comparisonPositions: [
+          {
+            ...position,
+            positionShares: 60000,
+            observedAt: "2026-10-01T11:00Z",
+          },
+        ],
+      };
+      const result = evalAt(increased);
+      assert.equal(result.action, "analyze");
+      const change = holderChangeBrief(
+        applyHolderResearchPreviousDecisionContext(increased, result),
+        p,
+      );
+      assert.equal(
+        change.sinceLastCheck?.materialQuantityChanges[0]?.afterShares,
+        60000,
+      );
+      assert.equal(change.sinceLastCheck?.sideProbabilityChangePp, -16);
+      c.market.holders[0].discoveryActivity = {
+        lastSeen: "2026-10-01T10:00Z",
+        action: "BUY",
+        at: "2026-10-01T12:00Z",
+        usd: 1,
+      };
+      assert.equal(
+        evalAt({ ...c, discovery: holderDiscovery(c, p) }).action,
+        "skip",
+      );
+      c.market.holders[0].discoveryActivity.usd = 5500;
+      assert.equal(
+        evalAt({
+          ...c,
+          discovery: {
+            unseen24h: false,
+            freshSupport: true,
+            increased: 1,
+            reduced: 0,
+            estimatedIncreaseUsd: 5500,
+            latestIncreaseAt: "2026-10-01T12:00Z",
+          },
+        }).action,
+        "analyze",
+      );
+    },
+  },
   {
     name: "legacy caller also preserves the structured brief and verifies citations before any display cap",
     run: async () => {
@@ -1546,6 +1760,12 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
             ...holder,
             positionShares: 40000,
             positionSnapshotAt: originalAt,
+            discoveryActivity: {
+              lastSeen: null,
+              action: "BUY" as const,
+              usd: 20000,
+              at: originalAt,
+            },
           })),
         },
       };
@@ -1555,6 +1775,14 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         p,
       );
       assert.ok(usdOnly);
+      const [reduced] = await enrichHolderResearchLivePositions(
+        queryFor(true, "20000"),
+        [withOldQuantity],
+        p,
+      );
+      assert.equal(reduced.discovery?.freshSupport, false);
+      assert.equal(reduced.discovery?.reduced, 1);
+      assert.equal(reduced.discovery?.increased, 0);
       assert.ok(
         holderResearchPublicPositions(usdOnly, p).every(
           (position) => position.observedAt === originalAt,
@@ -3499,6 +3727,19 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       assert.equal(queryParams[11], 100_000);
       assert.equal(queryParams[12], 50_000);
+      assert.equal(queryParams[13], p.minMeaningfulHolderUsdDelta);
+      assert.ok(
+        querySql.indexOf("limit $11::integer") <
+          querySql.indexOf("join wallets w"),
+      );
+      assert.match(
+        querySql,
+        /wa\.outcome_side = sc\.side and wa\.venue = sc\.venue/,
+      );
+      assert.match(
+        querySql,
+        /th\.has_fresh_support desc[\s\S]*limit \$10::integer/,
+      );
     },
   },
   {
@@ -5420,6 +5661,51 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         (entry) => entry.id === `holder:${holder("NO").walletId}:NO`,
       );
       assert.ok(citedSpecialist);
+      assert.equal(sportsSpecialistProof(candidate, p, []), null);
+      assert.deepEqual(
+        sportsSpecialistProof(candidate, p, [citedSpecialist.id]),
+        {
+          version: 1,
+          qualification: parseHolderPublicationPolicy({})
+            .specialistQualification,
+          walletId: holder("NO").walletId,
+          segment,
+          side: "NO",
+          marketId: candidate.market.marketId,
+        },
+      );
+      const delivery = {
+        side: "NO" as const,
+        history: { status: "ok" as const, items: [] },
+        policy: parseHolderPublicationPolicy(p),
+        note: {
+          marketSegment: segment,
+          holderActorMode: "single_holder",
+          marketId: candidate.market.marketId,
+          holderWalletId: holder("NO").walletId,
+          holderSide: "NO",
+          createdAt: quoteAt,
+          modelMeta: {},
+          metrics: {
+            sportsSpecialistV1: sportsSpecialistProof(candidate, p, [
+              citedSpecialist.id,
+            ]),
+          },
+        } as unknown as Parameters<
+          typeof validatePendingHolderPublication
+        >[0]["note"],
+      };
+      assert.equal(validatePendingHolderPublication(delivery).allowed, true);
+      assert.equal(
+        validatePendingHolderPublication({
+          ...delivery,
+          policy: parseHolderPublicationPolicy({
+            ...p,
+            singleGameSportsMinHolderUsd: 50000,
+          }),
+        }).allowed,
+        false,
+      );
       const miscMarket = {
         ...candidate.market,
         seriesKey: null,
