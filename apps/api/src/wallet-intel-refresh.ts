@@ -98,6 +98,7 @@ import {
   FollowedOwnerPrefetchStaleError,
   syncPositionsForUserWallet,
   createFollowedInventoryPass,
+  createFollowedPrefetchProgress,
   createFollowedLimitlessReader,
   type PrefetchedPolymarketOwnerBalances,
 } from "./services/positions-sync.js";
@@ -2231,6 +2232,7 @@ async function collectFollowedWalletSnapshotRows(
       const userId = followedRows[0]?.user_id;
       if (!userId) throw new Error("Missing followed wallet subscriber");
       const startedAt = Date.now();
+      const progress = createFollowedPrefetchProgress();
       console.log(
         "[wallets:intel:refresh] followed polymarket prefetch start",
         {
@@ -2256,6 +2258,7 @@ async function collectFollowedWalletSnapshotRows(
                   trackedTokenIds: inputs.tokenIdsByVenue.polymarket,
                   balanceCache: polymarketPrefetchBalanceCache,
                   backgroundRead,
+                  progress,
                 }),
               {
                 userId,
@@ -2285,6 +2288,10 @@ async function collectFollowedWalletSnapshotRows(
           rpcCalls: prefetched.rpcCallCount,
           rpcBalanceCacheHits: prefetched.rpcBalanceCacheHits ?? 0,
           rpcBalanceCacheMisses: prefetched.rpcBalanceCacheMisses ?? 0,
+          repair,
+          ledgerPagesRead: progress.ledgerPagesRead,
+          ledgerTokensRead: progress.ledgerTokensRead,
+          timings: prefetched.timings,
           durationMs,
         };
         if (durationMs > env.walletIntelFollowedWalletTimeoutMs) {
@@ -2306,6 +2313,8 @@ async function collectFollowedWalletSnapshotRows(
         }
         if (
           isWalletIntelStageTimeoutError(error) ||
+          (isRecord(error) &&
+            (error.code === "57014" || error.code === "55P03")) ||
           (error instanceof Error &&
             error.message === "Followed inventory page deadline")
         ) {
@@ -2317,6 +2326,10 @@ async function collectFollowedWalletSnapshotRows(
             {
               userId,
               wallets: followedRows.map((row) => row.address),
+              repair,
+              ...progress,
+              sqlState: isRecord(error) ? error.code : undefined,
+              phaseMs: Date.now() - progress.phaseStartedAt,
               durationMs: Date.now() - startedAt,
               timeoutMs: env.walletIntelFollowedPrefetchTimeoutMs,
             },
