@@ -10,6 +10,39 @@ export type MarketMapSidebarKind =
 
 export const SIDEBAR_COMPARABLE_USD = 0.01;
 
+// Hydration may drop events with no usable market. Walk the existing ranked
+// reserve only as needed, sharing the same time budget across all pages.
+export async function readNewActivityPage<T>(
+  ranked: T[],
+  limit: number,
+  hydrate: (batch: T[], remainingMs: number) => Promise<T[]>,
+  now: () => number = () => performance.now(),
+) {
+  const items: T[] = [];
+  const deadline = now() + 600;
+  for (
+    let start = 0;
+    start < ranked.length && items.length < limit;
+    start += limit
+  ) {
+    const remaining = Math.floor(deadline - now());
+    if (remaining <= 0) return { items, failure: "budget_exhausted" };
+    try {
+      items.push(
+        ...(await hydrate(ranked.slice(start, start + limit), remaining)),
+      );
+    } catch (error) {
+      const code =
+        error instanceof Error && "code" in error ? String(error.code) : "";
+      return {
+        items,
+        failure: /^[0-9A-Z]{5}$/.test(code) ? code : "read_failed",
+      };
+    }
+  }
+  return { items: items.slice(0, limit), failure: null };
+}
+
 const EVENT_CHANGE24H_CURRENT_VERSION_SQL = `(
   ec.calculation_version = 2
   or (
@@ -58,14 +91,27 @@ function sidebarSqlParts(kind: MarketMapSidebarKind): {
     const base = volume ? "volume_prev_24h" : "liquidity_24h_ago";
     const delta = volume ? "volume_last_24h_change" : "liquidity_change_24h";
     const floor = volume ? "$5" : "$8";
+    // Both deltas are strictly positive. Keep this order through the final
+    // LIMIT so that Postgres can stop probing event/market rows once full.
+    // Rank the small metrics relation first, without cutting off sparse pages.
     return {
-      fromSql: `from unified_event_activity_metrics_24h eam
-        join unified_events e on e.id=eam.event_id and e.venue=eam.venue
+      fromSql: `from (
+          select activity.*
+          from unified_event_activity_metrics_24h activity
+          where activity.venue = any($1::text[]) and activity.${valid} is true
+            and activity.${base} >= 0 and activity.${base} < ${SIDEBAR_COMPARABLE_USD}
+            and activity.${delta} > 0 and activity.${delta} >= ${floor}::numeric
+          order by activity.${delta} desc nulls last, activity.event_id
+          offset 0
+        ) eam
+        cross join lateral (
+          select ev.* from unified_events ev
+          where ev.id = eam.event_id and ev.venue = eam.venue
+          limit 1
+        ) e
         left join unified_event_change_24h ec on ec.event_id=e.id and ${EVENT_CHANGE24H_CURRENT_VERSION_SQL}`,
-      filterSql: `and eam.venue=any($1::text[]) and eam.${valid} is true
-        and eam.${base} >= 0 and eam.${base} < ${SIDEBAR_COMPARABLE_USD}
-        and eam.${delta} > 0 and eam.${delta} >= ${floor}::numeric`,
-      orderSql: `abs(eam.${delta}) desc nulls last`,
+      filterSql: "",
+      orderSql: `eam.${delta} desc nulls last`,
     };
   }
   switch (kind) {
@@ -212,9 +258,9 @@ function sidebarSqlParts(kind: MarketMapSidebarKind): {
 function sidebarRankedOrderSql(kind: MarketMapSidebarKind): string {
   switch (kind) {
     case "newVolumeActivity":
-      return "abs(re.volume_last_24h_change) desc nulls last";
+      return "re.volume_last_24h_change desc nulls last";
     case "newLiquidityActivity":
-      return "abs(re.liquidity_change_24h) desc nulls last";
+      return "re.liquidity_change_24h desc nulls last";
     case "volumeMovers24h":
       return `
         re.volume_last_24h_change_pct desc nulls last,
@@ -253,11 +299,14 @@ export function buildMarketMapSidebarQuery(params: {
   const { fromSql, filterSql, orderSql } = sidebarSqlParts(kind);
   const rankedOrderSql = sidebarRankedOrderSql(kind);
   const activePrefilterLimit = marketMapSidebarActivePrefilterLimit(limit);
+  const newActivity =
+    kind === "newVolumeActivity" || kind === "newLiquidityActivity";
+  const eventKey = newActivity ? "eam.event_id" : "e.id";
   return {
     text: `
-      with ranked_events as materialized (
+      with ranked_events as ${newActivity ? "not materialized" : "materialized"} (
         select
-          e.id as event_id,
+          ${eventKey} as event_id,
           e.title,
           e.venue::text as venue,
           e.start_date as start_time,
@@ -319,7 +368,7 @@ export function buildMarketMapSidebarQuery(params: {
           ${filterSql}
         order by
           ${orderSql},
-          e.id
+          ${eventKey}
         limit $9
       )
       select *

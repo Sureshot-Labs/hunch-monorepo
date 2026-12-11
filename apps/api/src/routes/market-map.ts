@@ -1,6 +1,7 @@
 import {
   buildMarketMapSidebarQuery,
   emptyMarketMapSidebarQualityFloors,
+  readNewActivityPage,
   SIDEBAR_COMPARABLE_USD,
   type MarketMapSidebarKind,
   type MarketMapSidebarQualityFloors,
@@ -2877,10 +2878,10 @@ export const marketMapRoutes: FastifyPluginAsync = async (app) => {
                   resolveMarketMapSidebarLimit(undefined, defaultLimit),
                 ),
                 quality: marketMapSidebarQualityForKind(kind, quality),
-              }).catch(() => {
+              }).catch((error: unknown) => {
                 newActivityUnavailable = true;
                 request.log.warn(
-                  { kind },
+                  { kind, code: isRecord(error) ? error.code : undefined },
                   "new activity candidates unavailable",
                 );
                 return [];
@@ -2900,21 +2901,24 @@ export const marketMapRoutes: FastifyPluginAsync = async (app) => {
           newVolumeCandidates ?? [],
           newLiquidityCandidates ?? [],
         );
-        const loadActivity = async () => {
-          if (!newCandidates.length) return null;
-          try {
-            return await discoveryReadOnly(
+        const activityPage = readNewActivityPage(
+          newCandidates,
+          resolveMarketMapSidebarLimit(undefined, defaultLimit),
+          async (batch, remainingMs) => {
+            const bundle = await discoveryReadOnly(
               pool,
-              (client) => loadLiveMarketDataForEvents(newCandidates, 1, client),
-              600,
+              (client) => loadLiveMarketDataForEvents(batch, 1, client),
+              remainingMs,
             );
-          } catch {
-            newActivityUnavailable = true;
-            request.log.warn("new activity live enrichment unavailable");
-            return null;
-          }
-        };
-        const activityBundle = loadActivity();
+            return filterUsableEvents(
+              applyLiveMarketDataToEvents(
+                batch,
+                bundle.primaryByEventVenue,
+                bundle.marketsByEventVenue,
+              ),
+            ).items;
+          },
+        );
 
         let liveBundle: MarketMapLiveMarketBundle | null = null;
         if (allCandidates.length > 0) {
@@ -2946,7 +2950,14 @@ export const marketMapRoutes: FastifyPluginAsync = async (app) => {
           return filtered.slice(0, limit);
         };
 
-        const newBundle = await activityBundle;
+        const activity = await activityPage;
+        if (activity.failure) {
+          newActivityUnavailable = true;
+          request.log.warn(
+            { code: activity.failure, retained: activity.items.length },
+            "new activity live enrichment unavailable",
+          );
+        }
         let payload = {
           trendingNow: hydrate(trendingCandidates, sidebarLimits.trendingNow),
           volumeMovers24h: hydrate(
@@ -2958,13 +2969,7 @@ export const marketMapRoutes: FastifyPluginAsync = async (app) => {
             sidebarLimits.liquidityMovers24h,
           ),
           topMovers24h: hydrate(topMoverCandidates, sidebarLimits.topMovers24h),
-          newActivity: newBundle
-            ? hydrate(
-                newCandidates,
-                resolveMarketMapSidebarLimit(undefined, defaultLimit),
-                newBundle,
-              )
-            : [],
+          newActivity: activity.items,
           newActivityStatus: newActivityUnavailable
             ? ("unavailable" as const)
             : ("ready" as const),
