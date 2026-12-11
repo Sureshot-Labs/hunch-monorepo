@@ -32,6 +32,7 @@ import { evaluateMoonshot, modelInput } from "./moonshots-model.js";
 import { moonStore, PREFIX } from "./moonshots-store.js";
 import { linkMoonshots, packMoonLinks } from "./moonshots-link.js";
 import { moonLinkKey, moonTopEligible } from "./moonshots-retrieval.js";
+import { rankMoonResearch } from "./moonshots-ranking.js";
 import { createHash } from "node:crypto";
 
 export function scoreReadyBooks(
@@ -67,6 +68,7 @@ export function scoreReadyBooks(
   });
 }
 type Context = {
+  researchBonuses?: Record<string, number>;
   poolId: string;
   pass: { started: number; owner: string };
   ideas: Idea[];
@@ -192,7 +194,7 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
       if (!canLink) return [];
       const eligible = allEligible();
       const rank = (ideas: Idea[]) => {
-        const ordered = diverseEditorialOrder(ideas, storyOf);
+        const ordered = rankMoonResearch(ideas, ctx.researchBonuses, storyOf);
         const alternate =
           ordered.find((i) => i.sourceRevised) ??
           ordered.find((i) => i.rerouted);

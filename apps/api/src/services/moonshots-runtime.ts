@@ -55,10 +55,14 @@ import { readMoonLink, moonLinkAccepted } from "./moonshots-link.js";
 import { diverseEditorialOrder, leadKeys } from "./moonshots-catalyst.js";
 import {
   dedupeMoonPairs,
+  moonResearchPriority,
+  moonResearchBonus,
+  rankMoonResearch,
   planMoonTopRefresh,
   type MoonNewsCursor,
 } from "./moonshots-ranking.js";
 import { moonStore, PREFIX } from "./moonshots-store.js";
+import { reviewSample } from "./moonshots-review.js";
 import { buildMoonshotSearchSeeds } from "./moonshots-search-target.js";
 import {
   collectMoonReroutes,
@@ -86,6 +90,7 @@ type PoolState = {
   sourceAt: number;
   ideas: Idea[];
   searchSeeds?: ReturnType<typeof buildMoonshotSearchSeeds>;
+  researchBonuses?: Record<string, number>;
   rerouteReceipts?: MoonRerouteReceipt[];
   reroutePending?: MoonReroutePending[];
   rerouteDeferred?: Idea[];
@@ -331,19 +336,26 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     parkedMissing = 0;
   let linkRejected = 0,
     editorRejected = 0;
+  const observations: [Idea, string][] = [];
   candidates.forEach((i, j) => {
     const link = readMoonLink(links[j]);
     const result = editorialKind(i, decisions[j], now);
     if (result === "closed") {
+      observations.push([i, "editorial_skip_or_expired"]);
       editorRejected++;
       return;
     }
     if (moonLinkAccepted(link)) {
+      observations.push([
+        i,
+        result === "publish" ? "editorial_pass" : "linked",
+      ]);
       if (result === "publish") pinned.push(i);
       yes.push(i);
       return;
     }
     if (link) {
+      observations.push([i, "jev_" + link]);
       linkRejected++;
       return;
     }
@@ -453,6 +465,39 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       Number(moonTopEligible(b, now)) - Number(moonTopEligible(a, now)) ||
       oldestDeferredFirst(a, b),
   );
+  const proposals = newPairs.filter(keep);
+  // Reroutes/wakes already have dedicated lanes. They may have been added
+  // after verdict lookup, so they cannot corroborate a fresh story.
+  const screened = proposals.filter(
+    (i) => !reroutedDigests.has(i.digest) && !wakeDigests.has(i.digest),
+  );
+  // Two specialist reference pages alone (e.g. live rankings or rental
+  // tables) are not a recurring news story. Keep them on the normal path.
+  const newsLeads = new Set(
+    next.news
+      .filter(
+        (f) =>
+          f.tier === "official" ||
+          f.tier === "wire" ||
+          f.tier === "major_media",
+      )
+      .map((f) => f.key),
+  );
+  const corroborated = new Set(rankedYes.map((i) => i.digest));
+  for (const i of screened)
+    if (i.evidenceKey && newsLeads.has(i.evidenceKey))
+      corroborated.add(i.digest);
+  const research = moonResearchPriority(
+    [...screened, ...rankedYes],
+    next.flowSides,
+    now,
+    corroborated,
+    next.searchSides,
+  );
+  const bonuses = Object.fromEntries(
+    screened.map((i) => [i.digest, moonResearchBonus(i, research)]),
+  );
+  const freshOrder = rankMoonResearch(proposals, bonuses);
   const backlog = [
     ...new Map(
       [
@@ -461,8 +506,7 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
         ).slice(0, 4),
         ...moonRerouteShortlist(alternatives, deferredOrder, now),
         ...rank(overflow.filter(keep)).slice(0, 8),
-        ...rank(newPairs.filter(keep)).slice(0, 18),
-        ...rank(newPairs.filter(keep)),
+        ...freshOrder,
       ].map((i) => [i.digest, i]),
     ).values(),
   ];
@@ -498,11 +542,17 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     sourceAt: next.sourceAt,
     written: Date.now(),
     ideas,
+    researchBonuses: Object.fromEntries(
+      ideas
+        .filter((i) => bonuses[i.digest])
+        .map((i) => [i.digest, bonuses[i.digest]]),
+    ),
     searchSeeds: buildMoonshotSearchSeeds(
       next.searchSides,
       candidates,
       yes,
       now,
+      research,
     ),
     rerouteReceipts: reroute.receipts,
     reroutePending: reroute.pending,
@@ -513,6 +563,10 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
       market_page: next.scanned,
       priority_market_page: next.priorityScanned,
       priority_market_candidates: next.priorityMarkets,
+      wallet_flow_sampled: next.flowSampled,
+      wallet_flow_sides: research.activity.size,
+      recurring_news_sides: research.trends.size,
+      ...(next.flowFailed ? { wallet_flow_failed: 1 } : {}),
       ...(next.priorityFailed ? { source_priority_page_failed: 1 } : {}),
       news_with_vectors: next.news.length,
       news_archive_page: next.archivedNews,
@@ -555,8 +609,25 @@ async function slow(s: Store, owner: string, signal: AbortSignal) {
     },
     searchGaps: 0,
   };
-  if (!signal.aborted)
-    await s.pool(owner, state.id, JSON.stringify(state), 2 * DAY, takenHints);
+  if (
+    !signal.aborted &&
+    (await s.pool(owner, state.id, JSON.stringify(state), 2 * DAY, takenHints))
+  ) {
+    const at = Date.now();
+    for (const i of backlog)
+      observations.push([
+        i,
+        !included.has(i.digest)
+          ? "deferred"
+          : moonTopEligible(i, at)
+            ? "awaiting_link"
+            : "top_not_ready",
+      ]);
+    console.info(
+      "[moonshots:review]",
+      JSON.stringify(reviewSample(at, observations, books)),
+    );
+  }
 }
 async function confirmLiveMoonIdeas(
   s: Store,
@@ -793,6 +864,7 @@ async function fast(s: Store, owner: string, signal: AbortSignal) {
         )
           void dispatchMoonEditorial({
             poolId: p.id,
+            researchBonuses: p.researchBonuses,
             pass: p.pass,
             // A stable group key survives individual results dropping out
             // of intake during the same sweep's spend window.

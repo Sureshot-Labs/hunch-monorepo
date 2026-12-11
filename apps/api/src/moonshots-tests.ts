@@ -84,11 +84,21 @@ import {
 } from "./services/moonshots-editorial.js";
 import {
   dedupeMoonPairs,
+  moonResearchPriority,
+  moonResearchBonus,
+  rankMoonResearch,
   moonFactRanker,
   moonRerouteRuleRanker,
   planMoonTopRefresh,
   selectMoonReverseNews,
 } from "./services/moonshots-ranking.js";
+import {
+  moonFlowPage,
+  readMoonFlow,
+  MOON_FLOW_SQL,
+} from "./services/moonshots-intel.js";
+import { replaySql, replayReport } from "./services/moonshots-replay.js";
+import { reviewSample } from "./services/moonshots-review.js";
 import { selectMoonshot, selectionKey } from "./services/moonshots-selector.js";
 import {
   linkMoonshots,
@@ -229,6 +239,123 @@ const facts = [
   },
 ];
 const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
+{
+  const a = {
+    ...idea,
+    digest: "a",
+    facts: [
+      {
+        ...facts[0],
+        headline: "Istanbul talks receive official backing",
+        summary: "The delegation accepted the invitation.",
+      },
+    ],
+  };
+  const b = {
+    ...idea,
+    digest: "b",
+    facts: [
+      {
+        ...facts[0],
+        url: "https://another.example.net/source",
+        headline: "Mediator requests new ceasefire framework",
+        summary: "Istanbul talks will cover the framework.",
+      },
+    ],
+  };
+  const research = (other: Idea) =>
+    moonResearchPriority([a, other], new Set(["M/YES"]), now, new Set(["a"]));
+  assert.equal(
+    moonResearchPriority([a, b], new Set(), now, new Set()).trends.size,
+    0,
+  );
+  const signals = research(b);
+  assert.ok(signals.trends.has(identity(card)));
+  assert.equal(signals.trendPairs.size, 2);
+  assert.equal(moonResearchBonus(a, signals), 0.07);
+  for (const change of [
+    { summary: "" },
+    { url: "https://www.news.example.com/b" },
+    { summary: "Paris talks begin" },
+    { publishedAt: iso(now - 4 * DAY) },
+    { publishedAt: iso(now + 1) },
+    { ...a.facts[0], url: b.facts[0].url },
+  ]) {
+    assert.equal(
+      research({ ...b, facts: [{ ...b.facts[0], ...change }] }).trends.size,
+      0,
+    );
+  }
+  const named = [a, b].map((i, n) => ({
+    ...i,
+    card: {
+      ...card,
+      market: {
+        ...card.market,
+        title: "Donald Trump Jr.",
+        eventTitle: "2028 Republican presidential nominee",
+      },
+    },
+    facts: [
+      {
+        ...i.facts[0],
+        headline: n
+          ? "Donald Trump hosts ambassadors"
+          : "Donald Trump reviews budget",
+      },
+    ],
+  }));
+  assert.equal(
+    moonResearchPriority(named, new Set(), now, new Set(["a"])).trends.size,
+    0,
+  );
+  const shortlist = Array.from({ length: 13 }, (_, j) => ({
+    ...idea,
+    score: j === 12 ? 0.48 : 0.5,
+    digest: String(j),
+    card: { ...card, market: { ...card.market, eventId: String(j) } },
+    facts: [
+      {
+        ...facts[0],
+        url: "https://news.example.com/" + j,
+        headline: "Distinct development " + j,
+      },
+    ],
+  }));
+  const order = rankMoonResearch(shortlist, { "12": 0.04 }, (i) => i.digest);
+  assert.equal(order[0], shortlist[12]);
+  assert.equal(order[0].score, 0.48);
+  assert.deepEqual(
+    rankMoonResearch(shortlist, {}, (i) => i.digest),
+    diverseEditorialOrder(shortlist, (i) => i.digest),
+  );
+}
+{
+  assert.match(MOON_FLOW_SQL, /snapshotSource/);
+  assert.match(MOON_FLOW_SQL, /d.created_at<=statement_timestamp\(\)/);
+  const unavailable = await readMoonFlow({
+    query: async () => {
+      throw new Error("timeout");
+    },
+  });
+  assert.deepEqual(unavailable, { rows: [], failed: true });
+  for (const size of [10, 80]) {
+    const rows = Array.from({ length: size }, (_, i) =>
+      Array.from({ length: 3 }, (_, n) => ({
+        event_id: String(i),
+        market_id: i + "-" + n,
+        cheap_yes: true,
+      })),
+    ).flat();
+    const seen = new Set();
+    for (let tick = 0; tick < 96; tick++) {
+      const page = moonFlowPage(rows, tick * IDEAS_MS);
+      assert.equal(new Set(page.map((r) => r.event_id)).size, 6);
+      page.forEach((r) => seen.add(r.market_id));
+    }
+    assert.equal(seen.size, rows.length);
+  }
+}
 {
   const label = {
     ...card,
@@ -1410,6 +1537,16 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
   assert.deepEqual(ordinary.cursor, { volume: "100", id: "m64" });
   assert.equal(ordinary.priorityCount, 0);
   const combined = selectMoonCatalogPage(page, priority);
+  const flowPage = selectMoonCatalogPage(page, priority, [
+    row("f1"),
+    row("f2"),
+    row("p1"),
+  ]);
+  assert.equal(flowPage.picked.length, 64);
+  assert.equal(flowPage.priorityCount, 32);
+  assert.equal(flowPage.picked[0].market_id, "f1");
+  assert.equal(new Set(flowPage.picked.map((r) => r.market_id)).size, 64);
+  assert.deepEqual(flowPage.cursor, combined.cursor);
   assert.equal(combined.priorityCount, 32);
   assert.equal(combined.picked.length, 64);
   assert.equal(new Set(combined.picked.map((r) => r.market_id)).size, 64);
@@ -1851,6 +1988,18 @@ assert.equal(
       : [];
   });
   const covered = { ...idea, card: sides[0].card };
+  const flowOnly = moonResearchPriority(
+    [],
+    new Set(["polymarket:162/NO"]),
+    now,
+    new Set(),
+    sides,
+  );
+  assert.deepEqual([...flowOnly.activity], [identity(sides[2].card)]);
+  assert.equal(
+    buildMoonshotSearchSeeds(sides, [], [], now, flowOnly)[0].marketId,
+    "polymarket:162",
+  );
   assert.deepEqual(
     buildMoonshotSearchSeeds([sides[0]], [covered], [covered], now),
     [],
@@ -2887,6 +3036,94 @@ const raw = (bid: string, ask: string, sz = "50000") => ({
 });
 const check = (book: unknown) => bookCheck(book, "123", now);
 const res = check(bk);
+{
+  assert.ok("liquidity" in res);
+  const sample = reviewSample(
+    now,
+    [
+      [idea, "linked"],
+      [idea, "jev_unrelated"],
+    ],
+    new Map([
+      ["123", { token: "123", bid: 0.028, ask: 0.03, at: now, result: res }],
+    ]),
+  );
+  assert.equal(JSON.stringify(sample).includes(facts[0].headline), false);
+  const anchor = iso(now),
+    row = {
+      anchor,
+      market: "M",
+      event: "E",
+      side: "YES",
+      token: "123",
+      title: "topic",
+      ask: 0.05,
+      bid: 0.045,
+      catalogHours: 240,
+      catalogExcludedTopic: false,
+      flow: 2,
+      publishers: 2,
+      headlines: 2,
+      observed: 1,
+      peak24: null,
+      peak72: 0.1,
+      capped: false,
+    };
+  const report = (change = {}, inputs: unknown[] = []) =>
+    replayReport([
+      JSON.stringify({ ...row, ...change }),
+      ...inputs.map((i) => JSON.stringify(i)),
+    ])[0];
+  assert.equal(report({ peak72: 0.04 }).classification, "partial");
+  assert.equal(report({ peak72: 0.04, observed: 72 }).classification, "cold");
+  assert.equal(report({ peak72: 0.055, observed: 72 }).classification, "other");
+  assert.equal(
+    replayReport([
+      JSON.stringify(row),
+      JSON.stringify({ ...row, market: null, side: null }),
+    ]).length,
+    1,
+  );
+  assert.equal(report({ peak72: null, observed: 0 }).classification, "unknown");
+  assert.equal(report().classification, "spike");
+  assert.equal(report({ market: null, side: null }).traceCoverage, "unmapped");
+  assert.equal(
+    report({}, [{ ...sample, stages: {}, omitted: true }]).traceCoverage,
+    "truncated",
+  );
+  assert.equal(
+    report({}, [{ ...sample, stages: {} }]).traceCoverage,
+    "not_in_sample",
+  );
+  assert.equal(
+    report({}, [{ ...sample, at: now + 1 }]).traceCoverage,
+    "no_checkpoint",
+  );
+  assert.equal(
+    report({}, [{ ...sample, at: now - 2 * IDEAS_MS - 1 }]).traceCoverage,
+    "no_checkpoint",
+  );
+  const seen = report({}, [sample, { id: identity(card), at: iso(now - 1) }]);
+  assert.deepEqual(seen.observedStages, [
+    "linked",
+    "book_ready",
+    "jev_unrelated",
+  ]);
+  assert.equal(seen.publicationSeenAt, iso(now - 1));
+  assert.equal(
+    report({}, [
+      { id: identity(card), at: iso(now + 1) },
+      { id: "M/YES/g1/456", at: anchor },
+    ]).publicationSeenAt,
+    null,
+  );
+  assert.throws(() => replaySql("2020-01-01T10:00:00Z'; select 1"));
+  assert.throws(() => replaySql("2020-01-01T10:30:00Z"));
+  assert.match(
+    replaySql("2020-01-01T10:00:00Z"),
+    /^BEGIN READ ONLY;[\s\S]+ROLLBACK;$/,
+  );
+}
 const evidence = (id: string, value: unknown, at = now) =>
   parseMoonEvidence(
     JSON.stringify({
