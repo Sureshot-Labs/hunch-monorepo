@@ -445,6 +445,8 @@ type HolderResearchRunReport = {
   };
   jevPreTriage: {
     enabled: boolean;
+    reviewed: number;
+    notReviewedKeys: string[];
     considered: number;
     added: number;
     liveCapacityDropped: number;
@@ -1974,7 +1976,7 @@ async function callHolderResearchTriageModel(params: {
   }
 }
 
-function decideEarlyEditorialRepeat(input: {
+export function decideEarlyEditorialRepeat(input: {
   candidate: HolderResearchCandidate;
   decision: HolderResearchTriageDecision;
   policy: HolderResearchPolicy;
@@ -1991,6 +1993,27 @@ function decideEarlyEditorialRepeat(input: {
 
   const before = latestHolderResearchDeliveredAsk(candidate);
   const after = holderResearchCurrentAsk(candidate)?.ask;
+  const anchor = candidate.publicationHistory?.items.find(
+    (n) => n.noteId === input.decision.repeat_of_note_id,
+  );
+  const prior = parseHolderResearchExternalResearchV2(anchor?.externalResearch);
+  const norm = (s?: string | null) =>
+    s
+      ?.toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .trim();
+  const background = input.background && {
+    ...input.background,
+    items: input.background.items.filter((item) => {
+      if (item.relation !== "exact") return false;
+      // Same URL may have been updated; only repeated CONTENT is discounted.
+      const body = norm(item.summary);
+      return (
+        !body ||
+        (body !== norm(prior.freshFact?.fact) && body !== norm(prior.summary))
+      );
+    }),
+  };
   return classifyHolderEditorialRepeat({
     decision: input.decision,
     history: candidate.publicationHistory,
@@ -2005,22 +2028,28 @@ function decideEarlyEditorialRepeat(input: {
       committed: [],
       selectedHolderIds: [],
     }),
-    // Incomplete quantity or quote evidence is not evidence of no change
-    // when comparing two entries on the same contract.
+    // Unknown quantities fail open. A missing historical ask alone is not
+    // a price move. Still require a current quote and an actual delivery.
     verifiedPositionChange:
       Boolean(candidate.comparisonPositionsUnavailable) ||
       buildHolderResearchPublicContext(candidate, policy)
         .verifiedPositionChanges.length > 0,
     materialAskChange:
       Boolean(candidate.publicationHistory?.items[0]) &&
-      (before == null ||
-        after == null ||
-        Math.abs(before - after) >= policy.minMeaningfulOddsDelta),
+      before != null &&
+      after != null &&
+      Math.abs(before - after) >= policy.minMeaningfulOddsDelta,
     hasMaterialUpdateSince: (publishedAt) =>
-      Date.parse(candidate.market.latestSharpSideActivityAt ?? "") >
-        Date.parse(publishedAt) ||
+      candidate.market.holders.some(
+        (h) =>
+          h.side === candidate.side &&
+          !!h.discoveryActivity?.action &&
+          Date.parse(h.discoveryActivity.at ?? "") > Date.parse(publishedAt) &&
+          h.discoveryActivity.usd != null &&
+          h.discoveryActivity.usd >= policy.minMeaningfulHolderUsdDelta,
+      ) ||
       hasNewDatedHolderBackground(
-        input.background,
+        background,
         publishedAt,
         policy.externalSearchWindowHours,
       ),
@@ -2674,6 +2703,8 @@ export async function runHolderResearch(
     const jevPreTriage: HolderResearchRunReport["jevPreTriage"] = {
       enabled: policy.jevPreTriageEnabled,
       considered: 0,
+      reviewed: 0,
+      notReviewedKeys: [],
       added: 0,
       liveCapacityDropped: 0,
       skippedReason: null,
@@ -2763,6 +2794,11 @@ export async function runHolderResearch(
             apiKey: env.openRouterKey,
           });
           jevPreTriage.votes = decision.votes;
+          const reviewed = new Set(decision.votes.flatMap((v) => v.keys));
+          jevPreTriage.reviewed = reviewed.size;
+          jevPreTriage.notReviewedKeys = withActivity
+            .filter((c) => !reviewed.has(c.key))
+            .map((c) => c.key);
           options.onJevCost?.(
             decision.votes.reduce((sum, vote) => sum + vote.chargedCostUsd, 0),
           );

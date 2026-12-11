@@ -654,6 +654,8 @@ export async function fetchErc20TransferLogs(inputs: {
 }
 
 async function fetchErc1155BalanceBatch(inputs: {
+  blockNumber?: number;
+  blockHash?: string;
   rpcUrl: string;
   timeoutMs: number;
   contractAddress: string;
@@ -669,7 +671,14 @@ async function fetchErc1155BalanceBatch(inputs: {
     rpcUrl: inputs.rpcUrl,
     timeoutMs: inputs.timeoutMs,
     method: "eth_call",
-    params: [{ to: inputs.contractAddress, data }, "latest"],
+    params: [
+      { to: inputs.contractAddress, data },
+      inputs.blockHash
+        ? { blockHash: inputs.blockHash, requireCanonical: true }
+        : inputs.blockNumber != null
+          ? rpcQuantity(BigInt(inputs.blockNumber))
+          : "latest",
+    ],
   });
   const decoded = erc1155Iface.decodeFunctionResult(
     "balanceOfBatch",
@@ -683,6 +692,98 @@ async function fetchErc1155BalanceBatch(inputs: {
     const raw = balances[index] as unknown;
     return typeof raw === "bigint" ? raw : null;
   });
+}
+
+const transfers1155 = new Interface([
+  "event TransferSingle(address indexed operator,address indexed from,address indexed to,uint256 id,uint256 value)",
+  "event TransferBatch(address indexed operator,address indexed from,address indexed to,uint256[] ids,uint256[] values)",
+]);
+export function changedFollowedInventoryTokens(
+  log: EvmRpcLog,
+  owner: string,
+  contract: string,
+  from: number,
+  to: number,
+): string[] {
+  const parsed = transfers1155.parseLog({
+    data: log.data,
+    topics: [...log.topics],
+  });
+  const height = parseRpcQuantity(log.blockNumber, "inventory log height");
+  if (
+    log.removed ||
+    !parsed ||
+    height < BigInt(from) ||
+    height > BigInt(to) ||
+    log.address.toLowerCase() !== contract.toLowerCase() ||
+    ![log.topics[2], log.topics[3]].includes(addressTopic(owner))
+  )
+    throw Error("Invalid inventory transfer");
+  const ids =
+    parsed.name === "TransferSingle"
+      ? [parsed.args[3] as bigint]
+      : (parsed.args[3] as bigint[]);
+  return ids.map((id) => id.toString());
+}
+// Used only to revalidate an interrupted public inventory. An unavailable
+// history, a reorg or an unreadable event forces a fresh balance read.
+export async function changedErc1155InventoryIds(input: {
+  rpcUrl: string;
+  timeoutMs: number;
+  contractAddress: string;
+  owner: string;
+  previous: { height: number; hash: string };
+  head: { height: number; hash: string };
+}): Promise<Set<string>> {
+  const { previous, head } = input;
+  const hashAt = (height: number) =>
+    fetchEvmBlockHash({ ...input, blockNumber: height, maxAttempts: 1 });
+  if (
+    previous.height > head.height ||
+    (await hashAt(previous.height)) !== previous.hash
+  )
+    throw Error("Inventory checkpoint is not canonical");
+  const changed = new Set<string>();
+  if (previous.height < head.height) {
+    const topics = [
+      ethers.id("TransferSingle(address,address,address,uint256,uint256)"),
+      ethers.id("TransferBatch(address,address,address,uint256[],uint256[])"),
+    ];
+    const owner = addressTopic(input.owner);
+    const logs = await Promise.all(
+      [
+        [topics, null, owner],
+        [topics, null, null, owner],
+      ].map((filter) =>
+        ethRpcRequest<readonly EvmRpcLog[]>({
+          ...input,
+          maxAttempts: 1,
+          method: "eth_getLogs",
+          params: [
+            {
+              address: input.contractAddress,
+              fromBlock: rpcQuantity(BigInt(previous.height + 1)),
+              toBlock: rpcQuantity(BigInt(head.height)),
+              topics: filter,
+            },
+          ],
+        }),
+      ),
+    );
+    for (const log of logs.flat()) {
+      for (const id of changedFollowedInventoryTokens(
+        log,
+        input.owner,
+        input.contractAddress,
+        previous.height + 1,
+        head.height,
+      ))
+        changed.add(id);
+    }
+    if ((await hashAt(head.height)) !== head.hash)
+      throw Error("Inventory head changed");
+  } else if (previous.hash !== head.hash) throw Error("Inventory head changed");
+  return changed;
 }
 
 type Erc1155OwnedTokenPair = Readonly<{
@@ -707,6 +808,8 @@ function mergeErc1155BalanceBatch(
 }
 
 async function fetchErc1155OwnedTokenPairBalances(inputs: {
+  blockNumber?: number;
+  blockHash?: string;
   rpcUrl: string;
   timeoutMs: number;
   contractAddress: string;
@@ -723,6 +826,8 @@ async function fetchErc1155OwnedTokenPairBalances(inputs: {
   for (let i = 0; i < inputs.pairs.length; i += maxPairsPerCall) {
     const chunk = inputs.pairs.slice(i, i + maxPairsPerCall);
     const balances = await fetchErc1155BalanceBatch({
+      blockHash: inputs.blockHash,
+      blockNumber: inputs.blockNumber,
       rpcUrl: inputs.rpcUrl,
       timeoutMs: inputs.timeoutMs,
       contractAddress,
@@ -805,6 +910,8 @@ export async function fetchErc1155BalancesByOwners(inputs: {
 }
 
 export async function fetchErc1155BalancesForOwnerTokenPairs(inputs: {
+  blockNumber?: number;
+  blockHash?: string;
   rpcUrl: string;
   timeoutMs: number;
   contractAddress: string;

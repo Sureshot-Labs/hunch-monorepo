@@ -1,0 +1,95 @@
+// @requires-db
+import assert from "node:assert/strict";
+import { createIntegrationTestPool } from "./test-database-target.js";
+import { getIntelPolicyDefaults } from "./services/runtime-policies.js";
+import {
+  buildHolderResearchCandidatesFromMarket,
+  loadHolderResearchCandidateMarkets,
+  selectHolderResearchCandidates,
+} from "./services/holder-research.js";
+import { selectHolderResearchJevShortlist } from "./services/holder-research-jev.js";
+const pool = await createIntegrationTestPool({
+  max: 1,
+  options: "-c statement_timeout=15000",
+});
+const db = await pool.connect();
+try {
+  assert.equal(
+    Math.floor(
+      Number(
+        (await db.query("show server_version_num")).rows[0].server_version_num,
+      ) / 10000,
+    ),
+    16,
+  );
+  await db.query("begin");
+  await db.query(`
+    create temporary table wallets(id uuid primary key,address text,chain text,label text,metadata jsonb);
+    create temporary table wallet_intel_selector_snapshot(wallet_id uuid,exposure_usd numeric,hedged_notional_usd numeric,hedge_ratio numeric,two_sided_markets int,metrics_volume_30d numeric,metrics_pnl_30d numeric,metrics_trades_30d int,metrics_win_rate_30d numeric,metrics_resolved_win_rate_edge_30d numeric,metrics_resolved_edge_z_score_30d numeric,metrics_resolved_edge_sample_count_30d int,metrics_resolved_stake_usd_30d numeric,last_activity_at timestamptz);
+    create temporary table wallet_onchain_state(wallet_id uuid,wallet_kind text,owner_address text,wallet_usd_like_balance numeric,owner_usd_like_balance numeric);
+    create temporary table wallet_position_snapshots(wallet_id uuid,venue text,market_id text,outcome_side text,size_usd numeric,snapshot_at timestamptz);
+    create temporary table wallet_position_exposure(wallet_id uuid,open_positions_version int,as_of timestamptz,open_positions jsonb);
+    create temporary table unified_events(id text,status text,end_date timestamptz,category text,title text,description text,slug text,series_key text,series_title text,metadata jsonb);
+    create temporary table unified_markets(id text primary key,event_id text,venue text,title text,slug text,description text,metadata jsonb,outcomes jsonb,category text,close_time timestamptz,expiration_time timestamptz,status text,resolved_outcome text,best_bid numeric,best_ask numeric,last_price numeric,volume_24h numeric,liquidity numeric);
+    create temporary table wallet_activity_events(id bigint,venue text,wallet_id uuid,market_id text,outcome_side text,size_usd numeric,delta_shares numeric,action text,activity_type text,occurred_at timestamptz,created_at timestamptz);
+    create index on wallet_activity_events(wallet_id,market_id,outcome_side,venue,occurred_at desc);
+    create temporary table holder_research_candidate_observations(source_market_id text,side text,observed_at timestamptz);
+    create temporary table unified_market_change_24h(market_id text,change_24h numeric,calculation_version int);
+    create temporary table unified_market_activity_metrics_24h(market_id text,volume_last_24h_change numeric,volume_last_24h_change_pct numeric,liquidity_change_24h numeric,liquidity_change_pct_24h numeric,open_interest_change_24h numeric,open_interest_change_pct_24h numeric,updated_at timestamptz);
+    create temporary table unified_market_tokens(market_id text,outcome_side text,token_id text,updated_at timestamptz);
+    create temporary table unified_token_change_24h(token_id text,avg_mid_24h numeric,bucket_24h timestamptz);
+    insert into wallets values ('00000000-0000-0000-0000-000000000001','0x1111111111111111111111111111111111111111','polygon','fixture','{}');
+    insert into wallet_intel_selector_snapshot select id,60000,0,0,0,90000,12500,100,.7,.25,3,100,90000,now() from wallets;
+    insert into unified_markets(id,venue,title,status,category,close_time,best_bid,best_ask,last_price,volume_24h,liquidity)
+      select fixture_id,'polymarket','Diplomatic agreement?','ACTIVE','Politics',now()+interval '3 days',.44,.45,.45,100000,50000 from unnest(array['fresh','already_seen','small_move','sold','ordinary']) fixture(fixture_id);
+    insert into wallet_position_snapshots select w.id,'polymarket',m.id,'YES',case when m.id='ordinary' then 41000 else 15750 end,now() from wallets w cross join unified_markets m;
+    insert into wallet_position_exposure
+      select s.wallet_id,1,now(),jsonb_agg(jsonb_build_object('venue',s.venue,'marketId',s.market_id,
+        'outcomeSide',s.outcome_side,'sizeUsd',s.size_usd,'snapshotAt',s.snapshot_at))
+      from wallet_position_snapshots s group by s.wallet_id;
+    insert into wallet_activity_events select 1,'polymarket',w.id,m.id,'YES',case when m.id='small_move' then 100 else 11874 end,case when m.id='sold' then -5 else 5 end,case when m.id='sold' then 'SELL' else 'BUY' end,'delta',now()-interval '10 minutes',now()-interval '9 minutes' from wallets w cross join unified_markets m;
+    insert into holder_research_candidate_observations values ('already_seen','YES',now()-interval '2 minutes');
+  `);
+  for (const holderResearchPositionSource of ["rollup", "legacy"] as const) {
+    const p = {
+      ...getIntelPolicyDefaults("holder_research"),
+      holderResearchPositionSource,
+    };
+    const found = await loadHolderResearchCandidateMarkets(db, p);
+    assert.deepEqual(found.map((m) => m.marketId).sort(), [
+      "fresh",
+      "ordinary",
+    ]);
+    const m = found.find((m) => m.marketId === "fresh");
+    assert.ok(m?.smallExposureDiscoveryOnly);
+    const candidates = buildHolderResearchCandidatesFromMarket(m, p);
+    assert.ok(candidates.length > 0 && candidates.every((c) => c.researchOnly));
+    assert.equal(
+      selectHolderResearchCandidates(candidates, p).selected.length,
+      0,
+    );
+    assert.equal(
+      selectHolderResearchJevShortlist({ baseline: [], candidates, policy: p })
+        .length,
+      1,
+    );
+    const without = await loadHolderResearchCandidateMarkets(db, {
+      ...p,
+      jevPreTriageEnabled: false,
+    });
+    assert.deepEqual(
+      without.map((m) => m.marketId),
+      ["ordinary"],
+    );
+  }
+  console.log(
+    "PG16: old publication pool preserved; exact fresh sub-floor side found by legacy and rollup with no ordinary selection",
+  );
+} finally {
+  try {
+    await db.query("rollback");
+  } finally {
+    db.release();
+    await pool.end();
+  }
+}
