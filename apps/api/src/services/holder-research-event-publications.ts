@@ -1,6 +1,7 @@
 import type { DbQuery } from "../db.js";
 import type { HolderResearchAgentOutputV1 } from "../schemas/holder-research.js";
 import { readFrozenPublicationEntry } from "./signal-publication-snapshot.js";
+import { parseTelegramMarketIdentityV1 } from "./signal-publication-contract.js";
 
 export type EventPublication = {
   event_id: string;
@@ -11,6 +12,7 @@ export type EventPublication = {
   title: string;
   summary: string;
   win_condition: string | null;
+  frozen_identity?: unknown;
   holder_ids: string[];
   price_snapshot?: unknown;
 };
@@ -18,6 +20,7 @@ export type EventPublicationHistory = {
   role: "editorial_comparison_only";
   status: "complete" | "partial" | "unavailable" | "disabled";
   hasMore: boolean;
+  missingOutcomeCount?: number;
   items: Array<{
     marketId: string;
     noteId: string | null;
@@ -28,6 +31,7 @@ export type EventPublicationHistory = {
     title: string;
     summary: string;
     selectedOutcomeCondition: string | null;
+    selectedOutcomeIdentity?: string | null;
     supportingHolderOverlap: number;
   }>;
 };
@@ -52,6 +56,7 @@ export async function loadEventPublications(
           n.id::text as note_id, receipt.sent_at::text as published_at,
           n.title, n.description as summary,
           nullif(n.metrics #>> '{sideCopy,winCondition}', '') as win_condition,
+          n.metrics->'telegramMarketIdentityV1' as frozen_identity,
           receipt.metrics->'publicationSnapshotV1' as price_snapshot
         from ai_note_targets event_target
         join ai_notes n on n.id = event_target.note_id
@@ -85,6 +90,28 @@ export async function loadEventPublications(
   ).rows;
 }
 
+// An outcome label is enough to compare the stories, not evidence that two
+// settlements are equivalent. Never reconstruct old rules from live metadata.
+function frozenOutcome(row: EventPublication) {
+  const identity = parseTelegramMarketIdentityV1(row.frozen_identity);
+  if (
+    !identity ||
+    identity.marketId !== row.market_id ||
+    identity.eventId !== row.event_id ||
+    identity.selectedSide !== row.side ||
+    identity.venue !== row.market_id.split(":")[0]
+  )
+    return null;
+  const parts = [
+    identity.subject,
+    identity.predicate,
+    identity.marketGroupItemTitle,
+  ].filter((value): value is string => !!value);
+  return [...new Set(parts), row.side + ": " + identity.selectedSideLabel].join(
+    " · ",
+  );
+}
+
 export function buildEventPublicationHistory(input: {
   enabled: boolean;
   available: boolean;
@@ -105,6 +132,10 @@ export function buildEventPublicationHistory(input: {
     if (!latest.has(`${row.market_id}:${row.side}`))
       latest.set(`${row.market_id}:${row.side}`, row);
   const retained = [...latest.values()].slice(0, 6);
+  const outcomes = retained.map(frozenOutcome);
+  const missingOutcomeCount = retained.filter(
+    (row, index) => !row.win_condition?.trim() && !outcomes[index],
+  ).length;
   const overlap = new Set(input.selectedHolderIds);
   return {
     role: "editorial_comparison_only",
@@ -112,12 +143,13 @@ export function buildEventPublicationHistory(input: {
       ? "disabled"
       : !input.available
         ? "unavailable"
-        : latest.size > 6 || retained.some((row) => !row.win_condition)
+        : latest.size > 6 || missingOutcomeCount > 0
           ? "partial"
           : "complete",
     hasMore: latest.size > 6,
+    missingOutcomeCount,
     items: input.enabled
-      ? retained.map((row) => ({
+      ? retained.map((row, index) => ({
           marketId: row.market_id,
           noteId: row.note_id,
           delivery: row.note_id ? "telegram" : "committed_in_run",
@@ -134,6 +166,7 @@ export function buildEventPublicationHistory(input: {
           title: row.title,
           summary: row.summary,
           selectedOutcomeCondition: row.win_condition,
+          selectedOutcomeIdentity: outcomes[index],
           supportingHolderOverlap: new Set(
             row.holder_ids.filter((id) => overlap.has(id)),
           ).size,

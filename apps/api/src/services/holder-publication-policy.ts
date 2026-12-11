@@ -9,6 +9,57 @@ import {
   type HolderContractHistory,
 } from "./holder-research-publication-history.js";
 
+// Issued only by the final evidence check, never by the model or the shortlist.
+export type SportsSpecialistProof = {
+  version: 1;
+  qualification: string;
+  marketId: string;
+  segment: string;
+  side: "YES" | "NO";
+  walletId: string;
+};
+
+// Compare only criteria used by isSharpHolder, holderHasStrongCredential and
+// the segment check. A model or budget edit cannot invalidate a valid proof.
+export function specialistQualification(value: unknown) {
+  const row = (value ?? {}) as Record<string, unknown>;
+  return JSON.stringify([
+    row.singleGameSportsMinHolderUsd ?? 25_000,
+    row.singleGameSportsMinEdge ?? 0.15,
+    row.singleGameSportsMinSamples ?? 20,
+    row.singleGameSportsRequirePositivePnl ?? true,
+    row.minHolderPositionUsd ?? 5_000,
+    row.minResolvedWinRateEdge30d ?? 0.1,
+    row.minResolvedEdgeZScore30d ?? 1.5,
+    row.minResolvedEdgeSampleCount30d ?? 10,
+    row.minResolvedStakeUsd30d ?? 0,
+    row.minTrades30d ?? 10,
+  ]);
+}
+
+function matchesSportsSpecialist(
+  note: SignalBotNote,
+  side: "YES" | "NO",
+  qualification: string,
+) {
+  const proof = note.metrics?.sportsSpecialistV1 as
+    | Partial<SportsSpecialistProof>
+    | undefined;
+  return (
+    proof?.version === 1 &&
+    proof.qualification === qualification &&
+    note.holderActorMode === "single_holder" &&
+    !!note.marketId &&
+    proof.marketId === note.marketId &&
+    !!note.holderWalletId &&
+    proof.walletId === note.holderWalletId &&
+    note.marketSegment !== "sports_other_game" &&
+    proof.segment === note.marketSegment &&
+    proof.side === side &&
+    note.holderSide === side
+  );
+}
+
 export function parseHolderPublicationPolicy(value: unknown) {
   const row =
     value && typeof value === "object"
@@ -19,6 +70,7 @@ export function parseHolderPublicationPolicy(value: unknown) {
       ? row[key]
       : fallback;
   return {
+    specialistQualification: specialistQualification(row),
     singleGameSportsClusterOnly: row.singleGameSportsClusterOnly !== false,
     sideChangeRequiresEvidence: row.sideChangeRequiresEvidence !== false,
     minSidePositionUsd: finite("minSidePositionUsd", 25_000),
@@ -43,7 +95,8 @@ export function validatePendingHolderPublication(input: {
     note.marketSegment?.endsWith("_game") &&
     (note.holderActorMode !== "sharp_cluster" ||
       (note.holderClusterSharpHolders ?? 0) < 2 ||
-      (note.holderClusterSharpUsd ?? 0) < policy.minSidePositionUsd)
+      (note.holderClusterSharpUsd ?? 0) < policy.minSidePositionUsd) &&
+    !matchesSportsSpecialist(note, input.side, policy.specialistQualification)
   ) {
     return { allowed: false, reason: "single_game_sports_cluster_required" };
   }
