@@ -40,15 +40,34 @@ function fixture(
   let race: PolymarketAssetBinding | null = null;
   const db = {
     query: async (sql: string, params: unknown[]) => {
-      if (
-        sql === WALLET_INTEL_MARKET_SCOPE_SQL ||
-        sql === WALLET_INTEL_SCOPE_DETAILS_SQL
-      )
+      if (sql === WALLET_INTEL_MARKET_SCOPE_SQL)
+        return {
+          rows: [
+            ...sources.map((s) => ({
+              ...s,
+              asset_id: null,
+              market_revision: "1:(0,1)",
+            })),
+            ...frozen
+              .filter((b) => (params[0] as string[]).includes(b.asset_id))
+              .map((b) => ({
+                ...b,
+                id: null,
+                requested_token_id: b.asset_id,
+                market_revision: null,
+              })),
+          ],
+        };
+      if (sql === WALLET_INTEL_SCOPE_DETAILS_SQL)
         return {
           rows: sources.map((s) => ({ ...s, market_revision: "1:(0,1)" })),
         };
       if (sql === WALLET_INTEL_SCOPE_BINDINGS_SQL)
-        return { rows: frozen.map((row) => ({ ...row, listed: true })) };
+        return {
+          rows: frozen
+            .filter((b) => (params[0] as string[]).includes(b.asset_id))
+            .map((row) => ({ ...row, listed: true })),
+        };
       if (sql === WALLET_INTEL_SCOPE_REPAIR_SQL) {
         writes++;
         if (race) frozen.push(race);

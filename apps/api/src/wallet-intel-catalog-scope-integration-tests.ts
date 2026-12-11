@@ -115,15 +115,49 @@ try {
   assert.deepEqual(result.tokenIds, ["2", "3"]);
   assert.equal(result.summary.skippedOutsideCatalog, 1);
   assert.equal(result.summary.repairedBindings, 0);
+  await client.query("savepoint unlisted_binding");
+  await client.query(
+    "delete from pg_temp.unified_markets where id='polymarket:1'",
+  );
+  const unlisted = await scopeWalletIntelPolymarketTokens(
+    client,
+    [{ tokenId: "2", conditionIds: [hint] }],
+    [],
+  );
+  assert.equal(
+    unlisted.complete,
+    false,
+    "a frozen binding without a listed market is pending, not outside or complete",
+  );
+  assert.equal(unlisted.summary.pendingTokens, 1);
+  assert.equal(unlisted.summary.skippedOutsideCatalog, 0);
+  await client.query("rollback to savepoint unlisted_binding");
+  await client.query("release savepoint unlisted_binding");
   await client.query(
     "delete from polymarket_asset_bindings where asset_id='3'; delete from unified_tokens where token_id='3'; delete from unified_market_tokens where token_id='3'",
   );
+  const rechecked: string[][] = [];
+  const trackReads = {
+    query: async (sql: string, params: unknown[]) => {
+      if (sql === WALLET_INTEL_SCOPE_BINDINGS_SQL)
+        rechecked.push(params[0] as string[]);
+      return client.query(sql, params);
+    },
+  } as typeof client;
   const repaired = await scopeWalletIntelPolymarketTokens(
-    client,
-    [{ tokenId: "3", conditionIds: [hint] }],
+    trackReads,
+    [
+      { tokenId: "3", conditionIds: [hint] },
+      { tokenId: "2", conditionIds: [hint] },
+    ],
     [],
   );
   assert.equal(repaired.summary.repairedBindings, 1);
+  assert.deepEqual(
+    rechecked,
+    [["3"]],
+    "the ordinary read is shared; only repaired asset identities are reread",
+  );
   assert.equal(
     (
       await client.query(
@@ -170,7 +204,11 @@ try {
       count,
       "all token batches are covered",
     );
-    assert.equal(statements, 3 * Math.ceil(count / 1000));
+    assert.equal(
+      statements,
+      2 * Math.ceil(count / 1000),
+      "one lookup plus one details query per unrepaired cold page",
+    );
   }
   const remembered = new Set<string>();
   const progress = {

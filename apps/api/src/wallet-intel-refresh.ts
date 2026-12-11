@@ -3460,7 +3460,7 @@ async function snapshotWalletTokenBalances(
           do nothing
         ),
         snapshot_upsert as (
-          insert into wallet_position_snapshots (
+          insert into wallet_position_snapshots as stored_snapshot (
             wallet_id,
             venue,
             market_id,
@@ -3488,12 +3488,16 @@ async function snapshotWalletTokenBalances(
             size_usd = excluded.size_usd,
             price = excluded.price,
             metadata = excluded.metadata
-          returning market_id
+          where (stored_snapshot.shares,stored_snapshot.size_usd,stored_snapshot.price,stored_snapshot.metadata)
+            is distinct from (excluded.shares,excluded.size_usd,excluded.price,excluded.metadata)
+          returning 1
         )
         select
           count(*)::int as inserted,
           coalesce(array_agg(distinct market_id), '{}'::text[]) as market_ids
-        from snapshot_upsert
+        -- An already identical, visible observation is still covered. The DML
+        -- CTE executes atomically even if its RETURNING rows are not consumed.
+        from unsuppressed
       `,
       [
         JSON.stringify(payload),
@@ -4412,6 +4416,7 @@ async function runWalletIntelArtifactStage<T>(
   const startedAt = Date.now();
   console.log("[wallets:intel:refresh] artifact stage start", {
     stage,
+    at: new Date(startedAt).toISOString(),
     ...counts,
   });
   try {
@@ -4564,6 +4569,52 @@ export async function snapshotFollowedWalletPositions(
     occurredAt: Date;
   },
 ): Promise<number> {
+  const writePolymarket = (balances: WalletTokenBalance[]) =>
+    snapshotFollowedWalletHoldingsEvm(client, {
+      walletId: inputs.walletId,
+      address: inputs.walletAddress,
+      venue: "polymarket",
+      rpcUrl: env.polygonRpcUrl,
+      rpcTimeoutMs: env.polygonRpcTimeoutMs,
+      contractAddress: env.polymarketConditionalTokensAddress,
+      tokenIds: balances.map((row) => row.tokenId),
+      tokenIndex: new Map(),
+      occurredAt: inputs.occurredAt,
+      prefetchedBalances: balances,
+      metadataSource: "followed_positions",
+      followedPass: inputs.followedPass,
+      ownsTransaction: true,
+    });
+  if (inputs.venue === "polymarket" && inputs.observedBalances !== undefined) {
+    if (!inputs.observedBalances.length) return 0;
+    // Amounts and frozen provenance come from the observed owner balances.
+    // Only the subscriber's *current visibility* needs a DB read.
+    const { rows } = await client.query<{
+      token_id: string;
+      position_contract: string;
+    }>(
+      `
+      select p.token_id,p.position_contract from positions p
+      where p.user_id=$1 and p.wallet_address=$2 and p.venue=$3 and p.position_scope='followed'
+        and p.size>0 and (p.is_hidden is null or p.is_hidden=false)
+    `,
+      [inputs.userId, inputs.walletAddress, inputs.venue],
+    );
+    if (!rows.length) return 0;
+    const visible = new Set(
+      rows.map((row) => positionAssetKey(row.token_id, row.position_contract)),
+    );
+    return writePolymarket(
+      inputs.observedBalances.filter((balance) =>
+        visible.has(
+          positionAssetKey(
+            balance.tokenId,
+            positionStorageContract({ venue: "polymarket", ...balance }),
+          ),
+        ),
+      ),
+    );
+  }
   const { rows } = await client.query<{
     token_id: string;
     size: string;
@@ -4594,57 +4645,26 @@ export async function snapshotFollowedWalletPositions(
   if (rows.length === 0) return 0;
   const tokenIds = rows.map((row) => row.token_id);
   if (inputs.venue === "polymarket") {
-    // Respect hidden rows, but never refresh stored quantities that were not observed.
-    const visible = new Set(
-      rows.map((row) => positionAssetKey(row.token_id, row.position_contract)),
-    );
-    const balances =
-      inputs.observedBalances?.filter((balance) =>
-        visible.has(
-          positionAssetKey(
-            balance.tokenId,
-            positionStorageContract({ venue: "polymarket", ...balance }),
-          ),
-        ),
-      ) ??
-      rows.map((row) => {
-        const context = parsePolymarketAssetContext(row.asset_context);
-        if (
-          (row.asset_context != null && !context) ||
-          (row.position_contract && !context)
-        )
-          throw new Error(
-            "Followed holding is missing valid asset provenance.",
-          );
-        const balance = {
-          tokenId: row.token_id,
-          size: row.size,
-          assetContext: context ?? undefined,
-        };
-        if (
-          positionStorageContract({ venue: "polymarket", ...balance }) !==
-          row.position_contract
-        )
-          throw new Error(
-            "Followed holding has inconsistent asset provenance.",
-          );
-        return balance;
-      });
-    return snapshotFollowedWalletHoldingsEvm(client, {
-      walletId: inputs.walletId,
-      address: inputs.walletAddress,
-      venue: inputs.venue,
-      rpcUrl: env.polygonRpcUrl,
-      rpcTimeoutMs: env.polygonRpcTimeoutMs,
-      contractAddress: env.polymarketConditionalTokensAddress,
-      tokenIds,
-      tokenIndex: new Map(),
-      occurredAt: inputs.occurredAt,
-      prefetchedBalances: balances,
-      metadataSource: "followed_positions",
-      followedPass: inputs.followedPass,
-      ownsTransaction: true,
+    const balances = rows.map((row) => {
+      const context = parsePolymarketAssetContext(row.asset_context);
+      if (
+        (row.asset_context != null && !context) ||
+        (row.position_contract && !context)
+      )
+        throw new Error("Followed holding is missing valid asset provenance.");
+      const balance = {
+        tokenId: row.token_id,
+        size: row.size,
+        assetContext: context ?? undefined,
+      };
+      if (
+        positionStorageContract({ venue: "polymarket", ...balance }) !==
+        row.position_contract
+      )
+        throw new Error("Followed holding has inconsistent asset provenance.");
+      return balance;
     });
+    return writePolymarket(balances);
   }
   const markMap = inputs.followedPass[inputs.venue];
   const uniqueIds = [...new Set(tokenIds)];
@@ -8203,6 +8223,18 @@ async function runSnapshot(
   liveIntelScope: LiveIntelVenueScope,
 ) {
   const runStartedAt = new Date();
+  // The host may kill this cron before the final coverage line. Emit wall-clock
+  // boundaries as we go; concurrent RPC/SQL timers are not additive.
+  let phaseStartedMs = performance.now();
+  const phaseEnded = (phase: string) => {
+    const now = performance.now();
+    console.log("[wallets:intel:refresh] phase completed", {
+      phase,
+      at: new Date().toISOString(),
+      durationMs: Math.round(now - phaseStartedMs),
+    });
+    phaseStartedMs = now;
+  };
   const holderLimit = walletIntelRefreshPolicy.holderLimit;
   const marketLimit = walletIntelRefreshPolicy.marketLimit;
   const marketLimitPerVenue = walletIntelRefreshPolicy.marketLimitPerVenue;
@@ -8681,6 +8713,7 @@ async function runSnapshot(
       [walletIntelRefreshPolicy.followedWalletLimit, liveChains],
     );
 
+    phaseEnded("initial_selection_and_holders");
     const followedCollection = await collectFollowedWalletSnapshotRows(client, {
       followedWallets: followedWallets.rows,
       snapshotAt,
@@ -8696,6 +8729,7 @@ async function runSnapshot(
     followedRows += followedCollection.rowInserts;
     activityRows += followedCollection.activityRows;
 
+    phaseEnded("followed_wallets");
     const autoTrackedCollection = await collectAutoTrackedWalletSnapshotRows(
       client,
       {
@@ -8726,6 +8760,7 @@ async function runSnapshot(
       wallets: autoTrackedCollection.refreshedWallets,
     });
 
+    phaseEnded("auto_tracked_wallets");
     const internalCollection = await collectInternalHunchWalletIntel(client, {
       liveVenues,
       snapshotAt,
@@ -8743,6 +8778,7 @@ async function runSnapshot(
       ]),
     );
 
+    phaseEnded("internal_wallets");
     const artifactRefresh = await refreshTouchedWalletArtifacts(client, {
       touchedWalletIds,
       selectedMarketIds: artifactMarketIds,
@@ -8754,6 +8790,7 @@ async function runSnapshot(
     deltaInserts += artifactRefresh.deltaInserts;
     deltaUpdates += artifactRefresh.deltaUpdates;
 
+    phaseEnded("derived_artifacts");
     const whaleOwnersLinked = await linkSafeOwnersForWhales(client);
     const polymarketProxyOwnersLinked =
       await linkPolymarketProxyOwnersForKnownWallets(client);
@@ -8761,6 +8798,7 @@ async function runSnapshot(
       client,
       liveVenues,
     );
+    phaseEnded("identity_and_onchain");
     logRefreshTelemetry(telemetry);
 
     const runFinishedAt = new Date();

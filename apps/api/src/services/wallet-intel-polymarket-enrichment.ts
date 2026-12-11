@@ -137,8 +137,12 @@ export const WALLET_INTEL_REFRESH_REFS_SQL = `
  select wanted_row.market_id,wanted_row.outcome_side,canonical_token.token_id,market_row.status
  from unnest($1::text[],$2::text[]) as wanted_row(market_id,outcome_side)
  join unified_markets market_row on market_row.id=wanted_row.market_id
- join unified_market_tokens canonical_token
-   on canonical_token.market_id=wanted_row.market_id
+ -- An identified inactive market has no live price to request, even if its
+ -- venue-token projection was pruned. A NULL index key avoids a point lookup
+ -- for each such side; missing markets and unprojected ACTIVE sides still
+ -- go through the full resolver. Post-queue valuations always read afresh.
+ left join unified_market_tokens canonical_token
+   on canonical_token.market_id=case when market_row.status='ACTIVE' then wanted_row.market_id end
    and canonical_token.outcome_side=wanted_row.outcome_side`;
 
 export async function loadWalletIntelRefreshRefs(
@@ -185,7 +189,7 @@ export async function loadWalletIntelRefreshRefs(
       const { rows } = await db.query<{
         market_id: string;
         outcome_side: "YES" | "NO";
-        token_id: string;
+        token_id: string | null;
         status: string;
       }>(WALLET_INTEL_REFRESH_REFS_SQL, [
         page.map((g) => g.marketId),
