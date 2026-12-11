@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Base, Fact, Idea } from "./moonshots-domain.js";
-import { identity } from "./moonshots-domain.js";
+import { DAY, identity } from "./moonshots-domain.js";
 import {
   diverseEditorialOrder,
   leadKeys,
@@ -396,6 +396,110 @@ export function moonFactRanker(news: FactScope[]) {
 // facts about that instrument, or the same fact for other sides, can survive.
 export function moonNewsStories(news: FactScope[]) {
   return storiesFor(news.map((f) => ({ digest: f.key, facts: [f] })));
+}
+
+// Two distinct stories on the same subject are a reason to investigate,
+// never a second citation, a prediction or a reason to skip Jev. Only
+// compare the few shortlisted articles per exact instrument.
+export function moonResearchPriority(
+  ideas: Idea[],
+  flow: ReadonlySet<string>,
+  now: number,
+  corroborated: ReadonlySet<string>,
+  sides: readonly { card: Base }[] = ideas,
+) {
+  const grouped = new Map<string, Idea[]>();
+  const activity = new Set<string>();
+  const trends = new Set<string>();
+  const trendPairs = new Set<string>();
+  for (const { card } of sides) {
+    if (flow.has(card.market.marketId + "/" + card.selection.side))
+      activity.add(identity(card));
+  }
+  for (const i of ideas) {
+    const side = identity(i.card);
+    const f = i.facts[0];
+    if (i.facts.length !== 1 || !f?.summary.trim()) continue;
+    const at = Date.parse(f.publishedAt);
+    if (!(at <= now && at >= now - 3 * DAY)) continue;
+    const group = grouped.get(side) ?? [];
+    group.push(i);
+    grouped.set(side, group);
+  }
+  for (const [side, group] of grouped) {
+    if (group.length < 2) continue;
+    const market = group[0].card.market;
+    const anchors = new Set(
+      identityWords(market.eventTitle + " " + market.title).map((x) => x.word),
+    );
+    const family = new Set(tokens(market.eventTitle));
+    const names = identityWords(market.title).filter(
+      (x) => x.strength && !family.has(x.word),
+    );
+    const stories = storiesFor(group, true);
+    const reports = group.flatMap((i) => {
+      const f = i.facts[0];
+      const url = URL.parse(f.url);
+      if (!url?.hostname || !/^https?:$/.test(url.protocol)) return [];
+      return [
+        {
+          digest: i.digest,
+          story: stories.get(i.digest),
+          publisher: url.hostname.replace(/^www\./, ""),
+          words: new Set(
+            tokens(f.headline + " " + f.summary).filter((w) => anchors.has(w)),
+          ),
+          keys: leadKeys(i),
+        },
+      ];
+    });
+    for (const [pos, a] of reports.entries())
+      for (const b of reports.slice(pos + 1)) {
+        if (
+          (!corroborated.has(a.digest) && !corroborated.has(b.digest)) ||
+          a.story === b.story ||
+          a.publisher === b.publisher ||
+          a.keys.some((k) => b.keys.includes(k))
+        )
+          continue;
+        const shared = [...a.words].filter((w) => b.words.has(w));
+        if (shared.length < 2 || !names.every((n) => shared.includes(n.word)))
+          continue;
+        trends.add(side);
+        trendPairs.add(a.digest);
+        trendPairs.add(b.digest);
+      }
+  }
+  return { activity, trends, trendPairs };
+}
+
+// Apply only while ordering fresh proposals. Never persist a score bump
+// into a later pass or override the priority of corrections / active cards.
+export function moonResearchBonus(
+  i: Idea,
+  signals: ReturnType<typeof moonResearchPriority>,
+) {
+  return (
+    Number(signals.activity.has(identity(i.card))) * 0.03 +
+    Number(signals.trendPairs.has(i.digest)) * 0.04
+  );
+}
+export function rankMoonResearch(
+  ideas: Idea[],
+  bonuses: Readonly<Record<string, number>> = {},
+  storyOf: (i: Idea) => string = (i) => leadKeys(i)[0] ?? i.digest,
+) {
+  const originals = new Map<Idea, Idea>();
+  const ranked = ideas.map((i) => {
+    const bonus = bonuses[i.digest];
+    if (!bonus) return i;
+    const boosted = { ...i, score: i.score + bonus };
+    originals.set(boosted, i);
+    return boosted;
+  });
+  return diverseEditorialOrder(ranked, storyOf).map(
+    (i) => originals.get(i) ?? i,
+  );
 }
 export function dedupeMoonPairs(
   ideas: Idea[],

@@ -66,6 +66,7 @@ export function buildMoonshotSearchSeeds(
   candidates: Idea[],
   linked: Idea[],
   now: number,
+  research?: { activity: ReadonlySet<string>; trends: ReadonlySet<string> },
 ): Seed[] {
   const news = new Map<string, Set<string>>();
   for (const i of candidates) {
@@ -83,8 +84,17 @@ export function buildMoonshotSearchSeeds(
   );
   const seen = new Set<string>();
   const seeds: Seed[] = [];
+  const attention = (s: QuotedSide) => {
+    const id = identity(s.card);
+    return (
+      Number(research?.trends.has(id) ?? false) +
+      Number(research?.activity.has(id) ?? false)
+    );
+  };
   for (const { card, quote } of [...sides].sort(
-    (a, b) => Number(freshQuote(b, now)) - Number(freshQuote(a, now)),
+    (a, b) =>
+      Number(freshQuote(b, now)) - Number(freshQuote(a, now)) ||
+      attention(b) - attention(a),
   )) {
     const { marketId, eventId, resolutionCondition } = card.market;
     const id = identity(card);

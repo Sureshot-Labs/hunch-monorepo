@@ -12,6 +12,7 @@ import { canonicalMarketTokenPairSql } from "../repos/canonical-market-token-sql
 import { normalizeMapEvidenceUrl } from "../lib/map-search-evidence-url.js";
 import { marketMapRunNodeEventsKey } from "./market-map.js";
 import { leadKeys } from "./moonshots-catalyst.js";
+import { moonFlowPage, readMoonFlow } from "./moonshots-intel.js";
 import {
   moonFactRanker,
   moonNewsStories,
@@ -528,10 +529,15 @@ function diversePage(rows: readonly Record<string, unknown>[], limit: number) {
 export function selectMoonCatalogPage(
   marketPage: Awaited<ReturnType<typeof readMoonMarketPage>>,
   priorityRows: readonly Record<string, unknown>[],
+  flowRows: readonly Record<string, unknown>[] = [],
 ) {
   // Give liquid events one bounded lane while keeping at least half the
   // batch for the walking cursor. This page never moves the walking cursor.
-  const priority = diversePage(priorityRows, MAX_HYDRATE / 2);
+  const hinted = new Set(flowRows.map((r) => r.market_id));
+  const priority = diversePage(
+    [...flowRows, ...priorityRows.filter((r) => !hinted.has(r.market_id))],
+    MAX_HYDRATE / 2,
+  );
   const covered = new Set(priority.map((r) => r.market_id));
   const remaining = MAX_HYDRATE - priority.length;
   const overflow = marketPage.rows.filter(
@@ -659,6 +665,7 @@ export async function collectMoonRetrieval(
     marketPage,
     run,
     priorityPage,
+    walletPage,
     [focused],
   ] = await Promise.all([
     readActiveGeneration(reader),
@@ -672,6 +679,7 @@ export async function collectMoonRetrieval(
     readMoonMarketPage(repo, cursor, nextAfter),
     reader.get("ai:map_search:v1:latest"),
     readMoonPriorityPage(repo, cursor, nextAfter),
+    readMoonFlow(repo),
     reader
       .newsPage(MOON_FOCUS_NEWS_INDEX, now, FOCUS_NEWS_LIMIT, 1)
       .catch(() => [[], []] as [string[], string[]]),
@@ -687,7 +695,8 @@ export async function collectMoonRetrieval(
     ]),
   ];
   const page = marketPage.rows;
-  const selected = selectMoonCatalogPage(marketPage, priorityPage.rows);
+  const flow = moonFlowPage(walletPage.rows, now);
+  const selected = selectMoonCatalogPage(marketPage, priorityPage.rows, flow);
   const picked = selected.picked;
   const [rawDocs, rawVectors, mapRaw] = await Promise.all([
     reader.mGet(ids.map(moonEvidenceDocKey)),
@@ -946,6 +955,11 @@ export async function collectMoonRetrieval(
     priorityScanned: priorityPage.rows.length,
     priorityMarkets: selected.priorityCount,
     priorityFailed: priorityPage.failed,
+    flowFailed: walletPage.failed,
+    flowSides: new Set(
+      walletPage.rows.map((r) => r.market_id + "/" + r.outcome_side),
+    ),
+    flowSampled: flow.length,
     cards: cards.length,
     marketsWithVectors: markets.size,
     generation: generation.id,
