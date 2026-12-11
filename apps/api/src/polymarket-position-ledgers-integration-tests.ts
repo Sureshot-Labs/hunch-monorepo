@@ -54,6 +54,11 @@ import {
 import type { UserWallet } from "./auth.js";
 import type { DestinationOptionsInput } from "./funding/domain/contracts.js";
 import { offlineDataApiAdmission } from "./polymarket-data-api-admission-test-fixtures.js";
+import { readIntelPages } from "./lib/pg-bounded-pages.js";
+import {
+  createFollowedMarkPass,
+  loadWalletIntelPolymarketMarks,
+} from "./services/wallet-intel-polymarket-enrichment.js";
 import { replaceDataApiAdmissionForTests } from "./services/polymarket-data-api-admission-runtime.js";
 
 const db = await createIntegrationTestPool({
@@ -61,6 +66,22 @@ const db = await createIntegrationTestPool({
   options: "-c statement_timeout=10000",
 });
 const suffix = randomUUID();
+{
+  const reads = await readIntelPages(9, db, db, async (reader, index) => {
+    const observed = (
+      await reader.query(
+        "select pg_backend_pid() as reader_pid, setting::int as timeout_ms from pg_settings where name='statement_timeout'",
+      )
+    ).rows[0];
+    assert.equal(observed.timeout_ms, 10000);
+    return { index, pid: observed.reader_pid };
+  });
+  assert.deepEqual(
+    reads.map((item) => item.index),
+    Array.from({ length: 9 }, (_, i) => i),
+  );
+  assert.ok(new Set(reads.map((item) => item.pid)).size > 1);
+}
 const originalDataApiAdmission = replaceDataApiAdmissionForTests(
   offlineDataApiAdmission,
 );
@@ -311,6 +332,22 @@ try {
     "insert into unified_token_top_latest(token_id,venue,ts,best_bid,best_ask,mid) values($1,'polymarket',now(),.3,.3,.3),($2,'polymarket',now(),.7,.7,.7)",
     [tokenId, sibling],
   );
+  const manyHoldings = [
+    { tokenId, assetContext: nextContext },
+    ...Array.from({ length: 2050 }, (_, i) => ({
+      tokenId: (condition + BigInt(i + 10)).toString(),
+    })),
+  ];
+  const pass = createFollowedMarkPass(db);
+  const sequential = await loadWalletIntelPolymarketMarks(db, manyHoldings);
+  assert.ok(sequential.size > 0);
+  assert.deepEqual(
+    await loadWalletIntelPolymarketMarks(db, manyHoldings, {
+      followedPass: pass,
+    }),
+    sequential,
+  );
+  assert.equal(pass.queried, manyHoldings.length);
   await syncWalletPositionsFromTokenBalances(db, {
     userId,
     walletAddress: wallet,

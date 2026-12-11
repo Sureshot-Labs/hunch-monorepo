@@ -61,6 +61,7 @@ import {
 import { WALLET_INTEL_WHALE_MARKETS_SQL } from "./services/wallet-intel-whale-selection.js";
 import { env } from "./env.js";
 import { getRedis, getDedicatedRedis, discardDedicatedRedis } from "./redis.js";
+import { rollupWalletHours } from "./services/wallet-intel-hourly.js";
 import { fetchMarketHolderDataBatch } from "./services/holders-core.js";
 import { isRecord } from "./lib/type-guards.js";
 import { limitlessRequest } from "./services/limitless-client.js";
@@ -2389,7 +2390,7 @@ async function collectFollowedWalletSnapshotRows(
   let rowInserts = 0;
   let activityRows = 0;
 
-  const followedPass = createFollowedMarkPass();
+  const followedPass = createFollowedMarkPass(inputs.poolClient);
   const publicLimitlessRead = createFollowedLimitlessReader();
   for (const followed of inputs.followedWallets) {
     if (followed.chain === "polygon" && discovery.excluded(followed.address))
@@ -4302,6 +4303,7 @@ async function refreshTouchedWalletArtifacts(
     tagIds: Record<string, string>;
     attributionPolicy: WalletIntelAttributionPolicy;
     includeGlobalWhales?: boolean;
+    backfilledWallets?: ReadonlySet<string>;
   },
 ): Promise<{ deltaInserts: number; deltaUpdates: number }> {
   const walletIds = Array.from(inputs.touchedWalletIds);
@@ -4356,10 +4358,8 @@ async function refreshTouchedWalletArtifacts(
     new Set([...walletIds, ...whaleRows.rows.map((row) => row.wallet_id)]),
   );
 
-  const activityLookbackDays = 365;
-  const activitySince = new Date(
-    inputs.snapshotAt.getTime() - activityLookbackDays * 24 * 60 * 60 * 1000,
-  );
+  const scheduled =
+    inputs.includeGlobalWhales !== false && !parseBackfillSnapshots();
   const aggregateStageCounts = {
     wallets: aggregateWalletIds.length,
     markets: inputs.selectedMarketIds.length,
@@ -4378,12 +4378,21 @@ async function refreshTouchedWalletArtifacts(
   await runWalletIntelArtifactStage(
     "activityHourly",
     aggregateStageCounts,
-    () =>
-      refreshWalletActivityHourly(client, {
-        walletIds: aggregateWalletIds,
-        since: activitySince,
-        enteredLateHours: 24,
-      }),
+    async () => {
+      const coverage = await rollupWalletHours(
+        aggregateWalletIds,
+        inputs.snapshotAt,
+        scheduled ? await progressStore() : null,
+        (walletIds, since) =>
+          refreshWalletActivityHourly(client, {
+            walletIds,
+            since,
+            enteredLateHours: 24,
+          }),
+        inputs.backfilledWallets,
+      );
+      console.log("[wallets:intel:refresh] hourly coverage", coverage);
+    },
   );
   await runWalletIntelArtifactStage(
     "specialistAttribution",
@@ -4402,8 +4411,8 @@ async function refreshTouchedWalletArtifacts(
       refreshWalletPositionExposure(client, {
         walletIds: aggregateWalletIds,
         asOf: inputs.snapshotAt,
-        resumeScheduled:
-          inputs.includeGlobalWhales !== false && !parseBackfillSnapshots(),
+        resumeScheduled: scheduled,
+        scheduledReader: scheduled ? pool : undefined,
       }),
   );
   await runWalletIntelArtifactStage(
@@ -5270,6 +5279,7 @@ async function collectInternalHunchWalletIntel(
     liveVenues: readonly Venue[];
     snapshotAt: Date;
     touchedWalletIds: Set<string>;
+    backfilledWallets: Set<string>;
   },
 ): Promise<{
   processed: number;
@@ -5326,6 +5336,7 @@ async function collectInternalHunchWalletIntel(
       },
     );
     activityRows += activityResult.rows;
+    if (activityResult.rows > 0) inputs.backfilledWallets.add(walletId);
     remainingFillRows = Math.max(
       0,
       remainingFillRows - activityResult.selectedRows,
@@ -6014,6 +6025,7 @@ export async function refreshWalletPositionExposure(
     walletIds: string[];
     asOf: Date;
     resumeScheduled?: boolean;
+    scheduledReader?: typeof pool;
   },
 ) {
   const walletIds = Array.from(new Set(inputs.walletIds));
@@ -6051,6 +6063,7 @@ export async function refreshWalletPositionExposure(
         onSnapshot: (rows) => {
           snapshotRows = rows;
         },
+        scheduledReader: inputs.scheduledReader,
       },
     );
     const openPositionStatsPayload = chunk.map((walletId) => {
@@ -8774,10 +8787,12 @@ async function runSnapshot(
     });
 
     phaseEnded("auto_tracked_wallets");
+    const backfilledWallets = new Set<string>();
     const internalCollection = await collectInternalHunchWalletIntel(client, {
       liveVenues,
       snapshotAt,
       touchedWalletIds,
+      backfilledWallets,
     });
     internalProcessed = internalCollection.processed;
     internalSnapshotRows = internalCollection.snapshotRows;
@@ -8794,6 +8809,7 @@ async function runSnapshot(
     phaseEnded("internal_wallets");
     const artifactRefresh = await refreshTouchedWalletArtifacts(client, {
       touchedWalletIds,
+      backfilledWallets,
       selectedMarketIds: artifactMarketIds,
       previousOpenMarketKeys: autoTrackedCollection.previousOpenMarketKeys,
       snapshotAt,

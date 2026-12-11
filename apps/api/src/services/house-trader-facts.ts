@@ -1,5 +1,6 @@
 import type { DbQuery } from "../db.js";
 import type { Action } from "./house-trader-store.js";
+import { HOLDER_RESEARCH_PUBLICATION_DECISION_V1_METRICS_JSON } from "./signal-publication-contract.js";
 
 const row = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v)
@@ -138,8 +139,34 @@ export const originalSignalSql = `select note_row.title as headline,note_row.des
   note_row.source_id as bound_market,note_row.metrics->'telegramMarketIdentityV1' as frozen_identity,
   note_row.created_at as published_at,note_row.metrics#>>'{socialInstrumentV1,outcome}' as side,
   note_row.metrics->'signalEvidence' as measurements,note_row.metrics#>'{quality,riskTags}' as risks,
-  note_row.model_meta#>'{external_research,freshFact}' as news,note_row.model_meta#>'{external_research,citations}' as citations
+  note_row.model_meta#>'{external_research,freshFact}' as news,note_row.model_meta#>'{external_research,citations}' as citations,
+  opposite_note.published_at as opposite_at, opposite_note.outcome as opposite_side,
+  opposite_note.headline as opposite_headline
   from ai_notes note_row join unified_markets market_row on market_row.id=note_row.source_id
+  left join lateral (
+    select prior_note.created_at as published_at, prior_note.metrics#>>'{socialInstrumentV1,outcome}' as outcome,
+           left(prior_note.title,150) as headline
+    from ai_notes prior_note
+    where prior_note.source_id=note_row.source_id and prior_note.source_kind='market'
+      and prior_note.created_at < note_row.created_at
+      and prior_note.created_at >= note_row.created_at - interval '24 hours'
+      and prior_note.note_type='signal' and prior_note.status='active'
+      and prior_note.producer_type='holder_research' and prior_note.lineage->>'revision_kind'='initial'
+      and prior_note.metrics @> $7::jsonb
+      and prior_note.metrics#>>'{socialInstrumentV1,marketId}'=$2
+      and prior_note.metrics#>>'{socialInstrumentV1,venue}'='polymarket'
+      and prior_note.metrics#>>'{socialInstrumentV1,generation}'=$5
+      and prior_note.metrics#>>'{socialInstrumentV1,outcome}'=case $3 when 'YES' then 'NO' when 'NO' then 'YES' end
+      and prior_note.direction=case $3 when 'YES' then 'down' when 'NO' then 'up' end
+      and exists(select 1 from ai_note_targets target_row where target_row.note_id=prior_note.id
+        and target_row.target_kind='market' and target_row.target_id=$2 and target_row.is_primary)
+      and prior_note.metrics#>>'{socialInstrumentV1,tokenId}'<>$4
+      and prior_note.metrics#>>'{socialInstrumentV1,tokenId}'=(
+        select min(token_row.token_id) from unified_market_tokens token_row
+        where token_row.market_id=$2 and token_row.outcome_side=case $3 when 'YES' then 'NO' when 'NO' then 'YES' end
+        having count(distinct token_row.token_id)=1)
+    order by prior_note.created_at desc,prior_note.id desc limit 1
+  ) opposite_note on true
   where note_row.id=$1 and note_row.source_kind='market' and note_row.note_type='signal'
     and note_row.producer_type='holder_research' and note_row.lineage->>'revision_kind'='initial'
     and note_row.source_id=$2 and market_row.event_id=$6 and market_row.venue='polymarket'
@@ -178,11 +205,20 @@ export async function originalHouseSignal(db: DbQuery, entry: Action | null) {
     entry.token_id,
     entry.request.generation,
     entry.event_id,
+    HOLDER_RESEARCH_PUBLICATION_DECISION_V1_METRICS_JSON,
   ]);
   const observed = result.rows[0];
   return observed
     ? {
         originalSignal: signalFactSheet(observed),
+        previousOppositeSignal:
+          observed.opposite_at instanceof Date
+            ? {
+                publishedAt: observed.opposite_at.toISOString(),
+                side: observed.opposite_side,
+                headline: cut(observed.opposite_headline, 150),
+              }
+            : null,
         currentContractRules: {
           excerpt: cut(observed.rules_excerpt, 550),
           catalogUpdatedAt:

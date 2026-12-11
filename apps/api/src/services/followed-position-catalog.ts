@@ -1,4 +1,5 @@
-import { tx, type Pool } from "@hunch/infra";
+import { tx, type Pool, type PoolClient } from "@hunch/infra";
+import { boundedPages } from "../lib/pg-bounded-pages.js";
 import { limitPositionStatement } from "../lib/pg-statement-budget.js";
 
 type CatalogRow = { token_id: string };
@@ -39,18 +40,53 @@ export async function readFollowedCatalog(
     await client.query(
       "set transaction isolation level repeatable read, read only",
     );
-    const found: CatalogRow[] = [];
-    for (let i = 0; i < ordered.length; i += pageSize) {
-      await checkpoint();
+    const pages = Math.ceil(ordered.length / pageSize);
+    const width =
+      remainingMs && pages >= 3 && (db.options?.max ?? 0) >= 8
+        ? Math.min(4, pages)
+        : 1;
+    const found: CatalogRow[][] = [];
+    let next = 0;
+    let stopped = false;
+    const read = async (reader: PoolClient) => {
+      while (!stopped && next < pages) {
+        const index = next++;
+        const i = index * pageSize;
+        await checkpoint();
+        if (remainingMs) await limitPositionStatement(reader, remainingMs);
+        const { rows } = await reader.query<CatalogRow>(
+          FOLLOWED_POSITION_CATALOG_SQL,
+          [ordered.slice(i, i + pageSize)],
+        );
+        found[index] = rows;
+      }
+    };
+    if (width === 1) await read(client);
+    else {
       if (remainingMs) await limitPositionStatement(client, remainingMs);
-      const { rows } = await client.query<CatalogRow>(
-        FOLLOWED_POSITION_CATALOG_SQL,
-        [ordered.slice(i, i + pageSize)],
-      );
-      found.push(...rows);
+      const snapshot: string = (
+        await client.query("select pg_export_snapshot() as snapshot_id")
+      ).rows[0].snapshot_id;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{8}-[0-9]+$/i.test(snapshot))
+        throw Error("Invalid catalog snapshot");
+      await boundedPages(width, width, async (lane) => {
+        try {
+          if (!lane) return await read(client);
+          await tx(db, async (reader) => {
+            await reader.query(
+              "set transaction isolation level repeatable read, read only",
+            );
+            await reader.query(`set transaction snapshot '${snapshot}'`);
+            await read(reader);
+          });
+        } catch (error) {
+          stopped = true;
+          throw error;
+        }
+      });
     }
     await checkpoint();
-    return found;
+    return found.flat();
   });
 }
 
@@ -71,7 +107,8 @@ export function createFollowedPositionCatalog() {
       if (!ids.size) return new Set<string>();
       const ensure = async (wanted: string[]) => {
         let waited = false;
-        for (let i = 0; i < wanted.length; i += 512) {
+        await boundedPages(Math.ceil(wanted.length / 512), 3, async (index) => {
+          const i = index * 512;
           stage("catalog_repair");
           const page = wanted.slice(i, i + 512);
           const pending = new Set<Promise<void>>();
@@ -95,9 +132,11 @@ export function createFollowedPositionCatalog() {
           }
           if (pending.size) {
             waited = true;
-            await Promise.all(pending);
+            const results = await Promise.allSettled(pending);
+            for (const result of results)
+              if (result.status === "rejected") throw result.reason;
           }
-        }
+        });
         return waited;
       };
       const full = [...ids];

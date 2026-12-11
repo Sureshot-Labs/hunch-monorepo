@@ -18,6 +18,7 @@ const response = z
     action: z.enum(["skip", "buy", "hold", "sell"]),
     buyUsd: z.string().regex(/^(0|[1-9]\d{0,5})(\.\d{1,6})?$/),
     sellBps: z.number().int().min(0).max(10_000),
+    explanation: z.string().optional(),
     reason: z.enum([
       "supports_signal",
       "opposing_evidence",

@@ -17,6 +17,31 @@ const repair = async (ids: string[]) => {
     if (!["unknown", "replaced"].includes(id)) projections.add(id);
 };
 const ids = Array.from({ length: 1200 }, (_, i) => String(i));
+{
+  const parallel = createFollowedPositionCatalog();
+  let running = 0,
+    peak = 0;
+  await assert.rejects(
+    parallel.known(new Set(ids), read, async (page) => {
+      ++running;
+      peak = Math.max(peak, running);
+      try {
+        if (page[0] === "512") throw Error("failed middle page");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      } finally {
+        running--;
+      }
+    }),
+    /failed middle page/,
+  );
+  assert.equal(peak, 2);
+  assert.equal(running, 0);
+  const retried: string[] = [];
+  await parallel.known(new Set(ids), read, async (page) => {
+    retried.push(...page);
+  });
+  assert.deepEqual(retried, ids.slice(512, 1024));
+}
 const [a, b] = await Promise.all([
   catalog.known(
     new Set(["projected", "binding-only", ...ids, "unknown"]),
