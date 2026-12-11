@@ -1007,12 +1007,47 @@ export type PrefetchedPolymarketOwnerBalances = {
     dbCandidateMs: number;
     dataApiMs: number;
     hiddenFilterMs: number;
+    ledgerMs: number;
     rpcMs: number;
     totalMs: number;
   };
 };
 
 type InventoryOptions = Parameters<typeof readFollowedInventoryPages>[0];
+// One pool budget for the entire pass, including overlapping subscriptions and
+// repairs. A page runs three sequential, indexed SELECTs, never parallel RPCs.
+const LEDGER_READ_SLOTS = 4;
+function createLedgerReadSlots() {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async (read: () => Promise<void>) => {
+    if (active < LEDGER_READ_SLOTS) active++;
+    else await new Promise<void>((resume) => waiting.push(resume));
+    try {
+      await read();
+    } finally {
+      const resume = waiting.shift();
+      if (resume) resume();
+      else active--;
+    }
+  };
+}
+
+export function createFollowedPrefetchProgress() {
+  return {
+    phase: "expand",
+    phaseStartedAt: Date.now(),
+    ledgerTokens: 0,
+    ledgerAlreadyClaimed: 0,
+    ledgerPagesRead: 0,
+    ledgerTokensRead: 0,
+    rpcCallsStarted: 0,
+  };
+}
+type FollowedPrefetchProgress = ReturnType<
+  typeof createFollowedPrefetchProgress
+>;
+
 export function createFollowedInventoryPass(
   checkpoint?: Pick<InventoryOptions, "redis" | "ttlMs">,
 ) {
@@ -1020,7 +1055,14 @@ export function createFollowedInventoryPass(
     values: new Map<string, bigint>(),
     pending: new Map<string, Promise<void>>(),
     catalog: createFollowedPositionCatalog(),
-    ledgers: new Map<string, Promise<PolymarketHoldingLedger[]>>(),
+    ledgers: new Map<
+      string,
+      {
+        work: Promise<PolymarketHoldingLedger[]>;
+        budget: { until: number };
+      }
+    >(),
+    withLedgerSlot: createLedgerReadSlots(),
     checkpoint,
     finishedKeys: new Set<string>(),
     resumed: 0,
@@ -1031,40 +1073,92 @@ export type PolymarketErc1155BalanceCache = ReturnType<
   typeof createFollowedInventoryPass
 >;
 
-async function followedHoldingLedgers(
+export async function followedHoldingLedgers(
   db: Pool,
   ids: string[],
   pass: PolymarketErc1155BalanceCache,
   deadline?: number,
+  progress = createFollowedPrefetchProgress(),
 ) {
+  const until = deadline ?? Infinity;
+  const checkDeadline = (expires = until) => {
+    if (Date.now() >= expires) throw Error("Followed inventory page deadline");
+  };
+  checkDeadline();
   const wanted = new Set(ids);
-  const absent = ids.filter((id) => !pass.ledgers.has(id));
-  for (let i = 0; i < absent.length; i += POLYMARKET_BALANCE_BATCH_MAX_PAIRS) {
-    if (deadline && Date.now() >= deadline)
-      throw Error("Followed inventory page deadline");
-    const page = absent
-      .slice(i, i + POLYMARKET_BALANCE_BATCH_MAX_PAIRS)
-      .filter((id) => !pass.ledgers.has(id));
-    if (!page.length) continue;
-    const work = loadPolymarketHoldingLedgers(db, page, {
-      boundedTokenLookups: true,
-      projectedIds: pass.catalog.projected,
-    }).catch((error) => {
-      for (const id of page) pass.ledgers.delete(id);
-      throw error;
-    });
-    for (const id of page) pass.ledgers.set(id, work);
-    await work;
-  }
+  // Retain the original promise, including its retryable error, even if its
+  // owner evicts the failed page while this subscriber reads other pages.
+  const claimed = new Map<string, Promise<PolymarketHoldingLedger[]>>();
+  const unclaimed = (id: string) => {
+    const shared = pass.ledgers.get(id);
+    if (!shared) return true;
+    // A repair may join an in-flight SELECT after the first caller timed out.
+    // Only the shared page may continue, not the expired caller's own loop.
+    shared.budget.until = Math.max(shared.budget.until, until);
+    claimed.set(id, shared.work);
+    return false;
+  };
+  const absent = [...wanted].filter(unclaimed);
+  progress.ledgerTokens = wanted.size;
+  progress.ledgerAlreadyClaimed = wanted.size - absent.length;
+  let cursor = 0;
+  let stopped = false;
+  const readPages = async () => {
+    while (!stopped && cursor < absent.length) {
+      await pass.withLedgerSlot(async () => {
+        if (stopped || cursor >= absent.length) return;
+        checkDeadline();
+        // Claim only after acquiring a slot. Another subscriber may already
+        // have started this page while we were waiting for the pool.
+        const page = absent
+          .slice(cursor, cursor + POLYMARKET_BALANCE_BATCH_MAX_PAIRS)
+          .filter(unclaimed);
+        cursor += POLYMARKET_BALANCE_BATCH_MAX_PAIRS;
+        if (!page.length) return;
+        const budget = { until };
+        const work = loadPolymarketHoldingLedgers(db, page, {
+          boundedTokenLookups: true,
+          projectedIds: pass.catalog.projected,
+          beforeRead: () => checkDeadline(budget.until),
+        });
+        const shared = { work, budget };
+        for (const id of page) {
+          pass.ledgers.set(id, shared);
+          claimed.set(id, work);
+        }
+        try {
+          await work;
+          progress.ledgerPagesRead++;
+          progress.ledgerTokensRead += page.length;
+        } catch (error) {
+          stopped = true;
+          for (const id of page) pass.ledgers.delete(id);
+          throw error;
+        }
+      });
+    }
+  };
+  const workers = Math.min(
+    LEDGER_READ_SLOTS,
+    Math.ceil(absent.length / POLYMARKET_BALANCE_BATCH_MAX_PAIRS),
+  );
+  const results = await Promise.allSettled(
+    Array.from({ length: workers }, readPages),
+  );
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure?.status === "rejected") throw failure.reason;
+  progress.phase = "ledger_join";
+  progress.phaseStartedAt = Date.now();
   const parts = await Promise.all(
     new Set(
       ids.map((id) => {
-        const work = pass.ledgers.get(id);
+        const work = claimed.get(id);
         if (!work) throw Error("Incomplete inventory ledger lookup");
         return work;
       }),
     ),
   );
+  checkDeadline();
   const merged = new Map<string, PolymarketHoldingLedger>();
   for (const ledgers of parts)
     for (const ledger of ledgers) {
@@ -1231,9 +1325,16 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
     deadline?: number;
     balanceCache?: PolymarketErc1155BalanceCache | null;
     backgroundRead?: FollowedDiscoveryRead;
+    progress?: FollowedPrefetchProgress;
   },
 ): Promise<PrefetchedPolymarketOwnerBalances> {
   const totalStartedAt = Date.now();
+  const progress = inputs.progress ?? createFollowedPrefetchProgress();
+  const stage = (phase: string) => {
+    progress.phase = phase;
+    progress.phaseStartedAt = Date.now();
+    return progress.phaseStartedAt;
+  };
   let rpcCallCount = 0;
   let rpcCallEstimate = 0;
   let rpcBalanceCacheHits = 0;
@@ -1258,7 +1359,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
         : [];
     const expandMs = Date.now() - expandStartedAt;
 
-    const dbCandidateStartedAt = Date.now();
+    const dbCandidateStartedAt = stage("db_candidates");
     const dbCandidateTokenIds =
       owners.length > 0 && !inputs.backgroundRead
         ? await fetchPolymarketCandidateTokenIds(pool, {
@@ -1270,7 +1371,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
         : [];
     const dbCandidateMs = Date.now() - dbCandidateStartedAt;
 
-    const dataApiStartedAt = Date.now();
+    const dataApiStartedAt = stage("discovery");
     const dataApiSnapshotsByOwner =
       owners.length > 0
         ? await fetchPolymarketDataApiSnapshotsForOwners(
@@ -1282,7 +1383,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
     const dataApiTokenIds = flattenPolymarketDataApiTokenIds(
       dataApiSnapshotsByOwner,
     );
-    const hiddenFilterStartedAt = Date.now();
+    const hiddenFilterStartedAt = stage("hidden_filter");
     const candidateTokenIds = await filterAutoHiddenPolymarketTokenIds(pool, {
       userId: inputs.userId,
       walletAddresses: owners,
@@ -1305,6 +1406,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
       unionTokenIds,
     );
 
+    const ledgerStartedAt = stage("ledger_read");
     const holdingLedgers =
       inputs.backgroundRead && inputs.balanceCache
         ? await followedHoldingLedgers(
@@ -1312,6 +1414,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
             unionTokenIds,
             inputs.balanceCache,
             inputs.deadline,
+            progress,
           )
         : await loadPolymarketHoldingLedgers(pool, unionTokenIds, {
             boundedTokenLookups: Boolean(inputs.backgroundRead),
@@ -1325,7 +1428,9 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
       0,
     );
     const balancesByOwner = new Map<string, WalletTokenBalance[]>();
-    const rpcStartedAt = Date.now();
+    const rpcStartedAt = stage("balances");
+    if (inputs.deadline && rpcStartedAt >= inputs.deadline)
+      throw Error("Followed inventory page deadline");
     if (unionTokenIds.length > 0 && owners.length > 0) {
       const { balancesByOwner: ownerBalances } =
         await fetchPolymarketOwnerBalancesByLedger(pool, {
@@ -1339,6 +1444,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
           deadline: inputs.deadline,
           onRpcCall: () => {
             rpcCallCount += 1;
+            progress.rpcCallsStarted++;
           },
           onCacheHit: () => {
             rpcBalanceCacheHits += 1;
@@ -1385,6 +1491,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
         dbCandidateMs,
         dataApiMs,
         hiddenFilterMs,
+        ledgerMs: rpcStartedAt - ledgerStartedAt,
         rpcMs,
         totalMs: Date.now() - totalStartedAt,
       },

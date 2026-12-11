@@ -8,6 +8,8 @@ import { replaceDataApiAdmissionForTests } from "./services/polymarket-data-api-
 import {
   assertCompleteTokenBalanceRead,
   createFollowedInventoryPass,
+  createFollowedPrefetchProgress,
+  followedHoldingLedgers,
   createFollowedLimitlessReader,
   fetchErc1155BalancesByOwnersWithCache,
   extractLimitlessTokenBalances,
@@ -151,6 +153,163 @@ async function test(name: string, fn: () => void | Promise<void>) {
 const testErc1155Iface = new Interface([
   "function balanceOfBatch(address[] accounts, uint256[] ids) view returns (uint256[])",
 ]);
+
+await test("bounded shared ledger pages survive overlap, failures and deadlines", async () => {
+  const ids = Array.from({ length: 10_000 }, (_, i) => String(i + 1));
+  let active = 0;
+  let peak = 0;
+  const reads: string[] = [];
+  let failOnce = false;
+  const pool = {
+    query: async (sql: string, [page]: [string[]]) => {
+      assert(page.length <= 1_000);
+      if (sql.includes("from polymarket_asset_bindings")) {
+        reads.push(...page);
+        peak = Math.max(peak, ++active);
+        await new Promise<void>((done) => setImmediate(done));
+        active--;
+        if (failOnce && page.includes("1")) {
+          failOnce = false;
+          throw Error("interrupted ledger page");
+        }
+      }
+      return { rows: [] };
+    },
+  } as unknown as import("@hunch/infra").Pool;
+  const pass = createFollowedInventoryPass();
+  const [first, second] = await Promise.all([
+    followedHoldingLedgers(pool, ids.slice(0, 6500), pass),
+    followedHoldingLedgers(pool, ids.slice(3200), pass),
+  ]);
+  assert.equal(peak, 4, "limit is shared, not multiplied by subscribers");
+  assert.equal(reads.length, ids.length);
+  assert.equal(new Set(reads).size, ids.length);
+  assert.deepEqual(
+    new Set(first[0]?.tokenContexts.keys()),
+    new Set(ids.slice(0, 6500)),
+  );
+  assert.deepEqual(
+    new Set(second[0]?.tokenContexts.keys()),
+    new Set(ids.slice(3200)),
+  );
+
+  const retry = createFollowedInventoryPass();
+  reads.length = 0;
+  failOnce = true;
+  await assert.rejects(
+    followedHoldingLedgers(pool, ids, retry),
+    /interrupted ledger page/,
+  );
+  assert.equal(active, 0, "siblings drain before retry");
+  assert.equal(reads.length, 4000, "no new work after failure");
+  assert.equal(retry.ledgers.size, 3000);
+  await assert.rejects(
+    followedHoldingLedgers(pool, ids, retry, Date.now() - 1),
+    /deadline/,
+  );
+  assert.equal(
+    reads.length,
+    4000,
+    "expired attempts do not acquire more pages",
+  );
+  const progress = createFollowedPrefetchProgress();
+  const repaired = await followedHoldingLedgers(
+    pool,
+    ids,
+    retry,
+    undefined,
+    progress,
+  );
+  assert.equal(repaired[0]?.tokenContexts.size, ids.length);
+  assert.equal(progress.ledgerPagesRead, 7);
+  assert.equal(progress.ledgerTokensRead, 7000);
+  assert.equal(progress.ledgerAlreadyClaimed, 3000);
+  assert.equal(
+    reads.length,
+    ids.length + 1000,
+    "only the failed page is read twice",
+  );
+});
+
+await test("subscribers keep the retryable cause of an evicted page", async () => {
+  const pass = createFollowedInventoryPass();
+  const failure = new DOMException("request interrupted", "AbortError");
+  const ids = Array.from({ length: 4000 }, (_, i) => String(i + 1));
+  let broken = true;
+  const pool = {
+    query: async (_sql: string, [page]: [string[]]) => {
+      await new Promise<void>((done) => setImmediate(done));
+      if (broken && page.includes("3001")) {
+        broken = false;
+        throw failure;
+      }
+      return { rows: [] };
+    },
+  } as unknown as import("@hunch/infra").Pool;
+  await Promise.all(
+    [ids, ["3001", "5000"]].map((tokens) =>
+      assert.rejects(
+        followedHoldingLedgers(pool, tokens, pass),
+        (error) => error === failure,
+      ),
+    ),
+  );
+  const restored = await followedHoldingLedgers(pool, ["3001", "5000"], pass);
+  assert.equal(restored[0]?.tokenContexts.size, 2);
+});
+
+await test("expired ledger pages stop between statements and slots can be reused", async () => {
+  const pass = createFollowedInventoryPass();
+  const ids = Array.from({ length: 4000 }, (_, i) => String(i + 1));
+  let reads = 0;
+  const pool = {
+    query: async () => {
+      reads++;
+      return { rows: [] };
+    },
+  } as unknown as import("@hunch/infra").Pool;
+  const now = Date.now;
+  try {
+    Date.now = () => 1;
+    const pending = followedHoldingLedgers(pool, ids, pass, 2);
+    Date.now = () => 2;
+    await assert.rejects(pending, /Followed inventory page deadline/);
+    assert.equal(reads, 4, "no second or third SELECT after deadline");
+    assert.equal(pass.ledgers.size, 0);
+  } finally {
+    Date.now = now;
+  }
+  const restored = await followedHoldingLedgers(pool, ids, pass);
+  assert.equal(restored[0]?.tokenContexts.size, ids.length);
+});
+
+await test("a repair can finish an in-flight page without reviving the expired caller", async () => {
+  const pass = createFollowedInventoryPass();
+  let reads = 0;
+  const pool = {
+    query: async () => {
+      reads++;
+      return { rows: [] };
+    },
+  } as unknown as import("@hunch/infra").Pool;
+  const now = Date.now;
+  try {
+    Date.now = () => 1000;
+    const first = followedHoldingLedgers(pool, ["1"], pass, 1100);
+    assert.equal(reads, 1);
+    Date.now = () => 1101;
+    const repair = followedHoldingLedgers(pool, ["1"], pass, 1201);
+    const [, result] = await Promise.all([
+      assert.rejects(first, /Followed inventory page deadline/),
+      repair,
+    ]);
+    assert.equal(reads, 3);
+    assert.equal(result[0]?.tokenContexts.size, 1);
+    assert.equal(pass.ledgers.size, 1);
+  } finally {
+    Date.now = now;
+  }
+});
 
 await test("normalizes Polymarket refresh token candidates", () => {
   assert.deepEqual(

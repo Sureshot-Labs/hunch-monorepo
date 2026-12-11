@@ -577,6 +577,17 @@ try {
   const projectedIds = new Set<string>();
   const nonexistent = (condition + 37000n).toString();
   const knownIds = [sibling, tokenId, nonexistent];
+  const repeatedIds = [...knownIds, tokenId];
+  const projectedBoth = new Set<string>();
+  assert.deepEqual(
+    await loadPolymarketHoldingLedgers(db, repeatedIds, {
+      boundedTokenLookups: true,
+      projectedIds: projectedBoth,
+    }),
+    await loadPolymarketHoldingLedgers(db, repeatedIds),
+    "grouping by market preserves sibling and cross-generation bindings",
+  );
+  assert.deepEqual(projectedBoth, new Set([sibling, tokenId]));
   const legacyKnown = await db.query<{ token_id: string }>(
     `select token_id from unified_tokens where venue='polymarket' and token_id=any($1::text[])
     union select asset_id as token_id from polymarket_asset_bindings where asset_id=any($1::text[])`,
