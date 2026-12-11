@@ -1,4 +1,10 @@
 import { tx, type Pool } from "@hunch/infra";
+import { readFollowedInventoryPages } from "./followed-inventory-checkpoint.js";
+import {
+  changedErc1155InventoryIds,
+  fetchEvmBlockNumber,
+  fetchEvmBlockHash,
+} from "./polygon-rpc.js";
 import { storePolymarketFillEvidence } from "./verified-buy-fill-wake.js";
 import type { FollowedDiscoveryRead } from "./wallet-intel-followed-discovery.js";
 import type { Position } from "../order-types.js";
@@ -418,6 +424,7 @@ export function assertCompleteTokenBalanceRead(
 }
 
 async function fetchErc1155OwnerTokenBalancesForOwners(inputs: {
+  deadline?: number;
   rpcUrl: string;
   timeoutMs: number;
   contractAddress: string;
@@ -455,6 +462,7 @@ async function fetchErc1155OwnerTokenBalancesForOwners(inputs: {
           onRpcCall: inputs.onRpcCall,
         })
       : await fetchErc1155BalancesByOwnersWithCache({
+          deadline: inputs.deadline,
           rpcUrl: inputs.rpcUrl,
           timeoutMs: inputs.timeoutMs,
           contractAddress: inputs.contractAddress,
@@ -520,19 +528,9 @@ export async function fetchPolymarketOwnerBalancesByLedger(
   return { balancesByOwner, ledgers };
 }
 
-function erc1155BalanceCacheKey(inputs: {
-  contractAddress: string;
-  owner: string;
-  tokenId: string;
-}): string {
-  return [
-    ethers.getAddress(inputs.contractAddress).toLowerCase(),
-    ethers.getAddress(inputs.owner).toLowerCase(),
-    inputs.tokenId,
-  ].join(":");
-}
-
-async function fetchErc1155BalancesByOwnersWithCache(inputs: {
+export async function fetchErc1155BalancesByOwnersWithCache(inputs: {
+  deadline?: number;
+  readPairs?: typeof fetchErc1155BalancesForOwnerTokenPairs;
   rpcUrl: string;
   timeoutMs: number;
   contractAddress: string;
@@ -544,54 +542,176 @@ async function fetchErc1155BalancesByOwnersWithCache(inputs: {
   onCacheHit?: (() => void) | null;
   onCacheMiss?: (() => void) | null;
 }): Promise<Map<string, Map<string, bigint>>> {
+  const pass = inputs.balanceCache;
+  const rpc = { rpcUrl: inputs.rpcUrl, timeoutMs: inputs.timeoutMs };
   const output = new Map<string, Map<string, bigint>>();
-  const missingPairs: Array<{ owner: string; tokenId: string; key: string }> =
-    [];
-
-  for (const owner of inputs.owners) {
-    const ownerKey = owner.toLowerCase();
-    const ownerBalances = output.get(ownerKey) ?? new Map<string, bigint>();
-    output.set(ownerKey, ownerBalances);
-
-    for (const tokenId of inputs.tokenIds) {
-      const key = erc1155BalanceCacheKey({
+  const missing: Array<{ owner: string; tokenId: string; key: string }> = [];
+  const waits = new Set<Promise<void>>();
+  const contract = ethers.getAddress(inputs.contractAddress).toLowerCase();
+  const pairs = inputs.owners.flatMap((owner) => {
+    const prefix =
+      contract + ":" + ethers.getAddress(owner).toLowerCase() + ":";
+    return inputs.tokenIds.map((tokenId) => ({
+      owner,
+      tokenId,
+      key: prefix + tokenId,
+    }));
+  });
+  for (const pair of pairs) {
+    const pending = pass.pending.get(pair.key);
+    if (pass.values.has(pair.key)) inputs.onCacheHit?.();
+    else if (pending) {
+      inputs.onCacheHit?.();
+      waits.add(pending);
+    } else {
+      inputs.onCacheMiss?.();
+      missing.push(pair);
+    }
+  }
+  if (missing.length) {
+    const size = inputs.maxPairsPerCall ?? POLYMARKET_BALANCE_BATCH_MAX_PAIRS;
+    const fetchPairs = (
+      batch: Array<{ owner: string; tokenId: string }>,
+      blockHash?: string,
+      blockNumber?: number,
+    ) =>
+      (inputs.readPairs ?? fetchErc1155BalancesForOwnerTokenPairs)({
+        ...rpc,
         contractAddress: inputs.contractAddress,
-        owner,
-        tokenId,
+        onRpcCall: inputs.onRpcCall,
+        maxPairsPerCall: size,
+        pairs: batch,
+        blockHash,
+        blockNumber,
       });
-      if (inputs.balanceCache.has(key)) {
-        inputs.onCacheHit?.();
-        ownerBalances.set(tokenId, inputs.balanceCache.get(key) ?? 0n);
-      } else {
-        inputs.onCacheMiss?.();
-        missingPairs.push({ owner, tokenId, key });
+    const load = async () => {
+      // Large inventory is isolated by its actual owner, never subscriber ID.
+      const byOwner = new Map<string, typeof missing>();
+      for (const row of missing) {
+        const rows = byOwner.get(row.owner) ?? [];
+        rows.push(row);
+        byOwner.set(row.owner, rows);
       }
-    }
-  }
-
-  if (missingPairs.length > 0) {
-    const fetched = await fetchErc1155BalancesForOwnerTokenPairs({
-      rpcUrl: inputs.rpcUrl,
-      timeoutMs: inputs.timeoutMs,
-      contractAddress: inputs.contractAddress,
-      pairs: missingPairs.map((pair) => ({
-        owner: pair.owner,
-        tokenId: pair.tokenId,
-      })),
-      maxPairsPerCall: inputs.maxPairsPerCall,
-      onRpcCall: inputs.onRpcCall,
+      const small: typeof missing = [];
+      for (const [owner, rows] of byOwner) {
+        if (!pass.checkpoint || rows.length <= size) {
+          for (const row of rows) small.push(row);
+          continue;
+        }
+        let preferNumber = false;
+        const keyPrefix = contract + ":" + owner.toLowerCase() + ":";
+        const result = await readFollowedInventoryPages({
+          ...pass.checkpoint,
+          pageSize: size,
+          tokenIds: rows.map((row) => row.tokenId),
+          namespace:
+            "137:" +
+            inputs.contractAddress.toLowerCase() +
+            ":" +
+            owner.toLowerCase(),
+          deadline: inputs.deadline,
+          onPage: (ids, balances) => {
+            for (const id of ids) {
+              const value = balances.get(id);
+              if (value == null) throw Error("Incomplete recovered inventory");
+              pass.values.set(keyPrefix + id, value);
+            }
+          },
+          head: async () => {
+            const height = Number(
+              await fetchEvmBlockNumber({ ...rpc, bypassCache: true }),
+            );
+            const hash = await fetchEvmBlockHash({
+              ...rpc,
+              blockNumber: height,
+            });
+            if (!hash || !/^0x[0-9a-f]{64}$/i.test(hash))
+              throw Error("Invalid inventory block hash");
+            return { height, hash };
+          },
+          changed: (previous, head) =>
+            changedErc1155InventoryIds({
+              ...rpc,
+              contractAddress: inputs.contractAddress,
+              owner,
+              previous,
+              head,
+            }),
+          read: async (ids, block) => {
+            const batch = ids.map((tokenId) => ({ owner, tokenId }));
+            if (!block || !preferNumber) {
+              try {
+                return (
+                  (await fetchPairs(batch, block?.hash)).get(
+                    owner.toLowerCase(),
+                  ) ?? new Map()
+                );
+              } catch (error) {
+                if (
+                  !block ||
+                  !(error instanceof Error) ||
+                  !/unsupported|not supported|invalid (?:argument|params)|cannot unmarshal/i.test(
+                    error.message,
+                  )
+                )
+                  throw error;
+              }
+            }
+            // Some Polygon providers only implement the numeric eth_call tag.
+            const result = await fetchPairs(batch, undefined, block.height);
+            if (
+              (await fetchEvmBlockHash({
+                ...rpc,
+                blockNumber: block.height,
+              })) !== block.hash
+            )
+              throw Error("Inventory block changed during numbered read");
+            preferNumber = true;
+            return result.get(owner.toLowerCase()) ?? new Map();
+          },
+        });
+        if (result.checkpointKey) pass.finishedKeys.add(result.checkpointKey);
+        pass.resumed += result.resumed;
+        pass.rechecked += result.reread;
+      }
+      for (let i = 0; i < small.length; i += size) {
+        if (inputs.deadline && Date.now() >= inputs.deadline)
+          throw Error("Followed inventory page deadline");
+        const batch = small.slice(i, i + size);
+        const fetched = await fetchPairs(batch);
+        for (const pair of batch) {
+          const value = fetched
+            .get(pair.owner.toLowerCase())
+            ?.get(pair.tokenId);
+          if (value == null)
+            throw Error(
+              "ERC1155 balance response does not cover the requested tokens",
+            );
+          pass.values.set(pair.key, value);
+        }
+      }
+    };
+    const job = load().finally(() => {
+      for (const row of missing) pass.pending.delete(row.key);
     });
-
-    for (const pair of missingPairs) {
-      const ownerKey = pair.owner.toLowerCase();
-      const value = fetched.get(ownerKey)?.get(pair.tokenId) ?? 0n;
-      inputs.balanceCache.set(pair.key, value);
-      const ownerBalances = output.get(ownerKey) ?? new Map<string, bigint>();
-      ownerBalances.set(pair.tokenId, value);
-      output.set(ownerKey, ownerBalances);
-    }
+    for (const row of missing) pass.pending.set(row.key, job);
+    waits.add(job);
   }
-
+  const jobs = await Promise.allSettled(waits);
+  const failed = jobs.find((job) => job.status === "rejected");
+  if (
+    failed?.status === "rejected" &&
+    pairs.some((row) => !pass.values.has(row.key))
+  )
+    throw failed.reason;
+  for (const row of pairs) {
+    const value = pass.values.get(row.key);
+    if (value == null) throw Error("Incomplete followed wallet balance");
+    const owner = row.owner.toLowerCase();
+    const balances = output.get(owner) ?? new Map<string, bigint>();
+    balances.set(row.tokenId, value);
+    output.set(owner, balances);
+  }
   return output;
 }
 
@@ -886,7 +1006,70 @@ export type PrefetchedPolymarketOwnerBalances = {
   };
 };
 
-export type PolymarketErc1155BalanceCache = Map<string, bigint>;
+type InventoryOptions = Parameters<typeof readFollowedInventoryPages>[0];
+export function createFollowedInventoryPass(
+  checkpoint?: Pick<InventoryOptions, "redis" | "ttlMs">,
+) {
+  return {
+    values: new Map<string, bigint>(),
+    pending: new Map<string, Promise<void>>(),
+    ledgers: new Map<string, Promise<PolymarketHoldingLedger[]>>(),
+    checkpoint,
+    finishedKeys: new Set<string>(),
+    resumed: 0,
+    rechecked: 0,
+  };
+}
+export type PolymarketErc1155BalanceCache = ReturnType<
+  typeof createFollowedInventoryPass
+>;
+
+async function followedHoldingLedgers(
+  db: Pool,
+  ids: string[],
+  pass: PolymarketErc1155BalanceCache,
+  deadline?: number,
+) {
+  const wanted = new Set(ids);
+  const absent = ids.filter((id) => !pass.ledgers.has(id));
+  for (let i = 0; i < absent.length; i += POLYMARKET_BALANCE_BATCH_MAX_PAIRS) {
+    if (deadline && Date.now() >= deadline)
+      throw Error("Followed inventory page deadline");
+    const page = absent
+      .slice(i, i + POLYMARKET_BALANCE_BATCH_MAX_PAIRS)
+      .filter((id) => !pass.ledgers.has(id));
+    if (!page.length) continue;
+    const work = loadPolymarketHoldingLedgers(db, page, {
+      boundedTokenLookups: true,
+    }).catch((error) => {
+      for (const id of page) pass.ledgers.delete(id);
+      throw error;
+    });
+    for (const id of page) pass.ledgers.set(id, work);
+    await work;
+  }
+  const parts = await Promise.all(
+    new Set(
+      ids.map((id) => {
+        const work = pass.ledgers.get(id);
+        if (!work) throw Error("Incomplete inventory ledger lookup");
+        return work;
+      }),
+    ),
+  );
+  const merged = new Map<string, PolymarketHoldingLedger>();
+  for (const ledgers of parts)
+    for (const ledger of ledgers) {
+      const row = merged.get(ledger.contractAddress) ?? {
+        ...ledger,
+        tokenContexts: new Map(),
+      };
+      for (const [id, ctx] of ledger.tokenContexts)
+        if (wanted.has(id)) row.tokenContexts.set(id, ctx);
+      if (row.tokenContexts.size) merged.set(row.contractAddress, row);
+    }
+  return [...merged.values()];
+}
 
 type PrefetchRpcTelemetryMetadata = {
   walletIntelRpcCallCount?: number;
@@ -1037,6 +1220,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
     userId: string;
     walletAddresses: string[];
     trackedTokenIds?: string[];
+    deadline?: number;
     balanceCache?: PolymarketErc1155BalanceCache | null;
     backgroundRead?: FollowedDiscoveryRead;
   },
@@ -1113,11 +1297,17 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
       unionTokenIds,
     );
 
-    const holdingLedgers = await loadPolymarketHoldingLedgers(
-      pool,
-      unionTokenIds,
-      { boundedTokenLookups: Boolean(inputs.backgroundRead) },
-    );
+    const holdingLedgers =
+      inputs.backgroundRead && inputs.balanceCache
+        ? await followedHoldingLedgers(
+            pool,
+            unionTokenIds,
+            inputs.balanceCache,
+            inputs.deadline,
+          )
+        : await loadPolymarketHoldingLedgers(pool, unionTokenIds, {
+            boundedTokenLookups: Boolean(inputs.backgroundRead),
+          });
     rpcCallEstimate = holdingLedgers.reduce(
       (total, ledger) =>
         total +
@@ -1138,6 +1328,7 @@ export async function prefetchPolymarketOwnerBalancesForWallets(
           tokenIds: unionTokenIds,
           maxPairsPerCall: POLYMARKET_BALANCE_BATCH_MAX_PAIRS,
           balanceCache: inputs.balanceCache,
+          deadline: inputs.deadline,
           onRpcCall: () => {
             rpcCallCount += 1;
           },
@@ -1263,9 +1454,9 @@ function extractTokenBalancesFromArray(
   }
 }
 
-function extractLimitlessClobEntries(payload: unknown): unknown[] {
+function extractLimitlessClobEntries(payload: unknown): unknown[] | null {
   if (Array.isArray(payload)) return payload;
-  if (!isRecord(payload)) return [];
+  if (!isRecord(payload)) return null;
 
   const roots: unknown[] = [payload];
   if (payload.data) {
@@ -1286,9 +1477,11 @@ function extractLimitlessClobEntries(payload: unknown): unknown[] {
   ];
 
   const output: unknown[] = [];
+  let recognized = false;
 
   for (const root of roots) {
     if (Array.isArray(root)) {
+      recognized = true;
       output.push(...root);
       continue;
     }
@@ -1296,18 +1489,23 @@ function extractLimitlessClobEntries(payload: unknown): unknown[] {
     for (const key of keys) {
       const value = root[key];
       if (Array.isArray(value)) {
+        recognized = true;
         output.push(...value);
       }
     }
   }
 
-  return output;
+  return recognized ? output : null;
 }
 
 export function extractLimitlessTokenBalances(
   payload: unknown,
+  requireSnapshot = false,
 ): WalletTokenBalance[] {
-  const clob = extractLimitlessClobEntries(payload).filter(isRecord);
+  const entries = extractLimitlessClobEntries(payload);
+  if (requireSnapshot && !entries)
+    throw Error("Incomplete Limitless followed portfolio");
+  const clob = (entries ?? []).filter(isRecord);
   if (!clob.length) return [];
 
   const output: WalletTokenBalance[] = [];
@@ -2907,21 +3105,35 @@ async function syncLimitlessPositionsFromPortfolio(
   };
 }
 
+export function createFollowedLimitlessReader(read = limitlessRequest) {
+  const pending = new Map<string, ReturnType<typeof limitlessRequest>>();
+  return (address: string) => {
+    const key = address.toLowerCase();
+    const existing = pending.get(key);
+    if (existing) return existing;
+    const work = read({
+      method: "GET",
+      requestPath: "/portfolio/" + encodeURIComponent(address) + "/positions",
+      auth: "none",
+    });
+    pending.set(key, work);
+    return work;
+  };
+}
 async function syncLimitlessFollowedPositionsFromPublicPortfolio(
   pool: Pool,
   inputs: {
     userId: string;
     walletAddress: string;
     positionScope: PositionScope;
+    publicRead?: ReturnType<typeof createFollowedLimitlessReader>;
   },
 ): Promise<PositionsSyncResult> {
   const totalStartedAt = Date.now();
   const positionsApiStartedAt = Date.now();
-  const upstream = await limitlessRequest({
-    method: "GET",
-    requestPath: `/portfolio/${encodeURIComponent(inputs.walletAddress)}/positions`,
-    auth: "none",
-  });
+  const upstream = await (inputs.publicRead ?? createFollowedLimitlessReader())(
+    inputs.walletAddress,
+  );
   const positionsApiMs = Date.now() - positionsApiStartedAt;
 
   if (!upstream.ok) {
@@ -2948,7 +3160,7 @@ async function syncLimitlessFollowedPositionsFromPublicPortfolio(
     );
   }
 
-  const tokenBalances = extractLimitlessTokenBalances(upstream.payload);
+  const tokenBalances = extractLimitlessTokenBalances(upstream.payload, true);
 
   const refreshCandidatesStartedAt = Date.now();
   const openPositionTokenIds = await fetchOpenPositionTokenIdsForRefresh(pool, {
@@ -3004,6 +3216,7 @@ export async function syncPositionsForUserWallet(
     venue?: Position["venue"];
     positionScope?: PositionScope;
     prefetchedSolanaBalances?: SolanaTokenBalance[] | null;
+    publicLimitlessRead?: ReturnType<typeof createFollowedLimitlessReader>;
     prefetchedPolymarketBalances?: PrefetchedPolymarketOwnerBalances | null;
     backgroundRead?: FollowedDiscoveryRead;
   },
@@ -3031,6 +3244,7 @@ export async function syncPositionsForUserWallet(
     if (requestedVenue === "limitless") {
       if (positionScope === "followed") {
         return syncLimitlessFollowedPositionsFromPublicPortfolio(pool, {
+          publicRead: inputs.publicLimitlessRead,
           userId: inputs.userId,
           walletAddress: inputs.walletAddress,
           positionScope,

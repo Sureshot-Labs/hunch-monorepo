@@ -54,6 +54,7 @@ import {
   extractMarkdownCitations,
   extractExternalResearchFoundSources,
   hasNewDatedHolderBackground,
+  decideEarlyEditorialRepeat,
   maybeWriteDecisionCache,
   orderHolderResearchTriageLookahead,
   parseHolderResearchRunArgs,
@@ -3728,6 +3729,8 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(queryParams[11], 100_000);
       assert.equal(queryParams[12], 50_000);
       assert.equal(queryParams[13], p.minMeaningfulHolderUsdDelta);
+      assert.equal(queryParams[14], p.jevPreTriageEnabled && p.triageEnabled);
+      assert.equal(queryParams[15], p.minMeaningfulHolderPctDelta);
       assert.ok(
         querySql.indexOf("limit $11::integer") <
           querySql.indexOf("join wallets w"),
@@ -8973,7 +8976,157 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
     },
   },
   {
-    name: "Jev only considers horizon-only uncached candidates and does not leak wallets",
+    name: "A material fresh small-side increase is Jev research only, never a publication",
+    run: async () => {
+      const p = policy({
+        minScore: 0,
+        minSidePositionUsd: 25_000,
+        preTriageActionabilityEnabled: true,
+      });
+      const now = new Date();
+      const m = market();
+      m.sides.NO.usd = 15750;
+      m.sides.NO.sharpUsd = 15750;
+      const h = m.holders[0];
+      h.positionUsd = 15750;
+      h.discoveryActivity = {
+        action: "BUY",
+        at: now.toISOString(),
+        usd: 11874,
+        lastSeen: null,
+      };
+      const find = () =>
+        buildHolderResearchCandidatesFromMarket(m, p, now).find(
+          (c) => c.researchOnly,
+        );
+      const c = find();
+      assert.ok(c);
+      assert.equal(c.side, "NO");
+      assert.deepEqual(
+        selectHolderResearchJevShortlist({
+          candidates: [c],
+          baseline: [],
+          policy: p,
+        }),
+        [c],
+      );
+      assert.equal(selectHolderResearchCandidates([c], p).selected.length, 0);
+      assert.equal(
+        applyHolderResearchPublishQualityGate({
+          candidate: c,
+          policy: p,
+          output: publishOutput(c),
+        }).status,
+        "CONTEXT",
+      );
+      h.discoveryActivity.action = "SELL";
+      assert.equal(find(), undefined);
+      h.discoveryActivity.action = "BUY";
+      h.discoveryActivity.lastSeen = now.toISOString();
+      assert.equal(find(), undefined);
+      h.discoveryActivity.lastSeen = null;
+      h.discoveryActivity.usd = 2;
+      assert.equal(find(), undefined);
+      h.discoveryActivity.usd = 11874;
+      h.mmSuspected = true;
+      assert.equal(find(), undefined);
+      h.mmSuspected = false;
+      h.discoveryActivity.at = "2001-01-01T00:00:00Z";
+      assert.equal(find(), undefined);
+    },
+  },
+  {
+    name: "Paid repeat search needs a change or an exact new fact, not a generic timestamp",
+    run: () => {
+      const p = policy();
+      const now = new Date().toISOString();
+      const earlier = new Date(Date.now() - 86400_000).toISOString();
+      const c = sharpMinorityCandidate(p);
+      c.market.livePriceCheck = {
+        checkedAt: now,
+        blockersBySide: { YES: [], NO: [] },
+        fresh: true,
+        sideBuyPrices: { YES: 0.55, NO: 0.45 },
+        tokenIds: ["yes", "no"],
+        yesProbability: 0.55,
+        tops: {
+          YES: null,
+          NO: { ask: 0.45, bid: 0.44, asOf: now, tokenId: "no" },
+        },
+      };
+      c.publicationHistory = {
+        status: "ok",
+        items: [
+          {
+            marketId: c.market.marketId,
+            noteId: "anchor",
+            side: "NO",
+            publishedAt: earlier,
+            title: "prior",
+            summary: "prior",
+            sideLabel: "NO",
+            priceSnapshot: null,
+            decisionSnapshot: null,
+            externalResearch: {
+              summary: "Movie release date unchanged",
+              citations: [],
+            },
+          },
+        ],
+      };
+      c.market.latestSharpSideActivityAt = now;
+      const base = {
+        candidate: c,
+        policy: p,
+        decision: {
+          key: c.key,
+          action: "skip" as const,
+          reason_codes: ["editorial_repeat" as const],
+          repeat_of_note_id: "anchor",
+          research_need: "none" as const,
+          research_question: null,
+          reason: "same story",
+        },
+        eventHistoryAvailable: true,
+        eventPublications: [],
+      };
+      const item: HolderBackground["items"][number] = {
+        role: "external_source_summary",
+        sourceUrl: "https://example.com/news",
+        title: "Studio update",
+        summary: "New release date announced",
+        relation: "topic",
+        publishedAt: now,
+      };
+      const withNews = (news: typeof item) =>
+        decideEarlyEditorialRepeat({
+          ...base,
+          background: {
+            role: "optional_context_not_holder_evidence",
+            items: [news],
+          },
+        });
+      assert.equal(withNews(item), "defer");
+      assert.equal(withNews({ ...item, relation: "exact" }), "investigate");
+      assert.equal(
+        withNews({
+          ...item,
+          relation: "exact",
+          summary: "Movie release date unchanged",
+        }),
+        "defer",
+      );
+      c.market.holders[0].discoveryActivity = {
+        at: now,
+        usd: 20000,
+        lastSeen: null,
+        action: "BUY",
+      };
+      assert.equal(withNews(item), "investigate");
+    },
+  },
+  {
+    name: "Jev only considers eligible uncached candidates and does not leak wallets",
     run: async () => {
       const p = policy({
         minScore: 0,
@@ -9122,6 +9275,35 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       });
       assert.deepEqual(result.selectedKeys, [candidate.key]);
       assert.equal(result.votes[0]?.chargedCostUsd, 0.0003);
+      assert.equal(result.votes[0]?.candidates[0]?.reasonSource, "batch");
+      const challenge = await chooseHolderResearchJevCandidates({
+        candidates: [candidate, { ...candidate, key: "other" }],
+        policy: p,
+        apiKey: "test",
+        fetchImpl: async (_url, init) => {
+          const wire = JSON.parse(String(init?.body));
+          assert.ok(wire.questions.why_A && wire.questions.why_B);
+          return Response.json({
+            model: HOLDER_RESEARCH_JEV_MODEL,
+            usage: { cost: 0 },
+            answers: {
+              preselect: {
+                type: "choice",
+                choice: "A",
+                confidence: 0.9,
+                probabilities: { A: 0.8, B: 0.1, none: 0.1 },
+              },
+              why_B: { type: "choice", choice: "no_new_fact" },
+            },
+          });
+        },
+      });
+      assert.deepEqual(challenge.votes[0]?.candidates[1], {
+        key: "other",
+        verdict: "not_selected",
+        reason: "no_new_fact",
+        reasonSource: "jev",
+      });
       assert.equal(calls.length, 1);
       assert.equal(JSON.parse(calls[0]).model, "typesafe/jev-1.14");
       assert.doesNotMatch(calls[0] ?? "", /walletId|publish_horizon_too_long/);

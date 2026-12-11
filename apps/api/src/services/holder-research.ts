@@ -237,6 +237,7 @@ export type HolderResearchSide = {
 };
 
 export type HolderResearchMarketInput = {
+  smallExposureDiscoveryOnly?: boolean;
   marketId: string;
   eventId: string | null;
   venue: string;
@@ -285,6 +286,8 @@ export type HolderResearchPreviousNote = {
 };
 
 export type HolderResearchCandidate = {
+  /** May compete for a Jev research slot only; not a publishable signal. */
+  researchOnly?: "fresh_small_side";
   priorCheck?: Pick<
     HolderResearchCachedDecision,
     "checkedAt" | "status" | "editorialDuplicate" | "snapshot"
@@ -420,6 +423,7 @@ export type HolderResearchActionabilityBlocker =
   | "negative_single_minority"
   | "entry_price_below_publish_floor"
   | "publish_horizon_too_long"
+  | "research_only_side_exposure"
   | "publish_horizon_unknown"
   | "sports_outright_context_only";
 
@@ -666,6 +670,7 @@ const PROMPT_TEXT_MARKET_MAX = 700;
 const PROMPT_TEXT_EVIDENCE_MAX = 320;
 
 type HolderResearchMarketRow = {
+  small_exposure_discovery_only?: boolean;
   market_id: string;
   event_id: string | null;
   venue: string;
@@ -2070,6 +2075,8 @@ export function evaluateHolderResearchPublishRiskGates(input: {
 }): HolderResearchActionabilityBlocker[] {
   const blockers: HolderResearchActionabilityBlocker[] = [];
   const price = estimatedHolderResearchActionPrice(input.candidate);
+  if (input.candidate.researchOnly)
+    blockers.push("research_only_side_exposure");
   const quality = buildHolderResearchQualityAssessment(
     input.candidate,
     input.policy,
@@ -2337,6 +2344,7 @@ export function buildHolderResearchCandidateActionability(
 
   const actionabilityEnabled = Boolean(policy.preTriageActionabilityEnabled);
   const isPrimaryResearchCandidate =
+    !candidate.researchOnly &&
     !blockers.includes("single_game_sports_cluster_required") &&
     (!actionabilityEnabled || blockers.length === 0);
   const expiryBoost = isPrimaryResearchCandidate
@@ -2349,11 +2357,14 @@ export function buildHolderResearchCandidateActionability(
     supportOnly,
     estimatedActionPrice,
     hoursToClose: quality.hoursToClose,
-    likelyFinalGateBlockers: actionabilityEnabled
-      ? blockers
-      : blockers.filter(
-          (blocker) => blocker === "single_game_sports_cluster_required",
-        ),
+    likelyFinalGateBlockers:
+      actionabilityEnabled || candidate.researchOnly
+        ? blockers
+        : blockers.filter(
+            (blocker) =>
+              blocker === "single_game_sports_cluster_required" ||
+              blocker === "research_only_side_exposure",
+          ),
     selectionStrengths: [...new Set(strengths)],
     expiryBoost,
   };
@@ -2792,6 +2803,9 @@ export function withHolderPublicComparison(
     ...json,
     observedChanges: holderChangeBrief(candidate, policy),
     publicationPolicy: {
+      ...(candidate.researchOnly
+        ? { researchOnly: candidate.researchOnly, maxDisposition: "CONTEXT" }
+        : {}),
       singleGameSportsClusterOnly: policy.singleGameSportsClusterOnly,
       sportsSpecialistException:
         policy.singleGameSportsClusterOnly &&
@@ -3677,6 +3691,7 @@ function sharpScore(
 export function buildHolderResearchCandidatesFromMarket(
   market: HolderResearchMarketInput,
   policy: HolderResearchPolicy,
+  now: Date = new Date(),
 ): HolderResearchCandidate[] {
   if (isExtremeOdds(market.yesProbability, policy)) return [];
 
@@ -3767,12 +3782,54 @@ export function buildHolderResearchCandidatesFromMarket(
     );
   }
 
-  for (const side of sharpSides) {
+  for (const side of SIDE_KEYS) {
     const sideData = market.sides[side];
-    const holder = bestHolderForSide(market, side, policy);
+    const small = !sharpSides.includes(side);
+    let holder: HolderResearchHolder | null = null;
+    if (small) {
+      if (
+        !policy.jevPreTriageEnabled ||
+        !policy.triageEnabled ||
+        sideData.usd <= 0 ||
+        sideData.usd >= policy.minSidePositionUsd ||
+        !sideData.sharpHolders
+      )
+        continue;
+      const minimum = Math.max(
+        policy.minMeaningfulHolderUsdDelta,
+        sideData.usd * policy.minMeaningfulHolderPctDelta,
+      );
+      const movers = market.holders.filter((h) => {
+        const change = h.discoveryActivity;
+        return (
+          h.side === side &&
+          isSharpHolder(h, policy) &&
+          change?.action === "BUY" &&
+          isRecentHolderResearchTimestamp(
+            change.at,
+            policy.activityLookbackHours,
+            now.getTime(),
+          ) &&
+          (!change.lastSeen ||
+            Date.parse(change.at ?? "") > Date.parse(change.lastSeen)) &&
+          change.usd != null &&
+          change.usd > 0 &&
+          change.usd >= minimum
+        );
+      });
+      // Cite the actual mover, not a higher-scoring holder who stayed put.
+      holder =
+        movers.sort(
+          (a, b) =>
+            (b.discoveryActivity?.usd ?? 0) - (a.discoveryActivity?.usd ?? 0) ||
+            a.walletId.localeCompare(b.walletId),
+        )[0] ?? null;
+      if (!holder) continue;
+    } else holder = bestHolderForSide(market, side, policy);
     candidates.push(
       buildCandidate({
         bucket: "sharp_side",
+        ...(small ? { researchOnly: "fresh_small_side" as const } : {}),
         score: sharpScore(sideData, policy, 0),
         side,
         direction: sideDirection(side),
@@ -3924,7 +3981,11 @@ export function buildHolderResearchCandidatesFromMarket(
     );
   }
 
-  return candidates.filter((candidate) => candidate.score >= policy.minScore);
+  return candidates.filter(
+    (candidate) =>
+      candidate.score >= policy.minScore &&
+      (!market.smallExposureDiscoveryOnly || !!candidate.researchOnly),
+  );
 }
 
 function quotaForBucket(
@@ -4535,6 +4596,9 @@ function rowToMarket(row: HolderResearchMarketRow): HolderResearchMarketInput {
     marketId: row.market_id,
     eventId: row.event_id,
     venue: row.venue,
+    ...(row.small_exposure_discovery_only === true
+      ? { smallExposureDiscoveryOnly: true }
+      : {}),
     marketTitle: row.market_title ?? row.market_id,
     marketSlug: safeText(row.market_slug),
     marketDescription: safeText(row.market_description),
@@ -4706,6 +4770,8 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
     0,
     mmThresholds?.whaleUsdSolana ?? mmWhaleUsd,
   );
+  const ordinaryExposureSql =
+    "(coalesce(yes.usd, 0) + coalesce(no.usd, 0)) >= $9::numeric";
 
   const { rows } = await client.query<HolderResearchMarketRow>(
     `
@@ -4968,6 +5034,8 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
         select
           market_id,
           bool_or(coalesce(fresh_support,false)) as has_fresh_support,
+          max(move_usd) filter(where fresh_support and side='YES') as fresh_yes_usd,
+          max(move_usd) filter(where fresh_support and side='NO') as fresh_no_usd,
           jsonb_agg(
             jsonb_build_object(
               'qualifiedForDiscovery', qualified_for_discovery,
@@ -5003,6 +5071,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       )
       select
         um.id as market_id,
+        not (${ordinaryExposureSql}) as small_exposure_discovery_only,
         um.event_id,
         um.venue,
         um.title as market_title,
@@ -5088,7 +5157,10 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
        )
       left join unified_market_activity_metrics_24h mam on mam.market_id = um.id
       where ${trackableSql}
-        and (coalesce(yes.usd, 0) + coalesce(no.usd, 0)) >= $9::numeric
+        and ((${ordinaryExposureSql}) or ($15::boolean and (
+          th.fresh_yes_usd >= greatest($14::numeric, coalesce(yes.usd,0)*$16::numeric) or
+          th.fresh_no_usd >= greatest($14::numeric, coalesce(no.usd,0)*$16::numeric)
+        )))
       order by
         th.has_fresh_support desc,
         (coalesce(yes.sharp_holders, 0) + coalesce(no.sharp_holders, 0)) desc,
@@ -5110,6 +5182,8 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       mmWhaleUsd,
       mmWhaleUsdSolana,
       policy.minMeaningfulHolderUsdDelta,
+      policy.jevPreTriageEnabled && policy.triageEnabled,
+      policy.minMeaningfulHolderPctDelta,
     ],
   );
 
@@ -7366,6 +7440,8 @@ export function applyHolderResearchPublishQualityGate(input: {
     const rationaleByBlocker: Partial<
       Record<HolderResearchActionabilityBlocker, string>
     > = {
+      research_only_side_exposure:
+        "A fresh increase merits investigation, but the side exposure is below the publication floor.",
       live_price_missing_side:
         "A side-specific executable entry price was unavailable, so this is context-only.",
       entry_price_below_publish_floor:
@@ -7540,6 +7616,14 @@ export async function persistHolderResearchNotes(
   for (const decision of params.decisions) {
     if (decision.output.status !== "PUBLISH") continue;
     const candidate = decision.candidate;
+    if (candidate.researchOnly) {
+      recordHolderResearchPublicationRejection(
+        stats,
+        "research_only_side_exposure",
+        candidate,
+      );
+      continue;
+    }
     let noteKey = buildHolderResearchNoteKey(candidate);
     const actorSummary = buildHolderResearchActorSummary({
       candidate,

@@ -44,8 +44,9 @@ export function classifyHolderEditorialRepeat(input: {
             item.delivery === "telegram" &&
             item.noteId === decision.repeat_of_note_id &&
             item.marketId !== input.marketId &&
+            item.side === input.side &&
             item.quotedAsk != null &&
-            item.selectedOutcomeCondition,
+            (item.selectedOutcomeCondition || item.selectedOutcomeIdentity),
         )
       : null;
   const anchor = exact || sibling;

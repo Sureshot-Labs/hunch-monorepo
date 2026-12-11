@@ -7,6 +7,9 @@ import { replaceDataApiAdmissionForTests } from "./services/polymarket-data-api-
 
 import {
   assertCompleteTokenBalanceRead,
+  createFollowedInventoryPass,
+  createFollowedLimitlessReader,
+  fetchErc1155BalancesByOwnersWithCache,
   extractLimitlessTokenBalances,
   fetchPolymarketDataApiSnapshotsForOwnersForTests,
   isLimitlessPublicPortfolioUserNotFound,
@@ -39,6 +42,97 @@ assert.deepEqual(
     { tokenId: "limitless:2", size: "7" },
   ],
 );
+{
+  const owner = "0x" + "1".repeat(40);
+  const pass = createFollowedInventoryPass();
+  const seen: string[] = [];
+  const opts = {
+    rpcUrl: "offline",
+    timeoutMs: 1000,
+    contractAddress: "0x" + "2".repeat(40),
+    owners: [owner],
+    balanceCache: pass,
+    readPairs: async ({
+      pairs,
+    }: {
+      pairs: { owner: string; tokenId: string }[];
+    }) => {
+      seen.push(...pairs.map((p) => p.tokenId));
+      return new Map([[owner, new Map(pairs.map((p) => [p.tokenId, 0n]))]]);
+    },
+  };
+  await Promise.all(
+    [
+      ["1", "2"],
+      ["2", "3"],
+    ].map((tokenIds) =>
+      fetchErc1155BalancesByOwnersWithCache({ ...opts, tokenIds }),
+    ),
+  );
+  assert.deepEqual(
+    seen.sort(),
+    ["1", "2", "3"],
+    "overlapping subscribers read each public balance once",
+  );
+  await assert.rejects(
+    fetchErc1155BalancesByOwnersWithCache({
+      ...opts,
+      tokenIds: ["4"],
+      readPairs: async () => new Map(),
+    }),
+    /does not cover/,
+  );
+  const fixed = await fetchErc1155BalancesByOwnersWithCache({
+    ...opts,
+    tokenIds: ["4"],
+  });
+  assert.equal(
+    fixed.get(owner)?.get("4"),
+    0n,
+    "real zero after repair; missing result was not cached",
+  );
+  let publicCalls = 0;
+  const mixed = {
+    ...opts,
+    balanceCache: createFollowedInventoryPass(),
+    maxPairsPerCall: 1,
+    readPairs: async ({
+      pairs,
+    }: {
+      pairs: { owner: string; tokenId: string }[];
+    }) =>
+      new Map([
+        [
+          owner,
+          new Map(
+            pairs
+              .filter((p) => p.tokenId === "known")
+              .map((p) => [p.tokenId, 3n]),
+          ),
+        ],
+      ]),
+  };
+  const [incomplete, covered] = await Promise.allSettled([
+    fetchErc1155BalancesByOwnersWithCache({
+      ...mixed,
+      tokenIds: ["known", "unknown"],
+    }),
+    fetchErc1155BalancesByOwnersWithCache({ ...mixed, tokenIds: ["known"] }),
+  ]);
+  assert.equal(incomplete.status, "rejected");
+  assert.equal(
+    covered.status,
+    "fulfilled",
+    "one subscriber's absent asset must not discard another's complete observation",
+  );
+  const read = createFollowedLimitlessReader(async (request) => {
+    assert.equal(request.auth, "none");
+    publicCalls++;
+    return { ok: true, status: 200, payload: { clob: [] } };
+  });
+  await Promise.all([read(owner), read(owner)]);
+  assert.equal(publicCalls, 1);
+}
 
 async function test(name: string, fn: () => void | Promise<void>) {
   // These HTTP/RPC fixtures must not connect to production-style coordination.
@@ -299,7 +393,7 @@ await test("reuses run-local Polymarket ERC1155 balance cache", async () => {
   }) as typeof fetch;
 
   try {
-    const balanceCache = new Map<string, bigint>();
+    const balanceCache = createFollowedInventoryPass();
     const first = await prefetchPolymarketOwnerBalancesForWallets(pool, {
       userId: "user-1",
       walletAddresses: [owner],
@@ -415,7 +509,7 @@ await test("run-local Polymarket balance cache does not bypass hidden token filt
   }) as typeof fetch;
 
   try {
-    const balanceCache = new Map<string, bigint>();
+    const balanceCache = createFollowedInventoryPass();
     await prefetchPolymarketOwnerBalancesForWallets(pool, {
       userId: "user-1",
       walletAddresses: [owner],

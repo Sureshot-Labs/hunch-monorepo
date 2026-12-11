@@ -242,6 +242,16 @@ unambiguous. Do not replay already delivered updates automatically.
 - holder-research note lineage and quality-gate ownership;
 - Polymarket event/market ingestion ownership.
 
+## Research-only leads
+
+The research and publication thresholds are separate. A qualifying holder's
+fresh measured increase can reach Jev below the side exposure floor if it clears
+both the existing dollar and relative-change thresholds. Such a candidate is
+research-only: at most CONTEXT in this pass, never a Telegram publish. A later
+pass may qualify through the normal route. Jev's group vote includes a verdict
+for each reviewed candidate; `reasonSource: jev` is a model answer,
+`batch` is a ranking/capacity fallback. Unreviewed keys are reported separately.
+
 ## Out of Scope
 
 - choosing more aggressive FOMO wording without a verified delta;

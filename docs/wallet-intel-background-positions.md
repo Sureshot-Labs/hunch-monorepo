@@ -227,3 +227,12 @@ After an authorized future deploy, observe the normal job's discovery/collector
 summaries, final `done` and cleanup result. Partial source failures must be
 reported separately from process exit status. Do not force a job, reset Redis or
 infer a sale merely to make this validation green.
+
+The followed-wallet pass shares public Polygon reads by ledger, owner and token,
+including concurrent requests. Linked owners and hidden positions are still
+resolved per subscriber. Multi-page reads checkpoint verified values in Redis.
+On resumption, reuse requires the original block to be canonical and a transfer
+log check through the new head; changed IDs and unverified pages are read again.
+A missing RPC value is unknown, not zero. With no Redis the pass still reads
+live balances. See `followed public inventory` for unique addresses, checked
+pairs, resumed balances and subscriptions still incomplete after targeted repair.

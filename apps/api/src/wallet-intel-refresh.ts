@@ -96,7 +96,8 @@ import {
   prefetchPolymarketOwnerBalancesForWallets,
   readPrefetchRpcTelemetry,
   syncPositionsForUserWallet,
-  type PolymarketErc1155BalanceCache,
+  createFollowedInventoryPass,
+  createFollowedLimitlessReader,
   type PrefetchedPolymarketOwnerBalances,
 } from "./services/positions-sync.js";
 import type { WalletTokenBalance } from "./repos/positions-repo.js";
@@ -1983,6 +1984,7 @@ type FollowedCollectionResult = {
   discovery: Awaited<ReturnType<typeof followedDiscoveryPass>>["summary"];
   completed: ReadonlyMap<string, BackgroundPositionResult>;
   skippedAfterTimeout: number;
+  skippedAfterPrefetchFailure: number;
   processed: number;
   rowInserts: number;
   activityRows: number;
@@ -2112,18 +2114,25 @@ async function collectFollowedWalletSnapshotRows(
     string,
     PrefetchedPolymarketOwnerBalances | null
   >();
-  const polymarketPrefetchBalanceCache: PolymarketErc1155BalanceCache =
-    new Map();
-  const polymarketPrefetchTimedOutWalletIds = new Set<string>();
+  const checkpointRedis = followedSnapshotByChain.polygon
+    ? await getRedis().catch(() => null)
+    : null;
+  const polymarketPrefetchBalanceCache = createFollowedInventoryPass(
+    checkpointRedis
+      ? {
+          redis: checkpointRedis,
+          ttlMs: loadBackgroundPositionConfig().checkpointTtlMs,
+        }
+      : undefined,
+  );
+  const incompleteSubscriptions = new Set<string>();
+  const timedOutSubscriptions = new Set<string>();
   let followedSnapshotsSkippedAlreadyCollected = 0;
 
   const solanaSnapshotWallets = followedSnapshotWallets.filter(
     (row) => row.chain === "solana",
   );
-  if (
-    solanaSnapshotWallets.length > 0 &&
-    inputs.tokenIdsByVenue.kalshi.length > 0
-  ) {
+  if (solanaSnapshotWallets.length > 0) {
     await mapWithConcurrency(
       solanaSnapshotWallets,
       inputs.followedFetchConcurrency,
@@ -2212,127 +2221,161 @@ async function collectFollowedWalletSnapshotRows(
       groups.set(key, rows);
     }
 
-    await mapWithConcurrency(
-      Array.from(groups.values()),
-      inputs.followedFetchConcurrency,
-      async (followedRows) => {
-        const userId = followedRows[0]?.user_id;
-        if (!userId) throw new Error("Missing followed wallet subscriber");
-        const startedAt = Date.now();
-        console.log(
-          "[wallets:intel:refresh] followed polymarket prefetch start",
-          {
-            userId,
-            wallets: followedRows.length,
-          },
-        );
-        try {
-          const prefetched = await runWithTelemetry(
-            inputs.telemetry.followedPrefetchPolymarket,
-            () =>
-              withWalletIntelDeadline(
-                "followedPolymarketPrefetch",
-                env.walletIntelFollowedPrefetchTimeoutMs,
-                () =>
-                  prefetchPolymarketOwnerBalancesForWallets(inputs.poolClient, {
-                    userId,
-                    walletAddresses: followedRows.map((row) => row.address),
-                    trackedTokenIds: inputs.tokenIdsByVenue.polymarket,
-                    balanceCache: polymarketPrefetchBalanceCache,
-                    backgroundRead,
-                  }),
-                {
+    const retryGroups: FollowedWalletRow[][] = [];
+    const prefetchGroup = async (
+      followedRows: FollowedWalletRow[],
+      repair: boolean,
+    ) => {
+      const userId = followedRows[0]?.user_id;
+      if (!userId) throw new Error("Missing followed wallet subscriber");
+      const startedAt = Date.now();
+      console.log(
+        "[wallets:intel:refresh] followed polymarket prefetch start",
+        {
+          userId,
+          wallets: followedRows.length,
+        },
+      );
+      try {
+        const prefetched = await runWithTelemetry(
+          inputs.telemetry.followedPrefetchPolymarket,
+          () =>
+            withWalletIntelDeadline(
+              "followedPolymarketPrefetch",
+              env.walletIntelFollowedPrefetchTimeoutMs,
+              () =>
+                prefetchPolymarketOwnerBalancesForWallets(inputs.poolClient, {
                   userId,
-                  wallets: followedRows.length,
-                },
-              ),
-            { countActualCall: false },
-          );
-          inputs.telemetry.followedPrefetchPolymarket.estimatedCalls +=
-            prefetched.rpcCallEstimate;
-          inputs.telemetry.followedPrefetchPolymarket.actualCalls +=
-            prefetched.rpcCallCount;
-          for (const followed of followedRows) {
-            prefetchedPolymarketBalances.set(
-              subscriptionKey(followed),
-              prefetched,
-            );
-            polymarketPrefetchTimedOutWalletIds.delete(
-              subscriptionKey(followed),
-            );
-          }
-          const durationMs = Date.now() - startedAt;
-          const logPayload = {
-            userId,
-            wallets: followedRows.length,
-            owners: prefetched.owners.length,
-            unionTokenIds: prefetched.unionTokenIds.length,
-            rpcCalls: prefetched.rpcCallCount,
-            rpcBalanceCacheHits: prefetched.rpcBalanceCacheHits ?? 0,
-            rpcBalanceCacheMisses: prefetched.rpcBalanceCacheMisses ?? 0,
-            durationMs,
-          };
-          if (durationMs > env.walletIntelFollowedWalletTimeoutMs) {
-            console.warn(
-              "[wallets:intel:refresh] followed polymarket prefetch slow",
-              logPayload,
-            );
-          } else {
-            console.log(
-              "[wallets:intel:refresh] followed polymarket prefetch done",
-              logPayload,
-            );
-          }
-        } catch (error) {
-          for (const followed of followedRows) {
-            prefetchedPolymarketBalances.set(subscriptionKey(followed), null);
-          }
-          if (isWalletIntelStageTimeoutError(error)) {
-            for (const followed of followedRows) {
-              polymarketPrefetchTimedOutWalletIds.add(
-                subscriptionKey(followed),
-              );
-            }
-            console.warn(
-              "[wallets:intel:refresh] followed polymarket prefetch timed out",
+                  walletAddresses: followedRows.map((row) => row.address),
+                  deadline:
+                    env.walletIntelFollowedPrefetchTimeoutMs > 0
+                      ? startedAt + env.walletIntelFollowedPrefetchTimeoutMs
+                      : undefined,
+                  trackedTokenIds: inputs.tokenIdsByVenue.polymarket,
+                  balanceCache: polymarketPrefetchBalanceCache,
+                  backgroundRead,
+                }),
               {
                 userId,
-                wallets: followedRows.map((row) => row.address),
-                durationMs: Date.now() - startedAt,
-                timeoutMs: error.timeoutMs,
+                wallets: followedRows.length,
               },
-            );
-            return;
-          }
-          const rpcTelemetry = readPrefetchRpcTelemetry(error);
-          inputs.telemetry.followedPrefetchPolymarket.estimatedCalls +=
-            rpcTelemetry.estimatedCalls;
-          inputs.telemetry.followedPrefetchPolymarket.actualCalls +=
-            rpcTelemetry.actualCalls;
-          const sampleWallet = followedRows[0]?.address ?? userId;
-          if (
-            !recordRetryableFailure(
-              followedPrefetchPolymarketRetryable,
-              sampleWallet,
-              error,
-            )
-          ) {
-            console.error(
-              "[wallets:intel:refresh] prefetched polymarket balances failed",
-              { wallets: followedRows.map((row) => row.address) },
-              error,
-            );
-          }
+            ),
+          { countActualCall: false },
+        );
+        inputs.telemetry.followedPrefetchPolymarket.estimatedCalls +=
+          prefetched.rpcCallEstimate;
+        inputs.telemetry.followedPrefetchPolymarket.actualCalls +=
+          prefetched.rpcCallCount;
+        for (const followed of followedRows) {
+          prefetchedPolymarketBalances.set(
+            subscriptionKey(followed),
+            prefetched,
+          );
+          incompleteSubscriptions.delete(subscriptionKey(followed));
+          timedOutSubscriptions.delete(subscriptionKey(followed));
         }
-      },
+        const durationMs = Date.now() - startedAt;
+        const logPayload = {
+          userId,
+          wallets: followedRows.length,
+          owners: prefetched.owners.length,
+          unionTokenIds: prefetched.unionTokenIds.length,
+          rpcCalls: prefetched.rpcCallCount,
+          rpcBalanceCacheHits: prefetched.rpcBalanceCacheHits ?? 0,
+          rpcBalanceCacheMisses: prefetched.rpcBalanceCacheMisses ?? 0,
+          durationMs,
+        };
+        if (durationMs > env.walletIntelFollowedWalletTimeoutMs) {
+          console.warn(
+            "[wallets:intel:refresh] followed polymarket prefetch slow",
+            logPayload,
+          );
+        } else {
+          console.log(
+            "[wallets:intel:refresh] followed polymarket prefetch done",
+            logPayload,
+          );
+        }
+      } catch (error) {
+        for (const followed of followedRows) {
+          prefetchedPolymarketBalances.set(subscriptionKey(followed), null);
+          incompleteSubscriptions.add(subscriptionKey(followed));
+          timedOutSubscriptions.delete(subscriptionKey(followed));
+        }
+        if (
+          isWalletIntelStageTimeoutError(error) ||
+          (error instanceof Error &&
+            error.message === "Followed inventory page deadline")
+        ) {
+          for (const row of followedRows)
+            timedOutSubscriptions.add(subscriptionKey(row));
+          if (!repair) retryGroups.push(followedRows);
+          console.warn(
+            "[wallets:intel:refresh] followed polymarket prefetch timed out",
+            {
+              userId,
+              wallets: followedRows.map((row) => row.address),
+              durationMs: Date.now() - startedAt,
+              timeoutMs: env.walletIntelFollowedPrefetchTimeoutMs,
+            },
+          );
+          return;
+        }
+        const rpcTelemetry = readPrefetchRpcTelemetry(error);
+        inputs.telemetry.followedPrefetchPolymarket.estimatedCalls +=
+          rpcTelemetry.estimatedCalls;
+        inputs.telemetry.followedPrefetchPolymarket.actualCalls +=
+          rpcTelemetry.actualCalls;
+        const sampleWallet = followedRows[0]?.address ?? userId;
+        if (
+          !recordRetryableFailure(
+            followedPrefetchPolymarketRetryable,
+            sampleWallet,
+            error,
+          )
+        ) {
+          console.error(
+            "[wallets:intel:refresh] prefetched polymarket balances failed",
+            { wallets: followedRows.map((row) => row.address) },
+            error,
+          );
+        } else if (!repair) retryGroups.push(followedRows);
+      }
+    };
+    await mapWithConcurrency(
+      [...groups.values()],
+      inputs.followedFetchConcurrency,
+      (rows) => prefetchGroup(rows, false),
     );
+    if (retryGroups.length)
+      await mapWithConcurrency(
+        retryGroups,
+        inputs.followedFetchConcurrency,
+        (rows) => prefetchGroup(rows, true),
+      );
   }
 
+  console.log("[wallets:intel:refresh] followed public inventory", {
+    polygonSubscriptions: polygonSnapshotWallets.length,
+    uniquePolygonAddresses: new Set(
+      polygonSnapshotWallets.map((w) => w.address.toLowerCase()),
+    ).size,
+    uniqueOwnerLedgerTokens: polymarketPrefetchBalanceCache.values.size,
+    ledgerTokens: polymarketPrefetchBalanceCache.ledgers.size,
+    resumedBalances: polymarketPrefetchBalanceCache.resumed,
+    checkedLargeWalletBalances: polymarketPrefetchBalanceCache.rechecked,
+    checkpointAvailable: Boolean(checkpointRedis),
+    incompleteSubscriptions: incompleteSubscriptions.size,
+  });
+  if (!incompleteSubscriptions.size && checkpointRedis)
+    for (const key of polymarketPrefetchBalanceCache.finishedKeys)
+      await checkpointRedis.del(key).catch(() => undefined);
   let processed = 0;
   let rowInserts = 0;
   let activityRows = 0;
 
   const followedPass = createFollowedMarkPass();
+  const publicLimitlessRead = createFollowedLimitlessReader();
   for (const followed of inputs.followedWallets) {
     if (followed.chain === "polygon" && discovery.excluded(followed.address))
       continue;
@@ -2346,9 +2389,9 @@ async function collectFollowedWalletSnapshotRows(
       const prefetchedPolymarket =
         prefetchedPolymarketBalances.get(subscriptionKey(followed)) ?? null;
 
-      if (polymarketPrefetchTimedOutWalletIds.has(subscriptionKey(followed))) {
+      if (incompleteSubscriptions.has(subscriptionKey(followed))) {
         console.warn(
-          "[wallets:intel:refresh] followed polymarket wallet skipped after prefetch timeout",
+          "[wallets:intel:refresh] followed polymarket wallet skipped after incomplete prefetch",
           {
             userId: followed.user_id,
             walletId: followed.wallet_id,
@@ -2507,6 +2550,7 @@ async function collectFollowedWalletSnapshotRows(
                   walletAddress: followed.address,
                   venue: "limitless",
                   positionScope: "followed",
+                  publicLimitlessRead,
                 }),
               {
                 userId: followed.user_id,
@@ -2606,6 +2650,7 @@ async function collectFollowedWalletSnapshotRows(
     }
 
     if (followed.chain === "solana") {
+      if (prefetchedSolanaBalances.get(followed.wallet_id) == null) continue;
       try {
         await runWithTelemetry(inputs.telemetry.followedPositionsKalshi, () =>
           withWalletIntelDeadline(
@@ -2644,6 +2689,7 @@ async function collectFollowedWalletSnapshotRows(
           "[wallets:intel:refresh] kalshi positions sync failed",
           error,
         );
+        continue;
       }
 
       const snapshotKey = walletVenueSnapshotKey(followed.wallet_id, "kalshi");
@@ -2717,7 +2763,9 @@ async function collectFollowedWalletSnapshotRows(
     activityRows,
     discovery: discovery.summary,
     completed: discovery.completed,
-    skippedAfterTimeout: polymarketPrefetchTimedOutWalletIds.size,
+    skippedAfterTimeout: timedOutSubscriptions.size,
+    skippedAfterPrefetchFailure:
+      incompleteSubscriptions.size - timedOutSubscriptions.size,
   };
 }
 
@@ -8650,6 +8698,8 @@ async function runSnapshot(
     const gapCounts = {
       discovery: discovery.failed + discovery.partial,
       skippedAfterTimeout: followedCollection.skippedAfterTimeout,
+      skippedAfterPrefetchFailure:
+        followedCollection.skippedAfterPrefetchFailure,
       holders: holderRateLimitErrors + holderAbortErrors + holderOtherErrors,
       followed: telemetryBuckets(telemetry)
         .filter(

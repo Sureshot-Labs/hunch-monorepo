@@ -128,6 +128,15 @@ assert.match(
   /40,000/,
 );
 assert.equal(legacyHistory(identity).items[0]?.selectedOutcomeCondition, null);
+assert.equal(
+  classifyHolderEditorialRepeat({
+    ...base,
+    history: { status: "ok", items: [] },
+    eventHistory: legacyHistory(identity),
+    decision: { ...repeat, repeat_of_note_id: eventRow.note_id },
+  }),
+  "defer",
+);
 for (const invalid of [
   { eventId: "other" },
   { marketId: "bad" },
@@ -160,6 +169,16 @@ assert.equal(
 );
 const committed = sibling.items.find(
   (item) => item.delivery === "committed_in_run",
+);
+assert.equal(
+  classifyHolderEditorialRepeat({
+    ...base,
+    side: "NO",
+    history: { status: "ok", items: [] },
+    eventHistory: sibling,
+    decision: { ...repeat, repeat_of_note_id: eventRow.note_id },
+  }),
+  "investigate",
 );
 assert.ok(committed);
 assert.equal(
