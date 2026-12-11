@@ -511,6 +511,50 @@ try {
       prefetchedBalances: assets.map((h) => ({ ...h, size: "1" })),
     });
   assert.equal(await writeDual(large, [ctf]), 1);
+  const physicalRow = async () =>
+    (
+      await client.query<{ tid: string }>(
+        "select ctid::text as tid from pg_temp.wallet_position_snapshots where wallet_id=$1 and snapshot_at=$2",
+        [large.wallet_id, dualAt],
+      )
+    ).rows[0]?.tid;
+  const beforeRetry = await physicalRow();
+  assert.ok(beforeRetry);
+  const retryPass = createFollowedMarkPass();
+  const repeat = (size: string, source: string) =>
+    snapshotFollowedWalletHoldingsEvm(client, {
+      walletId: large.wallet_id,
+      address: large.address,
+      venue: "polymarket",
+      rpcUrl: "unused",
+      rpcTimeoutMs: 1,
+      contractAddress: "unused",
+      tokenIds: [ctf.tokenId],
+      tokenIndex: new Map(),
+      occurredAt: dualAt,
+      followedPass: retryPass,
+      metadataSource: source,
+      prefetchedBalances: [{ ...ctf, size }],
+    });
+  assert.equal(await repeat("1", "followed_wallet"), 1);
+  assert.equal(
+    await physicalRow(),
+    beforeRetry,
+    "an identical observation is covered without a new row version",
+  );
+  assert.equal(await repeat("1", "followed_positions"), 1);
+  const changedSource = await physicalRow();
+  assert.notEqual(
+    changedSource,
+    beforeRetry,
+    "changed provenance is persisted even at the same price and size",
+  );
+  assert.equal(await repeat("2", "followed_positions"), 1);
+  assert.notEqual(
+    await physicalRow(),
+    changedSource,
+    "changed shares are persisted",
+  );
   await client.query(
     "update pg_temp.unified_token_top_latest set mid=0.73 where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-2' and outcome_side='YES')",
   );
@@ -531,6 +575,42 @@ try {
     insert into pg_temp.unified_tokens values ('shared-id','limitless:example','limitless','YES');
     insert into pg_temp.unified_token_top_latest values ('shared-id',now(),0.25,0.35,0.3);`);
   const spotPass = createFollowedMarkPass();
+  const visAt = new Date("2026-01-04T00:00:00Z");
+  await client.query(
+    `insert into pg_temp.positions(token_id,venue,position_scope,wallet_address,user_id,size,position_contract,is_hidden)
+    values ($1,'polymarket','followed',$2,'visible-owner',19,'',false),
+           ($1,'polymarket','followed',$2,'other-owner',19,'',true)`,
+    [ctf.tokenId, small.address],
+  );
+  const observed = [
+    ctf,
+    ...holdings.filter(
+      (h) => h.tokenId === ctf.tokenId && h.assetContext.assetKind !== "ctf",
+    ),
+  ].map((h) => ({ ...h, size: "3" }));
+  assert.equal(observed.length, 2);
+  const readObserved = (userId: string, balances: typeof observed) =>
+    snapshotFollowedWalletPositions(client, {
+      userId,
+      walletId: small.wallet_id,
+      walletAddress: small.address,
+      venue: "polymarket",
+      occurredAt: visAt,
+      observedBalances: balances,
+      followedPass: createFollowedMarkPass(),
+    });
+  assert.equal(await readObserved("other-owner", observed), 0);
+  assert.equal(await readObserved("visible-owner", []), 0);
+  assert.equal(await readObserved("visible-owner", observed), 1);
+  assert.deepEqual(
+    (
+      await client.query(
+        "select shares::int as shares from pg_temp.wallet_position_snapshots where wallet_id=$1 and snapshot_at=$2",
+        [small.wallet_id, visAt],
+      )
+    ).rows,
+    [{ shares: 3 }],
+  );
   for (const [wallet, shares] of [
     [large, "2"],
     [small, "7"],
@@ -667,6 +747,37 @@ try {
     (h) => h.assetContext.marketId === "polymarket:fixture-1",
   );
   assert.ok(liveHolding);
+  await client.query("savepoint prequeue_without_projection");
+  await client.query(
+    "delete from pg_temp.unified_market_tokens where market_id in ('polymarket:fixture-6','polymarket:fixture-1')",
+  );
+  let markFallbacks = 0;
+  const observeFallback = {
+    query: async (sql: string, params: unknown[]) => {
+      if (sql.includes("resolved_assets as")) markFallbacks++;
+      return client.query(sql, params);
+    },
+  } as typeof client;
+  assert.equal(
+    (await loadWalletIntelRefreshRefs(observeFallback, legacyAssets)).size,
+    0,
+  );
+  assert.equal(
+    markFallbacks,
+    0,
+    "known closed sides without projections must not read books for the live queue",
+  );
+  assert.equal(
+    (await loadWalletIntelRefreshRefs(observeFallback, [liveHolding])).size,
+    1,
+  );
+  assert.equal(
+    markFallbacks,
+    1,
+    "active unprojected sides still use the full resolver",
+  );
+  await client.query("rollback to savepoint prequeue_without_projection");
+  await client.query("release savepoint prequeue_without_projection");
   const toRefresh = await loadWalletIntelRefreshRefs(client, [
     ...legacyAssets,
     liveHolding,

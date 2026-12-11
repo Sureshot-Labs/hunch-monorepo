@@ -19,6 +19,10 @@ export type DiscoveryMarketHint = {
 // history/catalog walk, upstream hydration, or arbitrary first-N market cutoff.
 export const WALLET_INTEL_MARKET_SCOPE_SQL = `
  with wanted_tokens as materialized (select unnest($1::text[]) as token_id),
+ page_bindings as materialized (
+   select binding_row.* from polymarket_asset_bindings binding_row
+   where binding_row.chain_id=137 and binding_row.asset_id=any($1::text[])
+ ),
  wanted_hints as materialized (
    select * from unnest($2::text[],$3::text[]) as hint_row(token_id,condition_id)
  ), matches as materialized (
@@ -30,18 +34,25 @@ export const WALLET_INTEL_MARKET_SCOPE_SQL = `
    from wanted_tokens wanted_row join unified_market_tokens token_row
      on token_row.token_id=wanted_row.token_id and token_row.venue='polymarket'
    union
-   select wanted_row.token_id,binding_row.market_id
-   from wanted_tokens wanted_row join polymarket_asset_bindings binding_row
-     on binding_row.chain_id=137 and binding_row.asset_id=wanted_row.token_id
+   select binding_row.asset_id,binding_row.market_id from page_bindings binding_row
    union
    select hint_row.token_id,market_row.id
    from wanted_hints hint_row join unified_markets market_row
      on market_row.condition_id=hint_row.condition_id and market_row.venue='polymarket'
  )
  select matched_row.requested_token_id,market_row.id,
-        market_row.xmin::text || ':' || market_row.ctid::text as market_revision
+        market_row.xmin::text || ':' || market_row.ctid::text as market_revision,
+        null as chain_id,null as position_contract,null as asset_id,null as market_id,
+        null as protocol_version,null as asset_kind,null as condition_id,null as outcome_index,
+        null as neg_risk,null as exchange_address,null as order_domain_version,null as conditional_asset_type
  from matches matched_row join unified_markets market_row
- on market_row.id=matched_row.market_id and market_row.venue='polymarket'`;
+ on market_row.id=matched_row.market_id and market_row.venue='polymarket'
+ union all
+ select binding_row.asset_id,null::text,null::text,
+        binding_row.chain_id,binding_row.position_contract,binding_row.asset_id,binding_row.market_id,
+        binding_row.protocol_version,binding_row.asset_kind,binding_row.condition_id,binding_row.outcome_index,
+        binding_row.neg_risk,binding_row.exchange_address,binding_row.order_domain_version,binding_row.conditional_asset_type
+ from page_bindings binding_row`;
 
 // Avoid repeatedly detoasting the same market JSON for related assets. The
 // tuple version is an invalidation hint, never a row address for a later read.
@@ -137,6 +148,13 @@ type MarketMatch = {
   id: string;
   market_revision: string;
 };
+type CatalogEvidenceRow =
+  | (MarketMatch & { asset_id: null })
+  | (PolymarketAssetBinding & {
+      id: null;
+      market_revision: null;
+      requested_token_id: string;
+    });
 type ScopedToken = {
   kind: "verified" | "pending" | "outside";
   bindings: PolymarketAssetBinding[];
@@ -305,17 +323,37 @@ async function scopePage(
   previous: Set<string>,
   progress?: CatalogProgress,
 ) {
-  const matches = (
-    await db.query<MarketMatch>(WALLET_INTEL_MARKET_SCOPE_SQL, [
-      ids,
-      hints.map((h) => h.tokenId),
-      hints.map((h) => h.conditionId),
-    ])
-  ).rows;
-  const readBindings = async () =>
-    (await db.query<ListedBinding>(WALLET_INTEL_SCOPE_BINDINGS_SQL, [ids]))
-      .rows;
-  const initial = await readBindings();
+  const { rows } = await db.query<CatalogEvidenceRow>(
+    WALLET_INTEL_MARKET_SCOPE_SQL,
+    [ids, hints.map((h) => h.tokenId), hints.map((h) => h.conditionId)],
+  );
+  // Both projections are from the same statement snapshot. Every durable
+  // binding contributes its market ID to matches, including unlisted IDs;
+  // only the venue-qualified market join can prove that ID is listed.
+  const matches: MarketMatch[] = [];
+  const rawBindings: PolymarketAssetBinding[] = [];
+  for (const row of rows) {
+    if (row.id !== null)
+      matches.push({
+        requested_token_id: row.requested_token_id,
+        id: row.id,
+        market_revision: row.market_revision,
+      });
+    else {
+      const {
+        id: _id,
+        requested_token_id: _requested,
+        market_revision: _revision,
+        ...binding
+      } = row;
+      rawBindings.push(binding);
+    }
+  }
+  const listedMarkets = new Set(matches.map((m) => m.id));
+  const initial = rawBindings.map((b) => ({
+    ...b,
+    listed: listedMarkets.has(b.market_id),
+  }));
   const frozen = initial.filter((b) => b.listed);
   const byToken = groupRows(initial, (b) => b.asset_id);
   const mapped = groupRows(matches, (m) => m.requested_token_id);
@@ -430,7 +468,11 @@ async function scopePage(
   const finalBindings = candidates.length
     ? [
         ...initial.filter((b) => !repairing.has(b.asset_id)),
-        ...(await readBindings()).filter((b) => repairing.has(b.asset_id)),
+        ...(
+          await db.query<ListedBinding>(WALLET_INTEL_SCOPE_BINDINGS_SQL, [
+            [...repairing],
+          ])
+        ).rows,
       ]
     : initial;
   const after = finalBindings.filter((b) => b.listed);
