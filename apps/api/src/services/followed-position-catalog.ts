@@ -1,4 +1,5 @@
-import type { Pool } from "@hunch/infra";
+import { tx, type Pool } from "@hunch/infra";
+import { limitPositionStatement } from "../lib/pg-statement-budget.js";
 
 type CatalogRow = { token_id: string };
 type ReadCatalog = (ids: string[]) => Promise<CatalogRow[]>;
@@ -21,11 +22,36 @@ export const FOLLOWED_POSITION_CATALOG_SQL = `
   ) projected on true`;
 
 export async function readFollowedCatalog(
-  db: Pick<Pool, "query">,
+  db: Pool,
   ids: string[],
+  checkpoint: () => void | Promise<void> = () => {},
+  remainingMs?: () => number,
 ) {
-  return (await db.query<CatalogRow>(FOLLOWED_POSITION_CATALOG_SQL, [ids]))
-    .rows;
+  const pageSize = 1000;
+  await checkpoint();
+  if (ids.length <= pageSize && !remainingMs)
+    return (await db.query<CatalogRow>(FOLLOWED_POSITION_CATALOG_SQL, [ids]))
+      .rows;
+  // Keep the entire verification on one generation, even when the indexer
+  // replaces a projection between pages. No partially read set can escape.
+  const ordered = [...ids].sort();
+  return tx(db, async (client) => {
+    await client.query(
+      "set transaction isolation level repeatable read, read only",
+    );
+    const found: CatalogRow[] = [];
+    for (let i = 0; i < ordered.length; i += pageSize) {
+      await checkpoint();
+      if (remainingMs) await limitPositionStatement(client, remainingMs);
+      const { rows } = await client.query<CatalogRow>(
+        FOLLOWED_POSITION_CATALOG_SQL,
+        [ordered.slice(i, i + pageSize)],
+      );
+      found.push(...rows);
+    }
+    await checkpoint();
+    return found;
+  });
 }
 
 /** Only repair work is shared. Never cache permission to persist a token:
@@ -45,8 +71,8 @@ export function createFollowedPositionCatalog() {
       if (!ids.size) return new Set<string>();
       const ensure = async (wanted: string[]) => {
         let waited = false;
-        if (wanted.length) stage("catalog_repair");
         for (let i = 0; i < wanted.length; i += 512) {
+          stage("catalog_repair");
           const page = wanted.slice(i, i + 512);
           const pending = new Set<Promise<void>>();
           const fresh: string[] = [];
@@ -99,4 +125,5 @@ export function createFollowedPositionCatalog() {
 export type FollowedPositionWork = {
   catalog: ReturnType<typeof createFollowedPositionCatalog>;
   stage: (name: string) => void;
+  remainingMs: () => number;
 };

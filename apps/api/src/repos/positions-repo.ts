@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "@hunch/infra";
 import { tx } from "@hunch/infra";
+import { limitPositionStatement } from "../lib/pg-statement-budget.js";
 import {
   parsePolymarketAssetContext,
   type PolymarketAssetContext,
@@ -276,7 +277,7 @@ function normalizeTokenIdsForLookup(
 }
 
 export async function expandPolymarketWallets(
-  pool: Pool,
+  pool: Pick<Pool, "query">,
   inputs: { userId: string; walletAddresses: string[] },
 ): Promise<string[]> {
   if (inputs.walletAddresses.length === 0) return [];
@@ -483,13 +484,16 @@ export async function withPositionMutationLock<T>(
   pool: Pool,
   inputs: PositionMutationLockInput,
   fn: (client: PoolClient) => Promise<T>,
+  guard?: { beforeAttempt: () => void; remainingMs: () => number },
 ): Promise<T> {
-  return runWithPositionWriteRetry(`positions:${inputs.venue}`, () =>
-    tx(pool, async (client: PoolClient) => {
+  return runWithPositionWriteRetry(`positions:${inputs.venue}`, () => {
+    guard?.beforeAttempt();
+    return tx(pool, async (client: PoolClient) => {
+      if (guard) await limitPositionStatement(client, guard.remainingMs);
       await acquirePositionMutationLock(client, inputs);
       return fn(client);
-    }),
-  );
+    });
+  });
 }
 
 function resolveVenueList(inputs: {
@@ -1284,6 +1288,7 @@ export async function syncWalletPositionsFromTokenBalances(
     followedCatalog?: {
       known: ReadonlySet<string>;
       stage: (name: string) => void;
+      remainingMs?: () => number;
     };
     /** Exact ledger namespace whose complete RPC read permits flattening. */
     positionContract?: string;
@@ -1366,6 +1371,8 @@ export async function syncWalletPositionsFromTokenBalances(
         );
       }
       followed?.stage("portfolio_upsert");
+      if (followed?.remainingMs)
+        await limitPositionStatement(client, followed.remainingMs);
       const upsertedPositions = await upsertLongPositionsInTx(client, {
         userId: inputs.userId,
         walletAddress,
@@ -1379,6 +1386,8 @@ export async function syncWalletPositionsFromTokenBalances(
       });
 
       followed?.stage("portfolio_flatten");
+      if (followed?.remainingMs)
+        await limitPositionStatement(client, followed.remainingMs);
       const heldSet = followed && observed ? new Set(heldTokenIds) : null;
       const missingObserved = heldSet
         ? observed?.filter((id) => !heldSet.has(id))
@@ -1403,6 +1412,12 @@ export async function syncWalletPositionsFromTokenBalances(
       followed?.stage("portfolio_commit");
       return { upsertedPositions, flattenedPositions };
     },
+    followed?.remainingMs
+      ? {
+          beforeAttempt: () => followed.stage("portfolio_lock"),
+          remainingMs: followed.remainingMs,
+        }
+      : undefined,
   );
 
   return {

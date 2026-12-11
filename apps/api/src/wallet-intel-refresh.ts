@@ -95,12 +95,14 @@ import {
   isLimitlessPublicPortfolioUserNotFound,
   prefetchPolymarketOwnerBalancesForWallets,
   readPrefetchRpcTelemetry,
+  FollowedOwnerPrefetchStaleError,
   syncPositionsForUserWallet,
   createFollowedInventoryPass,
   createFollowedLimitlessReader,
   type PrefetchedPolymarketOwnerBalances,
 } from "./services/positions-sync.js";
 import type { WalletTokenBalance } from "./repos/positions-repo.js";
+import { withFollowedPortfolioDeadline } from "./services/followed-portfolio-deadline.js";
 import {
   positionAssetKey,
   positionStorageContract,
@@ -2419,10 +2421,12 @@ async function collectFollowedWalletSnapshotRows(
         const sync = await runWithTelemetry(
           inputs.telemetry.followedPositionsPolymarket,
           () =>
-            withWalletIntelDeadline(
-              "followedPolymarketPositions",
-              env.walletIntelFollowedWalletTimeoutMs,
-              () =>
+            withFollowedPortfolioDeadline(
+              {
+                portfolioMs: env.walletIntelFollowedWalletTimeoutMs,
+                catalogMs: env.walletIntelFollowedPrefetchTimeoutMs,
+              },
+              (checkpoint, remainingMs) =>
                 syncPositionsForUserWallet(inputs.poolClient, {
                   userId: followed.user_id,
                   walletAddress: followed.address,
@@ -2431,15 +2435,24 @@ async function collectFollowedWalletSnapshotRows(
                   prefetchedPolymarketBalances: prefetchedPolymarket,
                   followedWork: {
                     catalog: polymarketPrefetchBalanceCache.catalog,
-                    stage: enterStage,
+                    remainingMs,
+                    stage: (name) => {
+                      checkpoint(name);
+                      enterStage(name);
+                    },
                   },
                   backgroundRead,
                 }),
-              {
-                userId: followed.user_id,
-                walletId: followed.wallet_id,
-                wallet: followed.address,
-              },
+              (phase, limit, kind) =>
+                new WalletIntelStageTimeoutError(
+                  "followedPolymarketPositions:" + phase + ":" + kind,
+                  limit,
+                  {
+                    userId: followed.user_id,
+                    walletId: followed.wallet_id,
+                    wallet: followed.address,
+                  },
+                ),
             ),
         );
         observedBalances = sync.observedBalances ?? [];
@@ -2463,7 +2476,34 @@ async function collectFollowedWalletSnapshotRows(
               wallet: followed.address,
               timeoutMs: error.timeoutMs,
               stage,
+              deadline: error.stage,
               stageMs: Date.now() - stageSince,
+              phasesMs: phaseTimes(Date.now()),
+            },
+          );
+          continue;
+        }
+        if (error instanceof FollowedOwnerPrefetchStaleError) {
+          console.warn(
+            "[wallets:intel:refresh] followed owner prefetch stale",
+            {
+              wallet: followed.address,
+              reason:
+                "current owners not covered; deferred until next scheduled prefetch",
+            },
+          );
+          continue;
+        }
+        if (
+          isRecord(error) &&
+          (error.code === "57014" || error.code === "55P03")
+        ) {
+          console.warn(
+            "[wallets:intel:refresh] followed portfolio SQL interrupted",
+            {
+              wallet: followed.address,
+              stage,
+              sqlState: error.code,
               phasesMs: phaseTimes(Date.now()),
             },
           );

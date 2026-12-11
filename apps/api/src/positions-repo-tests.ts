@@ -7,6 +7,8 @@ import crypto from "node:crypto";
 import { pool } from "./db.js";
 import {
   fetchPositionPnlSummaryForUserWallet,
+  acquirePositionMutationLock,
+  withPositionMutationLock,
   fetchPositionsForUserWallet,
   fetchPositionsForUserWalletByTokenIds,
   setPositionHidden,
@@ -19,6 +21,11 @@ import {
   notifyResolvedPositions,
 } from "./services/positions-notifications.js";
 import { reconcileExactPositionBalance } from "./services/positions-optimistic.js";
+import { limitPositionStatement } from "./lib/pg-statement-budget.js";
+import {
+  FollowedOwnerPrefetchStaleError,
+  syncPositionsForUserWallet,
+} from "./services/positions-sync.js";
 import {
   createFollowedPositionCatalog,
   readFollowedCatalog,
@@ -985,6 +992,165 @@ await test("followed catalog is shared, portfolio mutation and bounded flatten a
     await cleanupPositionTest(first, tokens);
     await cleanupPositionTest(second, []);
   }
+});
+
+await test("scheduled sync defers a stale owner roster without discovery, RPC or flatten", async () => {
+  const userId = await createTestUser();
+  const wallet = randomEvmAddress();
+  const tokenId = `followed-stale-${crypto.randomUUID()}`;
+  try {
+    await insertPolymarketToken(tokenId, `poly-market-${crypto.randomUUID()}`);
+    await syncWalletPositionsFromTokenBalances(pool, {
+      userId,
+      walletAddress: wallet,
+      venue: "polymarket",
+      positionScope: "followed",
+      tokenBalances: [{ tokenId, size: "3" }],
+    });
+    const stages: string[] = [];
+    let discoveries = 0;
+    await assert.rejects(
+      syncPositionsForUserWallet(pool, {
+        userId,
+        walletAddress: wallet,
+        venue: "polymarket",
+        positionScope: "followed",
+        prefetchedPolymarketBalances: {
+          owners: [randomEvmAddress()],
+          funderAddress: null,
+          candidateTokenIds: [],
+          trackedTokenIds: [],
+          unionTokenIds: [],
+          rpcCallCount: 0,
+          rpcCallEstimate: 0,
+          balancesByOwner: new Map(),
+        },
+        followedWork: {
+          catalog: createFollowedPositionCatalog(),
+          stage: (name) => {
+            stages.push(name);
+          },
+          remainingMs: () => 10000,
+        },
+        backgroundRead: async () => {
+          discoveries++;
+          throw new Error("unexpected interactive fallback");
+        },
+      }),
+      FollowedOwnerPrefetchStaleError,
+    );
+    assert.deepEqual(stages, ["expand_owners"]);
+    assert.equal(discoveries, 0);
+    const { rows } = await pool.query<{ size: string }>(
+      "select size::text from positions where user_id=$1 and token_id=$2",
+      [userId, tokenId],
+    );
+    assert.equal(Number(rows[0]?.size), 3);
+  } finally {
+    await cleanupPositionTest(userId, [tokenId]);
+  }
+});
+
+await test("large catalog verification observes one PostgreSQL generation across pages and propagates an interrupted read", async () => {
+  const tokenId = "z-" + crypto.randomUUID();
+  const ids = [...Array.from({ length: 1000 }, (_, i) => "gap-" + i), tokenId];
+  await insertPolymarketToken(tokenId, crypto.randomUUID());
+  try {
+    let checkpoints = 0;
+    const snapshot = await readFollowedCatalog(pool, ids, async () => {
+      if (++checkpoints === 3)
+        await pool.query("delete from unified_tokens where token_id=$1", [
+          tokenId,
+        ]);
+    });
+    assert.equal(checkpoints, 4);
+    assert(
+      snapshot.some((row) => row.token_id === tokenId),
+      "second page still sees first page's snapshot",
+    );
+    assert.deepEqual(
+      await readFollowedCatalog(pool, [tokenId]),
+      [],
+      "a later subscriber sees the new generation",
+    );
+    checkpoints = 0;
+    await assert.rejects(
+      readFollowedCatalog(pool, ids, () => {
+        if (++checkpoints === 3) throw Error("cancel page");
+      }),
+      /cancel page/,
+    );
+    assert.deepEqual(await readFollowedCatalog(pool, ids), []);
+  } finally {
+    await pool.query("delete from unified_tokens where token_id=$1", [tokenId]);
+  }
+});
+
+await test("followed guards physically cancel a blocked PG lock and do not open a late retry", async () => {
+  const key = { userId: crypto.randomUUID(), venue: "polymarket" as const };
+  const blocker = await pool.connect();
+  await blocker.query("begin");
+  try {
+    await acquirePositionMutationLock(blocker, key);
+    await blocker.query("set local statement_timeout='30ms'");
+    await limitPositionStatement(blocker, () => 100);
+    assert.equal(
+      (await blocker.query("show statement_timeout")).rows[0]
+        ?.statement_timeout,
+      "30ms",
+      "do not relax a stricter server policy",
+    );
+    const release = setTimeout(() => {
+      void blocker.query("rollback").catch(() => {});
+    }, 3000);
+    try {
+      await assert.rejects(
+        withPositionMutationLock(
+          pool,
+          key,
+          async () => assert.fail("blocked writer ran"),
+          { beforeAttempt: () => {}, remainingMs: () => 80 },
+        ),
+        (error: unknown) =>
+          error instanceof Error && "code" in error && error.code === "57014",
+      );
+    } finally {
+      clearTimeout(release);
+    }
+  } finally {
+    await blocker.query("rollback");
+    blocker.release();
+  }
+  let connects = 0,
+    expired = false;
+  const watched = new Proxy(pool, {
+    get(target, key) {
+      if (key === "connect")
+        return () => {
+          connects++;
+          return target.connect();
+        };
+      return Reflect.get(target, key);
+    },
+  });
+  await assert.rejects(
+    withPositionMutationLock(
+      watched,
+      key,
+      async () => {
+        expired = true;
+        throw Object.assign(Error("test deadlock"), { code: "40P01" });
+      },
+      {
+        beforeAttempt: () => {
+          if (expired) throw Error("expired before retry");
+        },
+        remainingMs: () => 1000,
+      },
+    ),
+    /expired before retry/,
+  );
+  assert.equal(connects, 1);
 });
 
 await test("partial portfolio sync preserves missing positions and a successful retry can flatten them", async () => {

@@ -1,5 +1,6 @@
 import { tx, type Pool } from "@hunch/infra";
 import { readFollowedInventoryPages } from "./followed-inventory-checkpoint.js";
+import { inPositionStatementBudget } from "../lib/pg-statement-budget.js";
 import {
   createFollowedPositionCatalog,
   readFollowedCatalog,
@@ -1583,7 +1584,7 @@ export function isLimitlessPublicPortfolioUserNotFound(
 }
 
 async function backfillPolymarketUnifiedTokens(
-  pool: Pool,
+  pool: Pick<Pool, "query">,
   tokenIds: string[],
 ): Promise<void> {
   if (tokenIds.length === 0) return;
@@ -1989,6 +1990,15 @@ function normalizePolymarketTradeAfterSecOverride(
   return Math.max(0, Math.floor(value));
 }
 
+export class FollowedOwnerPrefetchStaleError extends Error {
+  constructor() {
+    super(
+      "Scheduled inventory does not cover the current owners; defer until the next prefetch",
+    );
+    this.name = "FollowedOwnerPrefetchStaleError";
+  }
+}
+
 async function syncPolymarketStoredPositionsFromPolygon(
   pool: Pool,
   inputs: {
@@ -2008,10 +2018,14 @@ async function syncPolymarketStoredPositionsFromPolygon(
   work?.stage("expand_owners");
   let prefetched = inputs.prefetchedBalances ?? null;
   const expandStartedAt = Date.now();
-  const ownerCandidates = await expandPolymarketWallets(pool, {
-    userId: inputs.userId,
-    walletAddresses: [inputs.walletAddress],
-  });
+  const ownerLookup = (db: Pick<Pool, "query">) =>
+    expandPolymarketWallets(db, {
+      userId: inputs.userId,
+      walletAddresses: [inputs.walletAddress],
+    });
+  const ownerCandidates = work
+    ? await inPositionStatementBudget(pool, work.remainingMs, ownerLookup)
+    : await ownerLookup(pool);
   const expandMs = Date.now() - expandStartedAt;
   if (inputs.backgroundRead && prefetched) {
     const verifiedOwners = new Set(
@@ -2022,6 +2036,9 @@ async function syncPolymarketStoredPositionsFromPolygon(
     )
       prefetched = null;
   }
+  // Scheduled collection must never fall back to interactive discovery or
+  // reconcile a partial owner roster. The next native pass rebuilds the group.
+  if (work && !prefetched) throw new FollowedOwnerPrefetchStaleError();
   const owners =
     prefetched != null
       ? (() => {
@@ -2136,8 +2153,17 @@ async function syncPolymarketStoredPositionsFromPolygon(
     if (work) {
       followedKnown = await work.catalog.known(
         allHeldTokens,
-        (ids) => readFollowedCatalog(pool, ids),
-        (page) => backfillPolymarketUnifiedTokens(pool, page),
+        (ids) =>
+          readFollowedCatalog(
+            pool,
+            ids,
+            () => work.stage("catalog_verify"),
+            work.remainingMs,
+          ),
+        (page) =>
+          inPositionStatementBudget(pool, work.remainingMs, (client) =>
+            backfillPolymarketUnifiedTokens(client, page),
+          ),
         work.stage,
       );
     } else
@@ -2165,7 +2191,11 @@ async function syncPolymarketStoredPositionsFromPolygon(
           venue: "polymarket",
           positionScope: inputs.positionScope,
           followedCatalog: work
-            ? { known: followedKnown ?? new Set<string>(), stage: work.stage }
+            ? {
+                known: followedKnown ?? new Set<string>(),
+                stage: work.stage,
+                remainingMs: work.remainingMs,
+              }
             : undefined,
           tokenBalances: held.filter(
             (balance) =>
@@ -2234,6 +2264,7 @@ async function syncPolymarketStoredPositionsFromPolygon(
     }
   }
 
+  work?.stage("portfolio_done");
   requestPositionMarketRefresh({
     venue: "polymarket",
     tokenIds: [...tokenIds, ...allHeldTokens],
