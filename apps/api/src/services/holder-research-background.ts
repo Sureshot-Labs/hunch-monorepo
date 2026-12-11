@@ -171,6 +171,7 @@ export function rankHolderBackground(input: {
 export function selectHolderBackgroundFromVote(
   items: RankedItem[],
   probabilities: Record<string, number> | null,
+  limit = 4,
 ): HolderBackground {
   const selected = items.filter((item, index) => {
     const yes = probabilities?.[`d${index}`];
@@ -186,9 +187,25 @@ export function selectHolderBackgroundFromVote(
           rightRank - leftRank || items.indexOf(left) - items.indexOf(right)
         );
       })
-      .slice(0, 4)
+      .slice(0, limit)
       .map(({ id: _id, score: _score, exact: _exact, ...item }) => item),
   };
+}
+
+export function reviewedHolderBackground(
+  items: RankedItem[],
+  probabilities: Record<string, number> | null,
+  semanticAvailable: boolean,
+) {
+  if (
+    !semanticAvailable ||
+    (!probabilities &&
+      items.some(
+        (item) => !item.exact && item.role === "external_source_summary",
+      ))
+  )
+    return null;
+  return selectHolderBackgroundFromVote(items, probabilities, items.length);
 }
 
 export function parseHolderBackgroundJevProbabilities(
@@ -370,6 +387,7 @@ export async function loadHolderResearchBackground(input: {
   fetchImpl?: typeof fetch;
 }): Promise<{
   byKey: Map<string, HolderBackground>;
+  reviewedByKey: Map<string, HolderBackground>;
   chargedUsd: number;
   considered: number;
   selected: number;
@@ -540,6 +558,7 @@ export async function loadHolderResearchBackground(input: {
       }
     }
     let remainingJevCalls = Math.max(0, input.maxJevCalls);
+    const newsVectorsAvailable = news.some((row) => row.vector != null);
     const results = await Promise.all(
       input.candidates.map(async (candidate) => {
         pin.assertHeld();
@@ -566,7 +585,20 @@ export async function loadHolderResearchBackground(input: {
           probabilities = vote.probabilities;
         }
         const context = selectHolderBackgroundFromVote(ranked, probabilities);
-        return { key: candidate.key, context, considered: ranked.length };
+        // A missing vote falls back to exact matches for display, but is not
+        // negative evidence about semantic news. For deferral also retain
+        // accepted sources beyond the four documents admitted to the prompt.
+        return {
+          key: candidate.key,
+          context,
+          considered: ranked.length,
+          reviewed: reviewedHolderBackground(
+            ranked,
+            probabilities,
+            newsVectorsAvailable &&
+              vectors.get(candidate.market.marketId) != null,
+          ),
+        };
       }),
     );
     const byKey = new Map(
@@ -574,6 +606,11 @@ export async function loadHolderResearchBackground(input: {
     );
     return {
       byKey,
+      reviewedByKey: new Map(
+        results.flatMap((r) =>
+          r.reviewed ? [[r.key, r.reviewed] as const] : [],
+        ),
+      ),
       chargedUsd,
       considered: results.reduce((sum, result) => sum + result.considered, 0),
       selected: results.reduce(

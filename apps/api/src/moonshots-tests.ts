@@ -84,6 +84,7 @@ import {
 } from "./services/moonshots-editorial.js";
 import {
   dedupeMoonPairs,
+  moonFlowFactAnchor,
   moonResearchPriority,
   moonResearchBonus,
   rankMoonResearch,
@@ -273,6 +274,206 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
   assert.ok(signals.trends.has(identity(card)));
   assert.equal(signals.trendPairs.size, 2);
   assert.equal(moonResearchBonus(a, signals), 0.07);
+  const proposal = (
+    eventTitle: string,
+    title: string,
+    headline: string,
+    summary = "",
+    outcomeLabel = "Yes",
+    resolutionCondition = "",
+  ): Idea => ({
+    ...idea,
+    card: {
+      ...card,
+      market: { ...card.market, eventTitle, title, resolutionCondition },
+      selection: { ...card.selection, outcomeLabel },
+    },
+    facts: [{ ...facts[0], headline, summary }],
+  });
+  const nvidia = (title: string, headline: string) =>
+    proposal(
+      "Next CEO of NVIDIA?",
+      title,
+      headline,
+      "",
+      "Yes",
+      "The first individual announced as CEO.",
+    );
+  assert.ok(
+    moonFlowFactAnchor(
+      nvidia("Colette Kress", "Nvidia interim CEO Kress addresses staff"),
+    ),
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      nvidia("Tim Cook", "Nvidia interim CEO Kress addresses staff"),
+    ),
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      nvidia("Colette Kress", "Nvidia hires Jane Kress as CEO"),
+    ),
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      nvidia("Colette Kress", "NVIDIA HIRES JANE KRESS AS CEO"),
+    ),
+  );
+  const kress = nvidia(
+    "Colette Kress",
+    "Nvidia interim CEO Kress addresses staff",
+  );
+  assert.equal(
+    moonResearchBonus(
+      kress,
+      moonResearchPriority(
+        [kress, nvidia("Jane Kress", "Separate article")],
+        new Set(["M/YES"]),
+        now,
+        new Set(),
+      ),
+    ),
+    0,
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      nvidia("Donald Trump Jr.", "Trump hosts CEO while Fred Jr. leaves"),
+    ),
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      nvidia("Donald Trump", "Nvidia welcomes Donald Trump Jr."),
+    ),
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      proposal(
+        "Which movie opens highest?",
+        "Spider-Man: Brand New Day",
+        "Brand new day for box office records",
+      ),
+    ),
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      proposal(
+        "Alpha vs Beta",
+        "Alpha vs Beta",
+        "Alpha reports a new signing",
+        "",
+        "Beta",
+      ),
+    ),
+  );
+  assert.ok(
+    moonFlowFactAnchor(
+      proposal(
+        "Venezuela leader end of 2026?",
+        "Delcy Rodríguez",
+        "Venezuela after Maduro’s ouster",
+        "Interim government under Delcy Rodriguez faces criticism.",
+      ),
+    ),
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      proposal(
+        "NATO x Russia military clash by...?",
+        "December 31",
+        "Russia maintains attacks on Ukraine",
+      ),
+    ),
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      proposal(
+        "NATO x Russia military clash by...?",
+        "December 31",
+        "World roundup",
+        "NATO discusses procurement. Russia attacks Ukraine.",
+      ),
+    ),
+  );
+  assert.ok(
+    moonFlowFactAnchor(
+      proposal(
+        "NATO x Russia military clash by...?",
+        "December 31",
+        "NATO reports clash with Russia",
+      ),
+    ),
+  );
+  assert.ok(
+    moonFlowFactAnchor(
+      proposal(
+        "Next Israeli government formed by...?",
+        "June 30, 2027",
+        "Israel inches toward new government",
+      ),
+    ),
+  );
+  const btc = (headline: string) =>
+    proposal(
+      "What price will Bitcoin hit in 2026?",
+      "↑ 100,000",
+      headline,
+      "",
+      "Yes",
+      "The 1 minute candle for Bitcoin (BTC/USDT) is used.",
+    );
+  assert.ok(moonFlowFactAnchor(btc("BTC slips to 48,192")));
+  assert.ok(!moonFlowFactAnchor(btc("USDT market sees 100,000 new accounts")));
+  const regime = "Will the Iranian regime fall before 2027?";
+  assert.ok(
+    !moonFlowFactAnchor(
+      proposal(regime, regime, "Iranian oil exports fall sharply"),
+    ),
+  );
+  assert.ok(
+    moonFlowFactAnchor(
+      proposal(
+        regime,
+        regime,
+        "Iran update",
+        "Iran’s regime prioritizes survival.",
+      ),
+    ),
+  );
+  const unrelated =
+    "Israeli runner wins marathon. A French government formed following elections.";
+  for (const [headline, summary] of [
+    [unrelated, ""],
+    ["World news", unrelated],
+    [
+      "Israeli runner wins marathon",
+      "A French government formed following elections.",
+    ],
+  ])
+    assert.ok(
+      !moonFlowFactAnchor(
+        proposal(
+          "Next Israeli government formed by...?",
+          "December 31",
+          headline,
+          summary,
+        ),
+      ),
+    );
+  assert.ok(
+    moonFlowFactAnchor(
+      proposal("What price will XYZ hit?", "↑ 100", "XYZ rises on earnings"),
+    ),
+  );
+  assert.ok(
+    !moonFlowFactAnchor(
+      proposal(
+        "New York vs New Jersey",
+        "December 31",
+        "New York reports stronger defense",
+      ),
+    ),
+  );
+  assert.ok(!moonFlowFactAnchor({ ...btc("Bitcoin rises"), facts: [] }));
   for (const change of [
     { summary: "" },
     { url: "https://www.news.example.com/b" },

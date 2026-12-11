@@ -103,6 +103,7 @@ import {
   buildHolderResearchCandidatePromptJsonV2,
   buildHolderResearchDecisionCacheKey,
   buildHolderResearchDecisionCacheRecord,
+  buildHolderResearchInputDigest,
   buildHolderContextFacts,
   holderContextFactsUnchanged,
   loadHolderContextBaselines,
@@ -139,6 +140,7 @@ import {
 } from "./services/holder-research.js";
 import {
   availableHolderResearchJevSlots,
+  capHolderResearchJevEvents,
   chooseHolderResearchJevCandidates,
   HOLDER_RESEARCH_JEV_MODEL,
   selectHolderResearchJevShortlist,
@@ -480,7 +482,10 @@ type HolderResearchRunReport = {
   decisionCacheSkipped: Array<{
     key: string;
     status: string | null;
-    reason: "decision_cache" | "editorial_cooldown";
+    reason:
+      | "decision_cache"
+      | "editorial_cooldown"
+      | "confirmed_editorial_repeat";
     lastCheckedAt: string | null;
     nextEligibleAt: string | null;
     meaningfulDeltaReasons: string[];
@@ -2540,6 +2545,7 @@ function decisionCacheReportEntry(
 }
 
 export async function maybeWriteDecisionCache(params: {
+  confirmedExactDuplicateOfNoteId?: string;
   duplicateUpdate?: boolean;
   redis: HolderResearchDecisionCacheRedis | null | undefined;
   policy: HolderResearchPolicy;
@@ -2584,6 +2590,7 @@ export async function maybeWriteDecisionCache(params: {
       return;
     }
     const cacheRecord = buildHolderResearchDecisionCacheRecord({
+      confirmedExactDuplicateOfNoteId: params.confirmedExactDuplicateOfNoteId,
       editorialDuplicate:
         params.modelMeta?.editorial_duplicate === true ||
         params.duplicateUpdate === true,
@@ -2734,6 +2741,7 @@ export async function runHolderResearch(
         baseline: baselineCandidates,
         policy,
         now: observedAt,
+        lookahead: true,
       });
       if (policy.decisionCacheEnabled && options.decisionCacheRedis) {
         const cacheFiltered: HolderResearchCandidate[] = [];
@@ -2775,6 +2783,11 @@ export async function runHolderResearch(
         }
         shortlist = cacheFiltered;
       }
+      shortlist = capHolderResearchJevEvents(
+        shortlist,
+        baselineCandidates,
+        policy,
+      );
       if (shortlist.length === 0) {
         jevPreTriage.skippedReason = "no_soft_candidates";
       } else {
@@ -2893,9 +2906,31 @@ export async function runHolderResearch(
         candidate,
       ]),
     );
-    const selectedWithFreshPrices = selectedWithTypeMetrics.map(
-      (candidate) => freshByThesis.get(candidate.thesisKey) ?? candidate,
-    );
+    const selectedWithFreshPrices = selectedWithTypeMetrics.map((candidate) => {
+      const fresh = freshByThesis.get(candidate.thesisKey);
+      if (!fresh) return candidate;
+      // Observation rows can represent a different selection bucket on the
+      // same thesis. Never replace the nominee's eligibility/provenance.
+      if (
+        fresh.key === candidate.key &&
+        fresh.researchOnly === candidate.researchOnly &&
+        fresh.jevPreTriage === candidate.jevPreTriage
+      )
+        return fresh;
+      const updated = {
+        ...candidate,
+        market: {
+          ...candidate.market,
+          livePriceCheck: fresh.market.livePriceCheck,
+          yesProbability: fresh.market.yesProbability,
+          marketMovementContext: fresh.market.marketMovementContext,
+        },
+      };
+      return {
+        ...updated,
+        inputDigest: buildHolderResearchInputDigest(updated),
+      };
+    });
     const initiallyPriceCheckedTheses = new Set(
       priceCheckCandidates
         .slice(0, policy.livePriceCheckMaxCandidatesPerRun)
@@ -3063,6 +3098,7 @@ export async function runHolderResearch(
       selectedByKey: [],
     };
     let backgroundByKey = new Map<string, HolderBackground>();
+    let reviewedBackground = new Map<string, HolderBackground>();
     const backgroundCandidates = selectedWithFreshPrices
       .filter(
         (candidate) =>
@@ -3101,6 +3137,7 @@ export async function runHolderResearch(
           },
         });
         backgroundByKey = result.byKey;
+        reviewedBackground = result.reviewedByKey;
         backgroundContext.considered = result.considered;
         backgroundContext.selected = result.selected;
         backgroundContext.selectedByKey = [...result.byKey].map(
@@ -3141,6 +3178,9 @@ export async function runHolderResearch(
           const rawCached = await options.decisionCacheRedis.get(cacheKey);
           const cachedDecision = parseHolderResearchCachedDecision(rawCached);
           cacheEvaluation = evaluateHolderResearchDecisionCache({
+            checkedBackground:
+              reviewedBackground.has(candidate.key) &&
+              !backgroundContext.skippedReason,
             candidate,
             cachedDecision,
             policy,
@@ -3155,7 +3195,8 @@ export async function runHolderResearch(
           if (
             cacheEvaluation.action === "skip" &&
             hasNewDatedHolderBackground(
-              backgroundByKey.get(candidate.key),
+              reviewedBackground.get(candidate.key) ??
+                backgroundByKey.get(candidate.key),
               cachedDecision?.checkedAt ?? null,
               policy.externalSearchWindowHours,
             )
@@ -3174,8 +3215,9 @@ export async function runHolderResearch(
             decisionCacheSkipped.push({
               ...decisionCacheReportEntry(candidate, cacheEvaluation),
               reason:
-                cacheEvaluation.reason === "editorial_cooldown"
-                  ? "editorial_cooldown"
+                cacheEvaluation.reason === "editorial_cooldown" ||
+                cacheEvaluation.reason === "confirmed_editorial_repeat"
+                  ? cacheEvaluation.reason
                   : "decision_cache",
             });
             continue;
@@ -3946,7 +3988,19 @@ export async function runHolderResearch(
         }
       }
       const saved = publicationProgress.stats?.outcomesByKey[candidate.key];
+      const compared = rawDecision.output.publicationComparison;
+      const latest = candidate.publicationHistory?.items[0];
       await maybeWriteDecisionCache({
+        confirmedExactDuplicateOfNoteId:
+          editorialDuplicate &&
+          latest &&
+          candidate.publicationHistory?.status === "ok" &&
+          latest.side === candidate.side &&
+          compared?.kind === "repeat" &&
+          compared.materialChange === false &&
+          compared.baselineNoteId === latest.noteId
+            ? latest.noteId
+            : undefined,
         redis: options.decisionCacheRedis,
         policy,
         callModel: args.callModel,

@@ -78,6 +78,7 @@ import {
   adaptHolderResearchFinalOutputV2,
   adjustedHolderResearchSelectionScore,
   applyHolderResearchCooldowns,
+  isUnchangedHolderResearchPublication,
   applyHolderResearchLivePriceChecks,
   applyHolderResearchPreviousDecisionContext,
   applyHolderResearchPublishQualityGate,
@@ -126,6 +127,7 @@ import {
   chooseHolderResearchJevCandidates,
   HOLDER_RESEARCH_JEV_MODEL,
   selectHolderResearchJevShortlist,
+  capHolderResearchJevEvents,
 } from "./services/holder-research-jev.js";
 import {
   releaseHolderResearchRunLock,
@@ -136,6 +138,7 @@ import {
   parseHolderBackgroundJevProbabilities,
   rankHolderBackground,
   selectHolderBackgroundFromVote,
+  reviewedHolderBackground,
   type HolderBackground,
 } from "./services/holder-research-background.js";
 import {
@@ -577,6 +580,131 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         "analyze",
       );
       assert.equal(evalAt(moved, "2026-10-01T16:30Z").action, "analyze");
+      const exactCandidate: typeof c = {
+        ...c,
+        publicationHistory: {
+          status: "ok",
+          items: [
+            {
+              noteId: "delivered",
+              marketId: c.market.marketId,
+              side: "NO",
+              sideLabel: "NO",
+              publishedAt: "2026-10-01T09:00Z",
+              title: "prior",
+              summary: "prior",
+              priceSnapshot: null,
+              decisionSnapshot: null,
+              externalResearch: null,
+            },
+          ],
+        },
+      };
+      const quote = (asOf: string, ask = 0.51) => ({
+        fresh: true,
+        checkedAt: asOf,
+        tokenIds: ["no"],
+        sideBuyPrices: { YES: null, NO: ask },
+        blockersBySide: { YES: [], NO: [] },
+        yesProbability: 0.5,
+        tops: { YES: null, NO: { ask, asOf, bid: 0.49, tokenId: "no" } },
+      });
+      exactCandidate.market = {
+        ...exactCandidate.market,
+        livePriceCheck: quote("2026-10-01T10:30Z"),
+      };
+      const exact = buildHolderResearchDecisionCacheRecord({
+        candidate: exactCandidate,
+        policy: p,
+        model: p.model,
+        output: { status: "SKIP", rationale: "duplicate" },
+        editorialDuplicate: true,
+        confirmedExactDuplicateOfNoteId: "delivered",
+        now: new Date("2026-10-01T10:30Z"),
+      });
+      const current = {
+        ...exactCandidate,
+        market: {
+          ...exactCandidate.market,
+          livePriceCheck: quote("2026-10-01T17:30Z"),
+        },
+        comparisonPositions: [{ ...position, observedAt: "2026-10-01T16:20Z" }],
+      };
+      const later = {
+        candidate: current,
+        policy: p,
+        cachedDecision: parseHolderResearchCachedDecision(
+          JSON.stringify(exact),
+        ),
+        checkedBackground: true,
+        now: new Date("2026-10-01T17:30Z"),
+      };
+      assert.equal(
+        evaluateHolderResearchDecisionCache(later).reason,
+        "confirmed_editorial_repeat",
+      );
+      for (const failOpen of [
+        { ...later, checkedBackground: false },
+        {
+          ...later,
+          candidate: {
+            ...current,
+            market: {
+              ...current.market,
+              livePriceCheck: quote("2026-10-01T17:30Z", 0.86),
+            },
+          },
+        },
+        {
+          ...later,
+          candidate: {
+            ...current,
+            market: {
+              ...current.market,
+              livePriceCheck: quote("2026-10-01T10:30Z"),
+            },
+          },
+        },
+        {
+          ...later,
+          cachedDecision: {
+            ...exact,
+            confirmedExactDuplicateOfNoteId: undefined,
+          },
+        },
+        {
+          ...later,
+          cachedDecision: {
+            ...exact,
+            confirmedExactDuplicateOfNoteId: "sibling-note",
+          },
+        },
+        {
+          ...later,
+          candidate: { ...current, comparisonPositions: c.comparisonPositions },
+        },
+        {
+          ...later,
+          candidate: {
+            ...current,
+            comparisonPositions: [
+              { ...current.comparisonPositions[0]!, positionShares: 80_000 },
+            ],
+          },
+        },
+        {
+          ...later,
+          candidate: {
+            ...current,
+            market: { ...current.market, yesProbability: 0.99 },
+          },
+        },
+        { ...later, now: new Date(exact.forceEligibleAt!) },
+      ])
+        assert.notEqual(
+          evaluateHolderResearchDecisionCache(failOpen).reason,
+          "confirmed_editorial_repeat",
+        );
       assert.equal(
         evalAt({ ...moved, comparisonPositions: [] }).action,
         "analyze",
@@ -630,6 +758,90 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           },
         }).action,
         "analyze",
+      );
+    },
+  },
+  {
+    name: "Jev can research a fresh single sports side without publishing it, and cached siblings do not consume event slots",
+    run: () => {
+      const p = policy({
+        preTriageActionabilityEnabled: true,
+        singleGameSportsClusterOnly: true,
+        minScore: 0,
+        selectionEventDiversityEnabled: true,
+        selectionEventSoftCapPerEvent: 1,
+      });
+      const c = buildHolderResearchCandidatesFromMarket(
+        market({
+          category: "Sports",
+          eventTitle: "Team Alpha vs. Team Bravo",
+          marketTitle: "Team Alpha",
+          closeTime: new Date(Date.now() + 4 * 3_600_000).toISOString(),
+          holders: [holder("NO", { positionUsd: 32000 })],
+        }),
+        p,
+      ).find((x) => x.bucket === "sharp_side")!;
+      assert.ok(c);
+      c.discovery = {
+        unseen24h: true,
+        freshSupport: false,
+        increased: 0,
+        reduced: 0,
+        latestIncreaseAt: null,
+        estimatedIncreaseUsd: null,
+      };
+      const second = {
+        ...c,
+        key: c.key + "2",
+        market: { ...c.market, marketId: "sibling" },
+      };
+      const opts = { candidates: [c, second], baseline: [], policy: p };
+      const raw = selectHolderResearchJevShortlist({
+        ...opts,
+        lookahead: true,
+      });
+      assert.equal(raw.length, 2);
+      assert.equal(selectHolderResearchJevShortlist(opts).length, 1);
+      assert.deepEqual(
+        capHolderResearchJevEvents(raw.slice(1), [], p),
+        raw.slice(1),
+      );
+      const many = Array.from({ length: 32 }, (_, n) => ({
+        ...c,
+        key: "a" + n,
+        market: { ...c.market, marketId: "same-event-" + n },
+      }));
+      const outside = {
+        ...second,
+        key: "z",
+        market: { ...second.market, eventId: "other-event" },
+      };
+      assert.deepEqual(
+        selectHolderResearchJevShortlist({
+          ...opts,
+          policy: { ...p, maxCandidatesPerRun: 2 },
+          lookahead: true,
+          baseline: [c],
+          candidates: [...many, outside],
+        }).map((x) => x.key),
+        ["z"],
+      );
+      const lead = raw[0]!;
+      assert.equal(lead.researchOnly, "sports_lead");
+      assert.equal(
+        applyHolderResearchPublishQualityGate({
+          candidate: lead,
+          policy: p,
+          output: publishOutput(lead),
+        }).status,
+        "CONTEXT",
+      );
+      assert.equal(
+        selectHolderResearchJevShortlist({
+          ...opts,
+          candidates: [{ ...c, discovery: undefined }],
+        }).length,
+        0,
       );
     },
   },
@@ -4275,7 +4487,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       assert.deepEqual(
         selected.selected.map((candidate) => candidate.market.eventId),
-        ["polymarket:event-a", "polymarket:event-a", "polymarket:event-b"],
+        ["polymarket:event-a", "polymarket:event-b", "polymarket:event-a"],
       );
 
       const onlySameEvent = selectHolderResearchCandidates(
@@ -5264,6 +5476,34 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       const [cooled] = applyHolderResearchCooldowns([withPreviousNote], p);
       assert.ok(cooled);
       assert.deepEqual(cooled.meaningfulDeltaReasons, []);
+      assert.ok(isUnchangedHolderResearchPublication(cooled));
+      const withReduction = {
+        ...withPreviousNote,
+        market: {
+          ...withPreviousNote.market,
+          holders: withPreviousNote.market.holders.map((h) =>
+            h.side === withPreviousNote.side
+              ? {
+                  ...h,
+                  discoveryActivity: {
+                    action: "SELL" as const,
+                    usd: 50_000,
+                    at: new Date(checkedAt.getTime() + 3_600_000).toISOString(),
+                    lastSeen: new Date(
+                      checkedAt.getTime() + 7_200_000,
+                    ).toISOString(),
+                  },
+                }
+              : h,
+          ),
+        },
+      };
+      assert.equal(
+        isUnchangedHolderResearchPublication(
+          applyHolderResearchCooldowns([withReduction], p)[0]!,
+        ),
+        false,
+      );
       assert.equal(
         selectHolderResearchCandidates([cooled], p).selected.length,
         1,
@@ -7545,6 +7785,24 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         notes: [],
       });
       assert.equal(duplicateHeavy.length, 2);
+      assert.equal(reviewedHolderBackground(ranked, null, true), null);
+      assert.equal(reviewedHolderBackground([], null, false), null);
+      assert.deepEqual(reviewedHolderBackground([], null, true)?.items, []);
+      const manyFacts = Array.from({ length: 6 }, (_, n) => ({
+        ...ranked[0]!,
+        id: String(n),
+      }));
+      const allYes = Object.fromEntries(
+        manyFacts.map((_, n) => ["d" + n, 0.9]),
+      );
+      assert.equal(
+        selectHolderBackgroundFromVote(manyFacts, allYes).items.length,
+        4,
+      );
+      assert.equal(
+        reviewedHolderBackground(manyFacts, allYes, true)?.items.length,
+        6,
+      );
       assert.equal(
         duplicateHeavy.some((item) => item.id === "distinct"),
         true,
