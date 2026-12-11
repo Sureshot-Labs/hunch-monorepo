@@ -5,6 +5,7 @@ import { selectDiscoveryIds } from "./services/discovery-selection.js";
 import {
   buildMarketMapSidebarQuery,
   emptyMarketMapSidebarQualityFloors,
+  readNewActivityPage,
 } from "./repos/market-map-sidebar-candidates.js";
 
 for (const kind of [
@@ -25,6 +26,75 @@ for (const kind of [
   assert.match(query.text, /limit \$2/);
   assert.deepEqual(query.values, [["polymarket"], 100, 0, 0, 0, 0, 0, 0, 1000]);
 }
+
+for (const kind of ["newVolumeActivity", "newLiquidityActivity"] as const) {
+  const { text, values } = buildMarketMapSidebarQuery({
+    kind,
+    venues: ["polymarket"],
+    limit: 25,
+    quality: emptyMarketMapSidebarQualityFloors(),
+  });
+  assert.match(text, /ranked_events as not materialized/);
+  assert.match(text, /activity\.\w+ > 0/);
+  assert.doesNotMatch(text, /abs\(/i);
+  assert.match(
+    text,
+    /order by activity\.\w+ desc nulls last, activity\.event_id/,
+  );
+  assert.match(text, /limit \$9[\s\S]*where exists[\s\S]*limit \$2/);
+  assert.equal(values[8], 250);
+}
+{
+  const ranked = [1, 2, 3, 4, 5, 6];
+  const pages: number[][] = [];
+  const full = await readNewActivityPage(ranked, 2, async (batch) => {
+    pages.push(batch);
+    return batch;
+  });
+  assert.deepEqual(full, { items: [1, 2], failure: null });
+  assert.deepEqual(pages, [[1, 2]]);
+  let time = 0;
+  const budgets: number[] = [];
+  const sparse = await readNewActivityPage(
+    ranked,
+    2,
+    async (batch, ms) => {
+      budgets.push(ms);
+      time += 140;
+      return batch.filter((n) => n !== 1);
+    },
+    () => time,
+  );
+  assert.deepEqual(budgets, [600, 460]);
+  assert.deepEqual(sparse, { items: [2, 3], failure: null });
+  const partial = await readNewActivityPage(ranked, 2, async (batch) => {
+    if (batch[0] === 1) return [2];
+    throw Object.assign(new Error("statement timeout"), { code: "57014" });
+  });
+  assert.deepEqual(partial, { items: [2], failure: "57014" });
+  const expired = await readNewActivityPage(
+    ranked,
+    2,
+    async () => {
+      time += 610;
+      return [];
+    },
+    () => time,
+  );
+  assert.deepEqual(expired, { items: [], failure: "budget_exhausted" });
+  for (const [ids, limit] of [
+    [[], 5],
+    [ranked, 0],
+  ] as const) {
+    assert.deepEqual(
+      await readNewActivityPage([...ids], limit, async () => assert.fail()),
+      { items: [], failure: null },
+    );
+  }
+}
+console.log(
+  "ok - new activity reads only usable ranked pages within one budget",
+);
 
 const blended = selectDiscoveryIds(
   [

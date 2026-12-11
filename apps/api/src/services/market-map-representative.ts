@@ -2,7 +2,10 @@ import type { Pool } from "pg";
 import { buildObservedCanonicalMarketTop } from "@hunch/shared";
 import { buildOrderableMarketSql } from "../lib/market-availability.js";
 import { buildRenderableMarketSql } from "../lib/market-renderability.js";
-import { canonicalMarketTokenIdSql } from "../repos/canonical-market-token-sql.js";
+import {
+  canonicalMarketTokenIdSql,
+  canonicalMarketTokenPairSql,
+} from "../repos/canonical-market-token-sql.js";
 
 const MARKET_CHANGE24H_CURRENT_VERSION_SQL = `(
   mc.calculation_version = 2
@@ -730,9 +733,7 @@ export async function selectRankedRepresentativeMarketsForEvents(
         on e.id = m.input_event_id
        and e.venue = m.input_event_venue
       cross join lateral (
-        select
-          ${canonicalMarketTokenIdSql("m", "YES")} as token_yes,
-          ${canonicalMarketTokenIdSql("m", "NO")} as token_no
+        ${canonicalMarketTokenPairSql("m")}
       ) mt
       left join lateral (
         select ts, best_bid, best_ask
