@@ -2402,6 +2402,19 @@ async function collectFollowedWalletSnapshotRows(
       }
 
       let observedBalances: WalletTokenBalance[];
+      let stage = "start";
+      let stageSince = Date.now();
+      const elapsed: Record<string, number> = {};
+      const phaseTimes = (now: number) => ({
+        ...elapsed,
+        [stage]: (elapsed[stage] ?? 0) + now - stageSince,
+      });
+      const enterStage = (next: string) => {
+        const now = Date.now();
+        elapsed[stage] = (elapsed[stage] ?? 0) + now - stageSince;
+        stage = next;
+        stageSince = now;
+      };
       try {
         const sync = await runWithTelemetry(
           inputs.telemetry.followedPositionsPolymarket,
@@ -2416,6 +2429,10 @@ async function collectFollowedWalletSnapshotRows(
                   venue: "polymarket",
                   positionScope: "followed",
                   prefetchedPolymarketBalances: prefetchedPolymarket,
+                  followedWork: {
+                    catalog: polymarketPrefetchBalanceCache.catalog,
+                    stage: enterStage,
+                  },
                   backgroundRead,
                 }),
               {
@@ -2426,6 +2443,16 @@ async function collectFollowedWalletSnapshotRows(
             ),
         );
         observedBalances = sync.observedBalances ?? [];
+        if ((sync.timings?.totalMs ?? 0) >= 5000 || sync.heldTokens >= 10000)
+          console.info("[wallets:intel:refresh] followed portfolio timings", {
+            wallet: followed.address,
+            held: sync.heldTokens,
+            known: sync.knownTokens,
+            upserted: sync.upsertedPositions,
+            flattened: sync.flattenedPositions,
+            phasesMs: phaseTimes(Date.now()),
+            totalMs: sync.timings?.totalMs,
+          });
       } catch (error) {
         if (isWalletIntelStageTimeoutError(error)) {
           console.warn(
@@ -2435,6 +2462,9 @@ async function collectFollowedWalletSnapshotRows(
               walletId: followed.wallet_id,
               wallet: followed.address,
               timeoutMs: error.timeoutMs,
+              stage,
+              stageMs: Date.now() - stageSince,
+              phasesMs: phaseTimes(Date.now()),
             },
           );
           continue;

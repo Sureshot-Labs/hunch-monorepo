@@ -21,6 +21,7 @@ import {
   reconcileExactPositionBalance,
 } from "./services/positions-optimistic.js";
 import { loadPolymarketHoldingLedgers } from "./services/polymarket-asset-context.js";
+import { readFollowedCatalog } from "./services/followed-position-catalog.js";
 import { loadPolymarketHoldingMarkRows } from "./services/polymarket-holding-marks.js";
 import { positionAssetKey } from "./lib/position-asset-context.js";
 import { fetchMarketsByTokenIds } from "./repos/unified-read.js";
@@ -573,6 +574,48 @@ try {
     "historical redemption uses frozen side, not current colliding NO mapping",
   );
   const ledgers = await loadPolymarketHoldingLedgers(db, [tokenId]);
+  const projectedIds = new Set<string>();
+  const nonexistent = (condition + 37000n).toString();
+  const knownIds = [sibling, tokenId, nonexistent];
+  const legacyKnown = await db.query<{ token_id: string }>(
+    `select token_id from unified_tokens where venue='polymarket' and token_id=any($1::text[])
+    union select asset_id as token_id from polymarket_asset_bindings where asset_id=any($1::text[])`,
+    [knownIds],
+  );
+  assert.deepEqual(
+    new Set(
+      (await readFollowedCatalog(db, knownIds)).map((row) => row.token_id),
+    ),
+    new Set(legacyKnown.rows.map((row) => row.token_id)),
+  );
+  const bounded = await loadPolymarketHoldingLedgers(
+    db,
+    [tokenId, nonexistent],
+    {
+      boundedTokenLookups: true,
+      projectedIds,
+    },
+  );
+  const truth = await db.query<{ token_id: string }>(
+    "select token_id from unified_tokens where venue='polymarket' and token_id=any($1::text[])",
+    [[tokenId, nonexistent]],
+  );
+  assert.deepEqual(
+    projectedIds,
+    new Set(truth.rows.map((row) => row.token_id)),
+  );
+  assert(
+    !projectedIds.has(sibling),
+    "metadata sibling is not proof of an observed catalog match",
+  );
+  assert(
+    !projectedIds.has(nonexistent),
+    "legacy ledger fallback is not a catalog match",
+  );
+  assert.equal(
+    bounded.filter((ledger) => ledger.tokenContexts.has(tokenId)).length,
+    ledgers.length,
+  );
   assert.equal(ledgers.length, 2);
   assert.equal(
     ledgers

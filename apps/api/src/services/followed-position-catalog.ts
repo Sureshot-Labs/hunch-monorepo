@@ -1,0 +1,102 @@
+import type { Pool } from "@hunch/infra";
+
+type CatalogRow = { token_id: string };
+type ReadCatalog = (ids: string[]) => Promise<CatalogRow[]>;
+
+/** Binding-only lookup is index-only eligible. Probe the larger projection
+ * table only for the remaining IDs. Same union as the interactive path. */
+export const FOLLOWED_POSITION_CATALOG_SQL = `
+  with bindings_found as materialized (
+    select distinct asset_id from polymarket_asset_bindings where asset_id=any($1::text[])
+  ), remaining_tokens as materialized (
+    select held.token_id from unnest($1::text[]) as held(token_id)
+    where not exists (select 1 from bindings_found bf where bf.asset_id=held.token_id)
+  )
+  select asset_id as token_id from bindings_found
+  union all
+  select projected.token_id from remaining_tokens r
+  join lateral (
+    select ut.token_id from unified_tokens ut
+    where ut.token_id=r.token_id and ut.venue='polymarket' offset 0
+  ) projected on true`;
+
+export async function readFollowedCatalog(
+  db: Pick<Pool, "query">,
+  ids: string[],
+) {
+  return (await db.query<CatalogRow>(FOLLOWED_POSITION_CATALOG_SQL, [ids]))
+    .rows;
+}
+
+/** Only repair work is shared. Never cache permission to persist a token:
+ * catalog generation/retention can change between subscribers. */
+export function createFollowedPositionCatalog() {
+  const projected = new Set<string>();
+  const repairs = new Map<string, Promise<void>>();
+  const completed = new Set<string>();
+  return {
+    projected,
+    async known(
+      ids: ReadonlySet<string>,
+      read: ReadCatalog,
+      repair: (ids: string[]) => Promise<void>,
+      stage: (name: string) => void = () => {},
+    ) {
+      if (!ids.size) return new Set<string>();
+      const ensure = async (wanted: string[]) => {
+        let waited = false;
+        if (wanted.length) stage("catalog_repair");
+        for (let i = 0; i < wanted.length; i += 512) {
+          const page = wanted.slice(i, i + 512);
+          const pending = new Set<Promise<void>>();
+          const fresh: string[] = [];
+          for (const id of page) {
+            if (completed.has(id)) continue;
+            const previous = repairs.get(id);
+            if (previous) pending.add(previous);
+            else fresh.push(id);
+          }
+          if (fresh.length) {
+            const work = repair(fresh)
+              .then(() => {
+                for (const id of fresh) completed.add(id);
+              })
+              .finally(() => {
+                for (const id of fresh) repairs.delete(id);
+              });
+            for (const id of fresh) repairs.set(id, work);
+            pending.add(work);
+          }
+          if (pending.size) {
+            waited = true;
+            await Promise.all(pending);
+          }
+        }
+        return waited;
+      };
+      const full = [...ids];
+      await ensure(full.filter((id) => !projected.has(id)));
+      const verify = async () => {
+        stage("catalog_verify");
+        return new Set((await read(full)).map((row) => row.token_id));
+      };
+      const known = await verify();
+      // If a formerly projected token disappeared, give its current legacy
+      // rules the same chance to repair. Never carry pre-repair membership
+      // across that I/O: another token may have changed generation meanwhile.
+      if (
+        await ensure(
+          full.filter(
+            (id) => projected.has(id) && !known.has(id) && !completed.has(id),
+          ),
+        )
+      )
+        return verify();
+      return known;
+    },
+  };
+}
+export type FollowedPositionWork = {
+  catalog: ReturnType<typeof createFollowedPositionCatalog>;
+  stage: (name: string) => void;
+};

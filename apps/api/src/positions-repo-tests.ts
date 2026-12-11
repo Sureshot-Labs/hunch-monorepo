@@ -19,6 +19,10 @@ import {
   notifyResolvedPositions,
 } from "./services/positions-notifications.js";
 import { reconcileExactPositionBalance } from "./services/positions-optimistic.js";
+import {
+  createFollowedPositionCatalog,
+  readFollowedCatalog,
+} from "./services/followed-position-catalog.js";
 
 async function test(name: string, fn: () => Promise<void>) {
   try {
@@ -865,6 +869,121 @@ await test("polymarket position reads sort recent order activity before sync-dis
   } finally {
     await pool.query("delete from orders where user_id = $1", [userId]);
     await cleanupPositionTest(userId, [tradedTokenId, syncedTokenId]);
+  }
+});
+
+await test("followed catalog is shared, portfolio mutation and bounded flatten are subscriber scoped", async () => {
+  const wallet = randomEvmAddress();
+  const tokens = [
+    crypto.randomUUID(),
+    crypto.randomUUID(),
+    crypto.randomUUID(),
+  ];
+  const [first, second] = await Promise.all([
+    createTestUser(),
+    createTestUser(),
+  ]);
+  const catalog = createFollowedPositionCatalog();
+  const sync = async (
+    userId: string,
+    ids: string[],
+    observed: string[],
+    size: string,
+    averagePrice: string | null = null,
+  ) =>
+    syncWalletPositionsFromTokenBalances(pool, {
+      userId,
+      walletAddress: wallet,
+      venue: "polymarket",
+      positionScope: "followed",
+      followedCatalog: {
+        known: await catalog.known(
+          new Set(ids),
+          (rowIds) => readFollowedCatalog(pool, rowIds),
+          async () => {},
+        ),
+        stage: () => undefined,
+      },
+      tokenBalances: ids.map((tokenId) => ({ tokenId, size, averagePrice })),
+      flattenMissingTokenIds: observed,
+    });
+  try {
+    for (const id of tokens)
+      await insertPolymarketToken(id, crypto.randomUUID());
+    for (const user of [first, second])
+      assert.equal(
+        (await sync(user, tokens, tokens, "12")).upsertedPositions,
+        3,
+      );
+    assert.equal(
+      (await sync(first, tokens, tokens, "12")).upsertedPositions,
+      0,
+    );
+    const changed = await sync(
+      first,
+      tokens.slice(0, 1),
+      tokens.slice(0, 2),
+      "11",
+      "0.4",
+    );
+    assert.equal(changed.upsertedPositions, 1);
+    assert.equal(changed.flattenedPositions, 1);
+    assert.equal(
+      (await sync(first, tokens.slice(0, 1), [], "11", "0.5"))
+        .upsertedPositions,
+      1,
+    );
+    assert.equal(
+      (await sync(first, tokens.slice(0, 1), [], "11")).upsertedPositions,
+      0,
+    );
+    assert.equal(
+      (await sync(first, tokens.slice(2), [], "12")).upsertedPositions,
+      0,
+      "unobserved was not flattened",
+    );
+    assert.equal(
+      (await sync(second, tokens, tokens, "12")).upsertedPositions,
+      0,
+    );
+    await syncWalletPositionsFromTokenBalances(pool, {
+      userId: first,
+      walletAddress: wallet,
+      venue: "polymarket",
+      positionScope: "own",
+      tokenBalances: [{ tokenId: tokens[0]!, size: "11" }],
+      flattenMissing: false,
+    });
+    assert.equal(
+      (await sync(first, tokens.slice(0, 1), [], "11")).upsertedPositions,
+      1,
+      "own row retains heartbeat",
+    );
+    const retired = tokens[2]!;
+    catalog.projected.add(retired);
+    await pool.query("delete from unified_tokens where token_id=$1", [retired]);
+    assert.equal(
+      (await sync(second, [retired], [retired], "17")).knownTokens,
+      0,
+    );
+    const existing = await pool.query(
+      "select size::text from positions where user_id=$1 and token_id=$2",
+      [second, retired],
+    );
+    assert.equal(
+      Number(existing.rows[0]?.size),
+      12,
+      "no stale write or false flatten after generation removal",
+    );
+    await insertPolymarketToken(retired, crypto.randomUUID());
+    assert.equal(
+      (await sync(second, [retired], [retired], "17")).upsertedPositions,
+      1,
+      "subsequent projection visible in same pass",
+    );
+  } finally {
+    await cleanupPositionTest(first, tokens);
+    await cleanupPositionTest(second, []);
   }
 });
 

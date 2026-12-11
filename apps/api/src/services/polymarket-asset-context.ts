@@ -263,11 +263,12 @@ export function selectPolymarketSyncedOrderContext(
  */
 export const POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL = `
  with wanted_tokens as materialized (select distinct unnest($1::text[]) as token_id)
- select distinct market_row.id, market_row.venue, market_row.condition_id,
-   market_row.clob_token_ids, market_row.outcomes, market_row.metadata
+ select market_row.id, market_row.venue, market_row.condition_id,
+   market_row.clob_token_ids, market_row.outcomes, market_row.metadata,
+   array_agg(wanted_row.token_id) filter (where token_match.venue='polymarket') as projected_ids
  from wanted_tokens wanted_row
  join lateral (
-   select token_row.market_id from unified_tokens token_row
+   select token_row.market_id, token_row.venue from unified_tokens token_row
    where token_row.token_id=wanted_row.token_id offset 0
  ) token_match on true
  join lateral (
@@ -275,7 +276,9 @@ export const POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL = `
      market_row.clob_token_ids,market_row.outcomes,market_row.metadata
    from unified_markets market_row
    where market_row.id=token_match.market_id and market_row.venue='polymarket' offset 0
- ) market_row on true`;
+ ) market_row on true
+ group by market_row.id, market_row.venue, market_row.condition_id,
+   market_row.clob_token_ids, market_row.outcomes, market_row.metadata`;
 
 export const POLYMARKET_LEDGER_POSITIONS_BOUNDED_SQL = `
  with wanted_tokens as materialized (select distinct unnest($1::text[]) as token_id)
@@ -290,7 +293,7 @@ export const POLYMARKET_LEDGER_POSITIONS_BOUNDED_SQL = `
 export async function loadPolymarketHoldingLedgers(
   db: Pick<Pool, "query">,
   assetIds: readonly string[],
-  options: { boundedTokenLookups?: boolean } = {},
+  options: { boundedTokenLookups?: boolean; projectedIds?: Set<string> } = {},
 ): Promise<PolymarketHoldingLedger[]> {
   const tokens = [
     ...new Set(
@@ -307,28 +310,35 @@ export async function loadPolymarketHoldingLedgers(
      from polymarket_asset_bindings where chain_id = 137 and asset_id = any($1::text[])`,
     [tokens],
   );
-  const { rows: currentMarkets } =
-    await db.query<PolymarketBindingMarketSource>(
-      options.boundedTokenLookups
-        ? POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL
-        : `select distinct market_row.id, market_row.venue, market_row.condition_id,
+  const { rows: currentMarkets } = await db.query<
+    PolymarketBindingMarketSource & { projected_ids?: string[] }
+  >(
+    options.boundedTokenLookups
+      ? POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL
+      : `select distinct market_row.id, market_row.venue, market_row.condition_id,
       market_row.clob_token_ids, market_row.outcomes, market_row.metadata
      from unified_markets market_row
      join unified_tokens token_row on token_row.market_id = market_row.id
      where market_row.venue = 'polymarket' and token_row.token_id = any($1::text[])`,
-      [tokens],
-    );
+    [tokens],
+  );
   const stored = await loadPolymarketHoldingProvenance(
     db,
     tokens,
     options.boundedTokenLookups,
   );
-  return completePolymarketHoldingLedgers(
+  const ledgers = completePolymarketHoldingLedgers(
     tokens,
     bindings,
     currentMarkets,
     stored,
   );
+  // Only actual venue-qualified unified_tokens rows are evidence. Neither
+  // sibling outcomes from market metadata nor a fallback ledger prove this.
+  if (options.projectedIds)
+    for (const market of currentMarkets)
+      for (const id of market.projected_ids ?? []) options.projectedIds.add(id);
+  return ledgers;
 }
 
 export type HoldingProvenance = {
