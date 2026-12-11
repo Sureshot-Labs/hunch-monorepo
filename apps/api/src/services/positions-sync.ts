@@ -1749,6 +1749,7 @@ async function backfillPolymarketUnifiedTokens(
       insert into unified_tokens(token_id, venue, market_id, side)
       select token_id, 'polymarket', market_id, side
       from to_insert
+      order by market_id, side, token_id
       on conflict do nothing
     `,
     [tokenIds],

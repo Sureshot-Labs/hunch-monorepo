@@ -929,6 +929,42 @@ try {
     "fixture",
   );
   assert.equal(
+    (await originalHouseSignal(db, first))?.previousOppositeSignal,
+    null,
+  );
+  for (const [label, minutes, generation, tokenId] of [
+    ["other generation", 15, "other", "101"],
+    ["wrong token", 16, frozen.socialInstrumentV1.generation, "200"],
+    ["too old", 1500, frozen.socialInstrumentV1.generation, "101"],
+    ["later", 0, frozen.socialInstrumentV1.generation, "101"],
+    ["actual opposite", 60, frozen.socialInstrumentV1.generation, "101"],
+  ] as const) {
+    await db.query(
+      `with inserted_note as (
+      insert into ai_notes(note_key,note_type,status,title,description,source_kind,source_id,producer_type,producer_run_id,direction,lineage,metrics,created_at)
+      values($1,'signal','active',$1,'fixture','market','polymarket:1','holder_research','run','down',
+      '{"revision_kind":"initial"}',$2,now()-$3::int*interval '1 minute') returning id)
+      insert into ai_note_targets(note_id,target_kind,target_id,is_primary) select id,'market','polymarket:1',true from inserted_note`,
+      [
+        label,
+        {
+          ...frozen,
+          socialInstrumentV1: {
+            ...frozen.socialInstrumentV1,
+            generation,
+            tokenId,
+            outcome: "NO",
+          },
+        },
+        minutes,
+      ],
+    );
+    assert.equal(
+      (await originalHouseSignal(db, first))?.previousOppositeSignal?.headline,
+      label === "actual opposite" ? label : undefined,
+    );
+  }
+  assert.equal(
     await originalHouseSignal(db, { ...first, token_id: "other" }),
     null,
   );
@@ -992,7 +1028,11 @@ try {
       prompt_tokens: 1234,
       prompt_tokens_details: { cached_tokens: 1024 },
     },
-    { action: "buy", reason: "supports_signal" },
+    {
+      action: "buy",
+      reason: "supports_signal",
+      explanation: "Strong\u0000 new evidence.\n",
+    },
   );
   const usageRow = (
     await db.query("select result from house_trader_actions where id=$1", [
@@ -1001,6 +1041,7 @@ try {
   ).rows[0].result;
   assert.equal(usageRow.aiCachedTokens, 1024);
   assert.equal(usageRow.aiChargedRaw, "125");
+  assert.equal(usageRow.aiExplanation, "Strong new evidence.");
   await db.query(
     "update house_trader_actions set result=result,updated_at=now() where id=$1",
     [newAction],

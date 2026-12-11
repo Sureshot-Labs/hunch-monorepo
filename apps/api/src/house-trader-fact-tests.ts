@@ -125,10 +125,24 @@ for (const model of houseTraderModels) {
       side,
       { market_id: "m", event_id: "e" },
       shared,
-      {},
+      {
+        previousOppositeSignal: {
+          side: "NO",
+          headline: "Earlier opposite view",
+        },
+      },
     );
     assert.equal(r.model, model);
     assert.equal(r.response_format.json_schema.strict, true);
+    assert.ok(
+      r.response_format.json_schema.schema.required.includes("explanation"),
+    );
+    assert.equal(
+      r.messages.some(
+        (m) => m.role === "user" && m.content.includes("Earlier opposite view"),
+      ),
+      side === "entry",
+    );
     assert.deepEqual(r.provider, {
       require_parameters: true,
       max_price: { prompt: 2, completion: 10, request: 0 },

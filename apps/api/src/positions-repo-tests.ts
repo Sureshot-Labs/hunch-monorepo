@@ -1081,6 +1081,29 @@ await test("large catalog verification observes one PostgreSQL generation across
       /cancel page/,
     );
     assert.deepEqual(await readFollowedCatalog(pool, ids), []);
+    await insertPolymarketToken(tokenId, crypto.randomUUID());
+    const many = [
+      ...ids,
+      ...Array.from({ length: 3300 }, (_, i) => "other-" + i),
+    ];
+    checkpoints = 0;
+    const parallel = await readFollowedCatalog(
+      pool,
+      many,
+      async () => {
+        if (++checkpoints === 3)
+          await pool.query("delete from unified_tokens where token_id=$1", [
+            tokenId,
+          ]);
+      },
+      () => 10_000,
+    );
+    assert.equal(checkpoints, 7);
+    assert(parallel.some((row) => row.token_id === tokenId));
+    assert.deepEqual(
+      await readFollowedCatalog(pool, many, undefined, () => 10_000),
+      [],
+    );
   } finally {
     await pool.query("delete from unified_tokens where token_id=$1", [tokenId]);
   }

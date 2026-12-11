@@ -1,4 +1,5 @@
 import type { Pool } from "@hunch/infra";
+import { readIntelPages } from "../lib/pg-bounded-pages.js";
 import { normalizePolymarketAssetId } from "@hunch/shared";
 import {
   positionAssetKey,
@@ -239,8 +240,9 @@ export async function loadWalletIntelRefreshRefs(
 
 // Only the sequential followed-wallet snapshot loop shares these first reads.
 // Never carry a mark across refreshes or into the post-queue auto-tracked read.
-export function createFollowedMarkPass() {
+export function createFollowedMarkPass(reader?: Pool) {
   return {
+    reader,
     polymarket: new Map<string, PolymarketHoldingMarkRow>(),
     outcomePrices: new Map<string, number | null>(),
     limitless: new Map<string, number | null>(),
@@ -317,37 +319,46 @@ export async function loadWalletIntelPolymarketMarks(
     }
     wanted.push(holding);
   }
-  for (
-    let start = 0;
-    start < wanted.length;
-    start += WALLET_INTEL_ENRICHMENT_BATCH
-  ) {
-    const chunk = wanted.slice(start, start + WALLET_INTEL_ENRICHMENT_BATCH);
-    const at = Date.now();
-    let failed = true;
-    try {
-      if (pass) pass.queried += chunk.length;
-      const batch = await loadPolymarketHoldingMarkRows(db, chunk, {
-        skipClosedCtfBook: options.verifyClosedV1 && !pass,
-      });
-      for (const [key, row] of batch) {
-        rows.set(key, row);
-        const cacheKey = cacheKeys.get(key);
-        if (cacheKey) pass?.polymarket.set(cacheKey, row);
+  const pages = Math.ceil(wanted.length / WALLET_INTEL_ENRICHMENT_BATCH);
+  const batches = await readIntelPages(
+    pages,
+    db,
+    pass?.reader,
+    async (client, index) => {
+      const start = index * WALLET_INTEL_ENRICHMENT_BATCH;
+      const chunk = wanted.slice(start, start + WALLET_INTEL_ENRICHMENT_BATCH);
+      const at = Date.now();
+      let failed = true;
+      try {
+        if (pass) pass.queried += chunk.length;
+        const batch = await loadPolymarketHoldingMarkRows(client, chunk, {
+          skipClosedCtfBook: options.verifyClosedV1 && !pass,
+        });
+        // A retry can reuse successful pages, never the missing/failed page.
+        if (pass)
+          for (const [key, row] of batch) {
+            const cacheKey = cacheKeys.get(key);
+            if (cacheKey) pass.polymarket.set(cacheKey, row);
+          }
+        failed = false;
+        return batch;
+      } catch (error) {
+        if (!options.isolateBatchErrors) throw error;
+        // Missing marks keep all affected wallets pending in the collector.
+        // No partial batch is accepted as complete; other batches can proceed.
+      } finally {
+        options.observe?.({
+          stage: "marks",
+          requested: chunk.length,
+          durationMs: Date.now() - at,
+          failed,
+        });
       }
-      failed = false;
-    } catch (error) {
-      if (!options.isolateBatchErrors) throw error;
-      // Missing marks keep all affected wallets pending in the collector.
-      // No partial batch is accepted as complete; other batches can proceed.
-    } finally {
-      options.observe?.({
-        stage: "marks",
-        requested: chunk.length,
-        durationMs: Date.now() - at,
-        failed,
-      });
-    }
+    },
+  );
+  for (const batch of batches) {
+    if (!batch) continue;
+    for (const [key, row] of batch) rows.set(key, row);
   }
   return rows;
 }

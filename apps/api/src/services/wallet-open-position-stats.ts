@@ -1,4 +1,6 @@
 import type { PoolClient } from "pg";
+import type { Pool } from "@hunch/infra";
+import { readIntelPages } from "../lib/pg-bounded-pages.js";
 
 import {
   loadWalletPositionLedgerMap,
@@ -80,6 +82,7 @@ export async function loadWalletOpenPositionStatsMap(
   options?: {
     asOf?: Date | null;
     onSnapshot?: (rows: OpenPositionSnapshotRow[]) => void;
+    scheduledReader?: Pool;
   },
 ): Promise<Map<string, WalletOpenPositionStats>> {
   const byWallet = new Map<string, WalletOpenPositionStats>();
@@ -141,9 +144,15 @@ export async function loadWalletOpenPositionStatsMap(
   ].sort();
   const eligible = new Set<string>();
   const batchSize = 1024;
-  for (let i = 0; i < marketIds.length; i += batchSize) {
-    const matches = await client.query<{ market_id: string }>(
-      `
+  const pages = Math.ceil(marketIds.length / batchSize);
+  await readIntelPages(
+    pages,
+    client,
+    options?.scheduledReader,
+    async (db, index) => {
+      const i = index * batchSize;
+      const matches = await db.query<{ market_id: string }>(
+        `
         select mk.market_id
         from unnest($1::text[]) as mk(market_id)
         join lateral (
@@ -159,10 +168,11 @@ export async function loadWalletOpenPositionStatsMap(
           asOfSql: "coalesce($2::timestamptz, now())",
         })}
     `,
-      [marketIds.slice(i, i + batchSize), asOf],
-    );
-    for (const row of matches.rows) eligible.add(row.market_id);
-  }
+        [marketIds.slice(i, i + batchSize), asOf],
+      );
+      for (const row of matches.rows) eligible.add(row.market_id);
+    },
+  );
   const rows = observations.filter((row) => eligible.has(row.market_id));
   options?.onSnapshot?.(rows);
   const ledgerByKey = await loadWalletPositionLedgerMap(

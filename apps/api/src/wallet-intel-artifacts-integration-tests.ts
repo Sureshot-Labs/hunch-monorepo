@@ -1,6 +1,7 @@
 // @requires-db
 import assert from "node:assert/strict";
 import { createIntegrationTestPool } from "./test-database-target.js";
+import { rollupWalletHours } from "./services/wallet-intel-hourly.js";
 import {
   refreshSystemTags,
   refreshWalletActivityHourly,
@@ -114,6 +115,95 @@ try {
   assert.equal(late.signed_delta_usd, "3");
   await refresh();
   assert.deepEqual(await hour(), late);
+  let saved: string | null = null;
+  const progress = {
+    get: async () => saved,
+    set: async (_key: string, v: string) => {
+      saved = v;
+    },
+  };
+  const current = new Date("2026-11-20T14:37Z");
+  const ids = [
+    ...Array.from(
+      { length: 11 },
+      (_, i) => "00000000-0000-0000-0000-" + String(i).padStart(12, "0"),
+    ),
+    one,
+  ];
+  const roll = (walletIds: string[], since: Date) =>
+    refreshWalletActivityHourly(client, {
+      walletIds,
+      since,
+      enteredLateHours: 24,
+    });
+  assert.deepEqual(await rollupWalletHours(ids, current, progress, roll), {
+    full: 12,
+    recent: 0,
+  });
+  const checkpoint = saved;
+  await assert.rejects(
+    rollupWalletHours(ids, current, progress, async () => {
+      throw Error("interrupt");
+    }),
+    /interrupt/,
+  );
+  assert.equal(saved, checkpoint);
+  await client.query(
+    "update pg_temp.wallet_activity_events set size_usd=7 where wallet_id=$1",
+    [one],
+  );
+  const covered = new Set<string>();
+  for (let n = 1; n <= 12; n++) {
+    // Repeated hourly cycles can share the same six-hour snapshot.
+    const time = new Date(current.getTime() + Math.floor(n / 6) * 6 * 3600_000);
+    const coverage = await rollupWalletHours(
+      ids,
+      time,
+      progress,
+      async (batch, since) => {
+        if (batch.length === 1) covered.add(batch[0]!);
+        else
+          assert.equal(
+            since.getTime(),
+            Math.floor(time.getTime() / 3600_000) * 3600_000 - 48 * 3600_000,
+          );
+        await roll(batch, since);
+      },
+    );
+    assert.deepEqual(coverage, { full: 1, recent: 11 });
+  }
+  assert.equal(covered.size, 12);
+  assert.equal(Number((await hour()).volume_usd), 14);
+  await client.query(
+    "update pg_temp.wallet_activity_events set size_usd=9 where wallet_id=$1",
+    [one],
+  );
+  const backfilled = await rollupWalletHours(
+    ids,
+    new Date("2026-11-21T03:00Z"),
+    progress,
+    roll,
+    new Set([one]),
+  );
+  assert.deepEqual(backfilled, { full: 2, recent: 10 });
+  assert.equal(Number((await hour()).volume_usd), 18);
+  const returned = await rollupWalletHours(
+    [...ids, "00000000-0000-0000-0000-000000000022"],
+    new Date("2026-11-21T03:00Z"),
+    progress,
+    roll,
+  );
+  assert.deepEqual(returned, { full: 2, recent: 11 });
+  for (const state of [null, "broken", checkpoint]) {
+    saved = state;
+    const repaired = await rollupWalletHours(
+      ids,
+      new Date("2026-11-24T11:00Z"),
+      progress,
+      roll,
+    );
+    assert.equal(repaired.full, 12);
+  }
   await tag();
   assert.deepEqual(await dormant(), [2, 3, 4, 5, 6]);
   console.log(
