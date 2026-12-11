@@ -1022,6 +1022,7 @@ async function upsertLongPositionsInTx(
     venue: Position["venue"];
     positionScope: PositionScope;
     positions: WalletTokenBalance[];
+    skipUnchangedFollowed?: boolean;
     protectRecentFlatsSec?: number;
   },
 ): Promise<number> {
@@ -1120,6 +1121,13 @@ async function upsertLongPositionsInTx(
           )
         )
       )
+      and (
+        not $11::boolean or positions.position_scope <> 'followed'
+        or positions.side is distinct from 'LONG'
+        or positions.size is distinct from excluded.size
+        or (excluded.average_price is not null and positions.average_price is distinct from excluded.average_price)
+        or (positions.asset_context is null and excluded.asset_context is not null)
+      )
     `,
     [
       inputs.userId,
@@ -1132,6 +1140,9 @@ async function upsertLongPositionsInTx(
       protectRecentFlatsSec,
       positionContracts,
       assetContexts,
+      inputs.skipUnchangedFollowed === true &&
+        inputs.positionScope === "followed" &&
+        inputs.venue === "polymarket",
     ],
   );
 
@@ -1240,6 +1251,21 @@ export type SyncWalletPositionsResult = {
   flattenedPositions: number;
 };
 
+async function readKnownPositionTokenIds(
+  pool: Pool,
+  venue: Position["venue"],
+  ids: string[],
+): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const { rows } = await pool.query<{ token_id: string }>(
+    `select token_id from unified_tokens where venue = $1 and token_id = any($2::text[])
+     union
+     select asset_id as token_id from polymarket_asset_bindings where $1 = 'polymarket' and asset_id = any($2::text[])`,
+    [venue, ids],
+  );
+  return new Set(rows.map((row) => row.token_id));
+}
+
 export async function syncWalletPositionsFromTokenBalances(
   pool: Pool,
   inputs: {
@@ -1254,6 +1280,11 @@ export async function syncWalletPositionsFromTokenBalances(
     /** Partial reads may upsert known balances, but cannot prove missing holdings. */
     flattenMissing?: boolean;
     flattenMissingTokenIds?: readonly string[];
+    /** From the current background pass, venue-scoped, not a balance cache. */
+    followedCatalog?: {
+      known: ReadonlySet<string>;
+      stage: (name: string) => void;
+    };
     /** Exact ledger namespace whose complete RPC read permits flattening. */
     positionContract?: string;
   },
@@ -1268,20 +1299,18 @@ export async function syncWalletPositionsFromTokenBalances(
     filteredTokenBalances.map((b) => b.tokenId),
   );
 
-  const { rows: knownRows } = await pool.query<{ token_id: string }>(
-    `
-      select token_id from unified_tokens where venue = $1 and token_id = any($2::text[])
-      union
-      select asset_id as token_id from polymarket_asset_bindings where $1 = 'polymarket' and asset_id = any($2::text[])
-    `,
-    [inputs.venue, heldTokenIds],
-  );
-
-  const knownSet = new Set(knownRows.map((row) => row.token_id));
+  const followed =
+    positionScope === "followed" && inputs.venue === "polymarket"
+      ? inputs.followedCatalog
+      : undefined;
+  const knownSet =
+    followed?.known ??
+    (await readKnownPositionTokenIds(pool, inputs.venue, heldTokenIds));
   const knownTokenBalances = sortTokenBalances(
     filteredTokenBalances.filter((b) => knownSet.has(b.tokenId)),
   );
 
+  followed?.stage("portfolio_lock");
   const result = await withPositionMutationLock(
     pool,
     { userId: inputs.userId, venue: inputs.venue },
@@ -1336,6 +1365,7 @@ export async function syncWalletPositionsFromTokenBalances(
             .map((scope) => scope.order_id),
         );
       }
+      followed?.stage("portfolio_upsert");
       const upsertedPositions = await upsertLongPositionsInTx(client, {
         userId: inputs.userId,
         walletAddress,
@@ -1345,25 +1375,32 @@ export async function syncWalletPositionsFromTokenBalances(
           (balance) => !projected.has(balance.tokenId),
         ),
         protectRecentFlatsSec: inputs.protectRecentFlatsSec,
+        skipUnchangedFollowed: Boolean(followed),
       });
 
+      followed?.stage("portfolio_flatten");
+      const heldSet = followed && observed ? new Set(heldTokenIds) : null;
+      const missingObserved = heldSet
+        ? observed?.filter((id) => !heldSet.has(id))
+        : undefined;
       const flattenedPositions =
-        inputs.flattenMissing === false
+        inputs.flattenMissing === false || missingObserved?.length === 0
           ? 0
           : await markMissingPositionsFlatInTx(client, {
               userId: inputs.userId,
               walletAddress,
               venue: inputs.venue,
               positionScope,
-              heldTokenIds,
-              observedTokenIds: observed?.filter(
-                (token) => !projected.has(token),
-              ),
+              heldTokenIds: missingObserved ? [] : heldTokenIds,
+              observedTokenIds:
+                missingObserved ??
+                observed?.filter((token) => !projected.has(token)),
               positionContract: inputs.positionContract,
               tokenIdLike: inputs.tokenIdLike,
               flattenGraceSec: inputs.flattenGraceSec,
             });
 
+      followed?.stage("portfolio_commit");
       return { upsertedPositions, flattenedPositions };
     },
   );

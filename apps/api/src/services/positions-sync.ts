@@ -1,6 +1,11 @@
 import { tx, type Pool } from "@hunch/infra";
 import { readFollowedInventoryPages } from "./followed-inventory-checkpoint.js";
 import {
+  createFollowedPositionCatalog,
+  readFollowedCatalog,
+  type FollowedPositionWork,
+} from "./followed-position-catalog.js";
+import {
   changedErc1155InventoryIds,
   fetchEvmBlockNumber,
   fetchEvmBlockHash,
@@ -1013,6 +1018,7 @@ export function createFollowedInventoryPass(
   return {
     values: new Map<string, bigint>(),
     pending: new Map<string, Promise<void>>(),
+    catalog: createFollowedPositionCatalog(),
     ledgers: new Map<string, Promise<PolymarketHoldingLedger[]>>(),
     checkpoint,
     finishedKeys: new Set<string>(),
@@ -1041,6 +1047,7 @@ async function followedHoldingLedgers(
     if (!page.length) continue;
     const work = loadPolymarketHoldingLedgers(db, page, {
       boundedTokenLookups: true,
+      projectedIds: pass.catalog.projected,
     }).catch((error) => {
       for (const id of page) pass.ledgers.delete(id);
       throw error;
@@ -1989,10 +1996,16 @@ async function syncPolymarketStoredPositionsFromPolygon(
     walletAddress: string;
     positionScope: PositionScope;
     prefetchedBalances?: PrefetchedPolymarketOwnerBalances | null;
+    followedWork?: FollowedPositionWork;
     backgroundRead?: FollowedDiscoveryRead;
   },
 ): Promise<PositionsSyncResult> {
   const totalStartedAt = Date.now();
+  const work =
+    inputs.positionScope === "followed" && inputs.backgroundRead
+      ? inputs.followedWork
+      : undefined;
+  work?.stage("expand_owners");
   let prefetched = inputs.prefetchedBalances ?? null;
   const expandStartedAt = Date.now();
   const ownerCandidates = await expandPolymarketWallets(pool, {
@@ -2022,6 +2035,7 @@ async function syncPolymarketStoredPositionsFromPolygon(
         })()
       : ownerCandidates;
   const dataApiStartedAt = Date.now();
+  work?.stage("inventory");
   const dataApiSnapshotsByOwner =
     prefetched == null
       ? await fetchPolymarketDataApiSnapshotsForOwners(
@@ -2115,9 +2129,19 @@ async function syncPolymarketStoredPositionsFromPolygon(
   }
 
   let backfillMs = 0;
+  let followedKnown: ReadonlySet<string> | undefined;
   if (allHeldTokens.size > 0) {
     const backfillStartedAt = Date.now();
-    await backfillPolymarketUnifiedTokens(pool, Array.from(allHeldTokens));
+    work?.stage("token_catalog");
+    if (work) {
+      followedKnown = await work.catalog.known(
+        allHeldTokens,
+        (ids) => readFollowedCatalog(pool, ids),
+        (page) => backfillPolymarketUnifiedTokens(pool, page),
+        work.stage,
+      );
+    } else
+      await backfillPolymarketUnifiedTokens(pool, Array.from(allHeldTokens));
     backfillMs = Date.now() - backfillStartedAt;
   }
 
@@ -2140,6 +2164,9 @@ async function syncPolymarketStoredPositionsFromPolygon(
           walletAddress: owner,
           venue: "polymarket",
           positionScope: inputs.positionScope,
+          followedCatalog: work
+            ? { known: followedKnown ?? new Set<string>(), stage: work.stage }
+            : undefined,
           tokenBalances: held.filter(
             (balance) =>
               positionStorageContract({ venue: "polymarket", ...balance }) ===
@@ -2945,6 +2972,7 @@ async function syncPolymarketPositionsFromPolygon(
     walletAddress: string;
     positionScope: PositionScope;
     prefetchedBalances?: PrefetchedPolymarketOwnerBalances | null;
+    followedWork?: FollowedPositionWork;
     backgroundRead?: FollowedDiscoveryRead;
   },
 ): Promise<PositionsSyncResult> {
@@ -3218,6 +3246,7 @@ export async function syncPositionsForUserWallet(
     prefetchedSolanaBalances?: SolanaTokenBalance[] | null;
     publicLimitlessRead?: ReturnType<typeof createFollowedLimitlessReader>;
     prefetchedPolymarketBalances?: PrefetchedPolymarketOwnerBalances | null;
+    followedWork?: FollowedPositionWork;
     backgroundRead?: FollowedDiscoveryRead;
   },
 ): Promise<PositionsSyncResult> {
@@ -3261,6 +3290,7 @@ export async function syncPositionsForUserWallet(
       walletAddress: inputs.walletAddress,
       positionScope,
       prefetchedBalances: inputs.prefetchedPolymarketBalances ?? null,
+      followedWork: inputs.followedWork,
       backgroundRead:
         positionScope === "followed" ? inputs.backgroundRead : undefined,
     });
