@@ -148,6 +148,7 @@ export type HolderResearchPublicationAuditV1 = {
 
 export type HolderResearchPublicationRejectionReason =
   | "research_only_side_exposure"
+  | "research_only_sports_lead"
   | "duplicate_delta"
   | "missing_baseline"
   | "missing_market_identity"

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { holderDiscovery } from "./holder-research-discovery.js";
+import { diverseFirst, holderDiscovery } from "./holder-research-discovery.js";
 import {
   specialistQualification,
   type SportsSpecialistProof,
@@ -286,8 +286,11 @@ export type HolderResearchPreviousNote = {
 };
 
 export type HolderResearchCandidate = {
+  /** Confirmed same share quantities versus this exact publication, not just unchanged dollar marks. */
+  unchangedPublicationQuantities?: boolean;
+  hasMaterialActivitySincePublication?: boolean;
   /** May compete for a Jev research slot only; not a publishable signal. */
-  researchOnly?: "fresh_small_side";
+  researchOnly?: "fresh_small_side" | "sports_lead";
   priorCheck?: Pick<
     HolderResearchCachedDecision,
     "checkedAt" | "status" | "editorialDuplicate" | "snapshot"
@@ -424,6 +427,7 @@ export type HolderResearchActionabilityBlocker =
   | "entry_price_below_publish_floor"
   | "publish_horizon_too_long"
   | "research_only_side_exposure"
+  | "research_only_sports_lead"
   | "publish_horizon_unknown"
   | "sports_outright_context_only";
 
@@ -627,6 +631,8 @@ export type HolderResearchDecisionSnapshot = {
 };
 
 export type HolderResearchCachedDecision = {
+  reviewedAsk?: number;
+  confirmedExactDuplicateOfNoteId?: string;
   editorialDuplicate?: boolean;
   version: 1;
   candidateKey: string;
@@ -649,6 +655,7 @@ export type HolderResearchDecisionCacheEvaluation = {
     | "cache_key_mismatch"
     | "decision_cache"
     | "editorial_cooldown"
+    | "confirmed_editorial_repeat"
     | "meaningful_delta"
     | "force_recheck"
     | "cooldown_expired"
@@ -2076,7 +2083,11 @@ export function evaluateHolderResearchPublishRiskGates(input: {
   const blockers: HolderResearchActionabilityBlocker[] = [];
   const price = estimatedHolderResearchActionPrice(input.candidate);
   if (input.candidate.researchOnly)
-    blockers.push("research_only_side_exposure");
+    blockers.push(
+      input.candidate.researchOnly === "sports_lead"
+        ? "research_only_sports_lead"
+        : "research_only_side_exposure",
+    );
   const quality = buildHolderResearchQualityAssessment(
     input.candidate,
     input.policy,
@@ -3244,6 +3255,16 @@ export function parseHolderResearchCachedDecision(
     return {
       version: 1,
       candidateKey: record.candidateKey,
+      reviewedAsk:
+        typeof record.reviewedAsk === "number" &&
+        record.reviewedAsk > 0 &&
+        record.reviewedAsk < 1
+          ? record.reviewedAsk
+          : undefined,
+      confirmedExactDuplicateOfNoteId:
+        typeof record.confirmedExactDuplicateOfNoteId === "string"
+          ? record.confirmedExactDuplicateOfNoteId
+          : undefined,
       editorialDuplicate: record.editorialDuplicate === true,
       status: record.status,
       model: record.model,
@@ -3291,6 +3312,8 @@ function holderResearchModelConfigSignature(
 }
 
 export function evaluateHolderResearchDecisionCache(input: {
+  /** Only the post-enrichment path can confirm the background lookup ran. */
+  checkedBackground?: boolean;
   candidate: HolderResearchCandidate;
   cachedDecision: HolderResearchCachedDecision | null;
   policy: HolderResearchPolicy;
@@ -3379,6 +3402,12 @@ export function evaluateHolderResearchDecisionCache(input: {
   const unchangedQuantities =
     cached.editorialDuplicate &&
     matchingObservedQuantities(cached.snapshot, snapshot, input.policy);
+  const currentAsk =
+    input.checkedBackground &&
+    cached.confirmedExactDuplicateOfNoteId &&
+    input.candidate.market.livePriceCheck?.fresh
+      ? holderResearchCurrentAsk(input.candidate, now)?.ask
+      : null;
   if (
     input.candidate.discovery?.freshSupport &&
     holderDiscovery(input.candidate, input.policy, cached.checkedAt)
@@ -3396,6 +3425,51 @@ export function evaluateHolderResearchDecisionCache(input: {
       (snapshot.publicComparisonPositions?.length ?? 0) > 0)
   )
     meaningfulDeltaReasons.push("quantity_comparison_changed_or_missing");
+  if (
+    cached.editorialDuplicate &&
+    input.checkedBackground &&
+    cached.status === "SKIP" &&
+    cached.snapshot.publicBaselineNoteId != null &&
+    cached.confirmedExactDuplicateOfNoteId ===
+      cached.snapshot.publicBaselineNoteId &&
+    cached.reviewedAsk != null &&
+    currentAsk != null &&
+    Math.abs(currentAsk - cached.reviewedAsk) <
+      input.policy.minMeaningfulOddsDelta - DECISION_DELTA_EPSILON &&
+    snapshot.publicBaselineNoteId === cached.snapshot.publicBaselineNoteId &&
+    input.candidate.publicationHistory?.status === "ok" &&
+    !input.candidate.comparisonPositionsUnavailable &&
+    unchangedQuantities &&
+    checkedAtMs != null &&
+    forceAtMs != null &&
+    now.getTime() >= checkedAtMs + 6 * 3_600_000 &&
+    now.getTime() < forceAtMs &&
+    snapshot.publicComparisonPositions?.every(
+      (p) =>
+        isRecentHolderResearchTimestamp(
+          p.observedAt,
+          input.policy.candidateLookbackHours,
+          now.getTime(),
+        ) && Date.parse(p.observedAt ?? "") >= checkedAtMs,
+    ) &&
+    meaningfulDeltaReasons.every(
+      (reason) =>
+        reason.startsWith("side_exposure_move:") ||
+        reason.startsWith("holder_position_move:"),
+    )
+  ) {
+    return {
+      action: "skip",
+      reason: "confirmed_editorial_repeat",
+      snapshot,
+      digest,
+      cachedDecision: cached,
+      cachedStatus: cached.status,
+      lastCheckedAt: cached.checkedAt,
+      nextEligibleAt: new Date(forceAtMs).toISOString(),
+      meaningfulDeltaReasons,
+    };
+  }
   if (
     cached.editorialDuplicate &&
     checkedAtMs != null &&
@@ -3575,6 +3649,7 @@ export function applyHolderResearchPreviousDecisionContext(
 }
 
 export function buildHolderResearchDecisionCacheRecord(input: {
+  confirmedExactDuplicateOfNoteId?: string;
   editorialDuplicate?: boolean;
   candidate: HolderResearchCandidate;
   output: Pick<HolderResearchAgentOutputV1, "rationale" | "status">;
@@ -3597,6 +3672,12 @@ export function buildHolderResearchDecisionCacheRecord(input: {
   return {
     version: 1,
     candidateKey: input.candidate.thesisKey,
+    confirmedExactDuplicateOfNoteId: input.confirmedExactDuplicateOfNoteId,
+    reviewedAsk:
+      input.confirmedExactDuplicateOfNoteId &&
+      input.candidate.market.livePriceCheck?.fresh
+        ? holderResearchCurrentAsk(input.candidate, now)?.ask
+        : undefined,
     editorialDuplicate: input.editorialDuplicate === true,
     status: input.output.status,
     model: input.model,
@@ -4090,7 +4171,16 @@ export function isUnchangedHolderResearchPublication(
 ): boolean {
   return (
     candidate.market.previousNote?.decisionSnapshot != null &&
-    candidate.meaningfulDeltaReasons.length === 0
+    !candidate.discovery?.freshSupport &&
+    !candidate.hasMaterialActivitySincePublication &&
+    candidate.meaningfulDeltaReasons.every(
+      (reason) =>
+        reason === "odds_move" ||
+        (candidate.unchangedPublicationQuantities === true &&
+          !candidate.discovery?.reduced &&
+          (reason.startsWith("side_exposure_move:") ||
+            reason.startsWith("holder_position_move:"))),
+    )
   );
 }
 
@@ -4113,7 +4203,7 @@ function compareHolderResearchCandidates(
 export function holderDiscoveryPriority(candidate: HolderResearchCandidate) {
   return (
     Number(candidate.discovery?.unseen24h === true) +
-    Number(candidate.discovery?.freshSupport === true)
+    2 * Number(candidate.discovery?.freshSupport === true)
   );
 }
 
@@ -4358,7 +4448,8 @@ export function selectHolderResearchCandidates(
     ),
     sorted.filter(isUnchangedHolderResearchPublication),
   ];
-  for (const phase of selectionPhases) {
+  for (const cohort of selectionPhases) {
+    const phase = diverseFirst(cohort, policy.selectionEventDiversityEnabled);
     for (const candidate of phase) {
       if (selected.length >= maxSelected) break;
       if (!isEligible(candidate)) continue;
@@ -5406,11 +5497,12 @@ export function applyHolderResearchCooldowns(
   return candidates.map((candidate) => {
     const previous = candidate.market.previousNote;
     if (!previous) return candidate;
+    const snapshot = buildHolderResearchDecisionSnapshot(candidate, policy);
     const meaningfulDeltaReasons = previous.decisionSnapshot
       ? researchUpdateDeltaReasons(
           diffHolderResearchDecisionSnapshots(
             previous.decisionSnapshot,
-            buildHolderResearchDecisionSnapshot(candidate),
+            snapshot,
             policy,
             previous.createdAt,
           ),
@@ -5420,6 +5512,21 @@ export function applyHolderResearchCooldowns(
       ...candidate,
       cooldownUntil: previous.cooldownUntil,
       meaningfulDeltaReasons,
+      unchangedPublicationQuantities:
+        previous.decisionSnapshot != null &&
+        matchingObservedQuantities(previous.decisionSnapshot, snapshot, policy),
+      hasMaterialActivitySincePublication: candidate.market.holders.some(
+        (h) => {
+          const activity = h.discoveryActivity;
+          return (
+            h.side === candidate.side &&
+            !!activity?.action &&
+            activity.usd != null &&
+            activity.usd >= policy.minMeaningfulHolderUsdDelta &&
+            Date.parse(activity.at ?? "") > Date.parse(previous.createdAt)
+          );
+        },
+      ),
     };
   });
 }
@@ -7442,6 +7549,8 @@ export function applyHolderResearchPublishQualityGate(input: {
     > = {
       research_only_side_exposure:
         "A fresh increase merits investigation, but the side exposure is below the publication floor.",
+      research_only_sports_lead:
+        "A newly observed sports position merits investigation, not publication without independent confirmation.",
       live_price_missing_side:
         "A side-specific executable entry price was unavailable, so this is context-only.",
       entry_price_below_publish_floor:
@@ -7619,7 +7728,9 @@ export async function persistHolderResearchNotes(
     if (candidate.researchOnly) {
       recordHolderResearchPublicationRejection(
         stats,
-        "research_only_side_exposure",
+        candidate.researchOnly === "sports_lead"
+          ? "research_only_sports_lead"
+          : "research_only_side_exposure",
         candidate,
       );
       continue;

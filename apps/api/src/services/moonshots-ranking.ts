@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import type { Base, Fact, Idea } from "./moonshots-domain.js";
 import { DAY, identity } from "./moonshots-domain.js";
 import {
+  candidateSurname,
   diverseEditorialOrder,
   leadKeys,
   priority,
+  sharedSurnames,
   storiesFor,
 } from "./moonshots-catalyst.js";
 
@@ -412,9 +414,19 @@ export function moonResearchPriority(
   const activity = new Set<string>();
   const trends = new Set<string>();
   const trendPairs = new Set<string>();
+  const titles = new Map<string, Set<string>>();
   for (const { card } of sides) {
-    if (flow.has(card.market.marketId + "/" + card.selection.side))
+    if (flow.has(card.market.marketId + "/" + card.selection.side)) {
       activity.add(identity(card));
+      if (!titles.has(card.market.eventId))
+        titles.set(card.market.eventId, new Set());
+    }
+  }
+  for (const { card } of sides) {
+    const siblings = titles.get(card.market.eventId);
+    if (!siblings) continue;
+    siblings.add(card.market.title);
+    siblings.add(card.selection.outcomeLabel);
   }
   for (const i of ideas) {
     const side = identity(i.card);
@@ -470,7 +482,131 @@ export function moonResearchPriority(
         trendPairs.add(b.digest);
       }
   }
-  return { activity, trends, trendPairs };
+  const ambiguous = new Map(
+    [...titles].map(([event, labels]) => [event, sharedSurnames([...labels])]),
+  );
+  return { activity, trends, trendPairs, ambiguous };
+}
+
+/** A wallet move identifies a side, not which news item explains it. This
+ * only schedules a fresh proposal; Jev still decides relevance and direction. */
+export function moonFlowFactAnchor(
+  i: Pick<Idea, "card" | "facts">,
+  ambiguous?: ReadonlySet<string>,
+) {
+  const { eventTitle, title, resolutionCondition } = i.card.market;
+  const fact = i.facts[0];
+  if (!fact || i.facts.length !== 1) return false;
+  const passages = [fact.headline, fact.summary].flatMap((text) =>
+    Array.from(sentences.segment(text), (p) => p.segment),
+  );
+  const parts = passages.map(tokens);
+  const family = new Set(tokens(eventTitle));
+  const label = i.card.selection.outcomeLabel;
+  const selected = identityWords(label).length ? label : title;
+  const specific = identityWords(selected).filter(
+    (t) => selected === label || !family.has(t.word),
+  );
+  // A number, month or unit isn't a named alternative. When the label really
+  // names one, keep the full identity (including suffixes and all-caps names).
+  if (
+    specific.length &&
+    !/^\s*[↑↓$€£\d]/u.test(selected) &&
+    !rawTokens(selected).some(quantity)
+  ) {
+    const name = specific.map((t) => t.word);
+    const person = /\b(?:person|individual|who)\b/i.test(
+      resolutionCondition.slice(0, 1000),
+    );
+    const surname = person ? candidateSurname(selected) : undefined;
+    const acronyms = new Set(
+      rawTokens(eventTitle).filter((w) => /^\p{Lu}{2,}$/u.test(w)),
+    );
+    return parts.some((part, pos) => {
+      if (
+        part.some(
+          (w, j) =>
+            w === name[0] &&
+            name.every((n, k) => part[j + k] === n) &&
+            !(
+              surname && /^(?:jr|sr|ii|iii)$/.test(part[j + name.length] ?? "")
+            ),
+        )
+      )
+        return true;
+      if (
+        !surname ||
+        ambiguous?.has(surname) ||
+        !part.includes(surname) ||
+        !part.some((term) => family.has(term) && !quantity(term))
+      )
+        return false;
+      const raw = rawTokens(passages[pos]);
+      return raw.some(
+        (w, j) =>
+          w.toLowerCase() === surname &&
+          !/^(?:jr|sr|ii|iii)$/i.test(raw[j + 1] ?? "") &&
+          // Don't read JANE KRESS as shorthand for Colette Kress. An
+          // acronym from the question itself (e.g. CEO Kress) is context.
+          (!/^\p{Lu}/u.test(raw[j - 1] ?? "") || acronyms.has(raw[j - 1])),
+      );
+    });
+  }
+  // Require both named counterparts, not just Russia in an article about
+  // Ukraine. Keep unrelated items in roundups from supplying the two parties.
+  const pair =
+    /(\p{Lu}[\p{L}\p{N}]+(?: +\p{Lu}[\p{L}\p{N}]+)*)(?:\s+(?:x|vs\.?|versus)\s+|[-–])(\p{Lu}[\p{L}\p{N}]+(?: +\p{Lu}[\p{L}\p{N}]+)*)/u.exec(
+      eventTitle,
+    );
+  if (pair)
+    return parts.some((part) =>
+      [pair[1], pair[2]].every((p) => tokens(p).every((w) => part.includes(w))),
+    );
+
+  const subject = identityWords(eventTitle).filter(
+    (t) => !/^(?:hit|rise|fall|out|win)$/.test(t.word),
+  );
+  // For dates / binary claims require topical overlap. Handle the ordinary
+  // noun/adjective spelling change (Israel/Israeli, Iran/Iranian).
+  const has = (terms: ReadonlySet<string>, word: string) =>
+    terms.has(word) ||
+    ["ian", "i", "n"].some(
+      (suffix) =>
+        word.length >= 4 + suffix.length &&
+        word.endsWith(suffix) &&
+        terms.has(word.slice(0, -suffix.length)),
+    );
+  const names = subject.filter((t) => t.strength > 0);
+  if (
+    ruleDates(selected).length ||
+    !rawTokens(selected).some((w) => quantity(w) && !/^20\d\d$/.test(w))
+  )
+    return parts.some((part) => {
+      const terms = new Set(part);
+      const matched = new Set(
+        subject.filter((t) => has(terms, t.word)).map((t) => t.word),
+      );
+      return (
+        (matched.size >= 2 || (subject.length === 1 && matched.size === 1)) &&
+        (!names.length || names.some((t) => has(terms, t.word)))
+      );
+    });
+  // A price band needs the instrument, not the exact target price. Accept
+  // ticker aliases only when the rule explicitly binds them to the subject.
+  const terms = new Set(parts.flat());
+  for (const [, asset, ticker] of resolutionCondition
+    .slice(0, 1600)
+    .matchAll(/(\p{L}+)\s+\(([A-Z][A-Z0-9]{1,9})(?:\/[A-Z0-9]+)?\)/gu))
+    if (family.has(asset.toLowerCase()) && terms.has(ticker.toLowerCase()))
+      return true;
+  const strongest = Math.max(0, ...names.map((t) => t.strength));
+  if (strongest)
+    return names.some((t) => t.strength === strongest && has(terms, t.word));
+  return rawTokens(eventTitle).some(
+    (raw) =>
+      /^\p{Lu}{2,}$/u.test(raw) &&
+      subject.some((t) => t.word === raw.toLowerCase() && has(terms, t.word)),
+  );
 }
 
 // Apply only while ordering fresh proposals. Never persist a score bump
@@ -480,7 +616,11 @@ export function moonResearchBonus(
   signals: ReturnType<typeof moonResearchPriority>,
 ) {
   return (
-    Number(signals.activity.has(identity(i.card))) * 0.03 +
+    Number(
+      signals.activity.has(identity(i.card)) &&
+        moonFlowFactAnchor(i, signals.ambiguous.get(i.card.market.eventId)),
+    ) *
+      0.03 +
     Number(signals.trendPairs.has(i.digest)) * 0.04
   );
 }

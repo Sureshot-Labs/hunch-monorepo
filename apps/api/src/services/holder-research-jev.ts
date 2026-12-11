@@ -11,6 +11,7 @@ import {
   type HolderResearchCandidate,
 } from "./holder-research.js";
 import type { HolderResearchPolicy } from "./runtime-policies.js";
+import { diverseFirst } from "./holder-research-discovery.js";
 
 export const HOLDER_RESEARCH_JEV_MODEL = DEFAULT_JEV_MODEL;
 export const HOLDER_RESEARCH_JEV_CALL_RESERVE_USD = 0.01;
@@ -133,6 +134,8 @@ export function selectHolderResearchJevShortlist(input: {
   baseline: readonly HolderResearchCandidate[];
   policy: HolderResearchPolicy;
   now?: Date;
+  /** Look ahead past cached entries before charging an event a ballot slot. */
+  lookahead?: boolean;
 }): HolderResearchCandidate[] {
   const nowMs = (input.now ?? new Date()).getTime();
   const usedMarkets = new Set(
@@ -141,14 +144,6 @@ export function selectHolderResearchJevShortlist(input: {
   const sideKey = (c: HolderResearchCandidate) =>
     c.market.marketId + ":" + c.side;
   const usedSides = new Set(input.baseline.map(sideKey));
-  const eventCounts = new Map<string, number>();
-  for (const item of input.baseline) {
-    if (!item.market.eventId) continue;
-    eventCounts.set(
-      item.market.eventId,
-      (eventCounts.get(item.market.eventId) ?? 0) + 1,
-    );
-  }
   const shortlist: HolderResearchCandidate[] = [];
   const sorted = [...input.candidates].sort(
     (left, right) =>
@@ -159,8 +154,7 @@ export function selectHolderResearchJevShortlist(input: {
       right.score - left.score ||
       left.key.localeCompare(right.key),
   );
-  for (const candidate of sorted) {
-    if (shortlist.length >= input.policy.maxCandidatesPerRun * 4) break;
+  for (let candidate of sorted) {
     if (!candidate.side || candidate.direction === "mixed") continue;
     if (candidate.score < input.policy.minScore) continue;
     if (
@@ -174,35 +168,89 @@ export function selectHolderResearchJevShortlist(input: {
     ) {
       continue;
     }
-    const blockers = buildHolderResearchCandidateActionability(
+    const action = buildHolderResearchCandidateActionability(
       candidate,
       input.policy,
-    ).likelyFinalGateBlockers;
-    if (
-      !blockers.length ||
-      blockers.some(
+    );
+    const blockers = action.likelyFinalGateBlockers;
+    const sportsLead =
+      input.policy.preTriageActionabilityEnabled &&
+      !candidate.researchOnly &&
+      action.hoursToClose != null &&
+      action.hoursToClose > 0 &&
+      candidate.bucket === "sharp_side" &&
+      !!candidate.discovery &&
+      (candidate.discovery.freshSupport || candidate.discovery.unseen24h) &&
+      candidate.market.sides[candidate.side].sharpHolders > 0 &&
+      blockers.includes("single_game_sports_cluster_required") &&
+      blockers.every(
         (b) =>
-          b !== "publish_horizon_too_long" &&
-          !(candidate.researchOnly && b === "research_only_side_exposure"),
-      )
-    ) {
-      continue;
-    }
-    const eventId = candidate.market.eventId;
+          b === "single_game_sports_cluster_required" ||
+          b === "single_game_sports_weak_single",
+      );
+    if (sportsLead) candidate = { ...candidate, researchOnly: "sports_lead" };
     if (
-      eventId &&
-      input.policy.selectionEventDiversityEnabled &&
-      (eventCounts.get(eventId) ?? 0) >=
-        input.policy.selectionEventSoftCapPerEvent
+      !sportsLead &&
+      (!blockers.length ||
+        blockers.some(
+          (b) =>
+            b !== "publish_horizon_too_long" &&
+            !(candidate.researchOnly && b === "research_only_side_exposure"),
+        ))
     ) {
       continue;
     }
     shortlist.push(candidate);
     usedSides.add(sideKey(candidate));
     if (!candidate.researchOnly) usedMarkets.add(candidate.market.marketId);
-    if (eventId) eventCounts.set(eventId, (eventCounts.get(eventId) ?? 0) + 1);
   }
-  return shortlist;
+  const limit = input.policy.maxCandidatesPerRun * 4;
+  const ballots = capHolderResearchJevEvents(
+    shortlist,
+    input.baseline,
+    input.policy,
+    input.lookahead,
+  );
+  return ballots.slice(0, limit);
+}
+
+// Cached candidates must not consume event slots ahead of an eligible sibling.
+export function capHolderResearchJevEvents(
+  candidates: HolderResearchCandidate[],
+  baseline: readonly HolderResearchCandidate[],
+  policy: HolderResearchPolicy,
+  lookahead = false,
+) {
+  if (!policy.selectionEventDiversityEnabled) return candidates;
+  const counts = new Map<string, number>();
+  const count = (id: string) => counts.set(id, (counts.get(id) ?? 0) + 1);
+  for (const c of baseline) if (c.market.eventId) count(c.market.eventId);
+  // An irrevocably full baseline event cannot be revived by filtering its siblings.
+  candidates = candidates.filter(
+    (c) =>
+      !c.market.eventId ||
+      (counts.get(c.market.eventId) ?? 0) <
+        policy.selectionEventSoftCapPerEvent,
+  );
+  const prioritized = [
+    ...diverseFirst(
+      candidates.filter((c) => !isUnchangedHolderResearchPublication(c)),
+      true,
+    ),
+    ...diverseFirst(
+      candidates.filter((c) => isUnchangedHolderResearchPublication(c)),
+      true,
+    ),
+  ];
+  if (lookahead) return prioritized;
+  return prioritized.filter((c) => {
+    const id = c.market.eventId;
+    if (!id) return true;
+    if ((counts.get(id) ?? 0) >= policy.selectionEventSoftCapPerEvent)
+      return false;
+    count(id);
+    return true;
+  });
 }
 
 function parseChoice(payload: unknown, labels: string[]): string | null {
