@@ -25,7 +25,9 @@ import type {
   PreparationPurpose,
 } from "../funding/domain/types.js";
 import { parseMoneyJson } from "../funding/domain/money-json.js";
+import { sameAsset } from "../funding/domain/asset-identity.js";
 import { needsManualSellApprovalRecovery } from "../funding/preparation/approval-receipt.js";
+import { expiredLimitlessBuyConnectSigner } from "../funding/preparation/limitless-buy-reconnect.js";
 import { replaceableLimitlessSellApproval } from "../funding/preparation/limitless-sell-approval-replacement.js";
 import type { PreparationResult } from "../funding/domain/contracts.js";
 import { FundingPlannerError } from "../funding/planner/money.js";
@@ -448,6 +450,70 @@ function needsLegacyIosBuyCompatibility(request: FastifyRequest): boolean {
   );
 }
 
+function legacyIosBuyLiquidity(
+  request: FundingDiscoveryRequest,
+  liquidity: IntentLiquidityProjection,
+): IntentLiquidityProjection {
+  if (
+    liquidity.venueId === "limitless" &&
+    liquidity.suggestedMarketBuy &&
+    liquidity.suggestedMarketBuy.amountUsdCents < 100
+  )
+    return { ...liquidity, suggestedMarketBuy: undefined };
+
+  // Build 89 recognizes a short route only when minimum_output_not_met is
+  // the sole source reason. A fee warning is advisory, never a blocker.
+  // Keep the planner snapshot, fees and all executable options unchanged.
+  const now = Date.now();
+  if (
+    request.purpose !== "trade_shortfall" ||
+    request.consumerIntent?.side !== "BUY" ||
+    request.consumerIntent.venueId !== "polymarket" ||
+    liquidity.venueId !== "polymarket" ||
+    liquidity.mode !== "unavailable" ||
+    liquidity.freshness !== "fresh" ||
+    liquidity.completeness !== "complete" ||
+    liquidity.errors.length ||
+    !(Date.parse(liquidity.expiresAt) > now) ||
+    !liquidity.reasonCodes.includes("insufficient_liquidity") ||
+    !liquidity.reasonCodes.includes("provider_quote_rejected") ||
+    liquidity.reasonCodes.some(
+      (code) =>
+        ![
+          "insufficient_liquidity",
+          "provider_quote_rejected",
+          "destination_setup_required",
+        ].includes(code),
+    ) ||
+    !liquidity.sourceOptions.length ||
+    !liquidity.sourceOptions.every((option) => {
+      const minimum = option.minimumDestination;
+      return (
+        !option.selectable &&
+        option.reasonCodes.includes("minimum_output_not_met") &&
+        option.reasonCodes.every(
+          (code) =>
+            code === "minimum_output_not_met" ||
+            code === "funding_cost_warning",
+        ) &&
+        Date.parse(option.expiresAt) > now &&
+        minimum &&
+        sameAsset(minimum.asset, liquidity.collateralAsset) &&
+        BigInt(minimum.raw) > 0n &&
+        BigInt(minimum.raw) < BigInt(liquidity.shortfallRaw)
+      );
+    })
+  )
+    return liquidity;
+  return {
+    ...liquidity,
+    sourceOptions: liquidity.sourceOptions.map((option) => ({
+      ...option,
+      reasonCodes: ["minimum_output_not_met"],
+    })),
+  };
+}
+
 class UnsupportedSafeBuy extends PreparationContractError {
   constructor() {
     super(
@@ -468,6 +534,21 @@ function validateLegacyIosBuy(actions: readonly NormalizedAction[]) {
   ) {
     throw new UnsupportedSafeBuy();
   }
+}
+
+// A same-amount review restores its saved run before it can call prepare.
+// Only its grant window has expired: the historical dispatch is still
+// ambiguous. This read never authorizes or replaces anything. A new prepare
+// must still prove the missing delegation and recheck all wallet evidence.
+function readPreparationRun(
+  request: FastifyRequest,
+  run: FundingPreparationRun,
+) {
+  const view = publicPreparationRun(run);
+  return needsLegacyIosBuyCompatibility(request) &&
+    expiredLimitlessBuyConnectSigner(run)
+    ? { ...view, status: "expired" as const, journalStatus: run.status }
+    : view;
 }
 
 function publicPreparationRun(run: FundingPreparationRun) {
@@ -1528,7 +1609,7 @@ export function registerFundingRoutes(
           return reply.send(
             fundingPreparationRunResponseSchema.parse({
               ok: true,
-              ...publicPreparationRun(run),
+              ...readPreparationRun(request, run),
             }),
           );
         },
@@ -1616,7 +1697,7 @@ export function registerFundingRoutes(
           return reply.send(
             fundingPreparationRunResponseSchema.parse({
               ok: true,
-              ...publicPreparationRun(run),
+              ...readPreparationRun(request, run),
             }),
           );
         },
@@ -1681,18 +1762,11 @@ export function registerFundingRoutes(
         },
         async (userId) => {
           const liquidity = await dependencies.liquidity(userId, request.body);
-          // Hints are optional editing advice. Never mutate the shared projection
-          // or change the venue's actual minimum, capacity or fee checks.
-          const omitHint =
-            liquidity.venueId === "limitless" &&
-            liquidity.suggestedMarketBuy &&
-            liquidity.suggestedMarketBuy.amountUsdCents < 100 &&
-            needsLegacyIosBuyCompatibility(request);
           return reply.send(
             fundingLiquidityResponseSchema.parse({
               ok: true,
-              liquidity: omitHint
-                ? { ...liquidity, suggestedMarketBuy: undefined }
+              liquidity: needsLegacyIosBuyCompatibility(request)
+                ? legacyIosBuyLiquidity(request.body, liquidity)
                 : liquidity,
             }),
           );

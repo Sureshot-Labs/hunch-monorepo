@@ -4,6 +4,7 @@ import {
   parsePolymarketMarketAssets,
 } from "@hunch/shared";
 import { isRecord } from "../../lib/type-guards.js";
+import { confirmedMissingLimitlessDelegation } from "../../services/limitless-auth.js";
 import { AuthService } from "../../auth.js";
 import {
   needsManualSellApprovalRecovery,
@@ -513,6 +514,7 @@ export class FundingPlanningRuntime {
       expiresAt: new Date(Date.now() + PREPARATION_RUN_TTL_MS),
       admissionProtocolVersion: request.admissionProtocolVersion,
       replaceApprovalRunId: request.replaceApprovalRunId,
+      verifyMissingLimitlessDelegation: confirmedMissingLimitlessDelegation,
       verifyCurrentLimitlessSellOperatorApproval: async (run) => {
         const targets = pendingLimitlessSellApprovalTargets(run);
         if (!targets) return false;

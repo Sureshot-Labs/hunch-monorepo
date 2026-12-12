@@ -19,6 +19,7 @@ import {
   extractLimitlessPartnerAccountProfile,
   extractLimitlessPartnerAccountProfiles,
   buildLimitlessWalletRequestAuthInputs,
+  confirmedMissingLimitlessDelegation,
   isLimitlessAuthUnavailable,
   loadLimitlessProfileForWallet,
   verifyLimitlessAuthContext,
@@ -315,6 +316,38 @@ test("private wallet requests cannot use an absent or another wallet's profile",
     ),
     { auth: "partner_hmac", headers: { "x-on-behalf-of": "17" } },
   );
+});
+
+test("BUY reconnect requires positive evidence of an empty partner lookup", async () => {
+  for (const [payload, status, absent] of [
+    [[], 200, true],
+    [{ data: [] }, 200, true],
+    [{ accounts: [], totalCount: 0, nextCursor: null }, 200, true],
+    [{ data: [], totalCount: 1 }, 200, false],
+    [{ data: [], nextCursor: "more" }, 200, false],
+    [{ data: [], error: "busy" }, 200, false],
+    [{ data: [{ id: 17, account: delegatedWallet }] }, 200, false],
+    [{ data: [{ id: 18, account: otherDelegatedWallet }] }, 200, false],
+    [{ data: [{}] }, 200, false],
+    [{}, 200, false],
+    [{ data: [] }, 503, false],
+  ] as const) {
+    await withPartnerLookup(payload, status, async () => {
+      assert.equal(
+        await confirmedMissingLimitlessDelegation(delegatedWallet),
+        absent,
+      );
+    });
+  }
+  await withPartnerLookup({}, 200, async () => {
+    globalThis.fetch = async () => {
+      throw new Error("offline");
+    };
+    assert.equal(
+      await confirmedMissingLimitlessDelegation(delegatedWallet),
+      false,
+    );
+  });
 });
 
 test("an expired stored delegation requires reconnect after a complete empty lookup", async () => {

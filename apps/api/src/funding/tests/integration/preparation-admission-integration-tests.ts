@@ -258,6 +258,171 @@ try {
     );
   });
 
+  const connectPlan = async (id: string) => {
+    const wallet = stableWalletOpaqueId({
+      walletType: "ethereum",
+      networkId: "evm:8453",
+      address: signer,
+    });
+    return {
+      controllerWalletRef: controllerId,
+      actions: [
+        {
+          kind: "signature" as const,
+          actionId: `connect_${id}`,
+          networkId: "evm:8453",
+          signerWalletId: wallet,
+          payloadKind: "personal_message" as const,
+          payload: {
+            message: "Challenge " + id,
+            authorizationRequest: {
+              id: "limitless-connect",
+              input: {
+                body: { method: "personal_sign", address: signer },
+              },
+            },
+          },
+        },
+        { ...action(id), senderWalletId: wallet },
+        { ...action(id + "_fee"), senderWalletId: wallet },
+      ],
+    };
+  };
+  async function connectFixture() {
+    const scope = {
+      ...request(),
+      marketContextId: "limitless:485962",
+      controllerWalletRef: controllerId,
+      limitlessMarketBuyRaw: "1770000",
+    };
+    const run = await prepare(scope, 1, future(), connectPlan);
+    const key = randomUUID();
+    await admit(run, key, "privy_authorization");
+    const report = () =>
+      reportFundingPreparationAction(db, {
+        userId,
+        runId: run.runId,
+        actionId: first(run).actionId,
+        report: {
+          outcome: "ambiguous",
+          transactionReference: null,
+          networkFeeRaw: null,
+          admissionKey: key,
+        },
+      });
+    const updated = {
+      ...scope,
+      limitlessMarketBuyRaw: "2810000",
+      expectedInspectionRevision: "inspection_" + randomUUID(),
+    };
+    const retry = (
+      verify: (address: string) => Promise<boolean>,
+      materialize = connectPlan,
+      next = updated,
+    ) =>
+      createOrReplayFundingPreparationRun(db, {
+        userId,
+        request: next,
+        expiresAt: future(),
+        admissionProtocolVersion: 1,
+        verifyMissingLimitlessDelegation: verify,
+        materialize,
+      });
+    return { scope, run, report, retry, updated };
+  }
+
+  await test("MAR43/49: two reviews after expired connect produce one new challenge without reopening the old approvals", async () => {
+    const { scope, run, report, retry, updated } = await connectFixture();
+    await report();
+    await expire(run);
+    let lookups = 0;
+    const missing = async (address: string) => {
+      assert.equal(address, signer);
+      lookups++;
+      return true;
+    };
+    const [a, b] = await Promise.all([retry(missing), retry(missing)]);
+    assert.equal(a.runId, b.runId);
+    assert.notEqual(a.runId, run.runId);
+    assert.equal(lookups, 1);
+    assert.equal(await journalCount(scope), 2);
+    assert.equal(
+      a.request.limitlessMarketBuyRaw,
+      updated.limitlessMarketBuyRaw,
+    );
+    assert.equal(a.inspectionRevision, updated.expectedInspectionRevision);
+    assert.ok(
+      a.actions.every(
+        (row) =>
+          row.state === "action_required" && !row.broadcastMayHaveOccurred,
+      ),
+    );
+    assert.deepEqual(a.request.executionJournal?.admissions, {});
+    const old = await read(run);
+    assert.equal(old.request.retiredForApprovalReplacement, true);
+    assert.equal(first(old).state, "ambiguous");
+    assert.equal((await admit(old)).admitted, false);
+    assert.equal((await admit(a)).admitted, true);
+    assert.equal((await admit(b)).admitted, false);
+  });
+
+  await test("BUY reconnect fails closed for in-flight, unverified, changed-controller and mixed grants", async () => {
+    const { scope, run, report, retry, updated } = await connectFixture();
+    const unexpected = async (): Promise<boolean> => {
+      throw new Error("unexpected lookup");
+    };
+    await report();
+    assert.equal((await retry(unexpected)).runId, run.runId);
+    await expire(run);
+    assert.equal(
+      (
+        await retry(unexpected, connectPlan, {
+          ...updated,
+          controllerWalletRef: randomUUID(),
+        })
+      ).runId,
+      run.runId,
+    );
+    assert.equal((await retry(async () => false)).runId, run.runId);
+    await assert.rejects(
+      retry(
+        async () => true,
+        async (id) => {
+          const plan = await connectPlan(id);
+          return {
+            ...plan,
+            actions: plan.actions.filter((item) => item.kind !== "signature"),
+          };
+        },
+      ),
+      /connection changed/,
+    );
+    assert.equal(await journalCount(scope), 1);
+    assert.equal(
+      (await read(run)).request.retiredForApprovalReplacement,
+      undefined,
+    );
+    const active = await connectFixture();
+    await expire(active.run);
+    assert.equal((await active.retry(unexpected)).runId, active.run.runId);
+    const mixed = await connectFixture();
+    await mixed.report();
+    const approval = mixed.run.actions[1];
+    assert.ok(approval);
+    await admitFundingPreparationAction(db, {
+      userId,
+      runId: mixed.run.runId,
+      actionId: approval.actionId,
+      requestKey: randomUUID(),
+      inspectionRevision: mixed.run.inspectionRevision,
+      controllerWalletRef: controllerId,
+      executionMode: "privy_authorization",
+      signer,
+    });
+    await expire(mixed.run);
+    assert.equal((await mixed.retry(unexpected)).runId, mixed.run.runId);
+  });
+
   await test("changing a Limitless Buy amount cannot replace a dispatched fee approval", async () => {
     const scope = {
       ...request(),

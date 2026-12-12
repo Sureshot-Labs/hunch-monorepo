@@ -36,6 +36,7 @@ import { polymarketOrderSubmitLogger } from "../../../routes/polymarket-private.
 import { TradingServiceError } from "../../../services/trading-errors.js";
 import { buildFundingExecutionPreflight } from "../../execution/operation-execution-preflight.js";
 import { canonicalJsonHash } from "../../persistence/canonical.js";
+import { stableWalletOpaqueId } from "../../../account-value/canonical.js";
 import { SafeFundingSubmissionUnknownError } from "../../execution/safe-funding-submission.js";
 import type { FundingPreparationRun } from "../../persistence/funding-preparation-run-repository.js";
 import { resolveLimitlessPositionContract } from "../../../services/limitless-protocol-config.js";
@@ -1880,6 +1881,101 @@ await test("Limitless Max does not suggest a sub-dollar order to incompatible iO
   }
 });
 
+await test("MAR52: an unaffordable quote plus fee warning still offers Add funds on iOS 89", async () => {
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const [baseOption] = liquidityWithQuoteAmountBinding().sourceOptions;
+  assert.ok(baseOption);
+  const source = {
+    ...baseOption,
+    selectable: false,
+    recommended: false,
+    experienceMode: "unavailable" as const,
+    minimumDestination: { asset: ASSET, raw: "649" },
+    expectedDestination: { asset: ASSET, raw: "655" },
+    expiresAt,
+    reasonCodes: ["funding_cost_warning", "minimum_output_not_met"] as const,
+  };
+  const initial: IntentLiquidityProjection = {
+    ...liquidity(),
+    marketContextId: CONSUMER_INTENT.marketContextId,
+    mode: "unavailable",
+    requestedCollateralRaw: "1010000",
+    availableNowRaw: "4306",
+    shortfallRaw: "1005694",
+    reasonCodes: ["provider_quote_rejected", "insufficient_liquidity"],
+    expiresAt,
+    sourceOptions: [source],
+  };
+  let projection = initial;
+  const app = await buildApp({ liquidity: async () => projection });
+  const read = async (agent: string) => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/funding/liquidity",
+      headers: { "user-agent": agent },
+      payload: {
+        purpose: "trade_shortfall",
+        marketContextId: initial.marketContextId,
+        marketBuyAmountUsdCents: 100,
+        marketBuySlippageBps: 100,
+        requestedDestinationAmount: { asset: ASSET, raw: "1010000" },
+        confirmedSourceAmount: null,
+        consumerIntent: {
+          venueId: "polymarket",
+          marketId: CONSUMER_INTENT.marketId,
+          marketContextId: initial.marketContextId,
+          side: "BUY",
+          spend: { asset: ASSET, raw: "1010000" },
+        },
+        destinationOptionId: initial.destinationOptionId,
+        withdrawalRecipientId: null,
+        venueBindingOptionId: initial.venueBindingOptionId,
+        maxFeeUsd: null,
+        maxSlippageBps: null,
+        deadline: null,
+      },
+    });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().liquidity;
+  };
+  try {
+    assert.deepEqual(await read(iosAgent(89)), {
+      ...initial,
+      sourceOptions: [{ ...source, reasonCodes: ["minimum_output_not_met"] }],
+    });
+    assert.deepEqual(await read("Mozilla/5.0"), initial);
+    assert.deepEqual(await read(iosAgent(90)), initial);
+    for (const change of [
+      { completeness: "partial" },
+      { freshness: "stale" },
+      { reasonCodes: [...initial.reasonCodes, "rpc_unavailable"] },
+      { sourceOptions: [{ ...source, expiresAt: NOW.toISOString() }] },
+      { sourceOptions: [{ ...source, selectable: true }] },
+      {
+        sourceOptions: [
+          {
+            ...source,
+            minimumDestination: { asset: ASSET, raw: initial.shortfallRaw },
+          },
+        ],
+      },
+      {
+        sourceOptions: [
+          {
+            ...source,
+            reasonCodes: [...source.reasonCodes, "fee_limit_exceeded"],
+          },
+        ],
+      },
+    ] satisfies Partial<IntentLiquidityProjection>[]) {
+      projection = { ...initial, ...change };
+      assert.deepEqual(await read(iosAgent(89)), projection);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
 await test("trade shortfall liquidity forwards the selected controller wallet", async () => {
   const controllerWalletRef = "20000000-0000-4000-8000-000000000002";
   let observedControllerWalletRef: string | null | undefined;
@@ -2192,6 +2288,116 @@ await test("admission protocol hides execution payload and private journal from 
         /executionJournal|keyHash|senderWalletId/,
       );
     }
+  } finally {
+    await app.close();
+  }
+});
+
+await test("same-amount iOS review can leave an expired connect journal without rewriting dispatch evidence", async () => {
+  const base = preparationRun();
+  const signer = "0x1111111111111111111111111111111111111111";
+  const [attempt] = base.actions;
+  assert.ok(attempt);
+  const connect: FundingPreparationRun = {
+    ...base,
+    status: "ambiguous",
+    request: {
+      ...base.request,
+      purpose: "buy",
+      marketContextId: "limitless:485962",
+      limitlessMarketBuyRaw: "1770000",
+      executionJournal: {
+        version: 1,
+        admissions: {
+          [attempt.actionId]: {
+            id: "local",
+            keyHash: "private",
+            delivery: "client",
+            phase: "reported",
+            signer,
+            createdAt: NOW.toISOString(),
+          },
+        },
+      },
+    },
+    actions: [
+      {
+        ...attempt,
+        state: "ambiguous",
+        broadcastMayHaveOccurred: true,
+        reportedAt: NOW,
+        report: { outcome: "ambiguous" },
+        action: {
+          kind: "signature",
+          actionId: attempt.actionId,
+          networkId: "evm:8453",
+          signerWalletId: stableWalletOpaqueId({
+            walletType: "ethereum",
+            networkId: "evm:8453",
+            address: signer,
+          }),
+          payloadKind: "personal_message",
+          payload: {
+            authorizationRequest: {
+              id: "limitless-connect",
+              input: { body: { method: "personal_sign", address: signer } },
+            },
+          },
+        },
+      },
+    ],
+  };
+  let served = connect;
+  const app = await buildApp({
+    preparationRun: async () => served,
+    reconcilePreparationRun: async () => served,
+    prepare: async () => {
+      throw new Error("read must not prepare a new run");
+    },
+  });
+  const read = async (reconcile: boolean, agent = iosAgent(89)) => {
+    const url = "/funding/preparation/runs/" + base.runId;
+    const result = await app.inject({
+      method: reconcile ? "POST" : "GET",
+      url: reconcile ? url + "/reconcile" : url,
+      headers: { "user-agent": agent },
+      ...(reconcile ? { payload: {} } : {}),
+    });
+    assert.equal(result.statusCode, 200, result.body);
+    return result.json();
+  };
+  try {
+    for (const retired of [false, true]) {
+      served = {
+        ...connect,
+        request: {
+          ...connect.request,
+          retiredForApprovalReplacement: retired ? true : undefined,
+        },
+      };
+      for (const reconcile of [false, true]) {
+        const view = await read(reconcile);
+        assert.equal(view.status, "expired");
+        assert.equal(view.journalStatus, "ambiguous");
+        assert.equal(view.actionAttempts[0].state, "ambiguous");
+        assert.equal(view.actionAttempts[0].broadcastMayHaveOccurred, true);
+        assert.equal(view.actionAttempts[0].nonDispatchProven, undefined);
+        assert.deepEqual(view.actions, []);
+        assert.equal(
+          (await read(reconcile, "Mozilla/5.0")).status,
+          "ambiguous",
+        );
+      }
+    }
+    served = { ...connect, expiresAt: new Date(Date.now() + 60_000) };
+    assert.equal((await read(false)).status, "ambiguous");
+    const [signature] = connect.actions;
+    assert.ok(signature);
+    served = {
+      ...connect,
+      actions: [{ ...signature, transactionReference: "recorded" }],
+    };
+    assert.equal((await read(false)).status, "ambiguous");
   } finally {
     await app.close();
   }
