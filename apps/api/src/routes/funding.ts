@@ -225,6 +225,7 @@ export type FundingRouteDependencies = Readonly<{
       limitlessMarketBuyRaw?: string;
       limitlessTakerSellFeePreparationVersion?: 1;
     }>,
+    validateNewActions?: (actions: readonly NormalizedAction[]) => void,
   ): Promise<FundingPreparationRun>;
   admitPreparationAction(
     userId: string,
@@ -437,6 +438,36 @@ function summarizeSellReadiness(
     else reasonCodes.push("sell_destination_no_match");
   }
   return { status, reasonCodes: reasonCodes.slice(0, 24) };
+}
+
+// Compatibility only, never an identity or authorization check. These builds
+// cannot consume a Safe admission or submit a Limitless buy below $1.
+function needsLegacyIosBuyCompatibility(request: FastifyRequest): boolean {
+  return /^Hunch\/(?:87|88|89) CFNetwork\//.test(
+    request.headers["user-agent"] ?? "",
+  );
+}
+
+class UnsupportedSafeBuy extends PreparationContractError {
+  constructor() {
+    super(
+      "preparation_unavailable",
+      "This app version cannot approve a Polymarket Safe purchase. Review it in the Hunch web app.",
+    );
+  }
+}
+
+function validateLegacyIosBuy(actions: readonly NormalizedAction[]) {
+  if (
+    actions.some(
+      (action) =>
+        action.kind === "external_handoff" &&
+        action.handoffKind === "polymarket_proxy_execute" &&
+        action.payload.topology === "safe_1_1",
+    )
+  ) {
+    throw new UnsupportedSafeBuy();
+  }
 }
 
 function publicPreparationRun(run: FundingPreparationRun) {
@@ -709,7 +740,8 @@ async function handleFundingRequest<T>(
       error:
         error instanceof FundingSourceCapacityChangedError
           ? "Available funds changed or are reserved. Refresh your funding options and try again."
-          : error instanceof LimitlessClobFeeError
+          : error instanceof LimitlessClobFeeError ||
+              error instanceof UnsupportedSafeBuy
             ? error.message
             : input.publicError,
       code: errorCode(error),
@@ -1441,7 +1473,15 @@ export function registerFundingRoutes(
           publicError: "Wallet preparation actions could not be constructed",
         },
         async (userId) => {
-          const prepared = await dependencies.prepare(userId, request.body);
+          const prepared = await dependencies.prepare(
+            userId,
+            request.body,
+            request.body.admissionProtocolVersion === 1 &&
+              request.body.purpose === "buy" &&
+              needsLegacyIosBuyCompatibility(request)
+              ? validateLegacyIosBuy
+              : undefined,
+          );
           return reply.send(
             fundingPreparationPrepareResponseSchema.parse({
               ok: true,
@@ -1641,8 +1681,20 @@ export function registerFundingRoutes(
         },
         async (userId) => {
           const liquidity = await dependencies.liquidity(userId, request.body);
+          // Hints are optional editing advice. Never mutate the shared projection
+          // or change the venue's actual minimum, capacity or fee checks.
+          const omitHint =
+            liquidity.venueId === "limitless" &&
+            liquidity.suggestedMarketBuy &&
+            liquidity.suggestedMarketBuy.amountUsdCents < 100 &&
+            needsLegacyIosBuyCompatibility(request);
           return reply.send(
-            fundingLiquidityResponseSchema.parse({ ok: true, liquidity }),
+            fundingLiquidityResponseSchema.parse({
+              ok: true,
+              liquidity: omitHint
+                ? { ...liquidity, suggestedMarketBuy: undefined }
+                : liquidity,
+            }),
           );
         },
       ),
@@ -1856,7 +1908,8 @@ export const fundingRoutes: FastifyPluginAsync = async (app) => {
       runtime.revokeWithdrawalDestination(userId, recipientId),
     inspectPreparation: (userId, request) =>
       runtime.inspectPreparation(userId, request, { forceFresh: true }),
-    prepare: (userId, request) => runtime.prepare(userId, request),
+    prepare: (userId, request, validateNewActions) =>
+      runtime.prepare(userId, request, validateNewActions),
     admitPreparationAction: (userId, input) =>
       runtime.admitPreparationAction(userId, input),
     preparationRun: (userId, runId) => runtime.preparationRun(userId, runId),

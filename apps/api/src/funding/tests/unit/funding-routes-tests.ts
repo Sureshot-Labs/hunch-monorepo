@@ -1820,6 +1820,66 @@ await test("liquidity response preserves quote binding and unavailable optional 
   }
 });
 
+const iosAgent = (build: number) =>
+  `Hunch/${build} CFNetwork/3896.200.61 Darwin/27.2.0`;
+
+await test("Limitless Max does not suggest a sub-dollar order to incompatible iOS forms", async () => {
+  const projection = {
+    ...liquidity(),
+    venueId: "limitless",
+    suggestedMarketBuy: {
+      originalAmountUsdCents: 108,
+      amountUsdCents: 81,
+      expiresAt: liquidity().expiresAt,
+    },
+  };
+  const app = await buildApp({ liquidity: async () => projection });
+  const read = async (agent: string) => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/funding/liquidity",
+      headers: { "user-agent": agent },
+      payload: {
+        purpose: "trade_shortfall",
+        marketBuyAmountUsdCents: 108,
+        marketBuySlippageBps: 500,
+        requestedDestinationAmount: { asset: ASSET, raw: "1134000" },
+        confirmedSourceAmount: null,
+        marketContextId: "token-yes",
+        consumerIntent: {
+          venueId: "limitless",
+          marketId: "limitless:123",
+          marketContextId: "token-yes",
+          side: "BUY",
+          spend: { asset: ASSET, raw: "1080000" },
+        },
+        destinationOptionId: projection.destinationOptionId,
+        withdrawalRecipientId: null,
+        venueBindingOptionId: projection.venueBindingOptionId,
+        maxFeeUsd: null,
+        maxSlippageBps: null,
+        deadline: null,
+      },
+    });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().liquidity;
+  };
+  try {
+    const { suggestedMarketBuy, ...withoutHint } = projection;
+    for (const build of [87, 88, 89]) {
+      assert.deepEqual(await read(iosAgent(build)), withoutHint);
+    }
+    assert.deepEqual(await read("Mozilla/5.0"), projection);
+    assert.deepEqual(await read(iosAgent(90)), projection);
+    suggestedMarketBuy.amountUsdCents = 99;
+    assert.deepEqual(await read(iosAgent(89)), withoutHint);
+    suggestedMarketBuy.amountUsdCents = 100;
+    assert.deepEqual(await read(iosAgent(89)), projection);
+  } finally {
+    await app.close();
+  }
+});
+
 await test("trade shortfall liquidity forwards the selected controller wallet", async () => {
   const controllerWalletRef = "20000000-0000-4000-8000-000000000002";
   let observedControllerWalletRef: string | null | undefined;
@@ -2137,6 +2197,62 @@ await test("admission protocol hides execution payload and private journal from 
   }
 });
 
+await test("incompatible iOS Safe buys stop before a wallet grant; other clients and actions are unchanged", async () => {
+  const base = preparationRun();
+  const safe = {
+    kind: "external_handoff",
+    actionId: preparedAction().actionId,
+    handoffKind: "polymarket_proxy_execute",
+    networkId: "evm:137",
+    actorWalletId: "wallet_poly_runtime_12345678",
+    payload: { topology: "safe_1_1" },
+  } as const;
+  let action: NormalizedAction = safe;
+  const app = await buildApp({
+    prepare: async (_owner, _input, validate) => {
+      validate?.([action]);
+      return base;
+    },
+  });
+  const prepare = (agent: string, purpose = "buy") =>
+    app.inject({
+      method: "POST",
+      url: "/funding/preparation/prepare",
+      headers: { "user-agent": agent },
+      payload: {
+        venueBindingOptionId: base.request.venueBindingOptionId,
+        purpose,
+        marketContextId: "polymarket:7494902",
+        marketClass: null,
+        expectedInspectionRevision: base.inspectionRevision,
+        admissionProtocolVersion: 1,
+      },
+    });
+  try {
+    for (const build of [87, 88, 89]) {
+      const response = await prepare(iosAgent(build));
+      assert.equal(response.statusCode, 409);
+      assert.equal(response.json().code, "preparation_unavailable");
+      assert.match(response.json().error, /Hunch web app/);
+      assert.doesNotMatch(response.body, /executionKey|runId|wallet_poly/);
+    }
+    for (const agent of [
+      "Mozilla/5.0",
+      iosAgent(90),
+      "Hunch/890 CFNetwork/1",
+    ]) {
+      assert.equal((await prepare(agent)).statusCode, 200);
+    }
+    assert.equal((await prepare(iosAgent(89), "sell")).statusCode, 200);
+    action = { ...safe, payload: { topology: "deposit_wallet" } };
+    assert.equal((await prepare(iosAgent(89))).statusCode, 200);
+    action = preparedAction();
+    assert.equal((await prepare(iosAgent(89))).statusCode, 200);
+  } finally {
+    await app.close();
+  }
+});
+
 await test("admission derives its owner from auth and rejects execution authority fields", async () => {
   const base = preparationRun();
   const action = preparedAction();
@@ -2248,6 +2364,8 @@ await test("expired Limitless SELL recovery hides the executable approval on bot
         true,
       );
     }
+    const controller = run.controllerWalletRef;
+    assert.ok(controller);
     servedRun = {
       ...run,
       request: {
@@ -2271,7 +2389,7 @@ await test("expired Limitless SELL recovery hides the executable approval on bot
         ...entry,
         action: {
           ...entry.action,
-          senderWalletId: run.controllerWalletRef!,
+          senderWalletId: controller,
           to: resolveLimitlessPositionContract(),
         },
       })),
@@ -2286,6 +2404,9 @@ await test("expired Limitless SELL recovery hides the executable approval on bot
     assert.deepEqual(candidate.json().actions, []);
     assert.doesNotMatch(candidate.body, /never_exposed|"signer":/);
     const historicalRun = servedRun;
+    const originalGrant =
+      historicalRun.request.executionJournal?.admissions[approval.actionId];
+    assert.ok(originalGrant);
     servedRun = {
       ...servedRun,
       readinessSource: "limitless_operator_approval",
@@ -2322,9 +2443,7 @@ await test("expired Limitless SELL recovery hides the executable approval on bot
           version: 1,
           admissions: {
             [approval.actionId]: {
-              ...historicalRun.request.executionJournal!.admissions[
-                approval.actionId
-              ]!,
+              ...originalGrant,
               phase: "not_started",
             },
           },
@@ -2351,9 +2470,7 @@ await test("expired Limitless SELL recovery hides the executable approval on bot
           version: 1,
           admissions: {
             [approval.actionId]: {
-              ...historicalRun.request.executionJournal!.admissions[
-                approval.actionId
-              ]!,
+              ...originalGrant,
               phase: "reserved",
             },
           },
