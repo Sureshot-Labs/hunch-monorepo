@@ -100,7 +100,8 @@ export const limitlessAuthLoginBodySchema = z.object({
 export const limitlessEmbeddedEnsureReadyBodySchema = z.object({});
 
 export const limitlessEmbeddedEnsureReadyExecuteBodySchema = z.object({
-  signingMessage: z.string().trim().min(1, "signingMessage is required"),
+  // Validate without rewriting the signed challenge.
+  signingMessage: z.string().regex(/\S/, "signingMessage is required"),
   signedRequests: z
     .array(embeddedPrivyAuthorizationSignatureSchema)
     .default([]),

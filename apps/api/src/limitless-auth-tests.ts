@@ -465,6 +465,7 @@ test("embedded preparation never requests a reconnect signature for an unavailab
         connected: true,
       },
     ];
+    const challenge = "Sign in to Limitless\n\nNonce:  A42\n" + "x".repeat(512);
     for (const fixture of cases) {
       const paths: string[] = [];
       globalThis.fetch = async (input) => {
@@ -476,7 +477,7 @@ test("embedded preparation never requests a reconnect signature for an unavailab
           return Response.json(fixture.payload, { status: fixture.status });
         }
         assert.equal(path, "/auth/signing-message");
-        return Response.json({ message: "Fixture connect authorization" });
+        return Response.json({ message: challenge });
       };
       let status = 200;
       let payload: Record<string, unknown> = {};
@@ -510,11 +511,13 @@ test("embedded preparation never requests a reconnect signature for an unavailab
         ]);
         const requests = payload.requests as Array<{
           id: string;
-          input: { body: { method: string } };
+          input: { body: { method: string; params: { message: string } } };
         }>;
         assert.equal(requests.length, 1);
         assert.equal(requests[0]?.id, "limitless-connect");
         assert.equal(requests[0]?.input.body.method, "personal_sign");
+        assert.equal(payload.signingMessage, challenge);
+        assert.equal(requests[0]?.input.body.params.message, challenge);
       } else if (fixture.connected) {
         assert.equal(status, 200);
         assert.equal(payload.connected, true);

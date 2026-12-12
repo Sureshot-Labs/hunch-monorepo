@@ -167,7 +167,12 @@ export function buildEmbeddedPersonalSignRequest(inputs: {
     walletId: inputs.context.walletId,
     body: {
       method: "personal_sign",
-      address: inputs.context.signer,
+      // The authorization covers the exact body. Preparation can read a
+      // lowercase DB address while execution resolves a checksummed signer.
+      address: requireAddress(
+        inputs.context.signer,
+        "Invalid personal_sign address",
+      ),
       chain_type: "ethereum",
       params: {
         message: inputs.message,

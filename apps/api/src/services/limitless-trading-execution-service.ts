@@ -722,8 +722,14 @@ export async function fetchLimitlessSigningMessageRoute(): Promise<LimitlessRout
     };
   }
 
-  const message = extractLimitlessMessage(upstream.payload);
-  if (!message) {
+  // A signing challenge is not an error description. The error extractor
+  // collapses whitespace, redacts text and truncates it to 500 characters.
+  const payload = upstream.payload;
+  const message = isRecord(payload)
+    ? (payload.message ??
+      (isRecord(payload.data) ? payload.data.message : null))
+    : payload;
+  if (typeof message !== "string" || !message.trim()) {
     return {
       ok: false,
       statusCode: 502,
@@ -1186,9 +1192,8 @@ function normalizeAddress(value: string): string {
 }
 
 function encodeLimitlessSigningMessageHeader(value: string): string {
-  const trimmed = value.trim();
-  if (/^0x[0-9a-fA-F]+$/.test(trimmed) && trimmed.length % 2 === 0) {
-    return trimmed;
+  if (/^0x[0-9a-fA-F]+$/.test(value) && value.length % 2 === 0) {
+    return value;
   }
   return `0x${Buffer.from(value, "utf8").toString("hex")}`;
 }
@@ -7316,8 +7321,8 @@ async function ensureReadiness(
         venue: "limitless",
       });
     }
-    const signingMessage = readString(signingMessageResult.payload.message);
-    if (!signingMessage) {
+    const signingMessage = signingMessageResult.payload.message;
+    if (typeof signingMessage !== "string" || !signingMessage.trim()) {
       throw tradingError({
         code: "insufficient_readiness",
         message: "Limitless signing message is invalid.",

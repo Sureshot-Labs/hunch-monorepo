@@ -1380,6 +1380,61 @@ try {
     }
   });
 
+  await test("unsupported Safe preparation rolls back, permits a capable client, and preserves prior grants", async () => {
+    const runtime = new FundingPlanningRuntime(db);
+    const scope = { ...request(), admissionProtocolVersion: 1 as const };
+    Object.defineProperty(runtime, "preparationRuntime", {
+      value: {
+        prepareBindingOption: async ({
+          operationId,
+        }: {
+          operationId: string;
+        }) => ({
+          controllerWalletRef: controllerId,
+          actions: [
+            {
+              kind: "external_handoff",
+              actionId: `approval_${operationId}`,
+              networkId: "evm:137",
+              actorWalletId: controllerId,
+              handoffKind: "polymarket_proxy_execute",
+              payload: { topology: "safe_1_1" },
+            },
+          ],
+        }),
+        inspectBindingOption: async () =>
+          inspection({ inspectionRevision: scope.expectedInspectionRevision }),
+      },
+    });
+    const reject = (actions: readonly NormalizedAction[]) => {
+      assert.equal(actions[0]?.kind, "external_handoff");
+      throw new Error("unsupported handoff");
+    };
+    await assert.rejects(
+      runtime.prepare(userId, scope, reject),
+      /unsupported handoff/,
+    );
+    assert.equal(await journalCount(scope), 0);
+    const run = await runtime.prepare(userId, scope);
+    assert.equal(await journalCount(scope), 1);
+    await assert.rejects(
+      runtime.prepare(userId, scope, reject),
+      /unsupported handoff/,
+    );
+    assert.equal(first(await read(run)).broadcastMayHaveOccurred, false);
+    assert.equal((await admit(run)).admitted, true);
+    const original = AuthService.getUserWallets;
+    try {
+      AuthService.getUserWallets = async () => [];
+      const observed = await runtime.prepare(userId, scope, reject);
+      assert.equal(observed.runId, run.runId);
+      assert.equal(first(observed).broadcastMayHaveOccurred, true);
+      assert.equal((await admit(run)).admitted, false);
+    } finally {
+      AuthService.getUserWallets = original;
+    }
+  });
+
   await test("runtime admission refreshes exact controller evidence and derives mode/signer on the server", async () => {
     const original = AuthService.getUserWallets;
     const make = async (validActor: boolean) => {

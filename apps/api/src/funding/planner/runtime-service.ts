@@ -79,6 +79,7 @@ import type {
   FundingDiscoveryRequest,
   FundingQuoteRequest,
   IntentLiquidityProjection,
+  NormalizedAction,
   PreparationPurpose,
   WalletExecutionProfile,
 } from "../domain/types.js";
@@ -485,6 +486,7 @@ export class FundingPlanningRuntime {
       limitlessMarketBuyRaw?: string;
       limitlessTakerSellFeePreparationVersion?: 1;
     }>,
+    validateNewActions?: (actions: readonly NormalizedAction[]) => void,
   ): Promise<FundingPreparationRun> {
     const resolvedMarket = request.marketContextId
       ? await resolveTradeMarketByRef(this.db, request.marketContextId)
@@ -523,8 +525,8 @@ export class FundingPlanningRuntime {
           throw error;
         }
       },
-      materialize: (runId, renewal) =>
-        this.preparationRuntime.prepareBindingOption(
+      materialize: async (runId, renewal) => {
+        const prepared = await this.preparationRuntime.prepareBindingOption(
           {
             accountId: userId,
             venueBindingOptionId: snapshot.venueBindingOptionId,
@@ -542,9 +544,30 @@ export class FundingPlanningRuntime {
               snapshot.limitlessTakerSellFeePreparationVersion,
           },
           renewal,
-        ),
+        );
+        // Still inside createOrReplay's transaction: a client that cannot
+        // execute this plan must not leave an orphan run or retire its predecessor.
+        validateNewActions?.(prepared.actions);
+        return prepared;
+      },
     });
-    return run.replayed ? this.reconcilePendingPreparationRun(run, true) : run;
+    if (!run.replayed) return run;
+    const current = await this.reconcilePendingPreparationRun(run, true);
+    const journal = current.request.executionJournal;
+    if (validateNewActions && journal && current.status === "action_required") {
+      // Another client may have prepared this run. Only validate steps that
+      // can still receive a new grant, never an existing admission.
+      validateNewActions(
+        current.actions
+          .filter(
+            (attempt) =>
+              attempt.state === "action_required" &&
+              !journal.admissions[attempt.actionId],
+          )
+          .map((attempt) => attempt.action),
+      );
+    }
+    return current;
   }
 
   async preparationRun(userId: string, runId: string) {
@@ -711,7 +734,6 @@ export class FundingPlanningRuntime {
   ): Promise<FundingPreparationRun> {
     // Check current permission even before expiry. This neither closes the old
     // dispatch nor relaxes the conditions for user-confirmed replacement.
-    let preparation: PreparationResult | undefined;
     // The finance worker reconciles receipts, not transient UI readiness.
     const approvalTargets = observeCurrentApproval
       ? pendingLimitlessSellApprovalTargets(run)
@@ -761,7 +783,7 @@ export class FundingPlanningRuntime {
     // an approval can confirm while the pre-submit inspection remains cached.
     // Re-read the authoritative venue/RPC state and resolve the existing run;
     // never materialize or submit a replacement action from this path.
-    preparation ??= await this.refreshPreparationInspection(run);
+    const preparation = await this.refreshPreparationInspection(run);
     if (
       run.request.executionJournal?.version === 1 &&
       preparation.status !== "unavailable" &&

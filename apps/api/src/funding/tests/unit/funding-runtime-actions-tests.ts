@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 
 import assert from "node:assert/strict";
-import { Interface } from "ethers";
+import { getAddress, Interface } from "ethers";
 import { POLYMARKET_PROTOCOL_CONTRACTS } from "@hunch/shared";
 
 import type { UserWallet } from "../../../auth.js";
@@ -17,6 +17,8 @@ import {
 import type { VenueAccountBinding } from "../../domain/types.js";
 import { fundingSidecarRuntimeConfig } from "../../runtime/sidecar-runtime-config.js";
 import { resolveLimitlessMarketAdapter } from "../../../services/limitless-market-contracts.js";
+import { buildEmbeddedPersonalSignRequest } from "../../../services/embedded-privy.js";
+import { limitlessEmbeddedEnsureReadyExecuteBodySchema } from "../../../schemas/limitless-private.js";
 
 const OBSERVED_AT = "2026-07-24T12:00:00.000Z";
 const erc20Interface = new Interface([
@@ -328,6 +330,57 @@ await test("Polymarket Funding Router approvals are controller-signer transactio
       fundingSidecarRuntimeConfig.polymarketUsdceAddress.toLowerCase(),
     );
   }
+});
+
+await test("Limitless prepare and execute authorize the same personal_sign body", async () => {
+  const signer = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
+  const controller = { ...wallet(true), walletAddress: signer };
+  const walletId = controller.privyWalletId;
+  assert.ok(walletId);
+  const message = "  Sign in to Limitless • nonce 42\r\n";
+  const materialize = createLimitlessRuntimeActionMaterializer({
+    wallet: controller,
+    adapterAddress: null,
+    ammAddress: null,
+    clobAddress: null,
+    fetchSigningMessage: async () => message,
+  });
+  const [prepared] = await materialize(
+    materializerInput(binding("limitless"), [
+      requirement("connect-limitless", "signature"),
+    ]),
+  );
+  const action = prepared?.action;
+  assert.ok(action?.kind === "signature");
+  const body = limitlessEmbeddedEnsureReadyExecuteBodySchema.parse({
+    signingMessage: action.payload.message,
+  });
+  assert.equal(body.signingMessage, message);
+  assert.equal(
+    limitlessEmbeddedEnsureReadyExecuteBodySchema.safeParse({
+      signingMessage: " \n ",
+    }).success,
+    false,
+  );
+  const executed = buildEmbeddedPersonalSignRequest({
+    context: {
+      signer: getAddress(signer),
+      walletId,
+      walletProfile: {
+        address: signer,
+        walletType: "ethereum",
+        source: controller.walletSource,
+        isInternalWallet: true,
+        walletId,
+      },
+    },
+    id: "limitless-connect",
+    label: "Limitless connect",
+    message: body.signingMessage,
+  });
+  assert.notEqual(signer, getAddress(signer));
+  assert.equal(executed.input.body.address, getAddress(signer));
+  assert.deepEqual(action.payload.authorizationRequest, executed);
 });
 
 await test("Limitless connect and CLOB approval use the exact market exchange", async () => {
