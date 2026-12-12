@@ -274,14 +274,25 @@ export const POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL = `
    group by token_match.market_id
  )
  select market_row.id, market_row.venue, market_row.condition_id,
-   market_row.clob_token_ids, market_row.outcomes, market_row.metadata, projection_row.projected_ids
+   market_row.clob_token_ids, market_row.outcomes,
+   -- Exactly the inputs consumed by buildPolymarketAssetBindings, including
+   -- malformed protocol objects (which must NOT trigger legacy fallback).
+   jsonb_build_object('polymarketProtocol', props."polymarketProtocol",
+     'version', props."version", 'positionIds', props."positionIds",
+     'negRisk', props."negRisk", 'outcomes', props.outcomes) as metadata,
+   projection_row.projected_ids
  from projection_groups projection_row
  join lateral (
    select market_row.id,market_row.venue,market_row.condition_id,
      market_row.clob_token_ids,market_row.outcomes,market_row.metadata
    from unified_markets market_row
    where market_row.id=projection_row.market_id and market_row.venue='polymarket' offset 0
- ) market_row on true`;
+ ) market_row on true
+ cross join lateral jsonb_to_record(
+   case when jsonb_typeof(market_row.metadata)='object'
+     then market_row.metadata else '{}'::jsonb end
+ ) as props("polymarketProtocol" jsonb, "version" jsonb, "positionIds" jsonb,
+   "negRisk" jsonb, outcomes jsonb)`;
 
 export const POLYMARKET_LEDGER_POSITIONS_BOUNDED_SQL = `
  with wanted_tokens as materialized (select distinct unnest($1::text[]) as token_id)

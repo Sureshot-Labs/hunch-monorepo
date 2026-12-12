@@ -127,6 +127,7 @@ import {
   availableHolderResearchJevSlots,
   budgetedHolderResearchJevCalls,
   chooseHolderResearchJevCandidates,
+  parseHolderJevChoice,
   HOLDER_RESEARCH_JEV_MODEL,
   selectHolderResearchJevShortlist,
   capHolderResearchJevEvents,
@@ -9885,6 +9886,38 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       });
       assert.deepEqual(ambiguous.selectedKeys, []);
       assert.equal(ambiguous.votes[0]?.reason, "uncertain");
+      assert.equal(ambiguous.votes[0]?.diagnostic?.code, "inconsistent_winner");
+      assert.equal(
+        obsoleteModel.votes[0]?.diagnostic?.code,
+        "unexpected_model",
+      );
+      for (const [confidence, score, code] of [
+        [0.54, 0.8, "low_confidence"],
+        [0.91, 0.51, "close_vote"],
+        [0.55, 0.7, "accepted"],
+        [0.6, 1.1, "invalid_probabilities"],
+      ] as const) {
+        const parsed = parseHolderJevChoice(
+          {
+            model: HOLDER_RESEARCH_JEV_MODEL,
+            answers: {
+              preselect: {
+                type: "choice",
+                choice: "A",
+                confidence,
+                probabilities: { A: score, none: 1 - score },
+              },
+            },
+          },
+          ["A"],
+        );
+        assert.equal(parsed.diagnostic.code, code);
+        assert.equal(parsed.choice, code === "accepted" ? "A" : null);
+      }
+      assert.equal(
+        parseHolderJevChoice(null, ["A"]).diagnostic.code,
+        "invalid_response",
+      );
     },
   },
   {
@@ -10639,6 +10672,80 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         ...background,
         items: [{ ...background.items[0], role: "prior_hunch_analysis" }],
       };
+      const reports = [
+        "Binance BTC closing bracket $46–48k on Dec 12",
+        "Binance BTC low approaches $40k touch threshold",
+      ].map((title, i) => ({
+        ...background.items[0]!,
+        title,
+        exact: true,
+        score: 1,
+        id: String(i),
+      }));
+      const ratings = parseHolderBackgroundJevProbabilities(
+        {
+          model: HOLDER_RESEARCH_JEV_MODEL,
+          answers: {
+            d0: {
+              type: "choice",
+              choice: "context",
+              probabilities: { yes: 0.1, context: 0.85, no: 0.05 },
+            },
+            d1: {
+              type: "choice",
+              choice: "yes",
+              probabilities: { yes: 0.8, context: 0.1, no: 0.1 },
+            },
+          },
+        },
+        2,
+        reports,
+      );
+      const assessed = selectHolderBackgroundFromVote(reports, ratings);
+      assert.equal(assessed.items.length, 2);
+      const promote = (input: HolderBackground) =>
+        prioritizeNewHolderBackground(
+          input,
+          "2026-09-24T07:00:00Z",
+          72,
+          new Date("2026-09-24T09:00:00Z"),
+        );
+      assert.equal(
+        promote({
+          ...assessed,
+          items: assessed.items.filter((item) => item.materialUpdate === false),
+        }),
+        undefined,
+      );
+      assert.equal(promote(assessed)?.items[0]?.title, reports[1]!.title);
+      assert.equal(promote(assessed)?.items[1]?.title, reports[0]!.title);
+      const crowded = [
+        ...Array.from({ length: 4 }, (_, i) => ({
+          ...reports[0]!,
+          id: String(i),
+        })),
+        { ...reports[1]!, id: "4" },
+      ];
+      const mixed = {
+        d0: 0.95,
+        d1: 0.95,
+        d2: 0.95,
+        d3: 0.95,
+        d4: 0.9,
+        material0: 0,
+        material1: 0,
+        material2: 0,
+        material3: 0,
+        material4: 0.8,
+      };
+      const noCache = selectHolderBackgroundFromVote(crowded, mixed);
+      assert.equal(noCache.items.length, 4);
+      assert.equal(noCache.items[0]?.materialUpdate, true);
+      assert.ok(
+        promote(noCache),
+        "four context articles must not hide the fifth material fact",
+      );
+      assert.equal(reviewedHolderBackground(crowded, mixed, false), null);
       const promoted = prioritizeNewHolderBackground(
         {
           ...background,

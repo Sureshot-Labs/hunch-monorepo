@@ -22,7 +22,11 @@ import {
 } from "@hunch/embeddings";
 import { DEFAULT_VENUE_LIFECYCLE_POLICY } from "@hunch/shared";
 import { enqueueEmbedItems, embeddingEnqueueStateKey } from "@hunch/infra";
-import { EmbeddingEngine, initializeEmbeddingWorker } from "./engine.js";
+import {
+  EmbeddingEngine,
+  EmbeddingBatchWindow,
+  initializeEmbeddingWorker,
+} from "./engine.js";
 import { embeddingBytesPerItem } from "./memory.js";
 import {
   CONTROL,
@@ -574,6 +578,29 @@ test("canonical SQL eligibility, stable pages and terminal rows", async () => {
   );
   assert.equal(sources[0].eventTitle, "Will Bitcoin exceed $100,000?");
   assert.equal(sources[0].marketType, "binary");
+});
+
+test("429 reduces fanout then large batches, recovering only on healthy waves within policy", () => {
+  const control = new EmbeddingBatchWindow();
+  const settings = { batchSize: 128, concurrency: 3 };
+  assert.deepEqual(control.current(settings), settings);
+  control.observe(true, false, 128, 128);
+  assert.deepEqual(control.current(settings), {
+    batchSize: 128,
+    concurrency: 1,
+  });
+  control.observe(true, false, 128, 128);
+  assert.equal(control.current(settings).batchSize, 64);
+  control.observe(true, false, 64, 128);
+  assert.equal(control.current(settings).batchSize, 32);
+  assert.equal(
+    control.current({ batchSize: 12, concurrency: 1 }).batchSize,
+    12,
+  );
+  for (let i = 0; i < 20; i++) control.observe(false, true, 1, 128);
+  assert.equal(control.current(settings).batchSize, 32);
+  for (let i = 0; i < 24; i++) control.observe(false, true, 32, 128);
+  assert.deepEqual(control.current(settings), settings);
 });
 
 test("429 persists targeted retries without DLQ and recovers after restart with current content", async () => {

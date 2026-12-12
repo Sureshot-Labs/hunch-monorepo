@@ -1036,7 +1036,11 @@ type FollowedPrefetchProgress = ReturnType<
 
 export function createFollowedInventoryPass(
   checkpoint?: Pick<InventoryOptions, "redis" | "ttlMs">,
+  poolSize = 0,
 ) {
+  // A single shared ceiling, not per subscriber. Reserve at least half the
+  // scheduled pool for the collector, other reads and draining late work.
+  const ledgerWidth = poolSize >= 12 ? 6 : LEDGER_READ_SLOTS;
   return {
     values: new Map<string, bigint>(),
     pending: new Map<string, Promise<void>>(),
@@ -1048,7 +1052,8 @@ export function createFollowedInventoryPass(
         budget: { until: number };
       }
     >(),
-    withLedgerSlot: createPageSlots(LEDGER_READ_SLOTS),
+    ledgerWidth,
+    withLedgerSlot: createPageSlots(ledgerWidth),
     checkpoint,
     finishedKeys: new Set<string>(),
     resumed: 0,
@@ -1084,7 +1089,7 @@ export async function followedHoldingLedgers(
     claimed.set(id, shared.work);
     return false;
   };
-  const absent = [...wanted].filter(unclaimed);
+  const absent = [...wanted].filter(unclaimed).sort();
   progress.ledgerTokens = wanted.size;
   progress.ledgerAlreadyClaimed = wanted.size - absent.length;
   let cursor = 0;
@@ -1125,7 +1130,7 @@ export async function followedHoldingLedgers(
     }
   };
   const workers = Math.min(
-    LEDGER_READ_SLOTS,
+    pass.ledgerWidth,
     Math.ceil(absent.length / POLYMARKET_BALANCE_BATCH_MAX_PAIRS),
   );
   const results = await Promise.allSettled(
@@ -2247,18 +2252,14 @@ async function syncPolymarketStoredPositionsFromPolygon(
     if (work) {
       followedKnown = await work.catalog.known(
         allHeldTokens,
-        (ids) =>
-          readFollowedCatalog(
-            pool,
-            ids,
-            () => work.stage("catalog_verify"),
-            work.remainingMs,
-          ),
+        (ids, progress, remainingMs, seal) =>
+          readFollowedCatalog(pool, ids, progress, remainingMs, seal),
         (page) =>
           inPositionStatementBudget(pool, work.remainingMs, (client) =>
             backfillPolymarketUnifiedTokens(client, page),
           ),
         work.stage,
+        work.remainingMs,
       );
     } else
       await backfillPolymarketUnifiedTokens(pool, Array.from(allHeldTokens));

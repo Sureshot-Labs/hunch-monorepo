@@ -3776,13 +3776,14 @@ export async function fetchFeedMarkets(
     inputs,
     marketAlias: "m",
   });
+  const orderableMarket = buildOrderableMarketSql({
+    marketAlias: "m",
+    nowParam,
+    nowCloseParam,
+    pmAlias: "pm_filter",
+  });
   const marketWhere: string[] = [
-    buildOrderableMarketSql({
-      marketAlias: "m",
-      nowParam,
-      nowCloseParam,
-      pmAlias: "pm_filter",
-    }),
+    orderableMarket,
     `m.event_id = ANY(${eventIdsParam}::text[])`,
     supportedLimitlessMarketExpr,
     renderableMarketExpr,
@@ -3943,6 +3944,12 @@ export async function fetchFeedMarkets(
 
   const marketOrder = "eo.ord, m.market_rank, m.venue_market_id";
 
+  const volumeRank = `coalesce(${marketVolumeDisplayExpr}, 0)`;
+  const liquidityRank = `coalesce(${marketLiquidityDisplayExpr}, 0)`;
+  const rankOrder = (volume: string, liquidity: string) =>
+    `${volume} desc nulls last, ${liquidity} desc nulls last, m.venue_market_id`;
+  const volumeRankOrder = rankOrder(volumeRank, liquidityRank);
+  const projectedOrder = rankOrder("m.rank_volume", "m.rank_liquidity");
   const marketRankExpr = `
     row_number() over (
       partition by m.event_id
@@ -3953,9 +3960,7 @@ export async function fetchFeedMarkets(
         dmm.rank desc nulls last,`
             : ""
         }
-        coalesce(${marketVolumeDisplayExpr}, 0) desc nulls last,
-        coalesce(${marketLiquidityDisplayExpr}, 0) desc nulls last,
-        m.venue_market_id
+        ${volumeRankOrder}
     ) as market_rank
   `;
   const directMarketJoin = directMarketSearchPlan.hasSearch
@@ -4018,14 +4023,44 @@ export async function fetchFeedMarkets(
           : predicate,
       )
     : marketWhere;
-  const rankedMarketSql = `
-    select
-      m.id, m.event_id, m.venue, m.venue_market_id, m.title, m.market_type,
+  const marketColumns = `m.id, m.event_id, m.venue, m.venue_market_id, m.title, m.market_type,
       m.duration_minutes, m.status, m.open_time, m.close_time, m.expiration_time,
       m.volume_24h, m.volume_total, m.open_interest, m.liquidity,
       m.best_bid, m.best_ask, m.last_price, m.resolved_outcome, m.resolved_outcome_pct,
       m.outcomes, m.clob_token_ids, m.condition_id, m.slug, m.category,
-      m.image, m.icon, m.metadata, m.updated_at, m.created_at,
+      m.image, m.icon, m.metadata, m.updated_at, m.created_at`;
+  const marketLimitParam = add(perEventMarketLimit);
+  // One event per lateral lookup. Order locally first so that a large event
+  // stops probing raw venue rows after 100 *orderable* children, not before.
+  const orderedProbe =
+    directTokenLookup &&
+    representativeVolume &&
+    !directMarketSearchPlan.hasSearch;
+  const rankedMarketSql = orderedProbe
+    ? `
+    select m.*, pm_filter.accepting_orders as pm_accepting_orders,
+      row_number() over (order by ${projectedOrder}) as market_rank
+    from (
+      select ${marketColumns}, ${volumeRank} as rank_volume, ${liquidityRank} as rank_liquidity
+      from unified_markets m
+      where m.status='ACTIVE' and ${buildNativeTradableMarketSql("m")}
+        and ${rankedMarketWhere.filter((predicate) => predicate !== orderableMarket).join(" and ")}
+      order by ${volumeRankOrder}
+      offset 0
+    ) m
+    left join lateral (
+      select raw_pm.id,raw_pm.accepting_orders,raw_pm.active,raw_pm.closed,raw_pm.archived
+      from polymarket_markets raw_pm
+      where raw_pm.id=m.venue_market_id and m.venue='polymarket'
+      offset 0
+    ) pm_filter on true
+    where ${orderableMarket}
+    order by ${projectedOrder}
+    limit ${marketLimitParam}
+  `
+    : `
+    select
+      ${marketColumns},
       pm_filter.accepting_orders as pm_accepting_orders,
       ${marketRankExpr}
     from unified_markets m
@@ -4036,7 +4071,6 @@ export async function fetchFeedMarkets(
     ${directMarketFilter}
   `;
 
-  const marketLimitParam = add(perEventMarketLimit);
   const marketBaseSql = directTokenLookup
     ? `
     select selected_market.*,

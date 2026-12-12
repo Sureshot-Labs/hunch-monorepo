@@ -224,8 +224,16 @@ await test("bounded shared ledger pages survive overlap, failures and deadlines"
   assert.equal(progress.ledgerPagesRead, 7);
   assert.equal(progress.ledgerTokensRead, 7000);
   assert.equal(progress.ledgerAlreadyClaimed, 3000);
+  const scheduled = createFollowedInventoryPass(undefined, 20);
+  const previousCount = reads.length;
+  await Promise.all([
+    followedHoldingLedgers(pool, ids, scheduled),
+    followedHoldingLedgers(pool, ids.slice(1000), scheduled),
+  ]);
+  assert.equal(peak, 6);
+  assert.equal(reads.length - previousCount, ids.length);
   assert.equal(
-    reads.length,
+    previousCount,
     ids.length + 1000,
     "only the failed page is read twice",
   );
