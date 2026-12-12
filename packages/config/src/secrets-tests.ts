@@ -364,6 +364,7 @@ test("bundle builder writes only allowlisted secret keys", () => {
       "DATABASE_URL=postgres://secret",
       "AGG_APP_ID=agg-app-id",
       "DFLOW_API_KEY=dflow-secret",
+      "COINGECKO_API_KEY=coingecko-secret",
       "HUNCH_SIGNAL_BOT_ADMIN_USER_IDS=123,456",
       "HUNCH_SIGNAL_BOT_INTERNAL_API_TOKEN=internal-api-token",
       "HUNCH_SIGNAL_BOT_TOKEN=signal-bot-secret",
@@ -392,6 +393,7 @@ test("bundle builder writes only allowlisted secret keys", () => {
     "JWT_SECRET",
   ]);
   assert.equal(result.bundles.api.includes("DFLOW_API_KEY"), true);
+  assert.equal(result.bundles.api.includes("COINGECKO_API_KEY"), true);
   assert.equal(result.bundles.api.includes("HUNCH_TELEGRAM_BOT_TOKEN"), true);
   assert.equal(result.bundles.ops.includes("AGG_APP_ID"), true);
   assert.equal(result.bundles["indexer-dflow"].includes("DFLOW_API_KEY"), true);
@@ -422,6 +424,7 @@ test("bundle builder writes only allowlisted secret keys", () => {
   assert.equal(sanitized.includes("#JWT_SECRET="), false);
   assert.equal(sanitized.includes("AGG_APP_ID="), false);
   assert.equal(sanitized.includes("DFLOW_API_KEY="), false);
+  assert.equal(sanitized.includes("COINGECKO_API_KEY="), false);
   assert.equal(sanitized.includes("LIMITLESS_WS_SESSION="), false);
   assert.equal(sanitized.includes("POLYMARKET_BUILDER_API_SECRET="), false);
   assert.equal(sanitized.includes("POLYMARKET_RELAYER_PRIVATE_KEY="), false);

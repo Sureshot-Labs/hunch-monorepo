@@ -96,6 +96,7 @@ export const SECRET_BUNDLE_KEYS: Record<BundleName, readonly string[]> = {
     "LIMITLESS_HMAC_SECRET",
     "ACROSS_API_KEY",
     "RELAY_API_KEY",
+    "COINGECKO_API_KEY",
     "HUNCH_TELEGRAM_BOT_TOKEN",
     "HUNCH_SIGNAL_BOT_INTERNAL_API_TOKEN",
     "XAI_API_KEY",

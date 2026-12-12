@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { tokenQuoteSchema } from "../account-value/token-quote.js";
 
 import { FUNDING_REASON_CODES } from "../funding/domain/types.js";
 import { FUNDING_SUGGESTION_PREFERENCES } from "../account-value/asset-preferences.js";
@@ -33,6 +34,7 @@ const valuedAssetComponentSchema = z
     amount: moneySchema,
     category: z.enum(["cash", "token", "in_transit"]),
     estimatedUsd: usdEstimateSchema.nullable(),
+    marketQuote: tokenQuoteSchema.nullable().optional(),
     observedAt: z.string().datetime(),
     observationFreshness: freshnessSchema,
     observationError: observationErrorSchema.nullable(),

@@ -20,6 +20,7 @@ import {
 } from "../schemas/account-value.js";
 import { upsertAssetFundingPreference } from "../account-value/asset-preferences.js";
 import { accountValueReadService } from "../account-value/runtime-read-service.js";
+import { quotedComponent } from "../account-value/token-quote-runtime.js";
 
 export type AccountValueRouteDependencies = Readonly<{
   authenticate: preHandlerHookHandler;
@@ -39,7 +40,10 @@ function publicAccountValueReadModel(account: AccountValueReadModel) {
   // Explicit public boundary: new internal planner facts must neither leak
   // into this response nor break its strict runtime schema.
   return {
-    projection: account.projection,
+    projection: {
+      ...account.projection,
+      components: account.projection.components.map(quotedComponent),
+    },
     headline: account.headline,
     cashAvailability: account.cashAvailability,
     venues: account.venues,
@@ -155,7 +159,9 @@ export function registerAccountValueRoutes(
             valuationCompleteness: account.projection.valuationCompleteness,
             valuationFreshness: account.projection.valuationFreshness,
             collectorErrors: account.projection.collectorErrors,
-            items,
+            items: items.map((item) =>
+              "amount" in item ? quotedComponent(item) : item,
+            ),
             total: filteredItems.length,
             nextCursor,
           }),

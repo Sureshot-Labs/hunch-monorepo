@@ -1,5 +1,16 @@
 import { z } from "zod";
 import { zCsvString, zRequiredString } from "./common.js";
+import { tokenQuoteSchema } from "../account-value/token-quote.js";
+
+export const solanaBalanceResponseSchema = z.object({
+  ok: z.literal(true),
+  walletAddress: z.string(),
+  mint: z.string(),
+  amount: z.string(),
+  decimals: z.number().nullable(),
+  uiAmountString: z.string(),
+  marketQuote: tokenQuoteSchema.nullable().optional(),
+});
 
 export const solanaMintsQuerySchema = z.object({
   ids: zCsvString("ids is required").refine((ids) => ids.length <= 50, {
