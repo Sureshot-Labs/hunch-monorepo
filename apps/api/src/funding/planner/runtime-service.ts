@@ -59,6 +59,7 @@ import { listFundingOperationStepsForUser } from "../persistence/funding-evidenc
 import {
   createOrReplayFundingPreparationRun,
   admitFundingPreparationAction,
+  isPreparationAdmissionStatus,
   fetchFundingPreparationRun,
   reportFundingPreparationAction,
   resolveFundingPreparationRun,
@@ -554,18 +555,21 @@ export class FundingPlanningRuntime {
     if (!run.replayed) return run;
     const current = await this.reconcilePendingPreparationRun(run, true);
     const journal = current.request.executionJournal;
-    if (validateNewActions && journal && current.status === "action_required") {
+    if (
+      validateNewActions &&
+      journal &&
+      isPreparationAdmissionStatus(current.status)
+    ) {
       // Another client may have prepared this run. Only validate steps that
       // can still receive a new grant, never an existing admission.
-      validateNewActions(
-        current.actions
-          .filter(
-            (attempt) =>
-              attempt.state === "action_required" &&
-              !journal.admissions[attempt.actionId],
-          )
-          .map((attempt) => attempt.action),
-      );
+      const remaining = current.actions
+        .filter(
+          (attempt) =>
+            attempt.state === "action_required" &&
+            !journal.admissions[attempt.actionId],
+        )
+        .map((attempt) => attempt.action);
+      if (remaining.length) validateNewActions(remaining);
     }
     return current;
   }
