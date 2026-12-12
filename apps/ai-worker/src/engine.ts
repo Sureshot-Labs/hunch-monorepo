@@ -123,7 +123,42 @@ export async function workerAvailableMemory(): Promise<number> {
   return Math.max(0, available);
 }
 
+// A 429 may limit requests rather than tokens. Reduce fanout first; after a
+// second throttled wave reduce large payloads, never split small live batches.
+// In-memory only: the existing persisted circuit still controls admission.
+export class EmbeddingBatchWindow {
+  private throttled = 0;
+  private recovered = 0;
+  current(policy: Pick<EmbeddingPolicy, "batchSize" | "concurrency">) {
+    const cap = this.throttled >= 3 ? 32 : this.throttled >= 2 ? 64 : 128;
+    return {
+      batchSize: Math.min(policy.batchSize, cap),
+      concurrency: this.throttled ? 1 : policy.concurrency,
+    };
+  }
+  observe(
+    limited: boolean,
+    successful: boolean,
+    largestBatch: number,
+    target: number,
+  ) {
+    if (limited) {
+      this.throttled = Math.min(3, this.throttled + 1);
+      this.recovered = 0;
+    } else if (!successful) this.recovered = 0;
+    else if (
+      this.throttled &&
+      largestBatch >= Math.min(32, target) &&
+      ++this.recovered >= 8
+    ) {
+      this.throttled--;
+      this.recovered = 0;
+    }
+  }
+}
+
 export class EmbeddingEngine {
+  private readonly batchWindow = new EmbeddingBatchWindow();
   private policy: EmbeddingPolicy | null = null;
   private venues: string[] = [];
   private policyAt = 0;
@@ -502,16 +537,14 @@ redis.call('SET',KEYS[3],'1'); return 1`,
     )
       throw new Error("embedding_provider_cost_drift");
     const payable = missing.filter((item) => item.retryAt <= Date.now());
-    const concurrency = this.probing ? 1 : policy.concurrency;
-    for (
-      let offset = 0;
-      offset < payable.length;
-      offset += policy.batchSize * concurrency
-    ) {
+    const probing = this.probing;
+    for (let offset = 0; offset < payable.length; ) {
+      const { batchSize, concurrency } = this.batchWindow.current(policy);
       const wave = payable.slice(
         offset,
-        offset + policy.batchSize * concurrency,
+        offset + batchSize * (probing ? 1 : concurrency),
       );
+      offset += wave.length;
       // Existing cache hits/TTL refreshes above never need new vector capacity.
       // Admission applies to live ingestion too, not only the background pass.
       await this.memoryCheck(
@@ -520,12 +553,8 @@ redis.call('SET',KEYS[3],'1'); return 1`,
         wave.filter((item) => item.newVector).length,
       );
       const slices = [];
-      for (
-        let j = offset;
-        j < Math.min(payable.length, offset + policy.batchSize * concurrency);
-        j += policy.batchSize
-      )
-        slices.push(payable.slice(j, j + policy.batchSize));
+      for (let j = 0; j < wave.length; j += batchSize)
+        slices.push(wave.slice(j, j + batchSize));
       // Every sibling settles before moving on, even if one fails or a policy changes.
       const results = await Promise.allSettled(
         slices.map(async (batch) => {
@@ -676,6 +705,16 @@ redis.call('SET',KEYS[3],'1'); return 1`,
       const failedResults = results.filter(
         (r): r is PromiseRejectedResult => r.status === "rejected",
       );
+      this.batchWindow.observe(
+        failedResults.some(
+          (r) =>
+            r.reason instanceof EmbeddingProviderError &&
+            r.reason.status === 429,
+        ),
+        failedResults.length === 0,
+        slices[0]!.length,
+        policy.batchSize,
+      );
       const fatal = failedResults.find(
         (r) =>
           !(r.reason instanceof EmbeddingProviderError) || !r.reason.retryable,
@@ -688,9 +727,7 @@ redis.call('SET',KEYS[3],'1'); return 1`,
           throw error;
         // The current wave was durably deferred above. Record untouched later
         // waves too, before allowing their source messages to be acknowledged.
-        for (const item of payable.slice(
-          offset + policy.batchSize * concurrency,
-        )) {
+        for (const item of payable.slice(offset)) {
           await this.recordFailure(
             generation,
             kind,
@@ -1284,6 +1321,9 @@ return redis.call('FT.SEARCH',KEYS[3],'(@status:{ACTIVE})=>[KNN 1 @embedding $ve
           : state,
       servingAvailable: this.servingChecked ? true : null,
       deferred: Number(await this.store.redis.sendCommand(["ZCARD", RETRIES])),
+      providerWindow: this.policy
+        ? this.batchWindow.current(this.policy)
+        : null,
       reconciliation: {
         state,
         reason,

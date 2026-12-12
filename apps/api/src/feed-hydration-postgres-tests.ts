@@ -850,6 +850,31 @@ try {
     analyze unified_events; analyze unified_markets; analyze polymarket_markets;
     analyze unified_market_tokens; analyze unified_token_top_latest; analyze unified_token_change_24h;
   `);
+  // The highest-volume raw venue rows are not tradable. Capping the list
+  // before orderability would drop valid children from this page.
+  await client.query(`
+    update unified_markets set volume_total=1000000 where id in ('unselected-1','unselected-2');
+    update polymarket_markets set accepting_orders=false where id in ('unselected-1','unselected-2')
+  `);
+  const rawPage = await fetchFeedMarkets(fixturePool, baseInputs, [
+    "unselected-event",
+  ]);
+  const compactPage = await fetchFeedMarkets(
+    fixturePool,
+    baseInputs,
+    ["unselected-event"],
+    { compactResponseMetadata: true },
+  );
+  assert.equal(compactPage.length, 100);
+  assert.deepEqual(
+    compactPage.map((r) => r.market_uuid),
+    rawPage.map((r) => r.market_uuid),
+  );
+  assert.ok(
+    compactPage.every(
+      (r) => !["unselected-1", "unselected-2"].includes(r.market_uuid),
+    ),
+  );
   const batchEvents = Array.from(
     { length: 100 },
     (_, index) => `batch-event-${index + 1}`,
@@ -1011,6 +1036,7 @@ try {
       } as unknown as InfraPool,
       input,
       eventIds.length ? eventIds : ["absent-event"],
+      { compactResponseMetadata },
     );
     capturedParams[0] = eventIds;
     for (const planMode of ["force_custom_plan", "force_generic_plan"]) {
@@ -1025,6 +1051,7 @@ try {
         const plan = explained.rows[0]["QUERY PLAN"][0].Plan;
         assert.equal(plan["Actual Rows"], expectedRows);
         let marketRowsRead = 0;
+        let venueLookups = 0;
         let mappingLoops = 0;
         let metadataExtractionLoops = 0;
         let searchMatchRows = 0;
@@ -1034,6 +1061,10 @@ try {
         ) => {
           const isMarketBase =
             insideMarketBase || node["Subplan Name"] === "CTE market_base";
+          if (isMarketBase && node["Relation Name"] === "polymarket_markets")
+            venueLookups +=
+              Number(node["Actual Loops"]) *
+              Math.max(1, Number(node["Actual Rows"]));
           if (node["Relation Name"] === "unified_markets" && isMarketBase)
             marketRowsRead +=
               (Number(node["Actual Rows"]) +
@@ -1092,6 +1123,11 @@ try {
             inspect(child, isMarketBase);
         };
         inspect(plan);
+        if (compactResponseMetadata && eligibleChildren >= 60000)
+          assert.ok(
+            venueLookups > 0 && venueLookups <= expectedRows + 2,
+            `Unexpected raw market fanout: ${venueLookups}`,
+          );
         if (expectedRows > 0)
           assert.ok(
             marketRowsRead > 0,

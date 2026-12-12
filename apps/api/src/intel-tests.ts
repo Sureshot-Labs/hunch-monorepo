@@ -100,6 +100,7 @@ import {
   capWalletIntelSelectedTokenUniverse,
   collectAutoTrackedWalletSnapshotRows,
   dedupeFollowedWalletRowsForSnapshotWork,
+  pairFollowedPolygonSubscribers,
   loadAutoTrackedPreviousOpenPositions,
   loadAutoTrackedWalletRows,
   markAutoTrackedWalletRefreshAttempted,
@@ -4351,6 +4352,22 @@ const tests: TestCase[] = [
   {
     name: "followed snapshot work dedupes duplicate followers by wallet and chain",
     run: () => {
+      const rows = ["a", "b", "a", "a", "a"].map((wallet_id, i) => ({
+        wallet_id,
+        user_id: String(i),
+      }));
+      const pairs = pairFollowedPolygonSubscribers(rows);
+      assert.deepEqual(
+        [...pairs],
+        [
+          [rows[0], rows[2]],
+          [rows[3], rows[4]],
+        ],
+      );
+      assert.equal(
+        pairFollowedPolygonSubscribers([rows[0]!, rows[0]!]).size,
+        0,
+      );
       const deduped = dedupeFollowedWalletRowsForSnapshotWork([
         {
           user_id: "user-1",

@@ -314,7 +314,11 @@ export function prioritizeNewHolderBackground(
   if (!background || !Number.isFinite(checkedMs)) return;
   const nowMs = now.getTime();
   const updates = background.items.filter((item) => {
-    if (item.role !== "external_source_summary" || !item.sourceUrl)
+    if (
+      item.role !== "external_source_summary" ||
+      !item.sourceUrl ||
+      item.materialUpdate === false
+    )
       return false;
     const publishedMs = Date.parse(item.publishedAt ?? "");
     return (
@@ -3567,7 +3571,9 @@ export async function runHolderResearch(
             policy,
             eventHistoryAvailable,
             eventPublications,
-            background: backgroundByKey.get(candidate.key),
+            background:
+              reviewedBackground.get(candidate.key) ??
+              backgroundByKey.get(candidate.key),
           });
           if (editorialRepeat === "defer") editorialDeferredBeforeSearch += 1;
           if (editorialRepeat === "investigate") editorialRepeatReopened += 1;

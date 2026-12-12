@@ -66,6 +66,19 @@ export type HolderResearchJevVote = {
     reasonSource: "jev" | "batch";
   }>;
   selectedKey: string | null;
+  diagnostic?: {
+    code:
+      | "invalid_response"
+      | "unexpected_model"
+      | "invalid_probabilities"
+      | "inconsistent_winner"
+      | "low_confidence"
+      | "close_vote"
+      | "accepted";
+    confidence?: number;
+    margin?: number;
+    proposed?: string;
+  };
   reason: "selected" | "none" | "uncertain" | "provider_error";
   chargedCostUsd: number;
   providerCostUsd: number | null;
@@ -110,7 +123,6 @@ function candidateDiagnostics(
         ? parsed.answers?.["why_" + label]
         : undefined;
     const reason =
-      choice &&
       answer?.type === "choice" &&
       typeof answer.choice === "string" &&
       Object.hasOwn(leadReasons, answer.choice)
@@ -253,8 +265,18 @@ export function capHolderResearchJevEvents(
   });
 }
 
-function parseChoice(payload: unknown, labels: string[]): string | null {
-  if (!payload || typeof payload !== "object") return null;
+export function parseHolderJevChoice(
+  payload: unknown,
+  labels: string[],
+): {
+  choice: string | null;
+  diagnostic: NonNullable<HolderResearchJevVote["diagnostic"]>;
+} {
+  const invalid = (
+    code: NonNullable<HolderResearchJevVote["diagnostic"]>["code"],
+  ) => ({ choice: null, diagnostic: { code } });
+  if (!payload || typeof payload !== "object")
+    return invalid("invalid_response");
   const response = payload as {
     model?: unknown;
     answers?: {
@@ -267,8 +289,9 @@ function parseChoice(payload: unknown, labels: string[]): string | null {
     };
   };
   const answer = response.answers?.preselect;
+  if (response.model !== HOLDER_RESEARCH_JEV_MODEL)
+    return invalid("unexpected_model");
   if (
-    response.model !== HOLDER_RESEARCH_JEV_MODEL ||
     answer?.type !== "choice" ||
     typeof answer.choice !== "string" ||
     ![...labels, "none"].includes(answer.choice) ||
@@ -279,7 +302,7 @@ function parseChoice(payload: unknown, labels: string[]): string | null {
     !answer.probabilities ||
     typeof answer.probabilities !== "object"
   ) {
-    return null;
+    return invalid("invalid_response");
   }
   const probabilities = answer.probabilities as Record<string, unknown>;
   const choices = [...labels, "none"];
@@ -299,23 +322,37 @@ function parseChoice(payload: unknown, labels: string[]): string | null {
       ) - 1,
     ) > 0.07
   ) {
-    return null;
+    return invalid("invalid_probabilities");
   }
   const chosen = probabilities[answer.choice] as number;
   if (
     choices.some((choice) => (probabilities[choice] as number) > chosen + 1e-9)
   ) {
-    return null;
+    return invalid("inconsistent_winner");
   }
   const runnerUp = Math.max(
     ...choices
       .filter((choice) => choice !== answer.choice)
       .map((choice) => probabilities[choice] as number),
   );
-  if (answer.choice === "none") return "none";
-  return answer.confidence >= 0.55 && chosen - runnerUp >= 0.05
-    ? answer.choice
-    : null;
+  const margin = chosen - runnerUp;
+  const code =
+    answer.choice === "none"
+      ? "accepted"
+      : answer.confidence < 0.55
+        ? "low_confidence"
+        : margin < 0.05
+          ? "close_vote"
+          : "accepted";
+  return {
+    choice: code === "accepted" ? answer.choice : null,
+    diagnostic: {
+      code,
+      confidence: answer.confidence,
+      margin,
+      proposed: answer.choice,
+    },
+  };
 }
 
 export async function chooseHolderResearchJevCandidates(input: {
@@ -436,15 +473,16 @@ export async function chooseHolderResearchJevCandidates(input: {
         usage?: { cost?: unknown };
       };
       if (
-        typeof payload.usage?.cost === "number" &&
+        typeof payload?.usage?.cost === "number" &&
         Number.isFinite(payload.usage.cost) &&
         payload.usage.cost >= 0
       ) {
         chargedCostUsd = payload.usage.cost;
         providerCostUsd = chargedCostUsd;
       }
-      const choice = parseChoice(payload, [...labels]);
+      const { choice, diagnostic } = parseHolderJevChoice(payload, [...labels]);
       return {
+        diagnostic,
         candidates: candidateDiagnostics(group, choice, payload),
         keys: group.map((candidate) => candidate.key),
         selectedKey:

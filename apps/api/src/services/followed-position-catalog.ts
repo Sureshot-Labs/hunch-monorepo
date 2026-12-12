@@ -3,7 +3,17 @@ import { boundedPages } from "../lib/pg-bounded-pages.js";
 import { limitPositionStatement } from "../lib/pg-statement-budget.js";
 
 type CatalogRow = { token_id: string };
-type ReadCatalog = (ids: string[]) => Promise<CatalogRow[]>;
+type CatalogObserver = {
+  stage: (name: string) => void;
+  remainingMs: () => number;
+  failed?: { cause: unknown };
+};
+type ReadCatalog = (
+  ids: string[],
+  progress: () => void,
+  remainingMs: () => number,
+  seal: () => void,
+) => Promise<CatalogRow[]>;
 
 /** Binding-only lookup is index-only eligible. Probe the larger projection
  * table only for the remaining IDs. Same union as the interactive path. */
@@ -27,12 +37,15 @@ export async function readFollowedCatalog(
   ids: string[],
   checkpoint: () => void | Promise<void> = () => {},
   remainingMs?: () => number,
+  seal: () => void = () => {},
 ) {
   const pageSize = 1000;
   await checkpoint();
-  if (ids.length <= pageSize && !remainingMs)
+  if (ids.length <= pageSize && !remainingMs) {
+    seal();
     return (await db.query<CatalogRow>(FOLLOWED_POSITION_CATALOG_SQL, [ids]))
       .rows;
+  }
   // Keep the entire verification on one generation, even when the indexer
   // replaces a projection between pages. No partially read set can escape.
   const ordered = [...ids].sort();
@@ -40,6 +53,9 @@ export async function readFollowedCatalog(
     await client.query(
       "set transaction isolation level repeatable read, read only",
     );
+    // Close admission before even the first SELECT (including pg_settings)
+    // pins this transaction's repeatable-read snapshot.
+    seal();
     const pages = Math.ceil(ordered.length / pageSize);
     const width =
       remainingMs && pages >= 3 && (db.options?.max ?? 0) >= 8
@@ -90,19 +106,28 @@ export async function readFollowedCatalog(
   });
 }
 
-/** Only repair work is shared. Never cache permission to persist a token:
- * catalog generation/retention can change between subscribers. */
+/** Only coalesce concurrent reads of an identical public token set. Never
+ * cache a completed permission to persist: retention may replace a projection. */
 export function createFollowedPositionCatalog() {
   const projected = new Set<string>();
   const repairs = new Map<string, Promise<void>>();
   const completed = new Set<string>();
+  const verifying = new Map<
+    string,
+    { observers: CatalogObserver[]; query: Promise<CatalogRow[]> }
+  >();
+  let sharedChecks = 0;
   return {
     projected,
+    get sharedChecks() {
+      return sharedChecks;
+    },
     async known(
       ids: ReadonlySet<string>,
       read: ReadCatalog,
       repair: (ids: string[]) => Promise<void>,
       stage: (name: string) => void = () => {},
+      remainingMs: () => number = () => 2147483647,
     ) {
       if (!ids.size) return new Set<string>();
       const ensure = async (wanted: string[]) => {
@@ -143,7 +168,54 @@ export function createFollowedPositionCatalog() {
       await ensure(full.filter((id) => !projected.has(id)));
       const verify = async () => {
         stage("catalog_verify");
-        return new Set((await read(full)).map((row) => row.token_id));
+        const key = JSON.stringify([...full].sort());
+        const observer: CatalogObserver = { stage, remainingMs };
+        let current = verifying.get(key);
+        if (!current) {
+          const observers = [observer];
+          const seal = () => {
+            if (verifying.get(key)?.observers === observers)
+              verifying.delete(key);
+          };
+          // A subscriber may time out independently. Keep the public read
+          // alive only while at least one observer has time left.
+          const available = (progress: boolean) => {
+            let longest = 0;
+            for (const active of observers) {
+              if (active.failed) continue;
+              try {
+                if (progress) active.stage("catalog_verify");
+                longest = Math.max(longest, active.remainingMs());
+              } catch (cause) {
+                active.failed = { cause };
+              }
+            }
+            if (!longest)
+              throw (
+                observer.failed?.cause ?? new Error("No active catalog readers")
+              );
+            return longest;
+          };
+          const query = Promise.resolve()
+            .then(() =>
+              read(
+                full,
+                () => available(true),
+                () => available(false),
+                seal,
+              ),
+            )
+            .finally(seal);
+          current = { observers, query };
+          verifying.set(key, current);
+        } else {
+          current.observers.push(observer);
+          sharedChecks++;
+        }
+        const rows = await current.query;
+        if (observer.failed) throw observer.failed.cause;
+        stage("catalog_verify");
+        return new Set(rows.map((row) => row.token_id));
       };
       const known = await verify();
       // If a formerly projected token disappeared, give its current legacy

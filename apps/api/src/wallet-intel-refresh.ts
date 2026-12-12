@@ -2027,6 +2027,24 @@ export function dedupeFollowedWalletRowsForSnapshotWork<
   return deduped;
 }
 
+// Pair subscribers, never two wallets of one user. Only the first row starts
+// a pair; a third subscriber begins a fresh generation check.
+export function pairFollowedPolygonSubscribers<
+  T extends { user_id: string; wallet_id: string },
+>(rows: readonly T[]) {
+  const first = new Map<string, T>();
+  const pairs = new Map<T, T>();
+  for (const row of rows) {
+    const prior = first.get(row.wallet_id);
+    if (!prior) first.set(row.wallet_id, row);
+    else if (prior.user_id !== row.user_id) {
+      pairs.set(prior, row);
+      first.delete(row.wallet_id);
+    }
+  }
+  return pairs;
+}
+
 // Each writer owns its transaction. A missing binding or failed write for one
 // wallet must count as a coverage gap, not discard the rest of the pass.
 export async function runFollowedPolygonSnapshot(
@@ -2137,6 +2155,7 @@ async function collectFollowedWalletSnapshotRows(
           ttlMs: loadBackgroundPositionConfig().checkpointTtlMs,
         }
       : undefined,
+    inputs.poolClient.options.max,
   );
   const incompleteSubscriptions = new Set<string>();
   const timedOutSubscriptions = new Set<string>();
@@ -2401,152 +2420,186 @@ async function collectFollowedWalletSnapshotRows(
 
   const followedPass = createFollowedMarkPass(inputs.poolClient);
   const publicLimitlessRead = createFollowedLimitlessReader();
+  const syncPolygon = async (followed: FollowedWalletRow) => {
+    const normalizedFollowedAddress = normalizeAddress(
+      followed.address,
+      "polygon",
+    );
+    if (!normalizedFollowedAddress) return null;
+    const prefetchedPolymarket =
+      prefetchedPolymarketBalances.get(subscriptionKey(followed)) ?? null;
+
+    if (incompleteSubscriptions.has(subscriptionKey(followed))) {
+      console.warn(
+        "[wallets:intel:refresh] followed polymarket wallet skipped after incomplete prefetch",
+        {
+          userId: followed.user_id,
+          walletId: followed.wallet_id,
+          wallet: followed.address,
+        },
+      );
+      return null;
+    }
+
+    let observedBalances: WalletTokenBalance[];
+    let stage = "start";
+    let stageSince = Date.now();
+    const elapsed: Record<string, number> = {};
+    const phaseTimes = (now: number) => ({
+      ...elapsed,
+      [stage]: (elapsed[stage] ?? 0) + now - stageSince,
+    });
+    const enterStage = (next: string) => {
+      const now = Date.now();
+      elapsed[stage] = (elapsed[stage] ?? 0) + now - stageSince;
+      stage = next;
+      stageSince = now;
+    };
+    try {
+      const sync = await runWithTelemetry(
+        inputs.telemetry.followedPositionsPolymarket,
+        () =>
+          withFollowedPortfolioDeadline(
+            {
+              portfolioMs: env.walletIntelFollowedWalletTimeoutMs,
+              catalogMs: env.walletIntelFollowedPrefetchTimeoutMs,
+            },
+            (checkpoint, remainingMs) =>
+              syncPositionsForUserWallet(inputs.poolClient, {
+                userId: followed.user_id,
+                walletAddress: followed.address,
+                venue: "polymarket",
+                positionScope: "followed",
+                prefetchedPolymarketBalances: prefetchedPolymarket,
+                followedWork: {
+                  catalog: polymarketPrefetchBalanceCache.catalog,
+                  remainingMs,
+                  stage: (name) => {
+                    checkpoint(name);
+                    enterStage(name);
+                  },
+                },
+                backgroundRead,
+              }),
+            (phase, limit, kind) =>
+              new WalletIntelStageTimeoutError(
+                "followedPolymarketPositions:" + phase + ":" + kind,
+                limit,
+                {
+                  userId: followed.user_id,
+                  walletId: followed.wallet_id,
+                  wallet: followed.address,
+                },
+              ),
+          ),
+      );
+      observedBalances = sync.observedBalances ?? [];
+      if ((sync.timings?.totalMs ?? 0) >= 5000 || sync.heldTokens >= 10000)
+        console.info("[wallets:intel:refresh] followed portfolio timings", {
+          wallet: followed.address,
+          held: sync.heldTokens,
+          known: sync.knownTokens,
+          upserted: sync.upsertedPositions,
+          flattened: sync.flattenedPositions,
+          phasesMs: phaseTimes(Date.now()),
+          totalMs: sync.timings?.totalMs,
+        });
+    } catch (error) {
+      if (isWalletIntelStageTimeoutError(error)) {
+        console.warn(
+          "[wallets:intel:refresh] polymarket positions sync timed out",
+          {
+            userId: followed.user_id,
+            walletId: followed.wallet_id,
+            wallet: followed.address,
+            timeoutMs: error.timeoutMs,
+            stage,
+            deadline: error.stage,
+            stageMs: Date.now() - stageSince,
+            phasesMs: phaseTimes(Date.now()),
+          },
+        );
+        return null;
+      }
+      if (error instanceof FollowedOwnerPrefetchStaleError) {
+        console.warn("[wallets:intel:refresh] followed owner prefetch stale", {
+          wallet: followed.address,
+          reason:
+            "current owners not covered; deferred until next scheduled prefetch",
+        });
+        return null;
+      }
+      if (
+        isRecord(error) &&
+        (error.code === "57014" || error.code === "55P03")
+      ) {
+        console.warn(
+          "[wallets:intel:refresh] followed portfolio SQL interrupted",
+          {
+            wallet: followed.address,
+            stage,
+            sqlState: error.code,
+            phasesMs: phaseTimes(Date.now()),
+          },
+        );
+        return null;
+      }
+      if (
+        !recordRetryableFailure(
+          followedPositionsPolymarketRetryable,
+          followed.address,
+          error,
+        )
+      ) {
+        console.error(
+          "[wallets:intel:refresh] polymarket positions sync failed",
+          error,
+        );
+      }
+      // Do not re-date a stale stored position after a failed sync.
+      return null;
+    }
+    return {
+      normalizedFollowedAddress,
+      prefetchedPolymarket,
+      observedBalances,
+    };
+  };
+
+  // Only private portfolio syncs use separate pool clients. Keep the shared
+  // snapshot client serial and preserve the original per-subscription output.
+  const paired = new Map<
+    FollowedWalletRow,
+    Awaited<ReturnType<typeof syncPolygon>>
+  >();
+  const peers = pairFollowedPolygonSubscribers(polygonSnapshotWallets);
   for (const followed of inputs.followedWallets) {
     if (followed.chain === "polygon" && discovery.excluded(followed.address))
       continue;
     processed += 1;
     if (followed.chain === "polygon") {
-      const normalizedFollowedAddress = normalizeAddress(
-        followed.address,
-        "polygon",
-      );
-      if (!normalizedFollowedAddress) continue;
-      const prefetchedPolymarket =
-        prefetchedPolymarketBalances.get(subscriptionKey(followed)) ?? null;
-
-      if (incompleteSubscriptions.has(subscriptionKey(followed))) {
-        console.warn(
-          "[wallets:intel:refresh] followed polymarket wallet skipped after incomplete prefetch",
-          {
-            userId: followed.user_id,
-            walletId: followed.wallet_id,
-            wallet: followed.address,
-          },
-        );
-        continue;
+      const peer = peers.get(followed);
+      if (peer) {
+        const results = await Promise.allSettled([
+          syncPolygon(followed),
+          syncPolygon(peer),
+        ]);
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed) throw failed.reason;
+        for (const [i, result] of results.entries())
+          if (result.status === "fulfilled")
+            paired.set(i ? peer : followed, result.value);
       }
-
-      let observedBalances: WalletTokenBalance[];
-      let stage = "start";
-      let stageSince = Date.now();
-      const elapsed: Record<string, number> = {};
-      const phaseTimes = (now: number) => ({
-        ...elapsed,
-        [stage]: (elapsed[stage] ?? 0) + now - stageSince,
-      });
-      const enterStage = (next: string) => {
-        const now = Date.now();
-        elapsed[stage] = (elapsed[stage] ?? 0) + now - stageSince;
-        stage = next;
-        stageSince = now;
-      };
-      try {
-        const sync = await runWithTelemetry(
-          inputs.telemetry.followedPositionsPolymarket,
-          () =>
-            withFollowedPortfolioDeadline(
-              {
-                portfolioMs: env.walletIntelFollowedWalletTimeoutMs,
-                catalogMs: env.walletIntelFollowedPrefetchTimeoutMs,
-              },
-              (checkpoint, remainingMs) =>
-                syncPositionsForUserWallet(inputs.poolClient, {
-                  userId: followed.user_id,
-                  walletAddress: followed.address,
-                  venue: "polymarket",
-                  positionScope: "followed",
-                  prefetchedPolymarketBalances: prefetchedPolymarket,
-                  followedWork: {
-                    catalog: polymarketPrefetchBalanceCache.catalog,
-                    remainingMs,
-                    stage: (name) => {
-                      checkpoint(name);
-                      enterStage(name);
-                    },
-                  },
-                  backgroundRead,
-                }),
-              (phase, limit, kind) =>
-                new WalletIntelStageTimeoutError(
-                  "followedPolymarketPositions:" + phase + ":" + kind,
-                  limit,
-                  {
-                    userId: followed.user_id,
-                    walletId: followed.wallet_id,
-                    wallet: followed.address,
-                  },
-                ),
-            ),
-        );
-        observedBalances = sync.observedBalances ?? [];
-        if ((sync.timings?.totalMs ?? 0) >= 5000 || sync.heldTokens >= 10000)
-          console.info("[wallets:intel:refresh] followed portfolio timings", {
-            wallet: followed.address,
-            held: sync.heldTokens,
-            known: sync.knownTokens,
-            upserted: sync.upsertedPositions,
-            flattened: sync.flattenedPositions,
-            phasesMs: phaseTimes(Date.now()),
-            totalMs: sync.timings?.totalMs,
-          });
-      } catch (error) {
-        if (isWalletIntelStageTimeoutError(error)) {
-          console.warn(
-            "[wallets:intel:refresh] polymarket positions sync timed out",
-            {
-              userId: followed.user_id,
-              walletId: followed.wallet_id,
-              wallet: followed.address,
-              timeoutMs: error.timeoutMs,
-              stage,
-              deadline: error.stage,
-              stageMs: Date.now() - stageSince,
-              phasesMs: phaseTimes(Date.now()),
-            },
-          );
-          continue;
-        }
-        if (error instanceof FollowedOwnerPrefetchStaleError) {
-          console.warn(
-            "[wallets:intel:refresh] followed owner prefetch stale",
-            {
-              wallet: followed.address,
-              reason:
-                "current owners not covered; deferred until next scheduled prefetch",
-            },
-          );
-          continue;
-        }
-        if (
-          isRecord(error) &&
-          (error.code === "57014" || error.code === "55P03")
-        ) {
-          console.warn(
-            "[wallets:intel:refresh] followed portfolio SQL interrupted",
-            {
-              wallet: followed.address,
-              stage,
-              sqlState: error.code,
-              phasesMs: phaseTimes(Date.now()),
-            },
-          );
-          continue;
-        }
-        if (
-          !recordRetryableFailure(
-            followedPositionsPolymarketRetryable,
-            followed.address,
-            error,
-          )
-        ) {
-          console.error(
-            "[wallets:intel:refresh] polymarket positions sync failed",
-            error,
-          );
-        }
-        // Do not re-date a stale stored position after a failed sync.
-        continue;
-      }
+      const result = paired.has(followed)
+        ? paired.get(followed)
+        : await syncPolygon(followed);
+      paired.delete(followed);
+      if (!result) continue;
+      const {
+        normalizedFollowedAddress,
+        prefetchedPolymarket,
+        observedBalances,
+      } = result;
 
       const snapshotKey = walletVenueSnapshotKey(
         followed.wallet_id,
@@ -2839,6 +2892,7 @@ async function collectFollowedWalletSnapshotRows(
     followedSnapshotBaseRetryable,
   );
   console.log("[wallets:intel:refresh] followed mark reads", {
+    sharedCatalogChecks: polymarketPrefetchBalanceCache.catalog.sharedChecks,
     requested: followedPass.requested,
     reused: followedPass.reused,
     queried: followedPass.queried,
