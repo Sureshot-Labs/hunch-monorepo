@@ -9,6 +9,10 @@ import type {
 import { canonicalJsonEqual, canonicalJsonHash } from "./canonical.js";
 import { FundingPersistenceError } from "./funding-operation-repository.js";
 import {
+  expiredLimitlessBuyConnectSigner,
+  isLimitlessConnectChallenge,
+} from "../preparation/limitless-buy-reconnect.js";
+import {
   preparationAdmissionKeyHash,
   preparationExecutionKey,
   type PreparationAdmission,
@@ -243,6 +247,7 @@ export async function createOrReplayFundingPreparationRun(
     expiresAt: Date;
     admissionProtocolVersion?: 1;
     replaceApprovalRunId?: string;
+    verifyMissingLimitlessDelegation?: (signer: string) => Promise<boolean>;
     verifyCurrentLimitlessSellOperatorApproval?: (
       run: FundingPreparationRun,
     ) => Promise<boolean>;
@@ -330,6 +335,7 @@ export async function createOrReplayFundingPreparationRun(
     let originalApproval: ReturnType<typeof replaceableLimitlessSellApproval> =
       null;
     let continueWithSellFeeOnly = false;
+    let reconnectSigner: string | null = null;
     if (existing.rows[0]) {
       const existingRun = await expireUnsubmittedRunIfNeeded(
         client,
@@ -431,12 +437,30 @@ export async function createOrReplayFundingPreparationRun(
         continueWithSellFeeOnly =
           await input.verifyCurrentLimitlessSellOperatorApproval(mapped);
       }
-      if (!canRetire && !originalApproval && !continueWithSellFeeOnly)
+      if (
+        !canRetire &&
+        input.admissionProtocolVersion === 1 &&
+        input.request.purpose === "buy" &&
+        input.request.limitlessMarketBuyRaw &&
+        !mapped.request.retiredForApprovalReplacement &&
+        input.request.controllerWalletRef === mapped.controllerWalletRef &&
+        input.verifyMissingLimitlessDelegation
+      ) {
+        const signer = expiredLimitlessBuyConnectSigner(mapped);
+        if (signer && (await input.verifyMissingLimitlessDelegation(signer)))
+          reconnectSigner = signer;
+      }
+      if (
+        !canRetire &&
+        !originalApproval &&
+        !continueWithSellFeeOnly &&
+        !reconnectSigner
+      )
         return mapped;
       // Keep every historical run/action/report. Only the live lookup slot is
       // retired. Stale grants still resolve to the closed original run.
       const retiredFingerprint = `${mapped.requestFingerprint}:retired:${mapped.runId}`;
-      if (originalApproval || continueWithSellFeeOnly) {
+      if (originalApproval || continueWithSellFeeOnly || reconnectSigner) {
         // Retire dispatch but keep the unresolved state: account deletion
         // still has to respect a broadcast that may actually have happened.
         // A late reference can still resolve its receipt without reopening it.
@@ -490,6 +514,20 @@ export async function createOrReplayFundingPreparationRun(
     const row = runResult.rows[0];
     if (!row) throw new Error("funding preparation run insert returned no row");
     const materialized = await input.materialize(row.id, renewal);
+    if (reconnectSigner) {
+      const challenges = materialized.actions.filter(
+        (action) => action.kind === "signature",
+      );
+      if (
+        challenges.length !== 1 ||
+        !challenges[0] ||
+        !isLimitlessConnectChallenge(challenges[0], reconnectSigner)
+      )
+        throw new FundingPersistenceError(
+          "invalid_state_transition",
+          "Limitless connection changed; review the wallet again",
+        );
+    }
     if (
       continueWithSellFeeOnly &&
       (materialized.actions.length > 1 ||

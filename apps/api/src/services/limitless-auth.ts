@@ -332,6 +332,43 @@ export async function resolveLimitlessAuthContext(
   };
 }
 
+function lookupPartnerAccount(walletAddress: string) {
+  return limitlessRequest({
+    method: "GET",
+    requestPath: `/profiles/partner-accounts?account=${encodeURIComponent(walletAddress)}`,
+    auth: "partner_hmac",
+    allowRetry: false,
+  });
+}
+
+/** Recovery needs a positively empty result for this signer, not just a
+ * missing local mapping or a response we couldn't parse. */
+export async function confirmedMissingLimitlessDelegation(
+  walletAddress: string,
+): Promise<boolean> {
+  const result = await lookupPartnerAccount(walletAddress).catch(() => null);
+  if (!result?.ok) return false;
+  const body = result.payload;
+  if (Array.isArray(body)) return body.length === 0;
+  if (!isRecord(body)) return false;
+  const collections = LIMITLESS_PROFILE_COLLECTION_KEYS.filter(
+    (key) => key in body,
+  );
+  const [collection] = collections;
+  if (!collection || collections.length !== 1) return false;
+  const entries = body[collection];
+  if (!Array.isArray(entries) || entries.length !== 0) return false;
+  return Object.entries(body).every(([key, value]) => {
+    if (key === collection) return true;
+    if (["total", "count", "totalCount", "total_count"].includes(key))
+      return value === 0;
+    if (["hasMore", "has_more"].includes(key)) return value === false;
+    if (["nextCursor", "next_cursor"].includes(key))
+      return value == null || value === "";
+    return false;
+  });
+}
+
 export async function verifyLimitlessAuthContext(inputs: {
   authContext: LimitlessAuthContext;
   walletAddress: string;
@@ -373,12 +410,7 @@ export async function verifyLimitlessAuthContext(inputs: {
   // ID can change without the local credential row being updated.
   let lookup: Awaited<ReturnType<typeof limitlessRequest>>;
   try {
-    lookup = await limitlessRequest({
-      method: "GET",
-      requestPath: `/profiles/partner-accounts?account=${encodeURIComponent(walletAddress)}`,
-      auth: "partner_hmac",
-      allowRetry: false,
-    });
+    lookup = await lookupPartnerAccount(walletAddress);
   } catch {
     return {
       ok: false,
