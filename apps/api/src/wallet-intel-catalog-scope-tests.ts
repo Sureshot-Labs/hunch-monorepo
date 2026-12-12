@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import type { Pool } from "@hunch/infra";
+import {
+  createPageSlots,
+  type ScheduledIntelPages,
+} from "./lib/pg-bounded-pages.js";
 import { resolvePolymarketMarketAssets } from "@hunch/shared";
 import {
   buildPolymarketAssetBindings,
@@ -415,6 +419,33 @@ try {
       discovered.map((row) => row.tokenId),
       "process all batches, never first-N truncation",
     );
+    visited.length = 0;
+    const slot = createPageSlots(2);
+    let active = 0,
+      peak = 0;
+    const scheduler: ScheduledIntelPages = {
+      width: 2,
+      run: (read) =>
+        slot(async () => {
+          peak = Math.max(peak, ++active);
+          try {
+            await Promise.resolve();
+            return await read(bounded);
+          } finally {
+            active--;
+          }
+        }),
+    };
+    const pass = createCatalogPass(undefined, scheduler);
+    const both = await Promise.all([
+      scope(bounded, discovered, [], pass),
+      scope(bounded, discovered, [], pass),
+    ]);
+    assert.deepEqual(both, [large, large]);
+    assert.equal(peak, 2);
+    assert.equal(active, 0);
+    assert.equal(visited.length, count);
+    assert.equal(new Set(visited).size, count);
   }
 } finally {
   globalThis.fetch = originalFetch;

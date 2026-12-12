@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createIntegrationTestPool } from "./test-database-target.js";
+import { scheduledIntelPages, boundedPages } from "./lib/pg-bounded-pages.js";
 import {
   scopeWalletIntelPolymarketTokens,
   createCatalogPass,
@@ -29,7 +30,7 @@ type PlanNode = {
 // Exact production statements on PG16, transaction-local tables only. The
 // synthetic catalog includes 200K markets / 400K tokens / 400K bindings and
 // 200K wallets. No persistent fixtures, provider calls, or catalog imports.
-const pool = await createIntegrationTestPool({ max: 1 });
+const pool = await createIntegrationTestPool({ max: 5 });
 const client = await pool.connect();
 try {
   assert.equal(
@@ -37,6 +38,33 @@ try {
       await client.query("show server_version_num")
     ).rows[0].server_version_num.slice(0, 2),
     "16",
+  );
+  const scheduler = scheduledIntelPages(pool);
+  assert.ok(scheduler);
+  const pids = await boundedPages(12, 8, (index) =>
+    scheduler.run(async (reader) => {
+      const result = await reader.query<{ reader_pid: number }>(
+        "select pg_backend_pid() as reader_pid",
+      );
+      return [index, result.rows[0].reader_pid];
+    }),
+  );
+  assert.deepEqual(
+    pids.map((r) => r[0]),
+    Array.from({ length: 12 }, (_, i) => i),
+  );
+  assert.ok(new Set(pids.map((r) => r[1])).size <= 4);
+  await assert.rejects(
+    scheduler.run(async () => {
+      throw new Error("failed reader");
+    }),
+    /failed reader/,
+  );
+  assert.equal(
+    await scheduler.run(
+      async (reader) => (await reader.query("select 1")).rowCount,
+    ),
+    1,
   );
   await client.query("begin");
   await client.query(

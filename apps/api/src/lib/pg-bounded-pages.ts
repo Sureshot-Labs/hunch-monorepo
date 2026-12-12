@@ -1,6 +1,36 @@
 import type { Pool } from "@hunch/infra";
 import { inPositionStatementBudget } from "./pg-statement-budget.js";
 
+// Take the slot only for owned work. Waiting on another wallet's shared
+// token promise with a slot held can deadlock the entire collection.
+export function createPageSlots(width: number) {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async <T>(read: () => Promise<T>) => {
+    if (active < width) active++;
+    else await new Promise<void>((resume) => waiting.push(resume));
+    try {
+      return await read();
+    } finally {
+      const resume = waiting.shift();
+      if (resume) resume();
+      else active--;
+    }
+  };
+}
+
+export function scheduledIntelPages(pool?: Pool) {
+  if (!pool || (pool.options.max ?? 0) < 4) return undefined;
+  const width = Math.min(4, pool.options.max! - 1);
+  const slot = createPageSlots(width);
+  return {
+    width,
+    run: <T>(read: (db: Pick<Pool, "query">) => Promise<T>) =>
+      slot(() => inPositionStatementBudget(pool, () => 300_000, read)),
+  };
+}
+export type ScheduledIntelPages = ReturnType<typeof scheduledIntelPages>;
+
 // Stop scheduling on error, but don't leave live statements behind a failed
 // stage (in particular, readers borrowing an exported PostgreSQL snapshot).
 export async function boundedPages<T>(

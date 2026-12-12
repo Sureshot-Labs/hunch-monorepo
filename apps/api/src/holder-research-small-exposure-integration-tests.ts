@@ -48,7 +48,9 @@ try {
         'outcomeSide',s.outcome_side,'sizeUsd',s.size_usd,'snapshotAt',s.snapshot_at))
       from wallet_position_snapshots s group by s.wallet_id;
     insert into wallet_activity_events select 1,'polymarket',w.id,m.id,'YES',case when m.id='small_move' then 100 else 11874 end,case when m.id='sold' then -5 else 5 end,case when m.id='sold' then 'SELL' else 'BUY' end,'delta',now()-interval '10 minutes',now()-interval '9 minutes' from wallets w cross join unified_markets m;
-    insert into holder_research_candidate_observations values ('already_seen','YES',now()-interval '2 minutes');
+    insert into holder_research_candidate_observations values
+      ('already_seen','YES',now()-interval '2 minutes'),
+      ('fresh','YES',now()-interval '9 minutes 30 seconds');
   `);
   for (const holderResearchPositionSource of ["rollup", "legacy"] as const) {
     const p = {
@@ -62,6 +64,11 @@ try {
     ]);
     const m = found.find((m) => m.marketId === "fresh");
     assert.ok(m?.smallExposureDiscoveryOnly);
+    const change = m.holders[0]?.discoveryActivity;
+    assert.ok(change?.at && change.lastSeen && change.availableAt);
+    assert.ok(
+      change.at < change.lastSeen && change.lastSeen < change.availableAt,
+    );
     const candidates = buildHolderResearchCandidatesFromMarket(m, p);
     assert.ok(candidates.length > 0 && candidates.every((c) => c.researchOnly));
     assert.equal(
@@ -82,6 +89,17 @@ try {
       ["ordinary"],
     );
   }
+  await db.query(
+    "insert into holder_research_candidate_observations values ('fresh','YES',now()-interval '1 minute')",
+  );
+  const rescan = await loadHolderResearchCandidateMarkets(
+    db,
+    getIntelPolicyDefaults("holder_research"),
+  );
+  assert.deepEqual(
+    rescan.map((m) => m.marketId),
+    ["ordinary"],
+  );
   console.log(
     "PG16: old publication pool preserved; exact fresh sub-floor side found by legacy and rollup with no ordinary selection",
   );

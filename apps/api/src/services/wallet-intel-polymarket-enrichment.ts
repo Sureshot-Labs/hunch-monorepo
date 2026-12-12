@@ -1,5 +1,9 @@
 import type { Pool } from "@hunch/infra";
-import { readIntelPages } from "../lib/pg-bounded-pages.js";
+import {
+  boundedPages,
+  readIntelPages,
+  type ScheduledIntelPages,
+} from "../lib/pg-bounded-pages.js";
 import { normalizePolymarketAssetId } from "@hunch/shared";
 import {
   positionAssetKey,
@@ -35,27 +39,37 @@ export type ProvenancePass = Map<
   string,
   Promise<Map<string, HoldingProvenance[]>>
 >;
-async function readProvenance(db: Db, ids: string[], pass: ProvenancePass) {
+async function readProvenance(
+  db: Db,
+  ids: string[],
+  pass: ProvenancePass,
+  scheduler?: ScheduledIntelPages,
+) {
   const missing = ids.filter((id) => !pass.has(id));
   if (missing.length) {
-    const page = loadPolymarketHoldingProvenance(db, missing, true).then(
-      (rows) => {
-        const groups = new Map<string, HoldingProvenance[]>();
-        for (const row of rows) {
-          const group = groups.get(row.token_id) ?? [];
-          group.push(row);
-          groups.set(row.token_id, group);
-        }
-        return groups;
-      },
-    );
+    const read = (reader: Db) =>
+      loadPolymarketHoldingProvenance(reader, missing, true);
+    const page = (scheduler ? scheduler.run(read) : read(db)).then((rows) => {
+      const groups = new Map<string, HoldingProvenance[]>();
+      for (const row of rows) {
+        const group = groups.get(row.token_id) ?? [];
+        group.push(row);
+        groups.set(row.token_id, group);
+      }
+      return groups;
+    });
     for (const id of missing) pass.set(id, page);
     void page.catch(() => {
       for (const id of missing) pass.delete(id);
     });
   }
   const pages = ids.map((id) => pass.get(id));
-  const results = await Promise.all(pages);
+  const results = await Promise.all(pages).catch(async (error) => {
+    // A failed shared token may race this slice's own SELECT. Drain both
+    // before releasing the collection's concurrency budget.
+    await Promise.allSettled(new Set(pages));
+    throw error;
+  });
   return ids.flatMap((id, i) => results[i]?.get(id) ?? []);
 }
 
@@ -65,6 +79,7 @@ export async function loadWalletIntelPolymarketLedgers(
   observe?: Observe,
   verifiedBindings?: readonly PolymarketAssetBinding[],
   provenance: ProvenancePass = new Map(),
+  scheduler?: ScheduledIntelPages,
 ) {
   const tokens = [
     ...new Set(
@@ -84,47 +99,51 @@ export async function loadWalletIntelPolymarketLedgers(
       throw Error("incomplete wallet Intel binding coverage");
   }
   const ledgers = new Map<string, Ledger>();
-  for (
-    let start = 0;
-    start < tokens.length;
-    start += WALLET_INTEL_ENRICHMENT_BATCH
-  ) {
-    const chunk = tokens.slice(start, start + WALLET_INTEL_ENRICHMENT_BATCH);
-    const at = Date.now();
-    let failed = true;
-    try {
-      const page = verifiedBindings
-        ? completePolymarketHoldingLedgers(
-            chunk,
-            chunk.flatMap((id) => scoped.get(id) ?? []),
-            [],
-            await readProvenance(db, chunk, provenance),
-          )
-        : await loadPolymarketHoldingLedgers(db, chunk, {
-            boundedTokenLookups: true,
-          });
-      for (const ledger of page) {
-        const existing = ledgers.get(ledger.contractAddress);
-        if (!existing) ledgers.set(ledger.contractAddress, ledger);
-        else
-          for (const [id, context] of ledger.tokenContexts) {
-            if (
-              existing.tokenContexts.has(id) &&
-              JSON.stringify(existing.tokenContexts.get(id)) !==
-                JSON.stringify(context)
+  const pages = await boundedPages(
+    Math.ceil(tokens.length / WALLET_INTEL_ENRICHMENT_BATCH),
+    verifiedBindings ? (scheduler?.width ?? 1) : 1,
+    async (index) => {
+      const start = index * WALLET_INTEL_ENRICHMENT_BATCH;
+      const chunk = tokens.slice(start, start + WALLET_INTEL_ENRICHMENT_BATCH);
+      const at = Date.now();
+      let failed = true;
+      try {
+        const page = verifiedBindings
+          ? completePolymarketHoldingLedgers(
+              chunk,
+              chunk.flatMap((id) => scoped.get(id) ?? []),
+              [],
+              await readProvenance(db, chunk, provenance, scheduler),
             )
-              throw new Error("Conflicting wallet Intel ledger contexts");
-            existing.tokenContexts.set(id, context);
-          }
+          : await loadPolymarketHoldingLedgers(db, chunk, {
+              boundedTokenLookups: true,
+            });
+        failed = false;
+        return page;
+      } finally {
+        observe?.({
+          stage: "ledgers",
+          requested: chunk.length,
+          durationMs: Date.now() - at,
+          failed,
+        });
       }
-      failed = false;
-    } finally {
-      observe?.({
-        stage: "ledgers",
-        requested: chunk.length,
-        durationMs: Date.now() - at,
-        failed,
-      });
+    },
+  );
+  for (const page of pages) {
+    for (const ledger of page) {
+      const existing = ledgers.get(ledger.contractAddress);
+      if (!existing) ledgers.set(ledger.contractAddress, ledger);
+      else
+        for (const [id, context] of ledger.tokenContexts) {
+          if (
+            existing.tokenContexts.has(id) &&
+            JSON.stringify(existing.tokenContexts.get(id)) !==
+              JSON.stringify(context)
+          )
+            throw new Error("Conflicting wallet Intel ledger contexts");
+          existing.tokenContexts.set(id, context);
+        }
     }
   }
   return [...ledgers.values()].sort((a, b) =>
@@ -261,6 +280,7 @@ export async function loadWalletIntelPolymarketMarks(
     isolateBatchErrors?: boolean;
     observe?: Observe;
     followedPass?: FollowedMarkPass;
+    scheduledReader?: Pool;
     verifyClosedV1?: boolean;
   } = {},
 ) {
@@ -323,7 +343,7 @@ export async function loadWalletIntelPolymarketMarks(
   const batches = await readIntelPages(
     pages,
     db,
-    pass?.reader,
+    pass?.reader ?? options.scheduledReader,
     async (client, index) => {
       const start = index * WALLET_INTEL_ENRICHMENT_BATCH;
       const chunk = wanted.slice(start, start + WALLET_INTEL_ENRICHMENT_BATCH);

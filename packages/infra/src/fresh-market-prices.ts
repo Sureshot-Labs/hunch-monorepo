@@ -51,6 +51,7 @@ export type FreshMarketPriceTop = {
 };
 
 export type FreshMarketPriceResult = {
+  deferredTokenIds?: string[];
   enqueued: number;
   freshTokenIds: string[];
   marketStates: Map<string, FreshMarketPriceMarketState>;
@@ -403,6 +404,8 @@ async function loadSnapshot(input: {
 }
 
 export async function requestFreshMarketPrices(input: {
+  /** Bulk snapshots only. Missing quotes stay stale and queued. */
+  deferStalledTail?: boolean;
   canRefresh?: (venue: PriceRefreshVenue) => Promise<boolean>;
   db: FreshMarketPriceDb;
   enqueue?: boolean;
@@ -534,7 +537,26 @@ export async function requestFreshMarketPrices(input: {
 
   const waiting = () =>
     tokenIds.some((id) => !skipped.has(id) && !snapshot.freshTokenIds.has(id));
+  const tailLimit =
+    input.deferStalledTail && input.enqueue !== false && input.redis
+      ? Math.floor((tokenIds.length - skipped.size) / 100)
+      : 0;
+  let deferred: string[] | undefined;
+  let lastTail = "";
+  let unchangedPolls = 0;
   while (timeoutMs > 0 && waiting() && Date.now() < deadline) {
+    if (tailLimit) {
+      const pending = tokenIds.filter(
+        (id) => !skipped.has(id) && !snapshot.freshTokenIds.has(id),
+      );
+      const tail = pending.length <= tailLimit ? JSON.stringify(pending) : "";
+      unchangedPolls = tail && tail === lastTail ? unchangedPolls + 1 : 0;
+      lastTail = tail;
+      if (unchangedPolls >= 3) {
+        deferred = pending;
+        break;
+      }
+    }
     await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())));
     snapshot = await loadSnapshot({
       db: input.db,
@@ -554,6 +576,7 @@ export async function requestFreshMarketPrices(input: {
     freshTokenIds: Array.from(snapshot.freshTokenIds),
     marketStates: snapshot.marketStates,
     requestedTokenIds: tokenIds,
-    timedOut: waiting(),
+    timedOut: !deferred && waiting(),
+    ...(deferred ? { deferredTokenIds: deferred } : {}),
   };
 }

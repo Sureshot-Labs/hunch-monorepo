@@ -8,7 +8,12 @@ import { pathToFileURL } from "node:url";
 import type { PoolClient } from "pg";
 
 import { resolveTerminalTokenPrices } from "@hunch/db";
-import { requestFreshMarketPrices, type PriceRefreshRedis } from "@hunch/infra";
+import {
+  hasUsableTopOfBook,
+  requestFreshMarketPrices,
+  type PriceRefreshRedis,
+} from "@hunch/infra";
+import { scheduledIntelPages } from "./lib/pg-bounded-pages.js";
 import { ethers } from "ethers";
 import {
   chunkArray,
@@ -1156,9 +1161,10 @@ async function requestFreshWalletIntelTokenPrices(
   client: Queryable,
   inputs: {
     label: string;
+    scheduled: boolean;
     tokenEntries: TokenIndexEntry[];
   },
-): Promise<void> {
+): Promise<Set<string> | undefined> {
   if (
     !walletIntelRefreshPolicy.autoTrackedFreshPriceCheckEnabled ||
     !env.priceRefreshQueueEnabled ||
@@ -1201,6 +1207,7 @@ async function requestFreshWalletIntelTokenPrices(
       maxFreshAgeMs: walletIntelRefreshPolicy.freshPriceMaxAgeMs,
       maxTokens: tokenRefs.length,
       minFreshAt: requestedAt,
+      deferStalledTail: inputs.scheduled,
       pollMs: 1_000,
       priority: "high",
       redis: redis as unknown as PriceRefreshRedis,
@@ -1209,6 +1216,7 @@ async function requestFreshWalletIntelTokenPrices(
     });
     console.log("[wallets:intel:refresh] auto-tracked fresh price check", {
       label: inputs.label,
+      deferred: result.deferredTokenIds?.length ?? 0,
       enqueued: result.enqueued,
       fresh: result.freshTokenIds.length,
       markets: result.marketStates.size,
@@ -1221,6 +1229,7 @@ async function requestFreshWalletIntelTokenPrices(
       timedOut: result.timedOut,
       timeoutMs: walletIntelRefreshPolicy.freshPriceTimeoutMs,
     });
+    if (result.deferredTokenIds) return new Set(result.deferredTokenIds);
   } catch (error) {
     console.warn("[wallets:intel:refresh] auto-tracked fresh price skipped", {
       label: inputs.label,
@@ -3194,10 +3203,16 @@ function walletIntelTokenIndexEntry(
         ? Date.parse(row.top_ts)
         : NaN;
   const topIsFresh =
-    minFreshMs == null || (Number.isFinite(topTsMs) && topTsMs >= minFreshMs);
-  const topPrice = topIsFresh
-    ? resolveMidPrice(row.best_bid, row.best_ask, row.mid)
-    : null;
+    minFreshMs == null ||
+    (Number.isFinite(topTsMs) &&
+      topTsMs >= minFreshMs &&
+      topTsMs <= Date.now());
+  const validSide = (price: string | null) =>
+    price?.trim() && Number(price) >= 0 && Number(price) <= 1 ? price : null;
+  const topPrice =
+    topIsFresh && hasUsableTopOfBook(row.best_bid, row.best_ask)
+      ? resolveMidPrice(validSide(row.best_bid), validSide(row.best_ask), null)
+      : null;
   const terminalPrices = resolveTerminalTokenPrices({
     resolvedOutcome: row.resolved_outcome,
     resolvedOutcomePct: row.resolved_outcome_pct,
@@ -3265,17 +3280,24 @@ async function loadPolymarketWalletIntelTokenIndex(
     isolateBatchErrors?: boolean;
     verifyClosedV1?: boolean;
     followedPass?: FollowedMarkPass;
+    scheduledReader?: typeof pool;
   } = {},
 ): Promise<Map<string, TokenIndexEntry>> {
   const rows = await loadWalletIntelPolymarketMarks(client, balances, {
     isolateBatchErrors: inputs.isolateBatchErrors,
     verifyClosedV1: inputs.verifyClosedV1,
     followedPass: inputs.followedPass,
+    scheduledReader: inputs.scheduledReader,
     observe: (diagnostic) =>
       console.log("[wallets:intel:refresh] enrichment batch", diagnostic),
   });
   const payouts = inputs.verifyClosedV1
-    ? await loadWalletIntelV1Payouts(client, balances, rows)
+    ? await loadWalletIntelV1Payouts(
+        client,
+        balances,
+        rows,
+        inputs.scheduledReader,
+      )
     : new Map<string, number | null>();
   if (payouts.size)
     console.log("[wallets:intel:refresh] closed V1 verification", {
@@ -3592,6 +3614,7 @@ async function fetchPolymarketAutoTrackedTokenBalances(
         console.log("[wallets:intel:refresh] enrichment batch", diagnostic),
       scoped.verifiedBindings,
       inputs.provenance,
+      inputs.catalogPass?.scheduler,
     ),
   });
   const balances = balancesByOwner.get(inputs.address.toLowerCase());
@@ -3872,6 +3895,7 @@ export async function collectAutoTrackedWalletSnapshotRows(
     readPolymarketBalances?: typeof fetchPolymarketOwnerBalancesByLedger;
     scopePolymarketTokens?: typeof scopeWalletIntelPolymarketTokens;
     catalogProgress?: CatalogProgress;
+    scheduledReader?: typeof pool;
     ownsTransaction?: boolean;
   },
 ): Promise<AutoTrackedCollectionResult> {
@@ -3897,7 +3921,10 @@ export async function collectAutoTrackedWalletSnapshotRows(
   const refreshedWallets: AutoTrackedWalletRow[] = [];
   const successfulWalletVenueKeys = new Set<string>();
   const fetchStartedAt = Date.now();
-  const catalogPass = createCatalogPass(inputs.catalogProgress);
+  const catalogPass = createCatalogPass(
+    inputs.catalogProgress,
+    scheduledIntelPages(inputs.scheduledReader),
+  );
   const provenance: ProvenancePass = new Map();
   const polymarketTargets = inputs.autoTrackedWallets.filter(
     (row) => row.venue === "polymarket" && row.chain === "polygon",
@@ -4094,8 +4121,9 @@ export async function collectAutoTrackedWalletSnapshotRows(
   const prePriceIndexDurationMs = Date.now() - indexStartedAt;
 
   const queueStartedAt = Date.now();
-  await requestFreshWalletIntelTokenPrices(client, {
+  const deferred = await requestFreshWalletIntelTokenPrices(client, {
     label: "auto_tracked_wallet",
+    scheduled: !!inputs.scheduledReader,
     tokenEntries: (["polymarket", "limitless", "kalshi"] as Venue[]).flatMap(
       // Polymarket refs already exclude inactive projections and legacy rows.
       (venue) =>
@@ -4128,6 +4156,7 @@ export async function collectAutoTrackedWalletSnapshotRows(
                 now: priceFreshAsOf,
                 isolateBatchErrors: true,
                 verifyClosedV1: true,
+                scheduledReader: inputs.scheduledReader,
               },
             )
           : await loadTokenIndexEntriesForVenue(client, {
@@ -4139,19 +4168,59 @@ export async function collectAutoTrackedWalletSnapshotRows(
                   : null,
               now: priceFreshAsOf,
             });
-      const knownTokenIds = new Set(inputs.tokenIdsByVenue[venue]);
-      for (const entry of finalTokenIndexByVenue[venue].values()) {
-        const tokenId = entry.tokenId;
-        if (!inputs.tokenIndexByVenue[venue].has(tokenId)) {
-          inputs.tokenIndexByVenue[venue].set(tokenId, entry);
-        }
-        if (!knownTokenIds.has(tokenId)) {
-          inputs.tokenIdsByVenue[venue].push(tokenId);
-          knownTokenIds.add(tokenId);
-        }
-      }
     }),
   );
+  // The full mark and settlement reads can take longer than the old wait.
+  // Recheck only deferred quotes, never overwrite a canonical remapping or
+  // a settlement with the top of another generation.
+  for (const venue of ["polymarket", "limitless", "kalshi"] as const) {
+    if (deferred?.size) {
+      const remaining = [...finalTokenIndexByVenue[venue].values()].filter(
+        (entry) =>
+          entry.marketStatus === "ACTIVE" &&
+          entry.price == null &&
+          deferred.has(entry.tokenId),
+      );
+      if (remaining.length) {
+        const renewed = await loadTokenIndexEntriesForVenue(client, {
+          venue,
+          tokenIds: remaining.map((e) => e.tokenId),
+          freshPriceMaxAgeMs: walletIntelRefreshPolicy.freshPriceMaxAgeMs,
+          now: new Date(),
+        }).catch(() => {
+          console.warn("[wallets:intel:refresh] deferred tops unavailable", {
+            venue,
+            requested: remaining.length,
+          });
+          return new Map<string, TokenIndexEntry>();
+        });
+        for (const entry of remaining) {
+          const next = renewed.get(
+            normalizeOnchainTokenId(venue, entry.tokenId) ?? "",
+          );
+          if (
+            next?.priceFresh &&
+            next.marketStatus === "ACTIVE" &&
+            next.marketId === entry.marketId &&
+            next.side === entry.side &&
+            next.tokenId === entry.tokenId
+          )
+            Object.assign(entry, next);
+        }
+      }
+    }
+    const knownTokenIds = new Set(inputs.tokenIdsByVenue[venue]);
+    for (const entry of finalTokenIndexByVenue[venue].values()) {
+      const tokenId = entry.tokenId;
+      if (!inputs.tokenIndexByVenue[venue].has(tokenId)) {
+        inputs.tokenIndexByVenue[venue].set(tokenId, entry);
+      }
+      if (!knownTokenIds.has(tokenId)) {
+        inputs.tokenIdsByVenue[venue].push(tokenId);
+        knownTokenIds.add(tokenId);
+      }
+    }
+  }
   const finalIndexDurationMs = Date.now() - finalIndexStartedAt;
 
   const snapshotCandidates: AutoTrackedSnapshotCandidate[] = [];
@@ -5701,9 +5770,14 @@ export async function applySnapshotDeltas(
 
       const action = delta > 0 ? "BUY" : "SELL";
       const absShares = Math.abs(delta);
+      // An unpriced increase is real share activity, not new dollar support
+      // at a previous snapshot's price. Preserve the exit fallback for sales.
       const price =
-        (current?.price != null ? Number(current.price) : null) ??
-        (previous?.price != null ? Number(previous.price) : null);
+        current?.price != null
+          ? Number(current.price)
+          : action === "SELL" && previous?.price != null
+            ? Number(previous.price)
+            : null;
       const sizeUsd =
         price != null && Number.isFinite(price)
           ? Number((absShares * price).toFixed(6))
@@ -8762,6 +8836,7 @@ async function runSnapshot(
         autoTrackedWallets,
         completedDiscovery: followedCollection.completed,
         ownsTransaction: true,
+        scheduledReader: parseBackfillSnapshots() ? undefined : pool,
         catalogProgress: parseBackfillSnapshots()
           ? undefined
           : (await progressStore())?.catalog,

@@ -5497,6 +5497,7 @@ const tests: TestCase[] = [
   {
     name: "auto-tracked previous open market key emits zero snapshot and sell delta",
     run: async () => {
+      let increasedWithoutQuote = false;
       const walletId = "11111111-1111-4111-8111-111111111111";
       const activityParams: unknown[][] = [];
       const snapshotParams: unknown[][] = [];
@@ -5509,7 +5510,24 @@ const tests: TestCase[] = [
             sql.includes("from wallet_position_snapshots") &&
             sql.includes("snapshot_at = $2")
           ) {
-            return { rows: [] };
+            return {
+              rows: increasedWithoutQuote
+                ? [
+                    {
+                      wallet_id: walletId,
+                      venue: "polymarket",
+                      market_id: "polymarket:market-1",
+                      outcome_side: "YES",
+                      shares: "20010",
+                      price: null,
+                      metadata: {
+                        source: "auto_tracked_wallet",
+                        priceFresh: false,
+                      },
+                    },
+                  ]
+                : [],
+            };
           }
           if (sql.includes("with wallet_set")) {
             return { rows: [{ wallet_id: walletId }] };
@@ -5577,6 +5595,18 @@ const tests: TestCase[] = [
         (snapshotParams[0]?.[7] as Record<string, unknown>).snapshotSource,
         "auto_tracked_wallet",
       );
+      increasedWithoutQuote = true;
+      await applySnapshotDeltas(client as never, {
+        walletIds: [walletId],
+        occurredAt: new Date("2026-01-02T01:00Z"),
+        marketIds: ["polymarket:market-1"],
+      });
+      assert.deepEqual(activityParams[1]?.slice(4, 8), [
+        "BUY",
+        20000,
+        null,
+        null,
+      ]);
     },
   },
   {

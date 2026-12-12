@@ -757,6 +757,44 @@ await test("requestFreshMarketPrices accepts recent tops by max age", async () =
   assert.equal(await getPriceRefreshQueueBacklog(redis, "polymarket"), 0);
 });
 
+await test("only opted-in bulk snapshots may leave a stalled 1% tail queued, never marked fresh", async () => {
+  for (const [count, deferStalledTail] of [
+    [100, true],
+    [99, true],
+    [100, false],
+  ] as const) {
+    const db = new SingleClientFreshPriceDb();
+    const redis = new FakeRedis();
+    db.tokenTopRows = Array.from({ length: count - 1 }, (_, i) => ({
+      ...db.tokenTopRows[0],
+      token_id: "bulk-" + i,
+    }));
+    const result = await requestFreshMarketPrices({
+      db,
+      redis,
+      deferStalledTail,
+      tokenRefs: Array.from({ length: count }, (_, i) => ({
+        tokenId: "bulk-" + i,
+        venue: "polymarket" as const,
+        marketId: "polymarket:" + i,
+        side: "YES" as const,
+      })),
+      maxTokens: count,
+      minFreshAt: new Date("2026-01-01T00:00:00.000Z"),
+      pollMs: 25,
+      timeoutMs: 500,
+    });
+    const deferred = count === 100 && deferStalledTail;
+    assert.equal(result.timedOut, !deferred);
+    assert.deepEqual(
+      result.deferredTokenIds,
+      deferred ? ["bulk-99"] : undefined,
+    );
+    assert.equal(result.freshTokenIds.length, count - 1);
+    assert.equal(await getPriceRefreshQueueBacklog(redis, "polymarket"), 1);
+  }
+});
+
 await test("requestFreshMarketPrices enqueues only stale tokens", async () => {
   const db = new SingleClientFreshPriceDb();
   db.tokenTopRows = [

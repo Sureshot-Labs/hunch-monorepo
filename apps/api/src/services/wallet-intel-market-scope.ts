@@ -1,4 +1,8 @@
 import type { Pool } from "@hunch/infra";
+import {
+  boundedPages,
+  type ScheduledIntelPages,
+} from "../lib/pg-bounded-pages.js";
 import type { RedisClientType } from "redis";
 import { createHash } from "node:crypto";
 import {
@@ -163,9 +167,13 @@ export type CatalogPass = {
   // Local to this collection. Share in-flight pages, not failures, between wallets.
   tokens: Map<string, Promise<ScopedToken>>;
   progress?: CatalogProgress;
+  scheduler?: ScheduledIntelPages;
 };
-export function createCatalogPass(progress?: CatalogProgress): CatalogPass {
-  return { tokens: new Map(), progress };
+export function createCatalogPass(
+  progress?: CatalogProgress,
+  scheduler?: ScheduledIntelPages,
+): CatalogPass {
+  return { tokens: new Map(), progress, scheduler };
 }
 function groupRows<T>(rows: T[], key: (item: T) => string) {
   const map = new Map<string, T[]>();
@@ -243,48 +251,60 @@ export async function scopeWalletIntelPolymarketTokens(
     repairedBindings = 0,
     reused = 0,
     restored = 0;
-  for (
-    let start = 0;
-    start < ids.length;
-    start += WALLET_INTEL_CATALOG_SQL_BATCH
-  ) {
-    const chunk = ids.slice(start, start + WALLET_INTEL_CATALOG_SQL_BATCH);
-    const targets = chunk.map((id) => ({
-      id,
-      key: JSON.stringify([
+  const pages = await boundedPages(
+    Math.ceil(ids.length / WALLET_INTEL_CATALOG_SQL_BATCH),
+    pass.scheduler?.width ?? 1,
+    async (index) => {
+      const start = index * WALLET_INTEL_CATALOG_SQL_BATCH;
+      const chunk = ids.slice(start, start + WALLET_INTEL_CATALOG_SQL_BATCH);
+      const targets = chunk.map((id) => ({
         id,
-        previous.has(id),
-        (hintsByToken.get(id) ?? []).map((h) => h.conditionId).sort(),
-      ]),
-    }));
-    const missing = targets.filter((t) => !pass.tokens.has(t.key));
-    reused += chunk.length - missing.length;
-    if (missing.length) {
-      const fresh = missing.map((t) => t.id);
-      const page = scopePage(
-        db,
-        fresh,
-        fresh.flatMap((id) => hintsByToken.get(id) ?? []),
-        previous,
-        pass.progress,
-      );
-      for (const { id, key } of missing) {
-        const result = page.then((p) => {
-          const token = p.resolved.get(id);
-          if (!token) throw Error("missing scope result");
-          return token;
-        });
-        // Another wallet may be awaiting a different slice of this page.
-        void result.catch(() => pass.tokens.delete(key));
-        pass.tokens.set(key, result);
+        key: JSON.stringify([
+          id,
+          previous.has(id),
+          (hintsByToken.get(id) ?? []).map((h) => h.conditionId).sort(),
+        ]),
+      }));
+      const missing = targets.filter((t) => !pass.tokens.has(t.key));
+      reused += chunk.length - missing.length;
+      if (missing.length) {
+        const fresh = missing.map((t) => t.id);
+        const read = (reader: Db) =>
+          scopePage(
+            reader,
+            fresh,
+            fresh.flatMap((id) => hintsByToken.get(id) ?? []),
+            previous,
+            pass.progress,
+          );
+        const page = pass.scheduler ? pass.scheduler.run(read) : read(db);
+        for (const { id, key } of missing) {
+          const result = page.then((p) => {
+            const token = p.resolved.get(id);
+            if (!token) throw Error("missing scope result");
+            return token;
+          });
+          // Another wallet may be awaiting a different slice of this page.
+          void result.catch(() => pass.tokens.delete(key));
+          pass.tokens.set(key, result);
+        }
+        const result = await page;
+        if (result.save.length && pass.progress)
+          await pass.progress.remember(result.save).catch(() => undefined);
+        repairedBindings += result.repairedBindings;
+        restored += result.restored;
       }
-      const result = await page;
-      repairedBindings += result.repairedBindings;
-      restored += result.restored;
-    }
-    for (const { id, key } of targets) {
-      const token = await pass.tokens.get(key);
-      if (!token) throw Error("incomplete scope page");
+      return Promise.all(
+        targets.map(async ({ id, key }) => {
+          const token = await pass.tokens.get(key);
+          if (!token) throw Error("incomplete scope page");
+          return { id, token };
+        }),
+      );
+    },
+  );
+  for (const page of pages) {
+    for (const { id, token } of page) {
       if (token.kind === "outside") {
         skippedOutsideCatalog++;
         continue;
@@ -518,7 +538,5 @@ async function scopePage(
       resolved.set(id, { kind: "outside", bindings: [] });
     } else resolved.set(id, { kind: "pending", bindings: [] });
   }
-  if (save.length && progress)
-    await progress.remember(save).catch(() => undefined);
-  return { resolved, repairedBindings, restored: trusted.size };
+  return { resolved, repairedBindings, restored: trusted.size, save };
 }
