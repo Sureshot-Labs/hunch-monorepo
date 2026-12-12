@@ -1430,6 +1430,71 @@ try {
       assert.equal(observed.runId, run.runId);
       assert.equal(first(observed).broadcastMayHaveOccurred, true);
       assert.equal((await admit(run)).admitted, false);
+
+      // Neg Risk can require two approvals. The first grant must remain
+      // observable, but it does not make the second action executable on iOS.
+      const mixedScope = { ...request(), admissionProtocolVersion: 1 as const };
+      const mixed = await prepare(mixedScope, 1, future(), async (id) => ({
+        controllerWalletRef: controllerId,
+        actions: ["exchange", "adapter"].map((suffix) => ({
+          ...first(run).action,
+          actionId: `approval_${id}_${suffix}`,
+        })),
+      }));
+      const key = randomUUID();
+      assert.equal((await admit(mixed, key)).admitted, true);
+      const second = mixed.actions[1];
+      assert.ok(second);
+      for (const status of ["ambiguous", "submitted"]) {
+        if (status === "submitted") {
+          await reportFundingPreparationAction(db, {
+            userId,
+            runId: mixed.runId,
+            actionId: first(mixed).actionId,
+            report: {
+              outcome: "submitted",
+              transactionReference: hash,
+              networkFeeRaw: null,
+              admissionKey: key,
+            },
+          });
+        }
+        assert.equal((await read(mixed)).status, status);
+        await assert.rejects(
+          runtime.prepare(userId, mixedScope, (actions) => {
+            assert.deepEqual(
+              actions.map((action) => action.actionId),
+              [second.actionId],
+            );
+            reject(actions);
+          }),
+          /unsupported handoff/,
+        );
+        const saved = await read(mixed);
+        assert.equal(saved.status, status);
+        assert.equal(saved.actions[1]?.broadcastMayHaveOccurred, false);
+        assert.equal((await admit(mixed, key)).admitted, false);
+      }
+      assert.equal(
+        (await runtime.prepare(userId, mixedScope)).runId,
+        mixed.runId,
+      );
+      const next = await admitFundingPreparationAction(db, {
+        userId,
+        runId: mixed.runId,
+        actionId: second.actionId,
+        requestKey: randomUUID(),
+        inspectionRevision: mixed.inspectionRevision,
+        controllerWalletRef: controllerId,
+        executionMode: "web_client",
+        signer,
+      });
+      assert.equal(next.admitted, true);
+      assert.equal(next.actionId, second.actionId);
+      assert.equal(
+        (await runtime.prepare(userId, mixedScope, reject)).runId,
+        mixed.runId,
+      );
     } finally {
       AuthService.getUserWallets = original;
     }

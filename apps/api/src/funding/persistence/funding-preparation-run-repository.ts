@@ -649,6 +649,18 @@ async function startPreparationAdmission(
   );
 }
 
+// A pending sibling can dominate the aggregate status while another action
+// is still awaiting its first grant. Individual action checks still apply.
+export function isPreparationAdmissionStatus(
+  status: FundingPreparationRunStatus,
+) {
+  return (
+    status === "action_required" ||
+    status === "submitted" ||
+    status === "ambiguous"
+  );
+}
+
 /** One-time grant. A retry never returns executable payload, even to the same caller. */
 export async function admitFundingPreparationAction(
   pool: Pool,
@@ -694,7 +706,7 @@ export async function admitFundingPreparationAction(
       };
     const now = new Date();
     if (
-      !["action_required", "submitted", "ambiguous"].includes(row.status) ||
+      !isPreparationAdmissionStatus(row.status) ||
       row.request_snapshot.retiredForApprovalReplacement === true ||
       row.expires_at <= now ||
       action.state !== "action_required" ||
@@ -784,7 +796,7 @@ export async function beginEmbeddedPreparationDispatch(
       grant.phase !== "reserved" ||
       action.state !== "action_required" ||
       action.broadcastMayHaveOccurred ||
-      !["action_required", "submitted", "ambiguous"].includes(row.status) ||
+      !isPreparationAdmissionStatus(row.status) ||
       row.request_snapshot.retiredForApprovalReplacement === true ||
       row.expires_at <= new Date()
     )
