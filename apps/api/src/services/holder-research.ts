@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import { diverseFirst, holderDiscovery } from "./holder-research-discovery.js";
+import {
+  diverseFirst,
+  holderDiscovery,
+  newDiscoveryMove,
+} from "./holder-research-discovery.js";
 import {
   specialistQualification,
   type SportsSpecialistProof,
@@ -200,6 +204,7 @@ export type HolderResearchHolder = {
   livePositionConfirmedAt?: string | null;
   discoveryActivity?: {
     lastSeen: string | null;
+    availableAt?: string | null;
     at: string | null;
     action: "BUY" | "SELL" | null;
     usd: number | null;
@@ -286,6 +291,8 @@ export type HolderResearchPreviousNote = {
 };
 
 export type HolderResearchCandidate = {
+  /** Final comparison must not treat a USD-only read as fresh shares. */
+  liveQuantitiesComplete?: boolean;
   /** Confirmed same share quantities versus this exact publication, not just unchanged dollar marks. */
   unchangedPublicationQuantities?: boolean;
   hasMaterialActivitySincePublication?: boolean;
@@ -298,6 +305,7 @@ export type HolderResearchCandidate = {
   discovery?: {
     unseen24h: boolean;
     freshSupport: boolean;
+    lateSupport?: boolean;
     latestIncreaseAt: string | null;
     increased: number;
     reduced: number;
@@ -631,6 +639,7 @@ export type HolderResearchDecisionSnapshot = {
 };
 
 export type HolderResearchCachedDecision = {
+  observedBuyKeys?: string[];
   reviewedAsk?: number;
   confirmedExactDuplicateOfNoteId?: string;
   editorialDuplicate?: boolean;
@@ -3255,6 +3264,11 @@ export function parseHolderResearchCachedDecision(
     return {
       version: 1,
       candidateKey: record.candidateKey,
+      observedBuyKeys:
+        Array.isArray(record.observedBuyKeys) &&
+        record.observedBuyKeys.every((key) => typeof key === "string")
+          ? record.observedBuyKeys
+          : undefined,
       reviewedAsk:
         typeof record.reviewedAsk === "number" &&
         record.reviewedAsk > 0 &&
@@ -3311,7 +3325,24 @@ function holderResearchModelConfigSignature(
   ]);
 }
 
+// A scan can finish minutes after a BUY has been written. Cache the exact
+// evidence we actually saw, not a watermark taken when the model finished.
+function holderBuyKey(holder: HolderResearchHolder) {
+  const change = holder.discoveryActivity;
+  return shortHash(
+    JSON.stringify([
+      holder.walletId,
+      holder.side,
+      change?.at,
+      change?.availableAt,
+      change?.usd,
+    ]),
+  );
+}
+
 export function evaluateHolderResearchDecisionCache(input: {
+  /** Recheck a missing initial comparison only after the final live read. */
+  afterLiveCheck?: boolean;
   /** Only the post-enrichment path can confirm the background lookup ran. */
   checkedBackground?: boolean;
   candidate: HolderResearchCandidate;
@@ -3410,11 +3441,26 @@ export function evaluateHolderResearchDecisionCache(input: {
       : null;
   if (
     input.candidate.discovery?.freshSupport &&
-    holderDiscovery(input.candidate, input.policy, cached.checkedAt)
-      ?.freshSupport &&
+    (cached.observedBuyKeys
+      ? input.candidate.market.holders.some((holder) => {
+          const move = holder.discoveryActivity;
+          return (
+            holder.side === input.candidate.side &&
+            move?.action === "BUY" &&
+            move.usd != null &&
+            move.usd >= input.policy.minMeaningfulHolderUsdDelta &&
+            newDiscoveryMove(move, move.lastSeen, now.getTime()) &&
+            !cached.observedBuyKeys!.includes(holderBuyKey(holder))
+          );
+        })
+      : holderDiscovery(
+          input.candidate,
+          input.policy,
+          cached.checkedAt,
+          now.getTime(),
+        )?.freshSupport) &&
     checkedAtMs != null &&
     lastAdd != null &&
-    lastAdd > checkedAtMs &&
     lastAdd <= now.getTime()
   )
     meaningfulDeltaReasons.push("fresh_sharp_increase");
@@ -3430,6 +3476,9 @@ export function evaluateHolderResearchDecisionCache(input: {
     input.checkedBackground &&
     cached.status === "SKIP" &&
     cached.snapshot.publicBaselineNoteId != null &&
+    input.candidate.side != null &&
+    input.candidate.publicationHistory?.items[0]?.side ===
+      input.candidate.side &&
     cached.confirmedExactDuplicateOfNoteId ===
       cached.snapshot.publicBaselineNoteId &&
     cached.reviewedAsk != null &&
@@ -3442,7 +3491,7 @@ export function evaluateHolderResearchDecisionCache(input: {
     unchangedQuantities &&
     checkedAtMs != null &&
     forceAtMs != null &&
-    now.getTime() >= checkedAtMs + 6 * 3_600_000 &&
+    now.getTime() >= checkedAtMs + (input.afterLiveCheck ? 0 : 6 * 3_600_000) &&
     now.getTime() < forceAtMs &&
     snapshot.publicComparisonPositions?.every(
       (p) =>
@@ -3672,6 +3721,13 @@ export function buildHolderResearchDecisionCacheRecord(input: {
   return {
     version: 1,
     candidateKey: input.candidate.thesisKey,
+    observedBuyKeys: input.candidate.market.holders
+      .filter(
+        (h) =>
+          h.side === input.candidate.side &&
+          h.discoveryActivity?.action === "BUY",
+      )
+      .map(holderBuyKey),
     confirmedExactDuplicateOfNoteId: input.confirmedExactDuplicateOfNoteId,
     reviewedAsk:
       input.confirmedExactDuplicateOfNoteId &&
@@ -3891,8 +3947,7 @@ export function buildHolderResearchCandidatesFromMarket(
             policy.activityLookbackHours,
             now.getTime(),
           ) &&
-          (!change.lastSeen ||
-            Date.parse(change.at ?? "") > Date.parse(change.lastSeen)) &&
+          newDiscoveryMove(change, change.lastSeen, now.getTime()) &&
           change.usd != null &&
           change.usd > 0 &&
           change.usd >= minimum
@@ -4614,6 +4669,7 @@ function parseHolderRows(row: HolderResearchMarketRow): HolderResearchHolder[] {
           record.qualifiedForDiscovery === true
             ? {
                 lastSeen: toIso(safeText(record.lastSeen)),
+                availableAt: toIso(safeText(record.moveAvailableAt)),
                 at: toIso(safeText(record.moveAt)),
                 action:
                   record.moveAction === "BUY" || record.moveAction === "SELL"
@@ -5075,9 +5131,10 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       sharp_activity as materialized (
         select distinct on (sc.market_id, sc.side, sc.wallet_id)
           sc.market_id, sc.side, sc.wallet_id, seen.observed_at as last_seen,
-          movement.occurred_at as move_at, movement.move_action, movement.move_usd,
+          movement.occurred_at as move_at, movement.created_at as move_available_at,
+          movement.move_action, movement.move_usd,
           coalesce(movement.move_action = 'BUY' and movement.move_usd >= $14::numeric
-            and (seen.observed_at is null or movement.occurred_at > seen.observed_at), false) as fresh_support
+            and (seen.observed_at is null or greatest(movement.occurred_at, movement.created_at) > seen.observed_at), false) as fresh_support
         from ranked_side_credentials sc
         left join lateral (
           select o.observed_at from holder_research_candidate_observations o
@@ -5086,7 +5143,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           order by o.observed_at desc limit 1
         ) seen on true
         left join lateral (
-          select wa.occurred_at, abs(wa.size_usd) as move_usd,
+          select wa.occurred_at, wa.created_at, abs(wa.size_usd) as move_usd,
             case when wa.action = 'BUY' and wa.delta_shares > 0 then 'BUY'
                  when wa.action = 'SELL' then 'SELL' end as move_action
           from wallet_activity_events wa
@@ -5102,7 +5159,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
         select
           op.*,
           sa.wallet_id is not null as qualified_for_discovery,
-          sa.last_seen, sa.move_at, sa.move_action, sa.move_usd, sa.fresh_support,
+          sa.last_seen, sa.move_at, sa.move_available_at, sa.move_action, sa.move_usd, sa.fresh_support,
           row_number() over (
             partition by op.market_id
             order by
@@ -5130,6 +5187,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           jsonb_agg(
             jsonb_build_object(
               'qualifiedForDiscovery', qualified_for_discovery,
+              'moveAvailableAt', move_available_at,
               'lastSeen', last_seen, 'moveAt', move_at, 'moveAction', move_action, 'moveUsd', move_usd,
               'walletId', wallet_id,
               'address', address,
@@ -5806,6 +5864,7 @@ export async function enrichHolderResearchLivePositions(
   return candidates.map((candidate) => {
     const selectedSide = candidate.side;
     const earlierPositions = holderResearchPublicPositions(candidate, policy);
+    let liveQuantitiesComplete = candidate.market.holders.length > 0;
     const refreshedHolders = candidate.market.holders.map((holder) => {
       const key = makeWalletPositionLedgerKey(
         holder.walletId,
@@ -5818,6 +5877,13 @@ export async function enrichHolderResearchLivePositions(
         (p) => p.walletId === holder.walletId && p.side === holder.side,
       );
       const liveAt = toIso(live?.snapshotAt);
+      if (
+        !liveAt ||
+        live?.positionShares == null ||
+        live.positionSizeUsd == null ||
+        (prior?.observedAt && Date.parse(liveAt) < Date.parse(prior.observedAt))
+      )
+        liveQuantitiesComplete = false;
       if (
         discoveryActivity?.at &&
         prior?.observedAt &&
@@ -5957,6 +6023,7 @@ export async function enrichHolderResearchLivePositions(
     );
     const withoutDigest = {
       ...candidate,
+      liveQuantitiesComplete,
       discovery: holderDiscovery(
         {
           side: candidate.side,

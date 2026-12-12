@@ -1,4 +1,5 @@
 import type { Pool } from "@hunch/infra";
+import { readIntelPages } from "../lib/pg-bounded-pages.js";
 import type { WalletTokenBalance } from "../repos/positions-repo.js";
 import { positionAssetKey } from "../lib/position-asset-context.js";
 import type { PolymarketHoldingMarkRow } from "./polymarket-holding-marks.js";
@@ -60,6 +61,7 @@ export async function loadWalletIntelV1Payouts(
   db: Pick<Pool, "query">,
   balances: readonly WalletTokenBalance[],
   marks: ReadonlyMap<string, PolymarketHoldingMarkRow>,
+  scheduledReader?: Pool,
 ) {
   const payouts = new Map<string, number | null>();
   const pending = new Map<string, Map<string, string>>();
@@ -89,41 +91,50 @@ export async function loadWalletIntelV1Payouts(
   }
   const ids = [...pending.keys()];
   const batchSize = 400;
-  for (let i = 0; i < ids.length; i += batchSize) {
-    const page = ids.slice(i, i + batchSize);
-    let evidence: Evidence[];
-    try {
-      evidence = (await db.query<Evidence>(WALLET_INTEL_V1_PAYOUT_SQL, [page]))
-        .rows;
-    } catch {
-      console.warn("[wallets:intel:refresh] V1 payout lookup unavailable", {
-        unverifiedMarkets: ids.length - i,
-      });
-      // One unavailable source must not multiply a statement timeout by
-      // the number of pages. Recheck all unknowns on the next pass.
-      break;
-    }
-    for (const row of evidence) {
-      const tokens = parsePair(row.token_ids);
-      if (
-        !matchesPayout(row) ||
-        !tokens ||
-        !tokens.every((id) => typeof id === "string" && /^\d+$/.test(id)) ||
-        tokens[0] === tokens[1]
-      )
-        continue;
-      for (const [key, conditionId] of pending.get(row.market_id) ?? []) {
-        const mark = marks.get(key);
-        if (
-          !mark ||
-          mark.resolved_outcome !== row.resolved_outcome ||
-          conditionId.toLowerCase() !== row.condition_id.toLowerCase() ||
-          tokens[mark.outcome_side === "YES" ? 0 : 1] !== mark.token_id
-        )
-          continue;
-        payouts.set(key, mark.outcome_side === row.resolved_outcome ? 1 : 0);
-      }
-    }
+  let queriedMarkets = 0;
+  try {
+    await readIntelPages(
+      Math.ceil(ids.length / batchSize),
+      db,
+      scheduledReader,
+      async (reader, index) => {
+        const i = index * batchSize;
+        const page = ids.slice(i, i + batchSize);
+        const evidence = (
+          await reader.query<Evidence>(WALLET_INTEL_V1_PAYOUT_SQL, [page])
+        ).rows;
+        for (const row of evidence) {
+          const tokens = parsePair(row.token_ids);
+          if (
+            !matchesPayout(row) ||
+            !tokens ||
+            !tokens.every((id) => typeof id === "string" && /^\d+$/.test(id)) ||
+            tokens[0] === tokens[1]
+          )
+            continue;
+          for (const [key, conditionId] of pending.get(row.market_id) ?? []) {
+            const mark = marks.get(key);
+            if (
+              !mark ||
+              mark.resolved_outcome !== row.resolved_outcome ||
+              conditionId.toLowerCase() !== row.condition_id.toLowerCase() ||
+              tokens[mark.outcome_side === "YES" ? 0 : 1] !== mark.token_id
+            )
+              continue;
+            payouts.set(
+              key,
+              mark.outcome_side === row.resolved_outcome ? 1 : 0,
+            );
+          }
+        }
+        queriedMarkets += page.length;
+      },
+    );
+  } catch {
+    // boundedPages drains in-flight readers and stops scheduling on failure.
+    console.warn("[wallets:intel:refresh] V1 payout lookup unavailable", {
+      unverifiedMarkets: ids.length - queriedMarkets,
+    });
   }
   return payouts;
 }

@@ -651,6 +651,8 @@ try {
   await client.query(`update pg_temp.unified_markets set status='CLOSED',resolved_outcome='YES' where id='polymarket:fixture-3';
     update pg_temp.unified_token_top_latest set ts=now()-interval '1 day' where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-3');
     update pg_temp.unified_token_top_latest set best_bid=null,best_ask=null,mid=null where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-4');
+    update pg_temp.unified_token_top_latest set best_bid=.85,best_ask=.65,mid=.75 where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-8');
+    update pg_temp.unified_token_top_latest set ts=now()+interval '1 day' where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-9');
     delete from pg_temp.unified_token_top_latest where token_id in (select token_id from pg_temp.unified_market_tokens where market_id='polymarket:fixture-5');`);
   // Two V1 markets with identical, near-terminal-looking books. Only one
   // has an explicit resolution in the current venue record.
@@ -1002,7 +1004,8 @@ try {
     assert.deepEqual(unpricedReasons, {
       "CLOSED:unconfirmed_payout:stale": 2,
       "CLOSED:v1_payout_unverified": 2,
-      "ACTIVE:no_payout:empty": 2,
+      "ACTIVE:no_payout:empty": 4,
+      "ACTIVE:no_payout:stale": 2,
       "ACTIVE:no_payout:missing_timestamp": 2,
     });
     const v1Rows = await client.query(

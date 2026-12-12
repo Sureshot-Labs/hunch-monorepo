@@ -1,4 +1,5 @@
 import { tx, type Pool } from "@hunch/infra";
+import { createPageSlots } from "../lib/pg-bounded-pages.js";
 import { readFollowedInventoryPages } from "./followed-inventory-checkpoint.js";
 import { inPositionStatementBudget } from "../lib/pg-statement-budget.js";
 import {
@@ -1017,21 +1018,6 @@ type InventoryOptions = Parameters<typeof readFollowedInventoryPages>[0];
 // One pool budget for the entire pass, including overlapping subscriptions and
 // repairs. A page runs three sequential, indexed SELECTs, never parallel RPCs.
 const LEDGER_READ_SLOTS = 4;
-function createLedgerReadSlots() {
-  let active = 0;
-  const waiting: Array<() => void> = [];
-  return async (read: () => Promise<void>) => {
-    if (active < LEDGER_READ_SLOTS) active++;
-    else await new Promise<void>((resume) => waiting.push(resume));
-    try {
-      await read();
-    } finally {
-      const resume = waiting.shift();
-      if (resume) resume();
-      else active--;
-    }
-  };
-}
 
 export function createFollowedPrefetchProgress() {
   return {
@@ -1062,7 +1048,7 @@ export function createFollowedInventoryPass(
         budget: { until: number };
       }
     >(),
-    withLedgerSlot: createLedgerReadSlots(),
+    withLedgerSlot: createPageSlots(LEDGER_READ_SLOTS),
     checkpoint,
     finishedKeys: new Set<string>(),
     resumed: 0,

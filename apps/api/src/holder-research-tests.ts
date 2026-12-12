@@ -54,6 +54,8 @@ import {
   extractMarkdownCitations,
   extractExternalResearchFoundSources,
   hasNewDatedHolderBackground,
+  prioritizeNewHolderBackground,
+  stillConfirmedAfterLiveCheck,
   decideEarlyEditorialRepeat,
   maybeWriteDecisionCache,
   orderHolderResearchTriageLookahead,
@@ -475,6 +477,23 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         }),
       ];
       assert.equal(holderDiscovery(mixed, p)?.freshSupport, false);
+      const late = mixed.market.holders[0].discoveryActivity!;
+      late.availableAt = "2026-12-10T11:31Z";
+      const seen = holderDiscovery(
+        mixed,
+        p,
+        "2026-12-10T11:30Z",
+        asOf.getTime(),
+      );
+      assert.equal(seen?.freshSupport, true);
+      assert.equal(seen?.lateSupport, true);
+      assert.equal(
+        holderDiscovery(mixed, p, "2026-12-10T11:31Z", asOf.getTime())
+          ?.freshSupport,
+        false,
+      );
+      late.lastSeen = late.availableAt;
+      assert.equal(holderDiscovery(mixed, p)?.freshSupport, false);
       assert.equal(items[1].discovery?.freshSupport, true);
       assert.equal(items[0].discovery?.freshSupport, false);
       assert.deepEqual(diverseFirst(items, true), [
@@ -624,6 +643,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       });
       const current = {
         ...exactCandidate,
+        liveQuantitiesComplete: true,
         market: {
           ...exactCandidate.market,
           livePriceCheck: quote("2026-10-01T17:30Z"),
@@ -642,6 +662,67 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(
         evaluateHolderResearchDecisionCache(later).reason,
         "confirmed_editorial_repeat",
+      );
+      const previous = evaluateHolderResearchDecisionCache({
+        ...later,
+        candidate: { ...current, comparisonPositions: [] },
+      });
+      assert.equal(previous.action, "analyze");
+      const reviewed: HolderBackground = {
+        role: "optional_context_not_holder_evidence",
+        items: [],
+      };
+      const verified = { ...later, previous, reviewed };
+      assert.equal(stillConfirmedAfterLiveCheck(verified), true);
+      assert.equal(
+        stillConfirmedAfterLiveCheck({
+          ...verified,
+          candidate: { ...current, liveQuantitiesComplete: false },
+        }),
+        false,
+      );
+      assert.equal(
+        stillConfirmedAfterLiveCheck({ ...verified, reviewed: undefined }),
+        false,
+      );
+      assert.equal(
+        stillConfirmedAfterLiveCheck({
+          ...verified,
+          candidate: { ...current, comparisonPositions: [] },
+        }),
+        false,
+      );
+      assert.equal(
+        stillConfirmedAfterLiveCheck({
+          ...verified,
+          reviewed: {
+            ...reviewed,
+            items: [
+              {
+                title: "Update",
+                summary: "New evidence",
+                sourceUrl: "https://example.com/new",
+                role: "external_source_summary",
+                relation: "semantic",
+                publishedAt: "2026-10-01T16:30Z",
+              },
+            ],
+          },
+        }),
+        false,
+      );
+      assert.equal(
+        stillConfirmedAfterLiveCheck({
+          ...verified,
+          candidate: {
+            ...current,
+            market: {
+              ...current.market,
+              livePriceCheck: quote("2026-10-01T17:30Z", 0.86),
+            },
+          },
+        }),
+        false,
       );
       for (const failOpen of [
         { ...later, checkedBackground: false },
@@ -758,6 +839,34 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           },
         }).action,
         "analyze",
+      );
+      // BUY recorded after the 10:28 scan, before the 10:30 cache write.
+      c.market.holders[0].discoveryActivity = {
+        lastSeen: "2026-10-01T10:28Z",
+        at: "2026-10-01T10:00Z",
+        availableAt: "2026-10-01T10:29Z",
+        action: "BUY",
+        usd: 6752,
+      };
+      const late = { ...c, discovery: holderDiscovery(c, p) };
+      assert.ok(
+        evalAt(late).meaningfulDeltaReasons.includes("fresh_sharp_increase"),
+      );
+      const seenCache = buildHolderResearchDecisionCacheRecord({
+        candidate: late,
+        policy: p,
+        model: p.model,
+        output: { status: "SKIP", rationale: "seen" },
+        now: new Date("2026-10-01T10:30Z"),
+      });
+      assert.equal(
+        evaluateHolderResearchDecisionCache({
+          candidate: late,
+          policy: p,
+          cachedDecision: seenCache,
+          now: new Date("2026-10-01T10:40Z"),
+        }).action,
+        "skip",
       );
     },
   },
@@ -1946,6 +2055,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         p,
       );
       assert.ok(missing);
+      assert.equal(missing.liveQuantitiesComplete, false);
       assert.ok(missing.market.holders.some((entry) => entry.positionUsd > 0));
       assert.ok(
         missing.market.holders.every(
@@ -1988,6 +2098,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         p,
       );
       assert.ok(usdOnly);
+      assert.equal(usdOnly.liveQuantitiesComplete, false);
       const [reduced] = await enrichHolderResearchLivePositions(
         queryFor(true, "20000"),
         [withOldQuantity],
@@ -10528,6 +10639,20 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         ...background,
         items: [{ ...background.items[0], role: "prior_hunch_analysis" }],
       };
+      const promoted = prioritizeNewHolderBackground(
+        {
+          ...background,
+          items: [
+            ...Array(4).fill(priorBackground.items[0]),
+            background.items[0],
+          ],
+        },
+        "2026-09-24T07:00:00.000Z",
+        72,
+        new Date("2026-09-24T09:00:00Z"),
+      );
+      assert.equal(promoted?.items[0], background.items[0]);
+      assert.equal(promoted?.items.length, 4);
       assert.equal(
         hasNewDatedHolderBackground(
           priorBackground,

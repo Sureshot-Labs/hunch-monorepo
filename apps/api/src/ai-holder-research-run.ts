@@ -302,16 +302,18 @@ export function withHolderResearchBackground(
   };
 }
 
-export function hasNewDatedHolderBackground(
+// Keep the evidence that reopened the case in the two-item triage brief.
+// The reviewed set can be larger than both the brief and the final prompt.
+export function prioritizeNewHolderBackground(
   background: HolderBackground | undefined,
   checkedAt: string | null,
   windowHours: number,
   now: Date = new Date(),
-): boolean {
+): HolderBackground | undefined {
   const checkedMs = Date.parse(checkedAt ?? "");
-  if (!Number.isFinite(checkedMs)) return false;
+  if (!background || !Number.isFinite(checkedMs)) return;
   const nowMs = now.getTime();
-  return (background?.items ?? []).some((item) => {
+  const updates = background.items.filter((item) => {
     if (item.role !== "external_source_summary" || !item.sourceUrl)
       return false;
     const publishedMs = Date.parse(item.publishedAt ?? "");
@@ -322,6 +324,75 @@ export function hasNewDatedHolderBackground(
       nowMs - publishedMs <= windowHours * 3_600_000
     );
   });
+  if (!updates.length) return;
+  return {
+    role: background.role,
+    items: [
+      ...updates,
+      ...background.items.filter((item) => !updates.includes(item)),
+    ].slice(0, 4),
+  };
+}
+
+export function hasNewDatedHolderBackground(
+  background: HolderBackground | undefined,
+  checkedAt: string | null,
+  windowHours: number,
+  now: Date = new Date(),
+): boolean {
+  return !!prioritizeNewHolderBackground(
+    background,
+    checkedAt,
+    windowHours,
+    now,
+  );
+}
+
+// Missing/changed comparison rows can reopen a cached repeat at triage.
+// Reconcile only those cases after live verification, before external search.
+// Do not write a new decision or restart the original cooldown.
+export function stillConfirmedAfterLiveCheck(input: {
+  candidate: HolderResearchCandidate;
+  previous: HolderResearchDecisionCacheEvaluation | undefined;
+  policy: HolderResearchPolicy;
+  reviewed?: HolderBackground;
+  now?: Date;
+}) {
+  const { candidate, previous, policy, reviewed, now } = input;
+  const cached = previous?.cachedDecision;
+  if (
+    !reviewed ||
+    !candidate.liveQuantitiesComplete ||
+    !cached?.confirmedExactDuplicateOfNoteId ||
+    previous?.reason !== "meaningful_delta" ||
+    !previous.meaningfulDeltaReasons.includes(
+      "quantity_comparison_changed_or_missing",
+    ) ||
+    previous.meaningfulDeltaReasons.some(
+      (reason) =>
+        reason !== "quantity_comparison_changed_or_missing" &&
+        !reason.startsWith("side_exposure_move:") &&
+        !reason.startsWith("holder_position_move:"),
+    ) ||
+    candidate.publicationHistory?.items[0]?.side !== candidate.side ||
+    candidate.comparisonPositionsUnavailable ||
+    hasNewDatedHolderBackground(
+      reviewed,
+      cached.checkedAt,
+      policy.externalSearchWindowHours,
+      now,
+    )
+  )
+    return false;
+  const verified = evaluateHolderResearchDecisionCache({
+    candidate,
+    policy,
+    cachedDecision: cached,
+    checkedBackground: true,
+    afterLiveCheck: true,
+    now,
+  });
+  return verified.reason === "confirmed_editorial_repeat";
 }
 
 export function classifyHolderResearchPriceIssue(
@@ -428,6 +499,7 @@ type HolderResearchRunReport = {
   }>;
   candidateFunnel: {
     freshSides?: number;
+    lateSupportSides?: number;
     newSides?: number;
     earlyExclusions?: Array<{ key: string; reasons: string[] }>;
     loaded: number;
@@ -3099,6 +3171,7 @@ export async function runHolderResearch(
     };
     let backgroundByKey = new Map<string, HolderBackground>();
     let reviewedBackground = new Map<string, HolderBackground>();
+    const rechecks = new Map<string, HolderResearchDecisionCacheEvaluation>();
     const backgroundCandidates = selectedWithFreshPrices
       .filter(
         (candidate) =>
@@ -3192,15 +3265,20 @@ export async function runHolderResearch(
               reason: "cache_parse_error",
             };
           }
-          if (
-            cacheEvaluation.action === "skip" &&
-            hasNewDatedHolderBackground(
-              reviewedBackground.get(candidate.key) ??
-                backgroundByKey.get(candidate.key),
-              cachedDecision?.checkedAt ?? null,
-              policy.externalSearchWindowHours,
-            )
-          ) {
+          const updated = prioritizeNewHolderBackground(
+            reviewedBackground.get(candidate.key) ??
+              backgroundByKey.get(candidate.key),
+            cachedDecision?.checkedAt ?? null,
+            policy.externalSearchWindowHours,
+          );
+          if (updated) {
+            backgroundByKey.set(candidate.key, updated);
+            const report = backgroundContext.selectedByKey.find(
+              (entry) => entry.key === candidate.key,
+            );
+            if (report) report.items = updated.items;
+          }
+          if (cacheEvaluation.action === "skip" && updated) {
             cacheEvaluation = {
               ...cacheEvaluation,
               action: "analyze",
@@ -3227,6 +3305,7 @@ export async function runHolderResearch(
             cacheEvaluation.cachedStatus === "CONTEXT"
           ) {
             decisionCache.rechecked += 1;
+            rechecks.set(candidate.key, cacheEvaluation);
             decisionCacheRechecked.push({
               ...decisionCacheReportEntry(candidate, cacheEvaluation),
               reason: cacheEvaluation.reason,
@@ -3727,6 +3806,25 @@ export async function runHolderResearch(
       }
 
       const triageDecision = triageByKey.get(candidate.key);
+      if (
+        stillConfirmedAfterLiveCheck({
+          candidate,
+          previous: rechecks.get(candidate.key),
+          policy,
+          reviewed: backgroundContext.skippedReason
+            ? undefined
+            : reviewedBackground.get(candidate.key),
+        })
+      ) {
+        editorialDeferredBeforeSearch++;
+        toolCalls.push({
+          name: "editorial_repeat_after_live_check",
+          count: 1,
+          status: "ok",
+          detail: candidate.key,
+        });
+        continue;
+      }
       const researchNeed = triageDecision?.research_need ?? "none";
       let externalResearch: ExternalResearchResult | null = null;
       if (
@@ -4374,6 +4472,11 @@ export async function runHolderResearch(
         telemetry: entry.selectionTelemetry,
       })),
       candidateFunnel: {
+        lateSupportSides: new Set(
+          candidates
+            .filter((c) => c.discovery?.lateSupport)
+            .map((c) => c.thesisKey),
+        ).size,
         freshSides: new Set(
           candidates
             .filter((c) => c.discovery?.freshSupport)
