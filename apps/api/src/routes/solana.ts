@@ -3,6 +3,10 @@ import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { AuthService, createAuthMiddleware } from "../auth.js";
 import { env } from "../env.js";
 import { getRedis } from "../redis.js";
+import { walletBalanceErrorSchema } from "../schemas/wallets.js";
+import { marketQuote } from "../account-value/token-quote-runtime.js";
+import { SOLANA_CHAIN, WRAPPED_SOL } from "../account-value/token-quote.js";
+import { SOLANA_NATIVE_ASSET } from "../funding/domain/network-fees.js";
 import {
   formatUiAmount,
   fetchSolanaBalanceLamports,
@@ -14,14 +18,14 @@ import {
 } from "../services/solana-rpc.js";
 import {
   solanaBalanceQuerySchema,
+  solanaBalanceResponseSchema,
   solanaBlockhashQuerySchema,
   solanaMintsQuerySchema,
   solanaSubmitBodySchema,
 } from "../schemas/solana.js";
 
 const DECIMALS_CACHE_TTL_SEC = 60 * 60 * 24;
-const SOLANA_NATIVE_MINT = "11111111111111111111111111111111";
-const SOLANA_WRAPPED_MINT = "So11111111111111111111111111111111111111112";
+const SOLANA_NATIVE_MINT = SOLANA_NATIVE_ASSET.assetId;
 
 function isSolanaWallet(address: string): boolean {
   return !address.startsWith("0x");
@@ -99,7 +103,15 @@ export const solanaRoutes: FastifyPluginAsync = async (app) => {
     "/solana/balance",
     {
       preHandler: createAuthMiddleware(),
-      schema: { querystring: solanaBalanceQuerySchema },
+      schema: {
+        querystring: solanaBalanceQuerySchema,
+        response: {
+          200: solanaBalanceResponseSchema,
+          400: walletBalanceErrorSchema,
+          401: walletBalanceErrorSchema,
+          403: walletBalanceErrorSchema,
+        },
+      },
     },
     async (request, reply) => {
       const user = request.user;
@@ -141,6 +153,7 @@ export const solanaRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const mint = query.mint.trim();
+      let observedMint: string | null = mint;
       let decimals: number | null = null;
       let amount = 0n;
       let uiAmountString = "0";
@@ -166,7 +179,8 @@ export const solanaRoutes: FastifyPluginAsync = async (app) => {
             amount = balance.amount;
             decimals = balance.decimals;
             uiAmountString = balance.uiAmountString;
-          } else if (mint === SOLANA_WRAPPED_MINT) {
+          } else if (mint === WRAPPED_SOL) {
+            observedMint = SOLANA_NATIVE_MINT;
             const lamports = await fetchSolanaBalanceLamports({
               rpcUrls: env.solanaRpcUrls,
               timeoutMs: env.solanaRpcTimeoutMs,
@@ -185,6 +199,7 @@ export const solanaRoutes: FastifyPluginAsync = async (app) => {
           }
         }
       } catch (error) {
+        observedMint = null;
         app.log.warn({ error, mint, owner }, "Solana balance fetch failed");
       }
 
@@ -196,6 +211,15 @@ export const solanaRoutes: FastifyPluginAsync = async (app) => {
         amount: amount.toString(),
         decimals,
         uiAmountString,
+        marketQuote:
+          observedMint === mint
+            ? marketQuote({
+                chainId: SOLANA_CHAIN,
+                address: mint,
+                decimals,
+                balanceRaw: amount.toString(),
+              })
+            : null,
       });
     },
   );

@@ -2287,6 +2287,8 @@ await test("account routes require auth and preference response denies authority
   });
   assert.equal(value.statusCode, 200);
   assert.equal(value.json().account.headline.estimatedUsd, "2");
+  assert.equal(value.json().account.projection.components[0].marketQuote, null);
+  assert.equal("marketQuote" in projection.components[0], false);
   assert.equal("runtimePolicy" in value.json().account, false);
   assert.equal("ownership" in value.json().account, false);
   assert.equal("nativeGasBalances" in value.json().account, false);
@@ -2300,6 +2302,7 @@ await test("account routes require auth and preference response denies authority
   });
   assert.equal(firstAssetsPage.statusCode, 200);
   assert.equal(firstAssetsPage.json().items.length, 1);
+  assert.equal(firstAssetsPage.json().items[0].marketQuote, null);
   assert.equal(firstAssetsPage.json().total, 2);
   assert.equal(typeof firstAssetsPage.json().nextCursor, "string");
   assert.equal(firstAssetsPage.json().valuationCompleteness, "complete");

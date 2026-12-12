@@ -1,5 +1,34 @@
 import { z } from "zod";
 import { zCsvString } from "./common.js";
+import { tokenQuoteSchema } from "../account-value/token-quote.js";
+
+export const walletBalanceErrorSchema = z.looseObject({});
+const walletBalanceSchema = z.object({
+  chainId: z.string(),
+  address: z.string(),
+  symbol: z.string().nullable(),
+  name: z.string().nullable(),
+  decimals: z.number().nullable(),
+  balanceRaw: z.string(),
+  balance: z.string(),
+  isNative: z.boolean(),
+  observedAt: z.string(),
+  marketQuote: tokenQuoteSchema.nullable().optional(),
+});
+
+const walletResultSchema = z.object({
+  walletAddress: z.string(),
+  walletType: z.string().nullish(),
+  balances: z.array(walletBalanceSchema),
+  warnings: z.array(z.string()),
+});
+export const walletBalancesResponseSchema = walletResultSchema.extend({
+  ok: z.literal(true),
+});
+export const walletBalancesBatchResponseSchema = z.object({
+  ok: z.literal(true),
+  wallets: z.array(walletResultSchema.extend({ error: z.string().optional() })),
+});
 
 const zOptionalBool = z
   .union([z.boolean(), z.string(), z.undefined()])

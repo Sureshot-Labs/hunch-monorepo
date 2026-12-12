@@ -1,4 +1,5 @@
 import { buildApp } from "./app.js";
+import { startTokenQuotes } from "./account-value/token-quote-runtime.js";
 import { startKalshiPositionChecks } from "./services/kalshi-position-check.js";
 import { pool, waitForDatabaseReady } from "./db.js";
 import { env } from "./env.js";
@@ -22,6 +23,7 @@ export async function start() {
   app.addHook("onClose", stopTraderCollections);
   app.addHook("onClose", async () => stopMoonshots());
   app.addHook("onClose", startKalshiPositionChecks());
+  app.addHook("onClose", startTokenQuotes());
   const addr = await app.listen({ port: env.port, host: env.host });
   discoveryService.start();
   startTraderCollections();

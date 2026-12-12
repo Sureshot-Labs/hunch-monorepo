@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { ethers } from "ethers";
+import { quotedBalance } from "../account-value/token-quote-runtime.js";
 
 import { AuthService, createAuthMiddleware } from "../auth.js";
 import { pool } from "../db.js";
@@ -40,7 +41,10 @@ import {
 } from "../services/wallet-balance-observation.js";
 import {
   walletBalancesBatchQuerySchema,
+  walletBalancesBatchResponseSchema,
+  walletBalanceErrorSchema,
   walletBalancesQuerySchema,
+  walletBalancesResponseSchema,
   walletVenueStatusQuerySchema,
 } from "../schemas/wallets.js";
 
@@ -1056,7 +1060,16 @@ export const walletsRoutes: FastifyPluginAsync = async (app) => {
     "/wallets/balances",
     {
       preHandler: createAuthMiddleware(),
-      schema: { querystring: walletBalancesQuerySchema },
+      schema: {
+        querystring: walletBalancesQuerySchema,
+        response: {
+          200: walletBalancesResponseSchema,
+          400: walletBalanceErrorSchema,
+          401: walletBalanceErrorSchema,
+          403: walletBalanceErrorSchema,
+          502: walletBalanceErrorSchema,
+        },
+      },
     },
     async (request, reply) => {
       const user = request.user;
@@ -1100,7 +1113,7 @@ export const walletsRoutes: FastifyPluginAsync = async (app) => {
           ok: true,
           walletAddress: wallet.walletAddress,
           walletType: wallet.walletType,
-          balances,
+          balances: balances.map(quotedBalance),
           warnings,
         });
       } catch (error) {
@@ -1124,7 +1137,14 @@ export const walletsRoutes: FastifyPluginAsync = async (app) => {
     "/wallets/balances/batch",
     {
       preHandler: createAuthMiddleware(),
-      schema: { querystring: walletBalancesBatchQuerySchema },
+      schema: {
+        querystring: walletBalancesBatchQuerySchema,
+        response: {
+          200: walletBalancesBatchResponseSchema,
+          400: walletBalanceErrorSchema,
+          401: walletBalanceErrorSchema,
+        },
+      },
     },
     async (request, reply) => {
       const user = request.user;
@@ -1187,7 +1207,7 @@ export const walletsRoutes: FastifyPluginAsync = async (app) => {
             return {
               walletAddress: wallet.walletAddress,
               walletType: wallet.walletType,
-              balances: resolved.balances,
+              balances: resolved.balances.map(quotedBalance),
               warnings: resolved.warnings,
             };
           } catch (error) {
