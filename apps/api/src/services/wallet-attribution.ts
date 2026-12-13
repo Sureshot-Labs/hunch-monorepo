@@ -100,6 +100,7 @@ export type WalletAttributionBuildOptions = {
   mode?: "full" | "filters";
   filterPrimary?: WalletAttributionPrimaryKey[] | null;
   filterLabels?: WalletAttributionLabelKey[] | null;
+  marketRatios?: ReadonlyMap<string, readonly RatioRow[]>;
 };
 
 type Queryable = Pick<PoolClient, "query">;
@@ -653,18 +654,36 @@ function normalizeVenueOrder(policy: WalletIntelAttributionPolicy): VenueKey[] {
   return values;
 }
 
+// Compute the denominator across *all* wallets before filtering this page.
+// One bounded time-index scan avoids repeating the same 24h scan for every
+// market on sparse/deep pages when PostgreSQL underestimates the recent tail.
+export const WALLET_MARKET_RATIOS_SQL = `
+select scored.wallet_id, scored.venue,
+       max(scored.wallet_notional_24h / nullif(scored.market_notional_24h, 0))
+         filter (where scored.market_notional_24h > 0) as max_stake_to_market_vol_ratio
+from (
+  select wah.wallet_id, wah.venue, wah.market_id,
+    sum(coalesce(wah.abs_delta_usd, abs(wah.signed_delta_usd), 0)) as wallet_notional_24h,
+    sum(sum(coalesce(wah.abs_delta_usd, abs(wah.signed_delta_usd), 0)))
+      over (partition by wah.venue, wah.market_id) as market_notional_24h
+  from wallet_activity_hourly wah
+  where wah.activity_type in ('delta', 'trade')
+    and wah.hour_bucket >= now() - interval '24 hours'
+  group by wah.venue, wah.market_id, wah.wallet_id
+) scored
+where scored.wallet_id = any($1::uuid[])
+group by scored.wallet_id, scored.venue`;
+
 async function loadLiveVenueStats(
   client: Queryable,
   walletIds: string[],
   options?: {
     includeCategoryStats?: boolean;
-    includeRatioStats?: boolean;
   },
 ): Promise<Map<string, Map<VenueKey, WalletVenueStats>>> {
   const byWallet = new Map<string, Map<VenueKey, WalletVenueStats>>();
   if (walletIds.length === 0) return byWallet;
   const includeCategoryStats = options?.includeCategoryStats ?? true;
-  const includeRatioStats = options?.includeRatioStats ?? true;
 
   const statsResult = await client.query<VenueStatsRow>(
     `
@@ -749,59 +768,6 @@ async function loadLiveVenueStats(
         )
       ).rows
     : [];
-  const ratioRows = includeRatioStats
-    ? (
-        await client.query<RatioRow>(
-          `
-              with wallet_market as (
-                select
-                  wah.wallet_id,
-                  wah.venue,
-                  wah.market_id,
-                  sum(coalesce(wah.abs_delta_usd, abs(wah.signed_delta_usd), 0)) as wallet_notional_24h
-                from wallet_activity_hourly wah
-                where wah.wallet_id = any($1::uuid[])
-                  and wah.activity_type in ('delta', 'trade')
-                  and wah.hour_bucket >= now() - interval '24 hours'
-                group by wah.wallet_id, wah.venue, wah.market_id
-              ),
-              market_scope as (
-                select distinct venue, market_id
-                from wallet_market
-              ),
-              market_total as (
-                select
-                  wah.venue,
-                  wah.market_id,
-                  sum(coalesce(wah.abs_delta_usd, abs(wah.signed_delta_usd), 0)) as market_notional_24h
-                from wallet_activity_hourly wah
-                join market_scope ms
-                  on ms.venue = wah.venue
-                 and ms.market_id = wah.market_id
-                where wah.activity_type in ('delta', 'trade')
-                  and wah.hour_bucket >= now() - interval '24 hours'
-                group by wah.venue, wah.market_id
-              )
-              select
-                wm.wallet_id,
-                wm.venue,
-                max(
-                  case
-                    when mt.market_notional_24h > 0
-                      then wm.wallet_notional_24h / mt.market_notional_24h
-                    else null
-                  end
-                ) as max_stake_to_market_vol_ratio
-              from wallet_market wm
-              left join market_total mt
-                on mt.venue = wm.venue
-               and mt.market_id = wm.market_id
-              group by wm.wallet_id, wm.venue
-            `,
-          [walletIds],
-        )
-      ).rows
-    : [];
 
   for (const row of statsResult.rows) {
     const venue = parseVenue(row.venue);
@@ -880,17 +846,6 @@ async function loadLiveVenueStats(
     }
     stats.topCategoryFamily = bestFamily;
     stats.topCategoryShare = bestFamily ? bestShare : null;
-  }
-
-  for (const row of ratioRows) {
-    const venue = parseVenue(row.venue);
-    if (!venue) continue;
-    const walletMap = byWallet.get(row.wallet_id);
-    const stats = walletMap?.get(venue);
-    if (!stats) continue;
-    stats.maxStakeToMarketVolRatio = toNumber(
-      row.max_stake_to_market_vol_ratio,
-    );
   }
 
   return byWallet;
@@ -991,72 +946,22 @@ async function loadPersistedSpecialistVenueStats(
   return byWallet;
 }
 
-async function applyVenueRatioStats(
+// One request-local read can serve all whale hydration chunks and the final page.
+export async function loadWalletMarketRatios(
   client: Queryable,
-  byWallet: Map<string, Map<VenueKey, WalletVenueStats>>,
   walletIds: string[],
-): Promise<void> {
-  if (walletIds.length === 0) return;
-  const ratioRows = await client.query<RatioRow>(
-    `
-      with wallet_market as (
-        select
-          wah.wallet_id,
-          wah.venue,
-          wah.market_id,
-          sum(coalesce(wah.abs_delta_usd, abs(wah.signed_delta_usd), 0)) as wallet_notional_24h
-        from wallet_activity_hourly wah
-        where wah.wallet_id = any($1::uuid[])
-          and wah.activity_type in ('delta', 'trade')
-          and wah.hour_bucket >= now() - interval '24 hours'
-        group by wah.wallet_id, wah.venue, wah.market_id
-      ),
-      market_scope as (
-        select distinct venue, market_id
-        from wallet_market
-      ),
-      market_total as (
-        select
-          wah.venue,
-          wah.market_id,
-          sum(coalesce(wah.abs_delta_usd, abs(wah.signed_delta_usd), 0)) as market_notional_24h
-        from wallet_activity_hourly wah
-        join market_scope ms
-          on ms.venue = wah.venue
-         and ms.market_id = wah.market_id
-        where wah.activity_type in ('delta', 'trade')
-          and wah.hour_bucket >= now() - interval '24 hours'
-        group by wah.venue, wah.market_id
-      )
-      select
-        wm.wallet_id,
-        wm.venue,
-        max(
-          case
-            when mt.market_notional_24h > 0
-              then wm.wallet_notional_24h / mt.market_notional_24h
-            else null
-          end
-        ) as max_stake_to_market_vol_ratio
-      from wallet_market wm
-      left join market_total mt
-        on mt.venue = wm.venue
-       and mt.market_id = wm.market_id
-      group by wm.wallet_id, wm.venue
-    `,
-    [walletIds],
-  );
-
-  for (const row of ratioRows.rows) {
-    const venue = parseVenue(row.venue);
-    if (!venue) continue;
-    const walletMap = byWallet.get(row.wallet_id);
-    const stats = walletMap?.get(venue);
-    if (!stats) continue;
-    stats.maxStakeToMarketVolRatio = toNumber(
-      row.max_stake_to_market_vol_ratio,
-    );
+) {
+  const result = new Map<string, RatioRow[]>();
+  if (!walletIds.length) return result;
+  const { rows } = await client.query<RatioRow>(WALLET_MARKET_RATIOS_SQL, [
+    walletIds,
+  ]);
+  for (const row of rows) {
+    const bucket = result.get(row.wallet_id) ?? [];
+    bucket.push(row);
+    result.set(row.wallet_id, bucket);
   }
+  return result;
 }
 
 async function loadVenueStats(
@@ -1065,18 +970,15 @@ async function loadVenueStats(
   policy: WalletIntelAttributionPolicy,
   options?: {
     includeCategoryStats?: boolean;
-    includeRatioStats?: boolean;
   },
 ): Promise<Map<string, Map<VenueKey, WalletVenueStats>>> {
   const byWallet = new Map<string, Map<VenueKey, WalletVenueStats>>();
   if (walletIds.length === 0) return byWallet;
   const includeCategoryStats = options?.includeCategoryStats ?? true;
-  const includeRatioStats = options?.includeRatioStats ?? true;
 
   if (!includeCategoryStats) {
     return loadLiveVenueStats(client, walletIds, {
       includeCategoryStats: false,
-      includeRatioStats,
     });
   }
 
@@ -1095,15 +997,10 @@ async function loadVenueStats(
   if (missingWalletIds.length > 0) {
     const liveStats = await loadLiveVenueStats(client, missingWalletIds, {
       includeCategoryStats: true,
-      includeRatioStats: false,
     });
     for (const [walletId, stats] of liveStats) {
       byWallet.set(walletId, stats);
     }
-  }
-
-  if (includeRatioStats) {
-    await applyVenueRatioStats(client, byWallet, walletIds);
   }
 
   return byWallet;
@@ -1154,7 +1051,6 @@ export async function refreshWalletSpecialistAttribution(
 
   const statsByWallet = await loadLiveVenueStats(client, walletIds, {
     includeCategoryStats: true,
-    includeRatioStats: false,
   });
   const payload = walletIds.map((walletId) => {
     const statsByVenue =
@@ -1738,8 +1634,22 @@ export async function buildWalletAttributionMap(
   const walletIds = wallets.map((wallet) => wallet.walletId);
   const venueStatsByWallet = await loadVenueStats(client, walletIds, policy, {
     includeCategoryStats,
-    includeRatioStats,
   });
+  if (includeRatioStats) {
+    const ratios =
+      options?.marketRatios ??
+      (await loadWalletMarketRatios(client, walletIds));
+    for (const [id, venues] of venueStatsByWallet) {
+      for (const row of ratios.get(id) ?? []) {
+        const venue = parseVenue(row.venue);
+        const stats = venue && venues.get(venue);
+        if (stats)
+          stats.maxStakeToMarketVolRatio = toNumber(
+            row.max_stake_to_market_vol_ratio,
+          );
+      }
+    }
+  }
   const computedStatsByWallet = await loadComputedStats(client, wallets);
 
   const tieBreak = normalizeTieBreakOrder(policy);

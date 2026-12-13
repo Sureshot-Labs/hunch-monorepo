@@ -2156,6 +2156,9 @@ async function collectFollowedWalletSnapshotRows(
         }
       : undefined,
     inputs.poolClient.options.max,
+    checkpointRedis && !parseBackfillSnapshots()
+      ? (await progressStore())?.catalog
+      : undefined,
   );
   const incompleteSubscriptions = new Set<string>();
   const timedOutSubscriptions = new Set<string>();

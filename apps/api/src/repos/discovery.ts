@@ -128,8 +128,8 @@ export const DISCOVERY_SMART_INPUTS_SQL = `WITH requested_wallets AS MATERIALIZE
  AND activity_row.outcome_side IN ('YES','NO') AND activity_row.venue=ANY($3::text[])
  GROUP BY requested.wallet_id,activity_row.venue,activity_row.market_id,activity_row.outcome_side
 )
- SELECT (SELECT coalesce(jsonb_agg(current_positions),'[]'::jsonb) FROM current_positions) AS positions,
- (SELECT coalesce(jsonb_agg(net_changes),'[]'::jsonb) FROM net_changes) AS changes`;
+ SELECT (SELECT coalesce(json_agg(current_positions),'[]'::json) FROM current_positions) AS positions,
+ (SELECT coalesce(json_agg(net_changes),'[]'::json) FROM net_changes) AS changes`;
 
 /** Include known siblings for netting and hedge vetoes even if their alpha metrics do not qualify. */
 export const DISCOVERY_OWNER_FAMILY_SQL = `WITH owner_rows AS MATERIALIZED (

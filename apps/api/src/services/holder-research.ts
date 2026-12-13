@@ -3430,9 +3430,39 @@ export function evaluateHolderResearchDecisionCache(input: {
       ? null
       : checkedAtMs + input.policy.forceRecheckAfterHours * 3_600_000);
   const lastAdd = parseDateMs(input.candidate.discovery?.latestIncreaseAt);
+  // Only an exact, delivered repeat with checked news can disregard churn
+  // outside the thesis. Retain both sides, including any formerly strong
+  // wallet that shrank/exited or lost its rating and all evidence holders.
+  const sameDelivery =
+    input.checkedBackground &&
+    cached.status === "SKIP" &&
+    !!cached.confirmedExactDuplicateOfNoteId &&
+    cached.confirmedExactDuplicateOfNoteId ===
+      cached.snapshot.publicBaselineNoteId &&
+    snapshot.publicBaselineNoteId === cached.snapshot.publicBaselineNoteId &&
+    input.candidate.publicationHistory?.items[0]?.side === input.candidate.side;
+  const tracked = new Set<string>();
+  if (sameDelivery) {
+    const delivered =
+      input.candidate.publicationHistory?.items[0]?.decisionSnapshot;
+    for (const record of [delivered, cached.snapshot, snapshot]) {
+      for (const row of publicSnapshotPositions(record))
+        if (row.strong) tracked.add(row.walletId + ":" + row.side);
+    }
+    for (const record of [cached.snapshot, snapshot])
+      for (const row of record.evidenceHolders)
+        tracked.add(row.walletId + ":" + row.side);
+  }
+  const relevant = (p: HolderPublicPosition) =>
+    !sameDelivery || tracked.has(p.walletId + ":" + p.side);
   const unchangedQuantities =
     cached.editorialDuplicate &&
-    matchingObservedQuantities(cached.snapshot, snapshot, input.policy);
+    matchingObservedQuantities(
+      cached.snapshot,
+      snapshot,
+      input.policy,
+      relevant,
+    );
   const currentAsk =
     input.checkedBackground &&
     cached.confirmedExactDuplicateOfNoteId &&
@@ -3450,7 +3480,7 @@ export function evaluateHolderResearchDecisionCache(input: {
             move.usd != null &&
             move.usd >= input.policy.minMeaningfulHolderUsdDelta &&
             newDiscoveryMove(move, move.lastSeen, now.getTime()) &&
-            !cached.observedBuyKeys!.includes(holderBuyKey(holder))
+            !cached.observedBuyKeys?.includes(holderBuyKey(holder))
           );
         })
       : holderDiscovery(
@@ -3493,14 +3523,16 @@ export function evaluateHolderResearchDecisionCache(input: {
     forceAtMs != null &&
     now.getTime() >= checkedAtMs + (input.afterLiveCheck ? 0 : 6 * 3_600_000) &&
     now.getTime() < forceAtMs &&
-    snapshot.publicComparisonPositions?.every(
-      (p) =>
-        isRecentHolderResearchTimestamp(
-          p.observedAt,
-          input.policy.candidateLookbackHours,
-          now.getTime(),
-        ) && Date.parse(p.observedAt ?? "") >= checkedAtMs,
-    ) &&
+    snapshot.publicComparisonPositions
+      ?.filter(relevant)
+      .every(
+        (p) =>
+          isRecentHolderResearchTimestamp(
+            p.observedAt,
+            input.policy.candidateLookbackHours,
+            now.getTime(),
+          ) && Date.parse(p.observedAt ?? "") >= checkedAtMs,
+      ) &&
     meaningfulDeltaReasons.every(
       (reason) =>
         reason.startsWith("side_exposure_move:") ||
@@ -3611,9 +3643,10 @@ function matchingObservedQuantities(
     HolderResearchPolicy,
     "minMeaningfulHolderUsdDelta" | "minMeaningfulHolderPctDelta"
   >,
+  relevant: (position: HolderPublicPosition) => boolean = () => true,
 ) {
   const quantities = (s: HolderResearchDecisionSnapshot) => {
-    const positions = publicSnapshotPositions(s);
+    const positions = publicSnapshotPositions(s).filter(relevant);
     if (
       !positions.some((p) => p.strong && (p.positionShares ?? 0) > 0) ||
       positions.some(

@@ -122,10 +122,12 @@ import {
 import {
   buildSignalPresentation,
   buildWalletAttributionMap,
+  loadWalletMarketRatios,
   isSpecialistAttributionLabel,
   normalizeAttributionLabelFilters,
   normalizeAttributionPrimaryFilters,
   resolveSpecialistAttributionPolicyHash,
+  WALLET_MARKET_RATIOS_SQL,
   WALLET_SPECIALIST_ATTRIBUTION_MAX_STALE_MS,
   walletMatchesFilters,
   type WalletAttribution,
@@ -6100,52 +6102,7 @@ async function loadWalletIdsForMarketMoverLabel(
           and wah.hour_bucket >= now() - interval '30 days'
         group by wah.wallet_id, wah.venue
       ),
-      wallet_market as (
-        select
-          wah.wallet_id,
-          wah.venue,
-          wah.market_id,
-          sum(coalesce(wah.abs_delta_usd, abs(wah.signed_delta_usd), 0)) as wallet_notional_24h
-        from wallet_activity_hourly wah
-        where wah.wallet_id = any($1::uuid[])
-          and wah.activity_type in ('delta', 'trade')
-          and wah.hour_bucket >= now() - interval '24 hours'
-        group by wah.wallet_id, wah.venue, wah.market_id
-      ),
-      market_scope as (
-        select distinct venue, market_id
-        from wallet_market
-      ),
-      market_total as (
-        select
-          wah.venue,
-          wah.market_id,
-          sum(coalesce(wah.abs_delta_usd, abs(wah.signed_delta_usd), 0)) as market_notional_24h
-        from wallet_activity_hourly wah
-        join market_scope ms
-          on ms.venue = wah.venue
-         and ms.market_id = wah.market_id
-        where wah.activity_type in ('delta', 'trade')
-          and wah.hour_bucket >= now() - interval '24 hours'
-        group by wah.venue, wah.market_id
-      ),
-      ratio_by_wallet_venue as (
-        select
-          wm.wallet_id,
-          wm.venue,
-          max(
-            case
-              when mt.market_notional_24h > 0
-                then wm.wallet_notional_24h / mt.market_notional_24h
-              else null
-            end
-          ) as max_stake_to_market_vol_ratio
-        from wallet_market wm
-        left join market_total mt
-          on mt.venue = wm.venue
-         and mt.market_id = wm.market_id
-        group by wm.wallet_id, wm.venue
-      )
+      ratio_by_wallet_venue as (${WALLET_MARKET_RATIOS_SQL})
       select distinct scoped.wallet_id
       from stake_by_wallet_venue scoped
       join venue_thresholds vt on vt.venue = scoped.venue
@@ -9497,6 +9454,12 @@ export const walletIntelRoutes: FastifyPluginAsync = async (app) => {
               WalletAttribution
             >();
             let postFilterRows = tagsOnlyRows;
+            const marketRatios = labelsFilterTyped.includes("market_mover")
+              ? await loadWalletMarketRatios(
+                  client,
+                  tagsOnlyRows.map((row) => row.walletId),
+                )
+              : undefined;
 
             if (needsAttributionForFilters && tagsOnlyRows.length > 0) {
               if (requiresSummaryForAttributionFilters) {
@@ -9547,6 +9510,7 @@ export const walletIntelRoutes: FastifyPluginAsync = async (app) => {
                     mode: "filters",
                     filterPrimary: primaryFilterTyped,
                     filterLabels: labelsFilterTyped,
+                    marketRatios,
                   },
                 );
                 for (const [
@@ -9742,7 +9706,7 @@ export const walletIntelRoutes: FastifyPluginAsync = async (app) => {
                       }),
                     ),
                     attributionPolicy.effective,
-                    { mode: "full" },
+                    { mode: "full", marketRatios },
                   )
                 : new Map<string, WalletAttribution>();
 

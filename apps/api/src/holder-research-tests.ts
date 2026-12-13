@@ -138,6 +138,7 @@ import {
 } from "./services/holder-research-run-lock.js";
 import {
   loadHolderResearchBackground,
+  lastDeliveryForJev,
   parseHolderBackgroundJevProbabilities,
   rankHolderBackground,
   selectHolderBackgroundFromVote,
@@ -663,6 +664,81 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(
         evaluateHolderResearchDecisionCache(later).reason,
         "confirmed_editorial_repeat",
+      );
+      const bystander = {
+        ...position,
+        walletId: "unrelated",
+        strong: false,
+      };
+      const changedList = {
+        ...later,
+        candidate: {
+          ...current,
+          comparisonPositions: [...current.comparisonPositions, bystander],
+        },
+      };
+      assert.equal(
+        evaluateHolderResearchDecisionCache(changedList).reason,
+        "confirmed_editorial_repeat",
+      );
+      assert.equal(
+        evaluateHolderResearchDecisionCache({
+          ...changedList,
+          checkedBackground: false,
+        }).action,
+        "analyze",
+      );
+      assert.equal(
+        evaluateHolderResearchDecisionCache({
+          ...later,
+          candidate: {
+            ...current,
+            comparisonPositions: [
+              ...current.comparisonPositions,
+              { ...bystander, strong: true },
+            ],
+          },
+        }).action,
+        "analyze",
+      );
+      const formerLead = { ...bystander, walletId: "formerly-strong" };
+      const delivered = current.publicationHistory?.items[0];
+      assert.ok(delivered);
+      const afterDowngrade = {
+        ...current,
+        publicationHistory: {
+          status: "ok" as const,
+          items: [
+            {
+              ...delivered,
+              decisionSnapshot: {
+                publicComparisonPositions: [
+                  { ...formerLead, strong: true },
+                  position,
+                ],
+              },
+            },
+          ],
+        },
+        comparisonPositions: [
+          ...current.comparisonPositions,
+          { ...formerLead, positionShares: 0, observedAt: "2026-10-01T17:00Z" },
+        ],
+      };
+      assert.equal(
+        evaluateHolderResearchDecisionCache({
+          ...later,
+          candidate: afterDowngrade,
+          cachedDecision: {
+            ...exact,
+            snapshot: {
+              ...exact.snapshot,
+              publicComparisonPositions: [position, formerLead],
+            },
+          },
+        }).action,
+        "analyze",
+        "a published lead's exit is material even after losing its rating",
       );
       const previous = evaluateHolderResearchDecisionCache({
         ...later,
@@ -10397,6 +10473,27 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           trackerUpdateOnly: false,
         },
       };
+      const delivered = lastDeliveryForJev({
+        ...sharpMinorityCandidate(policy()),
+        publicationHistory: {
+          status: "ok",
+          items: [
+            {
+              marketId: "test:market",
+              noteId: "test:note",
+              side: "YES",
+              publishedAt: now.toISOString(),
+              title: "Prior delivery",
+              summary: "Prior thesis",
+              sideLabel: null,
+              priceSnapshot: null,
+              decisionSnapshot: null,
+              externalResearch: datedSource,
+            },
+          ],
+        },
+      });
+      assert.equal(delivered?.[0]?.reportedFact, datedSource.freshFact.fact);
       const finalEvidence = {
         sourceUrl: "https://example.com/update",
         matchesExactContract: true,

@@ -127,7 +127,9 @@ export function redisCatalogProgress(
   redis: RedisClientType,
   now: number,
 ): CatalogProgress {
-  const seconds = 3 * 60 * 60;
+  // A six-hour auto-tracked wallet must still find its previous receipt
+  // after schedule jitter. No balances, marks or permission to write here.
+  const seconds = 8 * 60 * 60;
   const bucket = Math.floor(now / (seconds * 1000));
   const key = (n: number) => "wallet-intel:catalog:v1:" + n;
   return {

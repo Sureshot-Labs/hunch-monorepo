@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { CatalogProgress } from "./wallet-intel-market-scope.js";
 import {
   fetchPolymarketAssetBindings,
   buildPolymarketAssetBindings,
@@ -261,7 +263,7 @@ export function selectPolymarketSyncedOrderContext(
  * Missing legacy provenance stays on its original CTF read path, never PM by
  * uint256 layout heuristics. A positive PM balance requires a real binding.
  */
-export const POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL = `
+const LEDGER_PROJECTION_GROUPS = `
  with wanted_tokens as materialized (select distinct unnest($1::text[]) as token_id),
  projection_groups as materialized (
    select token_match.market_id,
@@ -272,7 +274,16 @@ export const POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL = `
      where token_row.token_id=wanted_row.token_id offset 0
    ) token_match on true
    group by token_match.market_id
- )
+ )`;
+const MARKET_REVISION =
+  "market_row.tableoid::text || ':' || market_row.xmin::text || ':' || market_row.ctid::text";
+export const LEDGER_REVISIONS_SQL = `${LEDGER_PROJECTION_GROUPS}
+ select market_row.id,market_row.clob_token_ids,projection_row.projected_ids,
+   ${MARKET_REVISION} as market_revision
+ from projection_groups projection_row
+ join unified_markets market_row on market_row.id=projection_row.market_id
+ where market_row.venue='polymarket'`;
+const LEDGER_MARKET_DETAILS = `
  select market_row.id, market_row.venue, market_row.condition_id,
    market_row.clob_token_ids, market_row.outcomes,
    -- Exactly the inputs consumed by buildPolymarketAssetBindings, including
@@ -280,11 +291,12 @@ export const POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL = `
    jsonb_build_object('polymarketProtocol', props."polymarketProtocol",
      'version', props."version", 'positionIds', props."positionIds",
      'negRisk', props."negRisk", 'outcomes', props.outcomes) as metadata,
-   projection_row.projected_ids
+   projection_row.projected_ids,market_row.market_revision
  from projection_groups projection_row
  join lateral (
    select market_row.id,market_row.venue,market_row.condition_id,
-     market_row.clob_token_ids,market_row.outcomes,market_row.metadata
+     market_row.clob_token_ids,market_row.outcomes,market_row.metadata,
+     ${MARKET_REVISION} as market_revision
    from unified_markets market_row
    where market_row.id=projection_row.market_id and market_row.venue='polymarket' offset 0
  ) market_row on true
@@ -293,6 +305,12 @@ export const POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL = `
      then market_row.metadata else '{}'::jsonb end
  ) as props("polymarketProtocol" jsonb, "version" jsonb, "positionIds" jsonb,
    "negRisk" jsonb, outcomes jsonb)`;
+
+export const POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL =
+  LEDGER_PROJECTION_GROUPS + LEDGER_MARKET_DETAILS;
+export const LEDGER_MISSING_DETAILS_SQL = `
+ with projection_groups as (select unnest($1::text[]) as market_id, null::text[] as projected_ids)
+ ${LEDGER_MARKET_DETAILS}`;
 
 export const POLYMARKET_LEDGER_POSITIONS_BOUNDED_SQL = `
  with wanted_tokens as materialized (select distinct unnest($1::text[]) as token_id)
@@ -304,12 +322,117 @@ export const POLYMARKET_LEDGER_POSITIONS_BOUNDED_SQL = `
    where position_row.venue='polymarket' and position_row.token_id=wanted_row.token_id offset 0
  ) holding_row on true`;
 
+type ProjectedMarket = PolymarketBindingMarketSource & {
+  projected_ids?: string[] | null;
+  market_revision?: string;
+};
+// Only attest that rebuilding THIS exact market would add no ledger. The
+// requested set can include a sibling without a unified_tokens mapping.
+// Never infer a binding, a balance or even catalog membership from Redis.
+async function readCheckedProjections(
+  db: Pick<Pool, "query">,
+  tokens: string[],
+  bindings: PolymarketAssetBinding[],
+  checks: CatalogProgress,
+  beforeRead?: () => void,
+) {
+  const headers = (
+    await db.query<
+      Pick<
+        ProjectedMarket,
+        "id" | "clob_token_ids" | "market_revision" | "projected_ids"
+      >
+    >(LEDGER_REVISIONS_SQL, [tokens])
+  ).rows;
+  const wanted = new Set(tokens);
+  const contracts = new Map<string, string[]>();
+  for (const b of bindings) {
+    const keys = contracts.get(b.asset_id) ?? [];
+    keys.push(b.position_contract);
+    contracts.set(b.asset_id, keys);
+  }
+  const proofs = headers.map((row) => {
+    let ids: unknown;
+    try {
+      ids =
+        typeof row.clob_token_ids === "string"
+          ? JSON.parse(row.clob_token_ids)
+          : row.clob_token_ids;
+    } catch {
+      return null;
+    }
+    if (
+      !row.market_revision ||
+      !Array.isArray(ids) ||
+      ids.length !== 2 ||
+      !ids.every((id) => typeof id === "string")
+    )
+      return null;
+    const subset = ids.filter((id) => wanted.has(id));
+    if (!subset.length || subset.some((id) => !contracts.has(id))) return null;
+    const key = createHash("sha256")
+      .update(
+        JSON.stringify([
+          "followed:v1",
+          row.id,
+          row.market_revision,
+          ids,
+          subset.map((id) => [id, contracts.get(id)?.sort()]),
+        ]),
+      )
+      .digest("base64url");
+    return { key, ids };
+  });
+  const keys = proofs.flatMap((p) => (p ? [p.key] : []));
+  const hits = keys.length ? await checks.checked(keys).catch(() => []) : [];
+  const verified = new Set(keys.filter((_, i) => hits[i] === true));
+  const missing = headers.filter((_, i) => !verified.has(proofs[i]?.key ?? ""));
+  if (!missing.length) return { markets: [], headers };
+  beforeRead?.();
+  const cold = await db.query<ProjectedMarket>(LEDGER_MISSING_DETAILS_SQL, [
+    missing.map((row) => row.id),
+  ]);
+  const lookup = new Map(cold.rows.map((row) => [row.id, row]));
+  // Do not combine projections from different generations. Read the entire
+  // page in one statement if any of the pending markets changed or vanished.
+  if (
+    missing.some(
+      (row) => lookup.get(row.id)?.market_revision !== row.market_revision,
+    )
+  ) {
+    beforeRead?.();
+    const fresh = await db.query<ProjectedMarket>(
+      POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL,
+      [tokens],
+    );
+    return { markets: fresh.rows, headers: fresh.rows };
+  }
+  const save = proofs.flatMap((proof, i) => {
+    if (!proof || verified.has(proof.key)) return [];
+    const row = lookup.get(headers[i].id);
+    if (!row || row.market_revision !== headers[i].market_revision) return [];
+    const assets = buildPolymarketAssetBindings(row);
+    return assets.length === 2 &&
+      assets.every(
+        (b) =>
+          proof.ids.includes(b.asset_id) &&
+          (!wanted.has(b.asset_id) ||
+            contracts.get(b.asset_id)?.includes(b.position_contract)),
+      )
+      ? [proof.key]
+      : [];
+  });
+  if (save.length) await checks.remember(save).catch(() => undefined);
+  return { markets: cold.rows, headers };
+}
+
 export async function loadPolymarketHoldingLedgers(
   db: Pick<Pool, "query">,
   assetIds: readonly string[],
   options: {
     boundedTokenLookups?: boolean;
     projectedIds?: Set<string>;
+    projectionChecks?: CatalogProgress;
     beforeRead?: () => void;
   } = {},
 ): Promise<PolymarketHoldingLedger[]> {
@@ -330,18 +453,34 @@ export async function loadPolymarketHoldingLedgers(
     [tokens],
   );
   options.beforeRead?.();
-  const { rows: currentMarkets } = await db.query<
-    PolymarketBindingMarketSource & { projected_ids?: string[] }
-  >(
-    options.boundedTokenLookups
-      ? POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL
-      : `select distinct market_row.id, market_row.venue, market_row.condition_id,
+  const checked =
+    options.boundedTokenLookups &&
+    options.projectionChecks &&
+    tokens.length >= 512
+      ? await readCheckedProjections(
+          db,
+          tokens,
+          bindings,
+          options.projectionChecks,
+          options.beforeRead,
+        )
+      : null;
+  const currentMarkets =
+    checked?.markets ??
+    (
+      await db.query<
+        PolymarketBindingMarketSource & { projected_ids?: string[] }
+      >(
+        options.boundedTokenLookups
+          ? POLYMARKET_LEDGER_MARKETS_BOUNDED_SQL
+          : `select distinct market_row.id, market_row.venue, market_row.condition_id,
       market_row.clob_token_ids, market_row.outcomes, market_row.metadata
      from unified_markets market_row
      join unified_tokens token_row on token_row.market_id = market_row.id
      where market_row.venue = 'polymarket' and token_row.token_id = any($1::text[])`,
-    [tokens],
-  );
+        [tokens],
+      )
+    ).rows;
   options.beforeRead?.();
   const stored = await loadPolymarketHoldingProvenance(
     db,
@@ -357,7 +496,7 @@ export async function loadPolymarketHoldingLedgers(
   // Only actual venue-qualified unified_tokens rows are evidence. Neither
   // sibling outcomes from market metadata nor a fallback ledger prove this.
   if (options.projectedIds)
-    for (const market of currentMarkets)
+    for (const market of checked?.headers ?? currentMarkets)
       for (const id of market.projected_ids ?? []) options.projectedIds.add(id);
   return ledgers;
 }
