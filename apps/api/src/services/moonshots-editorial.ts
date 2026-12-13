@@ -19,6 +19,7 @@ import {
 import { editorialBook, readDepth } from "./moonshots-screen.js";
 import {
   moonBudget,
+  editorialReserve,
   RESERVE_MICROS,
   type MoonshotsPolicy,
 } from "./moonshots-policy.js";
@@ -282,22 +283,43 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
       digest: string,
       story: string,
       fresh: () => Promise<boolean>,
+      editor = false,
     ) {
       if (!(await active())) return "blocked" as const;
       const policy = await ctx.policy(),
         budget = moonBudget(policy.effective);
-      if (policy.invalidOverride || budget.micros < RESERVE_MICROS)
+      const amount = editor
+        ? editorialReserve(policy.effective.model)
+        : RESERVE_MICROS;
+      if (policy.invalidOverride || budget.micros < amount)
         return "blocked" as const;
       const date = Date.now(),
         day = new Date(date).toISOString().slice(0, 10),
         marker = JSON.stringify({ pending: randomUUID() });
       if (
         !(await fresh()) ||
-        !(await s.admit(owner, day, digest, marker, ctx.poolId, pass.owner))
+        !(await s.admit(
+          owner,
+          day,
+          digest,
+          marker,
+          ctx.poolId,
+          pass.owner,
+          amount,
+        ))
       )
         return "duplicate" as const;
       const settle = (cost: number, v: unknown, ttl: number) =>
-        s.settle(owner, day, digest, marker, cost, JSON.stringify(v), ttl);
+        s.settle(
+          owner,
+          day,
+          digest,
+          marker,
+          cost,
+          JSON.stringify(v),
+          ttl,
+          amount,
+        );
       const admission = await deps.admit(
         db,
         date,
@@ -306,6 +328,7 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
         pass.started,
         policy.effective.maxCallsPerPass,
         story,
+        amount,
       );
       if (admission !== "admitted") {
         await settle(0, null, 0);
@@ -343,11 +366,16 @@ export async function dispatchMoonEditorial(ctx: Context, deps = runtime) {
     const judgeOne = async (i: Idea) => {
       const story = storyOf(i);
       if (used.has(story)) return true;
-      const ticket = await reserve(i.digest, story, async () => {
-        if (ctx.confirm && !(await ctx.confirm([i], true))) return false;
-        const books = await readDepth(s, [i], Date.now());
-        return editorialBook(i, books, Date.now()) === "ready";
-      });
+      const ticket = await reserve(
+        i.digest,
+        story,
+        async () => {
+          if (ctx.confirm && !(await ctx.confirm([i], true))) return false;
+          const books = await readDepth(s, [i], Date.now());
+          return editorialBook(i, books, Date.now()) === "ready";
+        },
+        true,
+      );
       if (ticket === "blocked") return false;
       if (ticket === "duplicate") return true;
       // The final reads can cross midnight or the outcome eligibility edge.

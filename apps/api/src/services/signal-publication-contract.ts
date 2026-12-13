@@ -182,6 +182,7 @@ type StrictTopInput = {
 };
 
 export type HolderResearchUpdateSnapshot = {
+  exposureBasis?: "directional_v1";
   evidenceHolders: Array<{
     positionUsd: number;
     side: PublicationSide;
@@ -769,6 +770,10 @@ export function buildHolderResearchUpdateV1(input: {
     reasons.push(priceReason);
   }
 
+  // Legacy deliveries stored gross positions. Until a new baseline exists,
+  // price and news remain comparable, but a change of basis is not a trade.
+  const comparable =
+    input.previous.exposureBasis === input.current.exposureBasis;
   const holderWalletId = cleanString(input.holderWalletId);
   const previousHolder = holderWalletId
     ? holderAt(input.previous, holderWalletId, input.selectedSide)
@@ -803,7 +808,7 @@ export function buildHolderResearchUpdateV1(input: {
         Math.abs(beforePosition) * input.materiality.minMeaningfulSidePctDelta,
       );
   let positionReason: HolderResearchUpdateReason | null = null;
-  if (Math.abs(positionDelta) + 1e-9 >= positionThreshold) {
+  if (comparable && Math.abs(positionDelta) + 1e-9 >= positionThreshold) {
     positionReason = {
       after: round(afterPosition, 2),
       asOf: input.currentPrice.asOf,
@@ -822,7 +827,7 @@ export function buildHolderResearchUpdateV1(input: {
   const afterWallets = input.current.sides[input.selectedSide].sharpHolders;
   const walletDelta = afterWallets - beforeWallets;
   let walletReason: HolderResearchUpdateReason | null = null;
-  if (walletDelta !== 0) {
+  if (comparable && walletDelta !== 0) {
     walletReason = {
       after: afterWallets,
       asOf: input.currentPrice.asOf,
@@ -842,12 +847,13 @@ export function buildHolderResearchUpdateV1(input: {
   const opposingPositionDelta = afterOpposite.usd - beforeOpposite.usd;
   let opposingPositionReason: HolderResearchUpdateReason | null = null;
   if (
+    comparable &&
     Math.abs(opposingPositionDelta) + 1e-9 >=
-    Math.max(
-      input.materiality.minMeaningfulSideUsdDelta,
-      Math.abs(beforeOpposite.usd) *
-        input.materiality.minMeaningfulSidePctDelta,
-    )
+      Math.max(
+        input.materiality.minMeaningfulSideUsdDelta,
+        Math.abs(beforeOpposite.usd) *
+          input.materiality.minMeaningfulSidePctDelta,
+      )
   ) {
     opposingPositionReason = {
       after: round(afterOpposite.usd, 2),
@@ -870,7 +876,7 @@ export function buildHolderResearchUpdateV1(input: {
   const opposingWalletDelta =
     afterOpposite.sharpHolders - beforeOpposite.sharpHolders;
   let opposingWalletReason: HolderResearchUpdateReason | null = null;
-  if (opposingWalletDelta !== 0) {
+  if (comparable && opposingWalletDelta !== 0) {
     opposingWalletReason = {
       after: afterOpposite.sharpHolders,
       asOf: input.currentPrice.asOf,

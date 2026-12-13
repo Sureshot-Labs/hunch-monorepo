@@ -48,14 +48,17 @@ export async function houseModel(
   const bookFresh = () => Date.parse(bookExpiresAt ?? "") > Date.now();
   if (!bookFresh()) return unavailable("stale_orderbook");
   // Keep the reservation after ambiguous failures; the request may be billed.
-  const requestBody = JSON.stringify(
-    houseDecisionRequest(policy, position, job, shared, facts),
-  );
-  // Both allowed text models are routed at <= $2/$10 per million tokens.
-  // Each input byte costs at most one token, plus message framing; max_tokens
-  // includes hidden reasoning. Retain the old minimum for ambiguous charges.
+  const payload = houseDecisionRequest(policy, position, job, shared, facts);
+  const requestBody = JSON.stringify(payload);
+  const rates = payload.provider.max_price;
+  // Bound framing, reasoning and Astra cache writes; never lower the old reserve.
+  const inputRate = rates.prompt === 8 ? 10 : rates.prompt;
   const allowance = BigInt(
-    Math.max(25_000, (Buffer.byteLength(requestBody) + 256) * 2 + 700 * 10),
+    Math.max(
+      25_000,
+      (Buffer.byteLength(requestBody) + 256) * inputRate +
+        payload.max_tokens * rates.completion,
+    ),
   );
   const failed = await reserveHouseModelCost(db, job, allowance, exitBasis);
   if (failed) return unavailable(failed);

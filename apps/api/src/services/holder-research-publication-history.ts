@@ -306,13 +306,37 @@ export function compareHolderPositionQuantities(input: {
       observedMs > now
     )
       return [];
-    const delta = position.positionShares - previous.positionShares;
+    const counter = (rows: HolderPublicPosition[], atMs: number) =>
+      rows.find(
+        (p) =>
+          p.walletId === position.walletId &&
+          p.side !== position.side &&
+          p.observedAt &&
+          Date.parse(p.observedAt) === atMs,
+      )?.positionShares;
+    const priorOpposite = counter(before, previousMs);
+    const nextOpposite = counter(input.current, observedMs);
+    // One observed hedge and one unknown leg cannot establish a reversal.
+    if (
+      ((priorOpposite ?? 0) > 0 || (nextOpposite ?? 0) > 0) &&
+      (priorOpposite == null || nextOpposite == null)
+    )
+      return [];
+    const beforeShares = Math.max(
+      0,
+      previous.positionShares - (priorOpposite ?? 0),
+    );
+    const afterShares = Math.max(
+      0,
+      position.positionShares - (nextOpposite ?? 0),
+    );
+    const delta = afterShares - beforeShares;
     // A verified reduction/exit of a formerly strong holder stays informative
     // even after its size drops below the qualification threshold.
     if (delta > 0 && !position.strong) return [];
     if (
       Math.abs(delta) <= 1e-9 ||
-      Math.abs(delta) < Math.abs(previous.positionShares) * input.minPct ||
+      Math.abs(delta) < Math.abs(beforeShares) * input.minPct ||
       Math.abs(delta) * previous.currentPrice < input.minUsd
     )
       return [];
@@ -323,9 +347,9 @@ export function compareHolderPositionQuantities(input: {
         side: position.side,
         observedAt: position.observedAt,
         walletId: position.walletId,
-        beforeShares: previous.positionShares,
-        afterShares: position.positionShares,
-        description: `Observed ${position.side} quantity changed from ${previous.positionShares} to ${position.positionShares}; this is not proof of a specific trade or intent.`,
+        beforeShares,
+        afterShares,
+        description: `Observed ${position.side} quantity changed from ${beforeShares} to ${afterShares}; this is not proof of a specific trade or intent.`,
       },
     ];
   });

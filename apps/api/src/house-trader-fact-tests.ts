@@ -145,7 +145,10 @@ for (const model of houseTraderModels) {
     );
     assert.deepEqual(r.provider, {
       require_parameters: true,
-      max_price: { prompt: 2, completion: 10, request: 0 },
+      max_price:
+        model === "openai/gpt-6.3-astra"
+          ? { prompt: 8, completion: 40, request: 0 }
+          : { prompt: 2, completion: 10, request: 0 },
     });
   }
 }

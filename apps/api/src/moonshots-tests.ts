@@ -4645,6 +4645,36 @@ assert.equal(
   ).costMicros,
   RESERVE_MICROS,
 );
+const astraModel = moonshotsPolicySchema.parse({
+  ...DEFAULT_MOONSHOTS_POLICY,
+  model: "openai/gpt-6.3-astra",
+}).model;
+let astraBody:
+  | {
+      provider: { max_price: unknown };
+      response_format: { json_schema: { strict: boolean } };
+    }
+  | undefined;
+const ambiguousAstra = await evaluateMoonshot(
+  idea,
+  now,
+  "fake",
+  abort,
+  astraModel,
+  async (_, req) => {
+    astraBody = JSON.parse(String(req?.body));
+    return new Response(null, { status: 429 });
+  },
+);
+assert.equal(ambiguousAstra.costMicros, 160000);
+assert.ok(astraBody);
+assert.deepEqual(astraBody.provider.max_price, {
+  prompt: 8,
+  completion: 40,
+  request: 0,
+});
+assert.equal(astraBody.response_format.json_schema.strict, true);
+assert.equal(DEFAULT_MOONSHOTS_POLICY.model, "openai/gpt-6.2-sol");
 const app = Fastify();
 app.setValidatorCompiler(validatorCompiler);
 app.setSerializerCompiler(serializerCompiler);

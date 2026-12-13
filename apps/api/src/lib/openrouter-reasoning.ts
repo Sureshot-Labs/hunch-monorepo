@@ -18,14 +18,26 @@ export const openRouterTemperatureSchema = z.coerce
   .min(0)
   .max(2);
 
-// Only the standard Sol 6.2 route and its dated snapshots are supported here.
+// Only standard Sol 6.2, Astra 6.3 and its dated snapshots are supported here.
 // Pro and batch are separate tariffs, not production-policy aliases.
-const gpt62Sol = /^openai\/gpt-6\.2-sol(?:-\d{8})?$/;
+const standardReasoner = /^openai\/gpt-6\.(?:2-sol|3-astra)(?:-\d{8})?$/;
+
+export const ASTRA_63 = "openai/gpt-6.3-astra";
+
+export const isAstra63 = (model: string) =>
+  /^openai\/gpt-6\.3-astra(?:-\d{8})?$/.test(model.trim().toLowerCase());
+
+// Price-capped, short-context chat routes. Never silently raise Sol's ceiling.
+export function cappedChatRates(model: string) {
+  return isAstra63(model)
+    ? { prompt: 8, completion: 40 }
+    : { prompt: 2, completion: 10 };
+}
 
 export function isModernOpenAIReasoningModel(model: string): boolean {
   const id = model.trim();
   return (
-    gpt62Sol.test(id) ||
+    standardReasoner.test(id) ||
     /^openai\/(?:gpt-5\.6(?:-(?:sol|luna|terra))?|gpt-6-(?:astra|sol|luna)|gpt-6\.1-sol)(?:-pro)?(?:-\d{8})?(?::[\w-]+)?$/.test(
       id,
     )
@@ -64,7 +76,7 @@ export function supportsOpenRouterReasoningEffort(
     return false;
   return !(
     model &&
-    (gpt62Sol.test(model.trim()) ||
+    (standardReasoner.test(model.trim()) ||
       /^openai\/(?:gpt-6-astra|gpt-6\.1-sol)(?:-pro)?(?:-\d{8})?(?::[\w-]+)?$/.test(
         model.trim(),
       )) &&

@@ -1,9 +1,12 @@
 import { z } from "zod";
-import { RESERVE_MICROS, type MoonshotsPolicy } from "./moonshots-policy.js";
+import { editorialReserve, type MoonshotsPolicy } from "./moonshots-policy.js";
 import { postOpenRouterChat } from "../lib/openrouter-chat.js";
 import { assertAiCompletionComplete } from "../lib/ai-completion-diagnostics.js";
 import { extractProviderCostUsd } from "../lib/ai-cost.js";
-import { buildOpenRouterReasoningOptions } from "../lib/openrouter-reasoning.js";
+import {
+  cappedChatRates,
+  buildOpenRouterReasoningOptions,
+} from "../lib/openrouter-reasoning.js";
 import {
   DAY,
   decisionSchema,
@@ -64,7 +67,7 @@ export async function evaluateMoonshot(
   const content = modelInput(idea, now);
   if (!key || content === null)
     return { decision: null, costMicros: 0, error: "input_unavailable" };
-  let costMicros = RESERVE_MICROS;
+  let costMicros = editorialReserve(model);
   try {
     const opts = buildOpenRouterReasoningOptions({
       model,
@@ -81,7 +84,7 @@ export async function evaluateMoonshot(
         provider: {
           ...opts.provider,
           allow_fallbacks: false,
-          max_price: { prompt: 2, completion: 10 },
+          max_price: { ...cappedChatRates(model), request: 0 },
         },
         max_tokens: MAX_COMPLETION,
         messages: [

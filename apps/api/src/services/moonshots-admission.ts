@@ -8,11 +8,17 @@ const advance = `$4::timestamptz > ledger.pass_started_at AND statement_timestam
 const same = `$4::timestamptz=ledger.pass_started_at`;
 const credits = `CASE WHEN ledger.settlement_day=ledger.budget_day THEN ledger.released_micros ELSE 0 END`;
 const charged = `(cardinality(ledger.request_refs)::bigint*${RESERVE_MICROS}-(${credits}))`;
-const room = `(ledger.budget_day<$3::date OR (ledger.budget_day=$3::date AND ${charged}+${RESERVE_MICROS}<=$2::bigint))
+// request_refs counts $0.04 budget units. Multiple units for one expensive
+// request share a ref; pending_refs, story and pass_calls still count one call.
+// Cancellation removes all its units. Settlement uses the actual reservation,
+// never a (possibly changed) policy. Pre-upgrade rows have one unit per ref.
+const units = "array_fill($1::text, ARRAY[$7::int])";
+const reservation = `($7::int * ${RESERVE_MICROS})`;
+const room = `(ledger.budget_day<$3::date OR (ledger.budget_day=$3::date AND ${charged}+${reservation}<=$2::bigint))
  AND ((${advance}) OR ((${same}) AND ledger.pass_calls<$5::int))`;
 export const DURABLE_ADMIT_SQL = `INSERT INTO moonshots_model_admission AS ledger(lane_id,budget_day,request_refs,pass_started_at,pass_calls,pass_stories,settlement_day,pending_refs)
- SELECT 1,$3::date,ARRAY[$1::text],$4::timestamptz,1,ARRAY[$6::text],$3::date,ARRAY[$1::text]
- WHERE $2::bigint>=${RESERVE_MICROS} AND $5::int>0 AND (statement_timestamp() AT TIME ZONE 'UTC')::date=$3::date AND ${fresh}
+ SELECT 1,$3::date,${units},$4::timestamptz,1,ARRAY[$6::text],$3::date,ARRAY[$1::text]
+ WHERE $7::int>0 AND $2::bigint>=${reservation} AND $5::int>0 AND (statement_timestamp() AT TIME ZONE 'UTC')::date=$3::date AND ${fresh}
  ON CONFLICT(lane_id) DO UPDATE SET budget_day=EXCLUDED.budget_day,
  pass_started_at=EXCLUDED.pass_started_at,
  pass_calls=CASE WHEN ${advance} THEN 1 ELSE ledger.pass_calls+1 END,
@@ -43,7 +49,7 @@ export const CANCEL_UNSENT_SQL = `UPDATE moonshots_model_admission SET
 // The pending membership makes credit idempotent. Unknown costs enter as the
 // full reserve; a lost response or worker crash cannot reopen that allowance.
 export const SETTLE_COST_SQL = `UPDATE moonshots_model_admission SET
- released_micros=released_micros+${RESERVE_MICROS}-$3::bigint,
+ released_micros=released_micros+cardinality(array_positions(request_refs,$1::text))::bigint*${RESERVE_MICROS}-$3::bigint,
  pending_refs=array_remove(pending_refs,$1::text)
  WHERE lane_id=1 AND budget_day=$2::date AND settlement_day=$2::date AND $1::text=ANY(pending_refs) AND $3::bigint>=0`;
 export async function settleCost(
@@ -78,6 +84,7 @@ export async function durableAdmit(
   passStartedAt: number,
   maxCallsPerPass: number,
   story: string,
+  reserve = RESERVE_MICROS,
 ) {
   const params = [
     requestRef(passStartedAt, digest),
@@ -86,6 +93,7 @@ export async function durableAdmit(
     new Date(passStartedAt).toISOString(),
     maxCallsPerPass,
     story,
+    Math.ceil(reserve / RESERVE_MICROS),
   ];
   if ((await db.query(DURABLE_ADMIT_SQL, params)).rowCount === 1)
     return "admitted";

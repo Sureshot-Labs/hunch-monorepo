@@ -89,6 +89,36 @@ const input = {
   now,
 };
 assert.equal(assessHolderSideChange(input).allowed, true);
+const pairedHistory = {
+  ...input.history,
+  items: [
+    {
+      ...baseline,
+      decisionSnapshot: {
+        publicComparisonPositions: [
+          before,
+          { ...before, side: "YES", strong: false, positionShares: 2000 },
+        ],
+      },
+    },
+  ],
+};
+const pair = (n: number) =>
+  assessHolderSideChange({
+    ...input,
+    history: pairedHistory,
+    positions: [
+      after,
+      { ...after, side: "YES", strong: false, positionShares: n },
+    ],
+  });
+assert.equal(pair(22000).allowed, false);
+assert.equal(pair(2000).allowed, true);
+assert.equal(pair(36000).evidence[0]?.afterShares, 4000);
+assert.equal(
+  assessHolderSideChange({ ...input, history: pairedHistory }).allowed,
+  false,
+);
 assert.equal(
   assessHolderSideChange({ ...input, comparison: null }).allowed,
   false,

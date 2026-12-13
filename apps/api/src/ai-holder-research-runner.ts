@@ -6,10 +6,12 @@ import { createRedisClient, ensureRedis } from "@hunch/infra";
 
 import {
   runHolderResearch,
+  holderChatEstimate,
   withPolicyOverrides,
   type HolderResearchRunArgs,
   type HolderResearchRunOptions,
 } from "./ai-holder-research-run.js";
+import { isAstra63 } from "./lib/openrouter-reasoning.js";
 import { pool } from "./db.js";
 import { env } from "./env.js";
 import { closeRedis } from "./redis.js";
@@ -158,11 +160,21 @@ export async function runHolderResearchRunner(
     }
 
     const modelCallsEstimate = args.callModel
-      ? policy.maxAgentCallsPerRun * policy.estimatedCallCostUsd
+      ? policy.maxAgentCallsPerRun *
+        holderChatEstimate(
+          policy.model,
+          policy.maxOutputTokens,
+          policy.estimatedCallCostUsd,
+        )
       : 0;
     const triageEstimate =
       args.callModel && policy.triageEnabled
-        ? policy.triageMaxBatchesPerRun * policy.estimatedTriageCallCostUsd
+        ? policy.triageMaxBatchesPerRun *
+          holderChatEstimate(
+            policy.triageModel,
+            policy.triageMaxOutputTokens,
+            policy.estimatedTriageCallCostUsd,
+          )
         : 0;
     const externalSearchEstimate =
       (args.externalSearch ?? policy.externalSearchEnabled)
@@ -171,6 +183,7 @@ export async function runHolderResearchRunner(
         : 0;
     const estimate =
       modelCallsEstimate + triageEstimate + externalSearchEstimate;
+    let chatBudgetUsd: number | undefined;
     let jevBudgetAvailable = true;
     let jevMaxCalls = policy.maxCandidatesPerRun;
     let backgroundBudgetAvailable = true;
@@ -239,6 +252,22 @@ export async function runHolderResearchRunner(
           Math.min(8, policy.maxCandidatesPerRun) *
             HOLDER_BACKGROUND_RESERVE_USD <=
         policy.dayBudgetUsd;
+      if (
+        isAstra63(policy.model) ||
+        (policy.triageEnabled && isAstra63(policy.triageModel))
+      ) {
+        chatBudgetUsd =
+          policy.dayBudgetUsd -
+          spent -
+          externalSearchEstimate -
+          (policy.jevPreTriageEnabled
+            ? jevMaxCalls * HOLDER_RESEARCH_JEV_CALL_RESERVE_USD
+            : 0) -
+          (policy.backgroundContextEnabled && backgroundBudgetAvailable
+            ? Math.min(8, policy.maxCandidatesPerRun) *
+              HOLDER_BACKGROUND_RESERVE_USD
+            : 0);
+      }
     }
 
     lockValue = `${process.pid}:${randomUUID()}`;
@@ -291,11 +320,17 @@ export async function runHolderResearchRunner(
     );
     heartbeatTimer.unref();
 
+    let chatChargedCostUsd = 0;
     let jevChargedCostUsd = 0;
     let externalSearchChargedCostUsd = 0;
     try {
       const report = await runHolderResearch(args, {
+        policyAtAdmission: policyResult,
         previousJevMisses,
+        chatBudgetUsd,
+        onChatCost: (total) => {
+          chatChargedCostUsd = total;
+        },
         decisionCacheRedis: redis,
         priceRefreshRedis: redis,
         backgroundRedis: redis,
@@ -349,13 +384,17 @@ export async function runHolderResearchRunner(
         runId: `error:${randomUUID()}`,
         ts: Date.now(),
         estimatedCostUsd: 0,
-        chargedCostUsd: 0,
+        chargedCostUsd: chatChargedCostUsd,
         externalSearchEstimatedCostUsd: 0,
         externalSearchChargedCostUsd,
         jevChargedCostUsd,
         result: "error",
       };
-      if (jevChargedCostUsd > 0 || externalSearchChargedCostUsd > 0) {
+      if (
+        chatChargedCostUsd > 0 ||
+        jevChargedCostUsd > 0 ||
+        externalSearchChargedCostUsd > 0
+      ) {
         await redis
           .multi()
           .lPush(RUNS_KEY, JSON.stringify(entry))

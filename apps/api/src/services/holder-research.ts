@@ -203,6 +203,8 @@ export type HolderResearchHolder = {
   latestSupportingActivityAt?: string | null;
   livePositionConfirmedAt?: string | null;
   discoveryActivity?: {
+    deltaShares?: number | null;
+    unmatchedDelta?: number | null;
     lastSeen: string | null;
     availableAt?: string | null;
     at: string | null;
@@ -293,6 +295,7 @@ export type HolderResearchPreviousNote = {
 export type HolderResearchCandidate = {
   /** Final comparison must not treat a USD-only read as fresh shares. */
   liveQuantitiesComplete?: boolean;
+  lostDirectionalSupport?: boolean;
   /** Confirmed same share quantities versus this exact publication, not just unchanged dollar marks. */
   unchangedPublicationQuantities?: boolean;
   hasMaterialActivitySincePublication?: boolean;
@@ -300,8 +303,13 @@ export type HolderResearchCandidate = {
   researchOnly?: "fresh_small_side" | "sports_lead";
   priorCheck?: Pick<
     HolderResearchCachedDecision,
-    "checkedAt" | "status" | "editorialDuplicate" | "snapshot"
-  >;
+    | "checkedAt"
+    | "status"
+    | "editorialDuplicate"
+    | "snapshot"
+    | "researchQuestion"
+    | "researchSummary"
+  > & { rationale?: string | null };
   discovery?: {
     unseen24h: boolean;
     freshSupport: boolean;
@@ -602,6 +610,7 @@ const PUBLISHABLE_HOLDER_RESEARCH_BUCKETS = new Set<HolderResearchBucket>([
 ]);
 
 export type HolderResearchDecisionSnapshot = {
+  exposureBasis?: "directional_v1";
   publicComparisonPositions?: HolderPublicPosition[];
   publicBaselineNoteId?: string | null;
   version: 1;
@@ -639,6 +648,8 @@ export type HolderResearchDecisionSnapshot = {
 };
 
 export type HolderResearchCachedDecision = {
+  researchQuestion?: string;
+  researchSummary?: string;
   observedBuyKeys?: string[];
   reviewedAsk?: number;
   confirmedExactDuplicateOfNoteId?: string;
@@ -2758,7 +2769,7 @@ export async function enrichHolderPublicComparison(
   );
   for (const candidate of pending)
     candidate.publicationHistory = histories.get(candidate.market.marketId);
-  const keys = pending.flatMap((candidate) =>
+  const originalKeys = pending.flatMap((candidate) =>
     [
       ...candidate.market.holders.map((holder) => ({
         walletId: holder.walletId,
@@ -2776,6 +2787,11 @@ export async function enrichHolderPublicComparison(
       marketId: candidate.market.marketId,
     })),
   );
+  // Probe both legs even when a cheap opposite leg fell below the USD
+  // floor or outside the top eight. The loader deduplicates exact keys.
+  const keys = originalKeys.flatMap((key) =>
+    SIDE_KEYS.map((side) => ({ ...key, side })),
+  );
   let positions: Map<string, HolderPublicPosition>;
   try {
     positions = await loadHolderComparisonPositions(client, keys);
@@ -2786,27 +2802,29 @@ export async function enrichHolderPublicComparison(
   }
   for (const candidate of pending) {
     candidate.publicationHistory = histories.get(candidate.market.marketId);
-    candidate.comparisonPositions = keys
-      .filter((key) => key.marketId === candidate.market.marketId)
-      .flatMap((key) => {
-        const position = positions.get(
-          `${key.walletId}:${key.venue}:${key.marketId}:${key.side}`,
-        );
-        if (!position) return [];
-        const holder = candidate.market.holders.find(
-          (holder) =>
-            holder.walletId === key.walletId && holder.side === key.side,
-        );
-        return [
-          {
-            ...position,
-            strong:
-              holder != null &&
-              (position.positionShares ?? 0) > 0 &&
-              isSharpHolder(holder, policy),
-          },
-        ];
-      });
+    candidate.comparisonPositions = latestHolderComparisonPositions(
+      keys
+        .filter((key) => key.marketId === candidate.market.marketId)
+        .flatMap((key) => {
+          const position = positions.get(
+            `${key.walletId}:${key.venue}:${key.marketId}:${key.side}`,
+          );
+          if (!position) return [];
+          const holder = candidate.market.holders.find(
+            (holder) =>
+              holder.walletId === key.walletId && holder.side === key.side,
+          );
+          return [
+            {
+              ...position,
+              strong:
+                holder != null &&
+                (position.positionShares ?? 0) > 0 &&
+                isSharpHolder(holder, policy),
+            },
+          ];
+        }),
+    );
   }
 }
 
@@ -2843,6 +2861,107 @@ export function withHolderPublicComparison(
   };
 }
 
+/** Gross balances remain the publication/audit baseline. Compare only shares
+ * observed together, never dollars, adjacent markets or different snapshots. */
+export function holderDirectionalEvidence(
+  candidate: HolderResearchCandidate,
+  policy: HolderResearchPolicy,
+  now = Date.now(),
+) {
+  const positions = holderResearchPublicPositions(candidate, policy);
+  const side = candidate.side;
+  const support = candidate.market.holders.filter(
+    (h) => h.side === side && isSharpHolder(h, policy),
+  );
+  const ids = buildHolderResearchPromptEvidenceRecordsV2(candidate, policy);
+  const rows = support.map((h) => {
+    const sameWallet = positions.filter((p) => p.walletId === h.walletId);
+    const p = sameWallet.find((q) => q.side === side);
+    const other = sameWallet.find((q) => q.side !== side);
+    const at = p?.observedAt;
+    const shares = p?.positionShares;
+    const valid =
+      at &&
+      shares != null &&
+      shares > 0 &&
+      isRecentHolderResearchTimestamp(at, policy.candidateLookbackHours, now);
+    const opposite =
+      valid &&
+      other?.observedAt &&
+      Date.parse(other.observedAt) === Date.parse(at) &&
+      other.positionShares != null &&
+      other.positionShares >= 0
+        ? other.positionShares
+        : null;
+    const residual =
+      opposite != null && shares != null
+        ? Math.max(0, shares - opposite)
+        : null;
+    const mark = p?.currentPrice;
+    const unmatchedUsd =
+      residual === 0
+        ? 0
+        : residual != null && mark != null && mark > 0 && mark <= 1
+          ? residual * mark
+          : null;
+    const move = h.discoveryActivity;
+    const counter = candidate.market.holders.find(
+      (q) => q.walletId === h.walletId && q.side !== side,
+    )?.discoveryActivity;
+    const delta = move?.deltaShares ?? null;
+    // Same timestamp = comparable snapshot deltas. Missing is not a zero.
+    const pairedChange =
+      opposite != null &&
+      counter?.at &&
+      counter.at === move?.at &&
+      counter.deltaShares != null &&
+      delta != null &&
+      shares != null &&
+      residual != null &&
+      move.at &&
+      Date.parse(move.at) === Date.parse(at ?? "")
+        ? residual -
+          Math.max(0, shares - delta - (opposite - counter.deltaShares))
+        : null;
+    return {
+      evidenceId: ids.find((r) => r.sourceId === buildHolderEvidenceId(h))
+        ?.promptId,
+      freshBuy:
+        !!move &&
+        move.action === "BUY" &&
+        newDiscoveryMove(move, move.lastSeen, now),
+      shares: valid ? shares : null,
+      at: valid ? at : null,
+      oppositeShares: opposite,
+      unmatchedShares: residual,
+      unmatchedUsd,
+      deltaShares: delta,
+      deltaAt: move?.at ?? null,
+      deltaUsdAbs: move?.usd ?? null,
+      unmatchedDelta:
+        pairedChange ??
+        (opposite != null && Date.parse(move?.at ?? "") === Date.parse(at ?? "")
+          ? (move?.unmatchedDelta ?? null)
+          : null),
+    };
+  });
+  const total = side ? candidate.market.sides[side].sharpHolders : 0;
+  const below = rows.filter(
+    (r) =>
+      (r.unmatchedShares != null &&
+        r.unmatchedShares < policy.minHolderPositionUsd) ||
+      r.unmatchedUsd === 0 ||
+      (r.unmatchedUsd != null && r.unmatchedUsd < policy.minHolderPositionUsd),
+  ).length;
+  return {
+    rows,
+    below,
+    unsupported:
+      candidate.lostDirectionalSupport === true ||
+      (total > 0 && total === rows.length && below === total),
+  };
+}
+
 export function holderChangeBrief(
   candidate: HolderResearchCandidate,
   policy: HolderResearchPolicy,
@@ -2850,7 +2969,8 @@ export function holderChangeBrief(
   const prev = candidate.priorCheck;
   const side = candidate.side;
   const recent = candidate.discovery ?? null;
-  if (!prev || !side) return { recent, sinceLastCheck: null };
+  const holders = holderDirectionalEvidence(candidate, policy).rows;
+  if (!prev || !side) return { recent, holders, sinceLastCheck: null };
   const current = holderResearchPublicPositions(candidate, policy);
   const before = prev.snapshot.publicComparisonPositions ?? [];
   const quantities = compareHolderPositionQuantities({
@@ -2876,9 +2996,13 @@ export function holderChangeBrief(
     : null;
   return {
     recent,
+    holders,
     sinceLastCheck: {
       checkedAt: prev.checkedAt,
       verdict: prev.status,
+      priorReason: prev.rationale?.slice(0, 220),
+      priorQuestion: prev.researchQuestion,
+      priorSummary: prev.researchSummary,
       duplicate: prev.editorialDuplicate === true,
       sideProbabilityChangePp:
         priorPrice != null && nowPrice != null
@@ -2888,9 +3012,12 @@ export function holderChangeBrief(
               ),
             )
           : null,
-      sideValueChangeUsd: Math.round(
-        candidate.market.sides[side].usd - prev.snapshot.sides[side].usd,
-      ),
+      sideValueChangeUsd:
+        prev.snapshot.exposureBasis !== "directional_v1"
+          ? null
+          : Math.round(
+              candidate.market.sides[side].usd - prev.snapshot.sides[side].usd,
+            ),
       newlyObservedStrongHolders: newlyObserved,
       materialQuantityChanges: quantities.slice(0, 8).map((change) => ({
         side: change.side,
@@ -2985,6 +3112,7 @@ export function buildHolderResearchDecisionSnapshot(
   });
   return {
     version: 1,
+    exposureBasis: "directional_v1",
     publicComparisonPositions: policy
       ? holderResearchPublicPositions(candidate, policy)
       : undefined,
@@ -3133,6 +3261,8 @@ export function diffHolderResearchDecisionSnapshots(
     reasons.push("odds_move");
   }
 
+  // Never describe the gross → directional transition as wallet activity.
+  if (previous.exposureBasis !== current.exposureBasis) return reasons;
   for (const side of SIDE_KEYS) {
     const previousSide = previous.sides[side];
     const currentSide = current.sides[side];
@@ -3269,6 +3399,10 @@ export function parseHolderResearchCachedDecision(
         record.observedBuyKeys.every((key) => typeof key === "string")
           ? record.observedBuyKeys
           : undefined,
+      researchQuestion:
+        safeText(record.researchQuestion)?.slice(0, 180) ?? undefined,
+      researchSummary:
+        safeText(record.researchSummary)?.slice(0, 320) ?? undefined,
       reviewedAsk:
         typeof record.reviewedAsk === "number" &&
         record.reviewedAsk > 0 &&
@@ -3405,6 +3539,7 @@ export function evaluateHolderResearchDecisionCache(input: {
   // never bypass the publication cooldown.
   if (
     modelConfigChanged ||
+    cached.snapshot.exposureBasis !== snapshot.exposureBasis ||
     cached.snapshot.priceMovementVersion !==
       HOLDER_RESEARCH_PRICE_MOVEMENT_VERSION
   ) {
@@ -3441,27 +3576,30 @@ export function evaluateHolderResearchDecisionCache(input: {
       cached.snapshot.publicBaselineNoteId &&
     snapshot.publicBaselineNoteId === cached.snapshot.publicBaselineNoteId &&
     input.candidate.publicationHistory?.items[0]?.side === input.candidate.side;
+  const contextRepeat =
+    cached.status === "CONTEXT" &&
+    cached.confirmedExactDuplicateOfNoteId != null;
   const tracked = new Set<string>();
   if (sameDelivery) {
     const delivered =
       input.candidate.publicationHistory?.items[0]?.decisionSnapshot;
     for (const record of [delivered, cached.snapshot, snapshot]) {
       for (const row of publicSnapshotPositions(record))
-        if (row.strong) tracked.add(row.walletId + ":" + row.side);
+        if (row.strong) tracked.add(row.walletId);
     }
     for (const record of [cached.snapshot, snapshot])
-      for (const row of record.evidenceHolders)
-        tracked.add(row.walletId + ":" + row.side);
+      for (const row of record.evidenceHolders) tracked.add(row.walletId);
   }
   const relevant = (p: HolderPublicPosition) =>
-    !sameDelivery || tracked.has(p.walletId + ":" + p.side);
+    !sameDelivery || tracked.has(p.walletId);
   const unchangedQuantities =
-    cached.editorialDuplicate &&
+    (cached.editorialDuplicate || contextRepeat) &&
     matchingObservedQuantities(
       cached.snapshot,
       snapshot,
       input.policy,
       relevant,
+      contextRepeat,
     );
   const currentAsk =
     input.checkedBackground &&
@@ -3495,16 +3633,28 @@ export function evaluateHolderResearchDecisionCache(input: {
   )
     meaningfulDeltaReasons.push("fresh_sharp_increase");
   if (
-    cached.editorialDuplicate &&
+    (cached.editorialDuplicate || contextRepeat) &&
     !unchangedQuantities &&
     ((cached.snapshot.publicComparisonPositions?.length ?? 0) > 0 ||
       (snapshot.publicComparisonPositions?.length ?? 0) > 0)
   )
     meaningfulDeltaReasons.push("quantity_comparison_changed_or_missing");
   if (
-    cached.editorialDuplicate &&
+    ((cached.editorialDuplicate && cached.status === "SKIP") ||
+      (contextRepeat &&
+        checkedAtMs != null &&
+        now.getTime() >= checkedAtMs &&
+        now.getTime() < (parseDateMs(cached.nextEligibleAt) ?? 0) &&
+        SIDE_KEYS.every(
+          (s) =>
+            snapshot.sides[s].wallets === cached.snapshot.sides[s].wallets &&
+            snapshot.sides[s].sharpHolders ===
+              cached.snapshot.sides[s].sharpHolders &&
+            (snapshot.publicComparisonPositions ?? []).filter(
+              (p) => p.side === s && p.strong,
+            ).length === snapshot.sides[s].sharpHolders,
+        ))) &&
     input.checkedBackground &&
-    cached.status === "SKIP" &&
     cached.snapshot.publicBaselineNoteId != null &&
     input.candidate.side != null &&
     input.candidate.publicationHistory?.items[0]?.side ===
@@ -3521,7 +3671,9 @@ export function evaluateHolderResearchDecisionCache(input: {
     unchangedQuantities &&
     checkedAtMs != null &&
     forceAtMs != null &&
-    now.getTime() >= checkedAtMs + (input.afterLiveCheck ? 0 : 6 * 3_600_000) &&
+    now.getTime() >=
+      checkedAtMs +
+        (contextRepeat || input.afterLiveCheck ? 0 : 6 * 3_600_000) &&
     now.getTime() < forceAtMs &&
     snapshot.publicComparisonPositions
       ?.filter(relevant)
@@ -3547,7 +3699,9 @@ export function evaluateHolderResearchDecisionCache(input: {
       cachedDecision: cached,
       cachedStatus: cached.status,
       lastCheckedAt: cached.checkedAt,
-      nextEligibleAt: new Date(forceAtMs).toISOString(),
+      nextEligibleAt: contextRepeat
+        ? cached.nextEligibleAt
+        : new Date(forceAtMs).toISOString(),
       meaningfulDeltaReasons,
     };
   }
@@ -3644,6 +3798,7 @@ function matchingObservedQuantities(
     "minMeaningfulHolderUsdDelta" | "minMeaningfulHolderPctDelta"
   >,
   relevant: (position: HolderPublicPosition) => boolean = () => true,
+  exact = false,
 ) {
   const quantities = (s: HolderResearchDecisionSnapshot) => {
     const positions = publicSnapshotPositions(s).filter(relevant);
@@ -3684,6 +3839,12 @@ function matchingObservedQuantities(
       )
         return false;
       const delta = Math.abs(n.positionShares - p.positionShares);
+      if (
+        exact ||
+        !p.strong ||
+        before.some((q) => q.walletId === p.walletId && q.side !== p.side)
+      )
+        return delta === 0;
       // At most $1/share. Even without a price, dust cannot be material;
       // if its value might be material we let the candidate through.
       const price =
@@ -3715,6 +3876,9 @@ export function applyHolderResearchPreviousDecisionContext(
     priorCheck: {
       checkedAt: cached.checkedAt,
       status: cached.status,
+      rationale: cached.rationale,
+      researchQuestion: cached.researchQuestion,
+      researchSummary: cached.researchSummary,
       editorialDuplicate: cached.editorialDuplicate,
       snapshot: cached.snapshot,
     },
@@ -3731,6 +3895,8 @@ export function applyHolderResearchPreviousDecisionContext(
 }
 
 export function buildHolderResearchDecisionCacheRecord(input: {
+  researchQuestion?: string | null;
+  researchSummary?: string | null;
   confirmedExactDuplicateOfNoteId?: string;
   editorialDuplicate?: boolean;
   candidate: HolderResearchCandidate;
@@ -3761,6 +3927,8 @@ export function buildHolderResearchDecisionCacheRecord(input: {
           h.discoveryActivity?.action === "BUY",
       )
       .map(holderBuyKey),
+    researchQuestion: input.researchQuestion?.slice(0, 180),
+    researchSummary: input.researchSummary?.slice(0, 320),
     confirmedExactDuplicateOfNoteId: input.confirmedExactDuplicateOfNoteId,
     reviewedAsk:
       input.confirmedExactDuplicateOfNoteId &&
@@ -4709,6 +4877,8 @@ function parseHolderRows(row: HolderResearchMarketRow): HolderResearchHolder[] {
                     ? record.moveAction
                     : null,
                 usd: toNumber(record.moveUsd),
+                deltaShares: toNumber(record.moveShares),
+                unmatchedDelta: toNumber(record.netMoveShares),
               }
             : undefined,
         identityDisplayName: safeText(record.identityDisplayName),
@@ -4846,6 +5016,7 @@ function buildHolderResearchPositionSourceCtes(
             position."marketId" as market_id,
             upper(coalesce(position."outcomeSide", '')) as side,
             abs(coalesce(position."sizeUsd", 0))::numeric as position_usd,
+            position.shares as position_shares,
             position."snapshotAt" as snapshot_at
             , 'rollup'::text as position_source
           from candidate_wallets cw
@@ -4877,6 +5048,7 @@ function buildHolderResearchPositionSourceCtes(
             null::text as market_id,
             null::text as side,
             null::numeric as position_usd,
+            null::numeric as position_shares,
             null::timestamptz as snapshot_at,
             null::text as position_source
           where false
@@ -4909,6 +5081,7 @@ function buildHolderResearchPositionSourceCtes(
           ws.market_id,
           upper(coalesce(ws.outcome_side, '')) as side,
           abs(coalesce(ws.size_usd, 0))::numeric as position_usd,
+          ws.shares as position_shares,
           ws.snapshot_at,
           'legacy'::text as position_source
         from latest_wallet_snapshots latest
@@ -5027,13 +5200,31 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           on ons.wallet_id = sel.wallet_id
       ),
       ${buildHolderResearchPositionSourceCtes(positionSource)},
+      -- Net before the floor, credential ranking and top-eight cut. Only
+      -- simultaneous opposite shares of this wallet and contract offset.
+      wallet_legs as (
+        select src.*,
+          case src.side when 'YES' then max(src.position_shares) filter(where src.side='NO') over same_snapshot
+          else max(src.position_shares) filter(where src.side='YES') over same_snapshot end as opposite_shares
+        from source_position_rows src
+        where src.side in ('YES','NO')
+        window same_snapshot as (partition by src.wallet_id, src.venue, src.market_id, src.snapshot_at)
+      ),
+      directional_positions as (
+        select legs.*,
+          case when legs.position_shares>0 and legs.opposite_shares>0
+            then legs.position_usd*greatest(legs.position_shares-legs.opposite_shares,0)/legs.position_shares
+            else legs.position_usd end as directional_usd
+        from wallet_legs legs
+      ),
       open_positions as materialized (
         select
           position.wallet_id,
           position.venue,
           position.market_id,
           position.side,
-          position.position_usd,
+          position.directional_usd as position_usd,
+          position.position_shares,position.opposite_shares,
           position.snapshot_at,
           cw.address,
           cw.chain,
@@ -5058,13 +5249,13 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           cw.owner_address,
           cw.wallet_usd_like_balance,
           cw.owner_usd_like_balance
-        from source_position_rows position
+        from directional_positions position
         join candidate_wallets cw on cw.wallet_id = position.wallet_id
         join unified_markets um on um.id = position.market_id
         left join unified_events ue on ue.id = um.event_id
         where ${trackableSql}
           and position.side in ('YES', 'NO')
-          and position.position_usd >= $2::numeric
+          and position.directional_usd > 0 and position.directional_usd >= $2::numeric
       ),
       candidate_markets as materialized (
         select distinct market_id, venue
@@ -5099,7 +5290,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       ),
       ranked_side_credentials as (
         select
-          op.wallet_id, op.venue,
+          op.wallet_id, op.venue, op.position_shares,op.opposite_shares,op.snapshot_at,
           op.market_id,
           op.side,
           op.metrics_resolved_win_rate_edge_30d as best_edge,
@@ -5165,7 +5356,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
         select distinct on (sc.market_id, sc.side, sc.wallet_id)
           sc.market_id, sc.side, sc.wallet_id, seen.observed_at as last_seen,
           movement.occurred_at as move_at, movement.created_at as move_available_at,
-          movement.move_action, movement.move_usd,
+          movement.move_action, movement.move_usd,movement.move_shares,movement.net_move_shares,
           coalesce(movement.move_action = 'BUY' and movement.move_usd >= $14::numeric
             and (seen.observed_at is null or greatest(movement.occurred_at, movement.created_at) > seen.observed_at), false) as fresh_support
         from ranked_side_credentials sc
@@ -5176,7 +5367,8 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           order by o.observed_at desc limit 1
         ) seen on true
         left join lateral (
-          select wa.occurred_at, wa.created_at, abs(wa.size_usd) as move_usd,
+          select wa.occurred_at, wa.created_at, abs(wa.size_usd) as gross_move_usd,
+            case when wa.action='BUY' then abs(wa.delta_shares) when wa.action='SELL' then -abs(wa.delta_shares) end as move_shares,
             case when wa.action = 'BUY' and wa.delta_shares > 0 then 'BUY'
                  when wa.action = 'SELL' then 'SELL' end as move_action
           from wallet_activity_events wa
@@ -5186,13 +5378,34 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
             and wa.occurred_at >= now() - ($8::numeric * interval '1 hour')
             and wa.occurred_at <= now() and wa.created_at <= now()
           order by wa.occurred_at desc, wa.created_at desc, wa.id desc limit 1
-        ) movement on true
+        ) leg on true
+        left join lateral (
+          select case when wa.action='BUY' then abs(wa.delta_shares) when wa.action='SELL' then -abs(wa.delta_shares) end as counter_shares
+          from wallet_activity_events wa
+          where sc.opposite_shares>0 and sc.snapshot_at=leg.occurred_at
+            and wa.wallet_id=sc.wallet_id and wa.market_id=sc.market_id and wa.venue=sc.venue
+            and wa.outcome_side=case when sc.side='YES' then 'NO' else 'YES' end
+            and wa.activity_type='delta' and wa.occurred_at=leg.occurred_at and wa.created_at<=now()
+          order by wa.created_at desc, wa.id desc limit 1
+        ) counter_leg on true
+        cross join lateral (
+          select case when counter_leg.counter_shares is not null and leg.move_shares is not null
+            then sc.position_shares-sc.opposite_shares-greatest(0,sc.position_shares-leg.move_shares-(sc.opposite_shares-counter_leg.counter_shares))
+          end as net_move_shares
+        ) movement_delta
+        cross join lateral (
+          select leg.*, movement_delta.net_move_shares, case
+            when sc.opposite_shares>0 and leg.move_action='BUY' then
+              case when movement_delta.net_move_shares>0 then
+                leg.gross_move_usd*least(leg.move_shares,movement_delta.net_move_shares)/nullif(leg.move_shares,0) end
+            else leg.gross_move_usd end as move_usd
+        ) movement
       ),
       ranked_holders as (
         select
           op.*,
           sa.wallet_id is not null as qualified_for_discovery,
-          sa.last_seen, sa.move_at, sa.move_available_at, sa.move_action, sa.move_usd, sa.fresh_support,
+          sa.last_seen, sa.move_at, sa.move_available_at, sa.move_action, sa.move_usd, sa.move_shares,sa.net_move_shares, sa.fresh_support,
           row_number() over (
             partition by op.market_id
             order by
@@ -5221,7 +5434,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
             jsonb_build_object(
               'qualifiedForDiscovery', qualified_for_discovery,
               'moveAvailableAt', move_available_at,
-              'lastSeen', last_seen, 'moveAt', move_at, 'moveAction', move_action, 'moveUsd', move_usd,
+              'lastSeen', last_seen, 'moveAt', move_at, 'moveAction', move_action, 'moveUsd', move_usd,'moveShares',move_shares,'netMoveShares',net_move_shares,
               'walletId', wallet_id,
               'address', address,
               'chain', chain,
@@ -5893,11 +6106,55 @@ export async function enrichHolderResearchLivePositions(
   ).slice(0, policy.maxLiveChecksPerRun);
 
   const liveByKey = await loadLatestWalletPositionNowMap(client, holderInputs);
+  // A new scan may have landed during triage. Refresh just the cheap legs
+  // whose counterpart changed snapshot, without another portfolio/PNL read.
+  const newerOpposites = await loadHolderComparisonPositions(
+    client,
+    candidates.flatMap((c) =>
+      c.market.holders.flatMap((h) => {
+        const live = liveByKey.get(
+          makeWalletPositionLedgerKey(h.walletId, c.market.marketId, h.side),
+        );
+        const prior = c.comparisonPositions?.find(
+          (p) => p.walletId === h.walletId && p.side === h.side,
+        );
+        const at = toIso(live?.snapshotAt);
+        if (
+          !at ||
+          live?.positionShares == null ||
+          (prior?.observedAt && Date.parse(prior.observedAt) === Date.parse(at))
+        )
+          return [];
+        return [
+          {
+            walletId: h.walletId,
+            marketId: c.market.marketId,
+            venue: c.market.venue,
+            side: oppositeSideKey(h.side),
+          },
+        ];
+      }),
+    ),
+  );
 
   return candidates.map((candidate) => {
     const selectedSide = candidate.side;
-    const earlierPositions = holderResearchPublicPositions(candidate, policy);
+    const earlierPositions = latestHolderComparisonPositions([
+      ...holderResearchPublicPositions(candidate, policy),
+      ...candidate.market.holders.flatMap((h) => {
+        const opposite = newerOpposites.get(
+          [
+            h.walletId,
+            candidate.market.venue,
+            candidate.market.marketId,
+            oppositeSideKey(h.side),
+          ].join(":"),
+        );
+        return opposite ? [opposite] : [];
+      }),
+    ]);
     let liveQuantitiesComplete = candidate.market.holders.length > 0;
+    const pairedBelowFloor = new Set<string>();
     const refreshedHolders = candidate.market.holders.map((holder) => {
       const key = makeWalletPositionLedgerKey(
         holder.walletId,
@@ -5931,25 +6188,67 @@ export async function enrichHolderResearchLivePositions(
           ...discoveryActivity,
           action: live.positionShares > prior.positionShares ? "BUY" : "SELL",
           at: liveAt,
+          deltaShares: live.positionShares - prior.positionShares,
+          unmatchedDelta: null,
           usd: null,
         };
       }
       // An actual zero-share snapshot proves closure even when valuation is
       // absent or stale. A missing row or null shares does not prove closure.
+      const counter = earlierPositions.find(
+        (q) =>
+          q.walletId === holder.walletId &&
+          q.side !== holder.side &&
+          liveAt &&
+          q.observedAt &&
+          Date.parse(q.observedAt) === Date.parse(liveAt),
+      );
+      const remaining =
+        counter?.positionShares != null &&
+        counter.positionShares > 0 &&
+        live?.positionShares != null &&
+        live.positionShares > 0
+          ? Math.max(0, live.positionShares - counter.positionShares)
+          : null;
+      const paired = remaining != null;
+      // Even at a $1 payout, fewer residual shares than the USD floor
+      // cannot qualify. No price is needed to prove an exact offset.
+      const rawPrice = live?.observedPrice;
+      const matchedValue =
+        paired && live?.positionShares
+          ? live.positionSizeUsd != null
+            ? (live.positionSizeUsd * remaining) / live.positionShares
+            : rawPrice != null && rawPrice > 0 && rawPrice <= 1
+              ? rawPrice * remaining
+              : null
+          : null;
+      // Do not carry yesterday's gross dollars onto today's unpriced pair.
+      // Keep shares in the audit snapshot but no unsupported credentials.
       const positionUsd =
-        live?.positionShares === 0
+        live?.positionShares === 0 || remaining === 0
           ? 0
-          : (live?.positionSizeUsd ?? holder.positionUsd);
+          : paired
+            ? (matchedValue ?? 0)
+            : (live?.positionSizeUsd ?? holder.positionUsd);
+      if (
+        paired &&
+        (remaining < policy.minHolderPositionUsd ||
+          positionUsd === 0 ||
+          positionUsd < policy.minHolderPositionUsd)
+      )
+        pairedBelowFloor.add(buildHolderEvidenceId(holder));
       return {
         ...holder,
         discoveryActivity,
-        openPnlUsd: live?.openPnlUsd ?? holder.openPnlUsd,
+        openPnlUsd: paired ? null : (live?.openPnlUsd ?? holder.openPnlUsd),
         realizedPnlUsd: live?.realizedPnlUsd ?? holder.realizedPnlUsd,
         totalPnlUsd: live?.totalPnlUsd ?? holder.totalPnlUsd,
         positionUsd,
         positionShares: live?.positionShares ?? holder.positionShares,
         avgEntryPrice: live?.approxEntryPrice ?? holder.avgEntryPrice,
-        currentPrice: live?.currentPrice ?? holder.currentPrice,
+        currentPrice: paired
+          ? (rawPrice ?? null)
+          : (live?.currentPrice ?? holder.currentPrice),
         entryToCurrentDelta:
           live?.approxEntryPrice != null && live.currentPrice != null
             ? live.currentPrice - live.approxEntryPrice
@@ -5970,7 +6269,11 @@ export async function enrichHolderResearchLivePositions(
     });
     // A closed position must not remain an eligible target merely because its
     // old holder evidence ID still appears in the selected candidate.
-    const holders = refreshedHolders.filter((holder) => holder.positionUsd > 0);
+    const holders = refreshedHolders.filter(
+      (holder) =>
+        holder.positionUsd > 0 &&
+        !pairedBelowFloor.has(buildHolderEvidenceId(holder)),
+    );
 
     const sides: HolderResearchMarketInput["sides"] = {
       YES: reconcileHolderResearchLiveSide(
@@ -6057,6 +6360,15 @@ export async function enrichHolderResearchLivePositions(
     const withoutDigest = {
       ...candidate,
       liveQuantitiesComplete,
+      lostDirectionalSupport:
+        !!selectedSide &&
+        sides[selectedSide].sharpHolders === 0 &&
+        candidate.market.holders.some(
+          (h) =>
+            h.side === selectedSide &&
+            isSharpHolder(h, policy) &&
+            pairedBelowFloor.has(buildHolderEvidenceId(h)),
+        ),
       discovery: holderDiscovery(
         {
           side: candidate.side,
@@ -6068,14 +6380,16 @@ export async function enrichHolderResearchLivePositions(
         policy,
       ),
       comparisonPositions: latestHolderComparisonPositions([
-        ...(candidate.comparisonPositions ?? []),
+        ...earlierPositions,
         ...refreshedHolders.map((holder) => ({
           walletId: holder.walletId,
           side: holder.side,
           positionShares: holder.positionShares,
           observedAt: holder.positionSnapshotAt,
           currentPrice: holder.currentPrice,
-          strong: isSharpHolder(holder, policy),
+          strong:
+            !pairedBelowFloor.has(buildHolderEvidenceId(holder)) &&
+            isSharpHolder(holder, policy),
         })),
       ]),
       market,
@@ -7678,7 +7992,10 @@ export function applyHolderResearchPublishQualityGate(input: {
     );
   }
 
-  if (!PUBLISHABLE_HOLDER_RESEARCH_BUCKETS.has(candidate.bucket)) {
+  if (
+    candidate.lostDirectionalSupport ||
+    !PUBLISHABLE_HOLDER_RESEARCH_BUCKETS.has(candidate.bucket)
+  ) {
     return asContextHolderResearchOutput(
       output,
       "This holder read is useful context but not a directional publish signal.",

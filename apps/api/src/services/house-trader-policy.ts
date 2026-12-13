@@ -1,3 +1,4 @@
+import { ASTRA_63 } from "../lib/openrouter-reasoning.js";
 import { z } from "zod";
 
 const money = z.string().regex(/^(0|[1-9]\d{0,5})(\.\d{1,6})?$/);
@@ -11,6 +12,7 @@ const sharedInstruction =
 export const houseTraderModels = [
   "openai/gpt-6.2-sol",
   "openai/gpt-6.1-sol",
+  ASTRA_63,
 ] as const;
 
 export function usdRaw(value: string): bigint {
