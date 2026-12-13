@@ -1,4 +1,7 @@
-import { buildOpenRouterReasoningOptions } from "../lib/openrouter-reasoning.js";
+import {
+  cappedChatRates,
+  buildOpenRouterReasoningOptions,
+} from "../lib/openrouter-reasoning.js";
 import {
   houseModelContextMessage,
   type HouseTraderPolicy,
@@ -22,7 +25,7 @@ export function houseDecisionRequest(
       effort: "low",
     }),
     provider: {
-      max_price: { prompt: 2, completion: 10, request: 0 },
+      max_price: { ...cappedChatRates(policy.aiModel), request: 0 },
       require_parameters: true,
     },
     messages: [

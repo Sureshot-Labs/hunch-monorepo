@@ -56,6 +56,7 @@ try {
     "openai/gpt-6-sol",
     "openai/gpt-6.1-sol",
     "openai/gpt-6.2-sol",
+    "openai/gpt-6.3-astra",
   ]) {
     const policy = getIntelPolicyDefaults("market_map");
     const config = marketMapModelTestHooks.buildConfig([], {

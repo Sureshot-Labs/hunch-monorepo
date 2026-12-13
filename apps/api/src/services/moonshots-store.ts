@@ -286,6 +286,7 @@ export async function moonStore(lane: string) {
       marker: string,
       poolId: string,
       sweepOwner: string,
+      reserve = RESERVE_MICROS,
     ) =>
       script(
         ADMIT,
@@ -296,7 +297,7 @@ export async function moonStore(lane: string) {
           PREFIX + "pool-id",
           PREFIX + "ideas:tick",
         ],
-        [token, marker, String(RESERVE_MICROS), poolId, sweepOwner],
+        [token, marker, String(reserve), poolId, sweepOwner],
       ),
     settle: (
       token: string,
@@ -306,6 +307,7 @@ export async function moonStore(lane: string) {
       cost: number,
       value: string,
       ttl: number,
+      reserve = RESERVE_MICROS,
     ) =>
       script(
         SETTLE,
@@ -314,7 +316,7 @@ export async function moonStore(lane: string) {
           PREFIX + "usd:" + day,
           PREFIX + "d:" + digest,
         ],
-        [token, marker, String(cost - RESERVE_MICROS), value, String(ttl)],
+        [token, marker, String(cost - reserve), value, String(ttl)],
       ),
   };
 }

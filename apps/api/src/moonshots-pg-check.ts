@@ -22,6 +22,7 @@ const admit = (
   passCap = 100,
   story = id,
   pass = passTime,
+  units = 1,
 ) =>
   "EXECUTE admit('" +
   id +
@@ -35,7 +36,9 @@ const admit = (
   passCap +
   ",'" +
   story +
-  "');";
+  "'," +
+  units +
+  ");";
 import {
   EVENT_MARKETS_SQL,
   LISTINGS_SQL,
@@ -91,6 +94,19 @@ console.log(
       "(SELECT cardinality(request_refs)=0 AND pass_calls=0 AND cardinality(pass_stories)=0 FROM pg_temp.moonshots_model_admission)",
     ),
     "TRUNCATE pg_temp.moonshots_model_admission;",
+    admit("astra", 159999, today, 3, "story", passTime, 4),
+    check("NOT EXISTS(SELECT 1 FROM pg_temp.moonshots_model_admission)"),
+    admit("astra", 160000, today, 3, "story", passTime, 4),
+    check(
+      "(SELECT cardinality(request_refs)=4 AND pass_calls=1 AND cardinality(pending_refs)=1 FROM pg_temp.moonshots_model_admission)",
+    ),
+    "EXECUTE settle_cost('astra'," + today + ",9000);",
+    "EXECUTE settle_cost('astra'," + today + ",0);",
+    admit("sol", 49000, today, 3),
+    check(
+      "(SELECT cardinality(request_refs)=5 AND pass_calls=2 AND released_micros=151000 FROM pg_temp.moonshots_model_admission)",
+    ),
+    "TRUNCATE pg_temp.moonshots_model_admission;",
     admit("disabled", 0),
     admit("midnight", max, today + "-1"),
     check("NOT EXISTS(SELECT 1 FROM pg_temp.moonshots_model_admission)"),
@@ -108,6 +124,7 @@ console.log(
         passTime,
         String(cap),
         "'" + ref + "'",
+        "1",
       ];
       const query = CAN_TRY_ALTERNATE_SQL.replace(
         /\$(\d+)/g,

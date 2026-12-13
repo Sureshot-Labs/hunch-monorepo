@@ -89,6 +89,11 @@ const OPENROUTER_MODEL_PRICING_PER_M: Record<
     outputPerM: 10,
     webSearchPerCallUsd: 0.01,
   },
+  "openai/gpt-6.3-astra": {
+    inputPerM: 8,
+    outputPerM: 40,
+    webSearchPerCallUsd: 0.01,
+  },
   // Standard, non-promotional Astra tariff (OpenAI + OpenRouter, 2026-09-06).
   "openai/gpt-6-astra": {
     inputPerM: 10,
@@ -130,17 +135,22 @@ export function getOpenRouterModelPricingPerM(
       outputPerM: Math.max(current.outputPerM, inputTokens > 272000 ? 75 : 50),
     };
   }
-  const gpt6Standard = /^openai\/gpt-6-luna(?:-\d{8})?$/.test(normalized)
+  const gpt6Standard = /^openai\/gpt-6\.3-astra(?:-\d{8})?$/.test(normalized)
     ? {
-        inputPerM: inputTokens > 272000 ? 0.2 : 0.1,
-        outputPerM: inputTokens > 272000 ? 0.75 : 0.5,
+        inputPerM: inputTokens > 272000 ? 16 : 8,
+        outputPerM: inputTokens > 272000 ? 60 : 40,
       }
-    : /^openai\/gpt-6(?:\.[12])?-sol(?:-\d{8})?$/.test(normalized)
+    : /^openai\/gpt-6-luna(?:-\d{8})?$/.test(normalized)
       ? {
-          inputPerM: inputTokens > 272000 ? 4 : 2,
-          outputPerM: inputTokens > 272000 ? 15 : 10,
+          inputPerM: inputTokens > 272000 ? 0.2 : 0.1,
+          outputPerM: inputTokens > 272000 ? 0.75 : 0.5,
         }
-      : null;
+      : /^openai\/gpt-6(?:\.[12])?-sol(?:-\d{8})?$/.test(normalized)
+        ? {
+            inputPerM: inputTokens > 272000 ? 4 : 2,
+            outputPerM: inputTokens > 272000 ? 15 : 10,
+          }
+        : null;
   if (gpt6Standard && current) {
     return {
       ...current,

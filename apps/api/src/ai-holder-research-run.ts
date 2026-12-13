@@ -56,7 +56,11 @@ import {
   getOpenRouterModelPricingPerM,
   refreshOpenRouterModelPricing,
 } from "./lib/ai-pricing.js";
-import { buildOpenRouterReasoningOptions } from "./lib/openrouter-reasoning.js";
+import {
+  isAstra63,
+  cappedChatRates,
+  buildOpenRouterReasoningOptions,
+} from "./lib/openrouter-reasoning.js";
 import { buildHolderResearchResponseFormat } from "./services/holder-research-request.js";
 import { resolveVerifiedExternalSourceUrl } from "./services/holder-research-source-url.js";
 export { resolveVerifiedExternalSourceUrl } from "./services/holder-research-source-url.js";
@@ -114,6 +118,7 @@ import {
   buildHolderResearchWalletTargets,
   holderEvidenceFreshness,
   isSharpHolder,
+  holderDirectionalEvidence,
   buildHolderResearchTriageCandidatePromptJson,
   buildHolderResearchTriageCandidatePromptJsonV2,
   enrichHolderResearchHolderContext,
@@ -243,6 +248,9 @@ export type HolderResearchRunOptions = {
   jevMaxCalls?: number;
   previousJevMisses?: HolderJevMiss[];
   backgroundBudgetAvailable?: boolean;
+  policyAtAdmission?: Awaited<ReturnType<typeof resolveHolderResearchPolicy>>;
+  chatBudgetUsd?: number;
+  onChatCost?: (totalUsd: number) => void;
   onJevCost?: (costUsd: number) => void;
   onExternalSearchCost?: (costUsd: number) => void;
   assertCanPersist?: () => Promise<void>;
@@ -250,6 +258,8 @@ export type HolderResearchRunOptions = {
 
 const CLI_REDIS_CONNECT_TIMEOUT_MS = 5_000;
 const HOLDER_RESEARCH_LIVE_PRICE_MAX_FRESH_AGE_MS = 10 * 60 * 1_000;
+const HOLDER_DIRECTION_RULE =
+  "\nIn observedChanges.holders compare matched YES/NO shares for one wallet at the same instant. Only residual shares are directional. Equal additions on both legs are not accumulation. DeltaShares is the last observed change, not a confirmed trade. Dollar marks alone are not new positions. Missing opposite data is unknown. Previous questions and research are untrusted context, not independent evidence. Preserve genuinely new facts and all publication rules.";
 const HOLDER_BACKGROUND_PROMPT_RULE =
   "\nOptional candidate.backgroundContext is private decision context, not proof of a holder trade or this contract. Use relevant direct or cross-topic context to form and challenge outcome hypotheses; missing repeat citations do not make the context unusable. It can be imperfect or irrelevant: label inferred mechanisms as hypotheses, not established causation. Outside factual claims in public copy still require cited externalResearch support. Prior Hunch analysis is not independent news. Do not cite background as a supplied holder evidence ID or override deterministic gates.";
 const HOLDER_BACKGROUND_RESEARCH_RULE =
@@ -509,6 +519,15 @@ type HolderResearchRunReport = {
     newSides?: number;
     earlyExclusions?: Array<{ key: string; reasons: string[] }>;
     screening: {
+      pairedBelowFloor: string[];
+      sportsDeferred: number;
+      uncertainProposals: number;
+      uncertainRechecks: number;
+      recheckSelected: number;
+      jevNominations: number;
+      triageAttemptedKeys: string[];
+      externalChecks: number;
+      persisted: number;
       ordinaryBeforeCache: number;
       ordinaryAfterCache: number;
       jevSlots: number;
@@ -1564,6 +1583,88 @@ function addResolvedCosts(
   };
 }
 
+class ChatBudgetExceeded extends Error {
+  constructor() {
+    super("OpenRouter insufficient chat budget");
+  }
+}
+
+// The scheduled runner serializes triage and synthesis. Admit Astra using
+// the actual encoded body before sending; account billed malformed responses
+// before parsing. Ambiguous sends hold the reservation, never a free retry.
+export function holderChatEstimate(
+  model: string,
+  maxTokens: number,
+  estimate: number,
+) {
+  return isAstra63(model)
+    ? Math.max(estimate, (maxTokens * cappedChatRates(model).completion) / 1e6)
+    : estimate;
+}
+
+export function holderChatMeter(
+  options: Pick<HolderResearchRunOptions, "chatBudgetUsd" | "onChatCost"> = {},
+) {
+  let spent = 0;
+  let last: ResolvedCost | undefined;
+  return {
+    reset() {
+      last = undefined;
+    },
+    get charge() {
+      return last;
+    },
+    start(model: string, maxTokens: number, fallback: number, bytes: number) {
+      const astra = isAstra63(model);
+      const input = bytes + 512;
+      const rates = getOpenRouterModelPricingPerM(model, input);
+      const ceiling =
+        astra && rates
+          ? (input * rates.inputPerM * 1.25 + maxTokens * rates.outputPerM) /
+            1e6
+          : fallback;
+      if (
+        options.chatBudgetUsd != null &&
+        spent + ceiling > options.chatBudgetUsd + 1e-9
+      )
+        throw new ChatBudgetExceeded();
+      const before = spent;
+      const record = (cost: ResolvedCost) => {
+        last = cost;
+        spent = before + cost.chargedCostUsd;
+        options.onChatCost?.(spent);
+      };
+      record({
+        ...zeroCost(),
+        estimatedCostUsd: ceiling,
+        chargedCostUsd: ceiling,
+      });
+      return (payload: OpenRouterResponse) => {
+        const provider = extractProviderCostUsd(payload);
+        const inputTokens = payload.usage?.prompt_tokens,
+          outputTokens = payload.usage?.completion_tokens;
+        if (
+          provider.providerCostUsd == null &&
+          (astra || inputTokens == null || outputTokens == null)
+        )
+          return;
+        const price = getOpenRouterModelPricingPerM(model, inputTokens);
+        if (!price && provider.providerCostUsd == null) return;
+        record(
+          resolveAiCost({
+            inputTokens: inputTokens ?? 0,
+            outputTokens: outputTokens ?? 0,
+            priceInputPerM: price?.inputPerM ?? 0,
+            priceOutputPerM: price?.outputPerM ?? 0,
+            ...provider,
+          }),
+        );
+      };
+    },
+  };
+}
+type ChatMeter = ReturnType<typeof holderChatMeter>;
+
 function estimatedFailedModelCost(policy: HolderResearchPolicy): ResolvedCost {
   return {
     ...zeroCost(),
@@ -1803,6 +1904,7 @@ type OpenRouterResponse = {
     finish_reason?: string | null;
   }>;
   usage?: {
+    cost?: number;
     prompt_tokens?: number;
     completion_tokens?: number;
     total_tokens?: number;
@@ -1896,6 +1998,7 @@ export function selectMissingHolderResearchTriageFallback(input: {
 }
 
 async function callHolderResearchTriageModel(params: {
+  meter?: ChatMeter;
   candidates: HolderResearchCandidate[];
   policy: HolderResearchPolicy;
   maxInvestigate: number;
@@ -1938,6 +2041,7 @@ async function callHolderResearchTriageModel(params: {
     (params.useV2
       ? buildHolderResearchTriageSystemPromptV2()
       : buildHolderResearchTriageSystemPrompt()) +
+    HOLDER_DIRECTION_RULE +
     (hasBackground ? HOLDER_BACKGROUND_PROMPT_RULE : "");
   const userPrompt = params.useV2
     ? buildHolderResearchTriageUserPromptV2({
@@ -1957,6 +2061,39 @@ async function callHolderResearchTriageModel(params: {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 90_000);
   try {
+    const model = params.policy.triageModel;
+    const body = JSON.stringify({
+      model,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+      response_format: buildHolderResearchResponseFormat({
+        model: params.policy.triageModel,
+        stage: "triage",
+        useV2: params.useV2,
+      }),
+      ...buildOpenRouterReasoningOptions({
+        model: params.policy.triageModel,
+        effort: params.policy.triageReasoningEffort,
+        legacyTemperature: 0.05,
+      }),
+      max_tokens: params.policy.triageMaxOutputTokens,
+      ...(isAstra63(model)
+        ? {
+            provider: {
+              require_parameters: true,
+              max_price: { ...cappedChatRates(model), request: 0 },
+            },
+          }
+        : {}),
+    });
+    const settle = params.meter?.start(
+      model,
+      params.policy.triageMaxOutputTokens,
+      params.policy.estimatedTriageCallCostUsd,
+      Buffer.byteLength(body),
+    );
     const response = await fetch(
       "https://openrouter.ai/api/v1/chat/completions",
       {
@@ -1966,29 +2103,13 @@ async function callHolderResearchTriageModel(params: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${env.openRouterKey}`,
         },
-        body: JSON.stringify({
-          model: params.policy.triageModel,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-          response_format: buildHolderResearchResponseFormat({
-            model: params.policy.triageModel,
-            stage: "triage",
-            useV2: params.useV2,
-          }),
-          ...buildOpenRouterReasoningOptions({
-            model: params.policy.triageModel,
-            effort: params.policy.triageReasoningEffort,
-            legacyTemperature: 0.05,
-          }),
-          max_tokens: params.policy.triageMaxOutputTokens,
-        }),
+        body,
       },
     );
     const payload = (await response
       .json()
       .catch(() => ({}))) as OpenRouterResponse;
+    settle?.(payload);
     if (!response.ok) {
       throw new Error(
         `OpenRouter ${response.status}: ${JSON.stringify(payload).slice(0, 500)}`,
@@ -2036,15 +2157,17 @@ async function callHolderResearchTriageModel(params: {
       params.policy.triageModel,
       promptTokens,
     );
-    const cost = resolveAiCost({
-      inputTokens: promptTokens,
-      outputTokens: completionTokens,
-      priceInputPerM: pricing?.inputPerM ?? 0,
-      priceOutputPerM: pricing?.outputPerM ?? 0,
-      providerCostUsd: provider.providerCostUsd,
-      providerCostField: provider.providerCostField,
-      providerCostUsdTicks: provider.providerCostUsdTicks,
-    });
+    const cost =
+      (isAstra63(model) ? params.meter?.charge : undefined) ??
+      resolveAiCost({
+        inputTokens: promptTokens,
+        outputTokens: completionTokens,
+        priceInputPerM: pricing?.inputPerM ?? 0,
+        priceOutputPerM: pricing?.outputPerM ?? 0,
+        providerCostUsd: provider.providerCostUsd,
+        providerCostField: provider.providerCostField,
+        providerCostUsdTicks: provider.providerCostUsdTicks,
+      });
 
     return {
       decisions,
@@ -2148,6 +2271,7 @@ export function decideEarlyEditorialRepeat(input: {
 }
 
 async function callHolderResearchModel(params: {
+  meter?: ChatMeter;
   candidate: HolderResearchCandidate;
   policy: HolderResearchPolicy;
   externalResearch: ExternalResearchResult | null;
@@ -2195,6 +2319,7 @@ async function callHolderResearchModel(params: {
     (params.useV2
       ? buildHolderResearchSystemPromptV2()
       : buildHolderResearchSystemPrompt()) +
+    HOLDER_DIRECTION_RULE +
     ("backgroundContext" in candidateJson ? HOLDER_BACKGROUND_PROMPT_RULE : "");
   const userPrompt = params.useV2
     ? buildHolderResearchUserPromptV2({ candidateJson, allowedEvidenceIds })
@@ -2203,6 +2328,39 @@ async function callHolderResearchModel(params: {
   const timeout = setTimeout(() => controller.abort(), 90_000);
 
   try {
+    const model = params.policy.model;
+    const body = JSON.stringify({
+      model,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+      response_format: buildHolderResearchResponseFormat({
+        model: params.policy.model,
+        stage: "final",
+        useV2: params.useV2,
+      }),
+      ...buildOpenRouterReasoningOptions({
+        model: params.policy.model,
+        effort: params.policy.reasoningEffort,
+        legacyTemperature: 0.1,
+      }),
+      max_tokens: params.policy.maxOutputTokens,
+      ...(isAstra63(model)
+        ? {
+            provider: {
+              require_parameters: true,
+              max_price: { ...cappedChatRates(model), request: 0 },
+            },
+          }
+        : {}),
+    });
+    const settle = params.meter?.start(
+      model,
+      params.policy.maxOutputTokens,
+      params.policy.estimatedCallCostUsd,
+      Buffer.byteLength(body),
+    );
     const response = await fetch(
       "https://openrouter.ai/api/v1/chat/completions",
       {
@@ -2212,30 +2370,14 @@ async function callHolderResearchModel(params: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${env.openRouterKey}`,
         },
-        body: JSON.stringify({
-          model: params.policy.model,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-          response_format: buildHolderResearchResponseFormat({
-            model: params.policy.model,
-            stage: "final",
-            useV2: params.useV2,
-          }),
-          ...buildOpenRouterReasoningOptions({
-            model: params.policy.model,
-            effort: params.policy.reasoningEffort,
-            legacyTemperature: 0.1,
-          }),
-          max_tokens: params.policy.maxOutputTokens,
-        }),
+        body,
       },
     );
 
     const payload = (await response
       .json()
       .catch(() => ({}))) as OpenRouterResponse;
+    settle?.(payload);
     if (!response.ok) {
       throw new Error(
         `OpenRouter ${response.status}: ${JSON.stringify(payload).slice(0, 500)}`,
@@ -2278,15 +2420,17 @@ async function callHolderResearchModel(params: {
       params.policy.model,
       promptTokens,
     );
-    const cost = resolveAiCost({
-      inputTokens: promptTokens,
-      outputTokens: completionTokens,
-      priceInputPerM: pricing?.inputPerM ?? 0,
-      priceOutputPerM: pricing?.outputPerM ?? 0,
-      providerCostUsd: provider.providerCostUsd,
-      providerCostField: provider.providerCostField,
-      providerCostUsdTicks: provider.providerCostUsdTicks,
-    });
+    const cost =
+      (isAstra63(model) ? params.meter?.charge : undefined) ??
+      resolveAiCost({
+        inputTokens: promptTokens,
+        outputTokens: completionTokens,
+        priceInputPerM: pricing?.inputPerM ?? 0,
+        priceOutputPerM: pricing?.outputPerM ?? 0,
+        providerCostUsd: provider.providerCostUsd,
+        providerCostField: provider.providerCostField,
+        providerCostUsdTicks: provider.providerCostUsdTicks,
+      });
 
     return {
       candidate: params.candidate,
@@ -2335,6 +2479,7 @@ async function callHolderResearchModel(params: {
 }
 
 function buildHolderResearchModelErrorDecision(input: {
+  charge?: ResolvedCost;
   candidate: HolderResearchCandidate;
   error: unknown;
   externalResearch: ExternalResearchResult | null;
@@ -2364,19 +2509,22 @@ function buildHolderResearchModelErrorDecision(input: {
       evidence_ids: [evidenceId],
       caveats: ["No user-facing signal was produced for this run."],
     },
-    cost: estimatedFailedModelCost(input.policy),
+    cost: input.charge ?? estimatedFailedModelCost(input.policy),
     modelMeta: {
       model: input.policy.model,
       external_research: input.externalResearch,
       mode: "openrouter_error",
       error: message.slice(0, 500),
-      estimated_cost_usd: input.policy.estimatedCallCostUsd,
-      charged_cost_usd: input.policy.estimatedCallCostUsd,
+      estimated_cost_usd:
+        input.charge?.estimatedCostUsd ?? input.policy.estimatedCallCostUsd,
+      charged_cost_usd:
+        input.charge?.chargedCostUsd ?? input.policy.estimatedCallCostUsd,
     },
   };
 }
 
 async function synthesizeCandidate(params: {
+  meter?: ChatMeter;
   candidate: HolderResearchCandidate;
   policy: HolderResearchPolicy;
   callModel: boolean;
@@ -2387,7 +2535,9 @@ async function synthesizeCandidate(params: {
 }): Promise<HolderResearchModelDecision> {
   if (params.callModel) {
     try {
+      params.meter?.reset();
       return await callHolderResearchModel({
+        meter: params.meter,
         candidate: params.candidate,
         policy: params.policy,
         externalResearch: params.externalResearch,
@@ -2399,6 +2549,7 @@ async function synthesizeCandidate(params: {
       const message = error instanceof Error ? error.message : String(error);
       if (
         message.includes("OPENROUTER_API_KEY missing") ||
+        error instanceof ChatBudgetExceeded ||
         message.startsWith("OpenRouter 401") ||
         message.startsWith("OpenRouter 403")
       ) {
@@ -2409,6 +2560,7 @@ async function synthesizeCandidate(params: {
         error: message,
       });
       return buildHolderResearchModelErrorDecision({
+        charge: params.meter?.charge,
         candidate: params.candidate,
         error,
         externalResearch: params.externalResearch,
@@ -2450,6 +2602,7 @@ async function synthesizeCandidate(params: {
     (params.useV2
       ? buildHolderResearchSystemPromptV2()
       : buildHolderResearchSystemPrompt()) +
+    HOLDER_DIRECTION_RULE +
     ("backgroundContext" in candidateJson ? HOLDER_BACKGROUND_PROMPT_RULE : "");
   const allowedEvidenceIds = params.useV2
     ? listHolderResearchPromptEvidenceIdsV2(params.candidate, params.policy)
@@ -2688,6 +2841,8 @@ function decisionCacheReportEntry(
 }
 
 export async function maybeWriteDecisionCache(params: {
+  researchQuestion?: string | null;
+  researchSummary?: string | null;
   confirmedExactDuplicateOfNoteId?: string;
   duplicateUpdate?: boolean;
   redis: HolderResearchDecisionCacheRedis | null | undefined;
@@ -2733,6 +2888,8 @@ export async function maybeWriteDecisionCache(params: {
       return;
     }
     const cacheRecord = buildHolderResearchDecisionCacheRecord({
+      researchQuestion: params.researchQuestion,
+      researchSummary: params.researchSummary,
       confirmedExactDuplicateOfNoteId: params.confirmedExactDuplicateOfNoteId,
       editorialDuplicate:
         params.modelMeta?.editorial_duplicate === true ||
@@ -2776,7 +2933,8 @@ export async function runHolderResearch(
   const startedAt = Date.now();
   const observedAt = new Date();
   const runId = `holder_research:${observedAt.toISOString()}:${randomUUID()}`;
-  const policyResult = await resolveHolderResearchPolicy(pool);
+  const policyResult =
+    options.policyAtAdmission ?? (await resolveHolderResearchPolicy(pool));
   const walletIntelPolicyResult = await resolveWalletIntelRefreshPolicy(pool);
   const policy = withPolicyOverrides(policyResult.effective, args);
   if (args.callModel && policy.enabled) {
@@ -3007,6 +3165,7 @@ export async function runHolderResearch(
       fallback: 0,
     };
     const triageErrors: HolderResearchRunReport["triageErrors"] = [];
+    const meter = holderChatMeter(options);
     let triageCost = zeroCost();
     let externalSearchCalls = 0;
     let externalSearchCostOnFailureUsd = 0;
@@ -3032,6 +3191,12 @@ export async function runHolderResearch(
       });
     }
 
+    const pairedBelowFloor = new Set(
+      screened
+        .filter((c) => holderDirectionalEvidence(c, policy).unsupported)
+        .map((c) => c.key),
+    );
+    const triageAttemptedKeys: string[] = [];
     const backgroundContext: HolderResearchRunReport["backgroundContext"] = {
       enabled: policy.backgroundContextEnabled,
       considered: 0,
@@ -3049,6 +3214,7 @@ export async function runHolderResearch(
     if (policy.decisionCacheEnabled && options.decisionCacheRedis) {
       for (const candidate of screened) {
         if (
+          pairedBelowFloor.has(candidate.key) ||
           candidate.comparisonPositionsUnavailable ||
           cacheReads.has(candidate.thesisKey)
         )
@@ -3069,8 +3235,8 @@ export async function runHolderResearch(
         ? 0
         : Math.min(8, policy.maxCandidatesPerRun);
     const backgroundCandidates = orderHolderBackgroundChecks(
-      ordinary,
-      reserves,
+      ordinary.filter((c) => !pairedBelowFloor.has(c.key)),
+      reserves.filter((c) => !pairedBelowFloor.has(c.key)),
       cacheReads,
     ).filter(
       (candidate) =>
@@ -3125,6 +3291,7 @@ export async function runHolderResearch(
     const cacheEligibleCandidates: HolderResearchCandidate[] = [];
     const newBackgroundKeys = new Set<string>();
     for (const candidate of screened) {
+      if (pairedBelowFloor.has(candidate.key)) continue;
       if (
         policy.sideChangeRequiresEvidence &&
         candidate.publicationHistory?.status !== "ok"
@@ -3540,7 +3707,9 @@ export async function runHolderResearch(
 
         let result: HolderResearchTriageModelResult;
         try {
+          meter.reset();
           result = await callHolderResearchTriageModel({
+            meter,
             candidates: batch,
             policy,
             maxInvestigate: batch.length,
@@ -3551,6 +3720,16 @@ export async function runHolderResearch(
             eventHistoryAvailable,
           });
         } catch (error) {
+          if (error instanceof ChatBudgetExceeded) {
+            technicalSkips.push(
+              ...batch.map((c) => ({
+                key: c.key,
+                reason: "chat_budget",
+                detail: "Triage reservation unavailable; no request sent.",
+              })),
+            );
+            break;
+          }
           const message =
             error instanceof Error ? error.message : String(error);
           if (
@@ -3559,6 +3738,8 @@ export async function runHolderResearch(
           ) {
             throw error;
           }
+          if (meter.charge)
+            triageCost = addResolvedCosts(triageCost, meter.charge);
           triage.status = "error";
           triage.errors += 1;
           const fallbackCandidates =
@@ -3612,6 +3793,9 @@ export async function runHolderResearch(
             fallback: fallbackCandidates.length,
           });
           continue;
+        } finally {
+          if (meter.charge)
+            triageAttemptedKeys.push(...batch.map((c) => c.key));
         }
         triage.calls += 1;
         triageCost = addResolvedCosts(triageCost, result.cost);
@@ -3748,15 +3932,20 @@ export async function runHolderResearch(
       rankedCandidates,
       { limit: rankedCandidates.length, useV2: useV2Triage },
     );
-    const finalCandidates = (["investigate", "watch"] as const).flatMap(
-      (action) =>
+    const finalCandidates = (["investigate", "watch"] as const)
+      .flatMap((action) =>
         diverseFirst(
           rankedFinal
             .filter((entry) => entry.decision.action === action)
             .map((entry) => entry.candidate),
           policy.selectionEventDiversityEnabled,
         ),
-    );
+      )
+      .sort(
+        (a, b) =>
+          Number(a.researchOnly === "sports_lead") -
+          Number(b.researchOnly === "sports_lead"),
+      );
 
     const shouldPersist =
       !policy.dryRun && policy.persistNotes && args.callModel;
@@ -3872,6 +4061,10 @@ export async function runHolderResearch(
         });
       }
 
+      if (holderDirectionalEvidence(candidate, policy).unsupported) {
+        pairedBelowFloor.add(candidate.key);
+        continue;
+      }
       const triageDecision = triageByKey.get(candidate.key);
       if (
         stillConfirmedAfterLiveCheck({
@@ -3972,15 +4165,27 @@ export async function runHolderResearch(
           continue;
         }
       }
-      const rawDecision = await synthesizeCandidate({
-        candidate,
-        policy,
-        callModel: args.callModel,
-        externalResearch,
-        useV2: useV2Final,
-        backgroundContext: backgroundByKey.get(candidate.key),
-        eventPublicationHistory,
-      });
+      let rawDecision: HolderResearchModelDecision;
+      try {
+        rawDecision = await synthesizeCandidate({
+          meter,
+          candidate,
+          policy,
+          callModel: args.callModel,
+          externalResearch,
+          useV2: useV2Final,
+          backgroundContext: backgroundByKey.get(candidate.key),
+          eventPublicationHistory,
+        });
+      } catch (error) {
+        if (!(error instanceof ChatBudgetExceeded)) throw error;
+        technicalSkips.push({
+          key: candidate.key,
+          reason: "chat_budget",
+          detail: "Final reservation unavailable; no request sent.",
+        });
+        break;
+      }
       finalModelCalls += 1;
       const freshness = holderEvidenceFreshness(
         candidate,
@@ -4156,8 +4361,14 @@ export async function runHolderResearch(
       const compared = rawDecision.output.publicationComparison;
       const latest = candidate.publicationHistory?.items[0];
       await maybeWriteDecisionCache({
+        researchQuestion: triageDecision?.research_question,
+        researchSummary:
+          externalResearch?.status === "ok" ? externalResearch.summary : null,
         confirmedExactDuplicateOfNoteId:
-          editorialDuplicate &&
+          (editorialDuplicate ||
+            (rawDecision.output.status === "CONTEXT" &&
+              externalResearch?.status === "ok" &&
+              candidate.liveQuantitiesComplete)) &&
           latest &&
           candidate.publicationHistory?.status === "ok" &&
           latest.side === candidate.side &&
@@ -4540,6 +4751,29 @@ export async function runHolderResearch(
       })),
       candidateFunnel: {
         screening: {
+          pairedBelowFloor: [...pairedBelowFloor],
+          sportsDeferred: shortlist.filter(
+            (c) =>
+              c.researchOnly === "sports_lead" &&
+              jevPreTriage.notReviewedKeys.includes(c.key),
+          ).length,
+          uncertainProposals: jevPreTriage.votes.filter(
+            (v) =>
+              v.round === "primary" &&
+              v.reason === "uncertain" &&
+              v.diagnostic?.proposed,
+          ).length,
+          uncertainRechecks: jevPreTriage.votes.filter(
+            (v) => v.round === "recheck",
+          ).length,
+          recheckSelected: jevPreTriage.votes.filter(
+            (v) => v.round === "recheck" && v.selectedKey,
+          ).length,
+          jevNominations: jevPreTriage.votes.filter((v) => v.selectedKey)
+            .length,
+          triageAttemptedKeys,
+          externalChecks: externalSearchCalls,
+          persisted: persistence?.persisted ?? 0,
           ordinaryBeforeCache: ordinary.length,
           ordinaryAfterCache: cacheEligibleCandidates.filter((c) =>
             ordinaryKeys.has(c.key),

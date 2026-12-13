@@ -132,6 +132,38 @@ const tests = [
     },
   },
   {
+    name: "changing from gross to directional cannot create a position update or hide an independent price move",
+    run() {
+      const current = {
+        ...snapshot,
+        exposureBasis: "directional_v1" as const,
+        sides: {
+          ...snapshot.sides,
+          YES: { ...snapshot.sides.YES, usd: 200000, sharpHolders: 7 },
+        },
+      };
+      assert.deepEqual(buildHolderResearchUpdateV1({ ...base, current }), {
+        ok: false,
+        reason: "no_meaningful_delta",
+      });
+      const price = buildHolderResearchUpdateV1({
+        ...base,
+        current,
+        previous: { ...snapshot, yesProbability: 0.12 },
+      });
+      assert.ok(
+        price.ok && price.value.primaryReason.kind.startsWith("price_moved"),
+      );
+      assert.ok(
+        buildHolderResearchUpdateV1({
+          ...base,
+          current,
+          previous: { ...snapshot, exposureBasis: "directional_v1" },
+        }).ok,
+      );
+    },
+  },
+  {
     name: "unchanged observations on both sides produce no update",
     run() {
       assert.deepEqual(buildHolderResearchUpdateV1(base), {

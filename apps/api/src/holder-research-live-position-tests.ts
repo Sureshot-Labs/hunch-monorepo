@@ -8,6 +8,7 @@ import {
   buildHolderResearchWalletTargets,
   enrichHolderResearchLivePositions,
   holderEvidenceFreshness,
+  holderDirectionalEvidence,
   type HolderResearchCandidate,
   type HolderResearchHolder,
   type HolderResearchMarketInput,
@@ -192,6 +193,72 @@ function actor(input: HolderResearchCandidate) {
 }
 
 const original = candidate();
+const pairedInput = candidate();
+pairedInput.comparisonPositions = [
+  {
+    walletId: pairedInput.market.holders[0].walletId,
+    side: "YES",
+    positionShares: 20000,
+    observedAt: snapshotAt.toISOString(),
+    strong: true,
+    currentPrice: 0.5,
+  },
+  {
+    walletId: pairedInput.market.holders[0].walletId,
+    side: "NO",
+    positionShares: 20000,
+    observedAt: snapshotAt.toISOString(),
+    strong: false,
+    currentPrice: 0.5,
+  },
+];
+const pairedResult = await refresh(pairedInput, [
+  { shares: 20000, usd: 10000 },
+  { shares: 20000, usd: 10000 },
+]);
+assert.equal(pairedResult.market.sides.YES.sharpHolders, 1);
+assert.equal(pairedResult.market.sides.YES.sharpUsd, 10000);
+assert.equal(pairedResult.market.holders.length, 1);
+assert.ok(
+  !pairedResult.evidence.some((e) =>
+    e.id.includes(pairedInput.market.holders[0].walletId),
+  ),
+);
+pairedInput.comparisonPositions[1].positionShares = 8000;
+const residualResult = await refresh(pairedInput, [
+  { shares: 20000, usd: 10000 },
+  { shares: 20000, usd: 10000 },
+]);
+assert.equal(residualResult.market.sides.YES.sharpUsd, 16000);
+assert.equal(residualResult.market.holders[0].positionShares, 20000);
+const only = candidate(1);
+only.comparisonPositions = pairedInput.comparisonPositions.map((p) => ({
+  ...p,
+  positionShares: p.side === "YES" ? 100000 : 98000,
+}));
+const disappeared = await refresh(only, [{ shares: 100000, usd: 50000 }]);
+assert.equal(disappeared.market.holders.length, 0);
+assert.ok(holderDirectionalEvidence(disappeared, policy).unsupported);
+assert.ok(
+  disappeared.comparisonPositions?.some(
+    (p) => p.side === "YES" && p.positionShares === 100000 && !p.strong,
+  ),
+);
+assert.equal(pairedResult.lostDirectionalSupport, false);
+only.comparisonPositions[1].positionShares = 100000;
+const unpriced = await refresh(only, [{ shares: 100000, usd: null }]);
+assert.equal(unpriced.market.sides.YES.sharpHolders, 0);
+assert.equal(unpriced.lostDirectionalSupport, true);
+only.comparisonPositions[1].positionShares = 94000;
+assert.ok(
+  (await refresh(only, [{ shares: 100000, usd: null }])).lostDirectionalSupport,
+);
+only.comparisonPositions[1].positionShares = 80000;
+assert.equal(
+  (await refresh(only, [{ shares: 100000, usd: null }])).market.sides.YES
+    .sharpUsd,
+  10000,
+);
 const initialHolder = original.market.holders[0];
 assert.ok(initialHolder);
 const citedId = "holder:" + initialHolder.walletId + ":" + initialHolder.side;

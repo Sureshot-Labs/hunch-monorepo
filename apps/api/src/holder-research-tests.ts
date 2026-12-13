@@ -10,6 +10,7 @@ import {
 import {
   sportsSpecialistProof,
   holderChangeBrief,
+  holderDirectionalEvidence,
 } from "./services/holder-research.js";
 import {
   embeddingKey,
@@ -74,6 +75,8 @@ import {
   runExternalResearch,
   holderResearchModelTestHooks,
   withPolicyOverrides,
+  holderChatMeter,
+  holderChatEstimate,
 } from "./ai-holder-research-run.js";
 import {
   holderResearchWalletNotesBodySchema,
@@ -130,6 +133,7 @@ import {
   availableHolderResearchJevSlots,
   budgetedHolderResearchJevCalls,
   chooseHolderResearchJevCandidates,
+  canRecheckHolderLead,
   parseHolderJevChoice,
   HOLDER_RESEARCH_JEV_MODEL,
   selectHolderResearchJevShortlist,
@@ -448,6 +452,139 @@ function longHorizonCandidate(p: HolderResearchPolicy) {
 }
 
 const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
+  {
+    name: "Astra reserves real request bytes, holds ambiguous sends and charges malformed paid output once",
+    run() {
+      const model = "openai/gpt-6.3-astra";
+      assert.equal(holderChatEstimate(model, 3600, 0.08), 0.144);
+      assert.equal(holderChatEstimate("openai/gpt-6.2-sol", 3600, 0.08), 0.08);
+      let charged = 0;
+      const meter = holderChatMeter({
+        chatBudgetUsd: 0.26,
+        onChatCost: (total) => {
+          charged = total;
+        },
+      });
+      const settle = meter.start(model, 3600, 0.08, 9000);
+      assert.ok(charged > 0.23);
+      settle({
+        usage: { cost: 0.01 },
+        choices: [{ message: { content: "broken" } }],
+      });
+      assert.equal(charged, 0.01);
+      meter.reset();
+      meter.start(model, 3600, 0.08, 9000)({});
+      assert.ok(charged > 0.24);
+      assert.throws(
+        () => meter.start(model, 3600, 0.08, 9000),
+        /insufficient chat budget/,
+      );
+    },
+  },
+  {
+    name: "Jev: matched shares and stale legs are distinct, fresh uncertain proposals retry before sports within budget",
+    run: async () => {
+      const p = policy({ minScore: 0, maxPublishHorizonHours: 24 });
+      const c = longHorizonCandidate(p);
+      const now = new Date(),
+        at = new Date(+now - 60000).toISOString();
+      const h = c.market.holders[0];
+      h.discoveryActivity = {
+        lastSeen: null,
+        action: "BUY",
+        at,
+        usd: 10500,
+        deltaShares: 21000,
+      };
+      c.discovery = holderDiscovery(c, p);
+      c.market.livePriceCheck = {
+        fresh: true,
+        checkedAt: now.toISOString(),
+        sideBuyPrices: { YES: 0.55, NO: 0.45 },
+        tokenIds: ["yes", "no"],
+        blockersBySide: { YES: [], NO: [] },
+        yesProbability: 0.55,
+      };
+      c.publicationHistory = { status: "ok", items: [] };
+      const row = {
+        walletId: h.walletId,
+        positionShares: 320000,
+        side: "NO" as const,
+        observedAt: at,
+        currentPrice: 0.45,
+        strong: true,
+      };
+      const other = { ...row, side: "YES" as const, strong: false };
+      c.comparisonPositions = [row, other];
+      assert.equal(holderDirectionalEvidence(c, p).unsupported, true);
+      assert.equal(canRecheckHolderLead(c, p), false);
+      c.comparisonPositions = [row, { ...other, positionShares: 317117 }];
+      assert.equal(holderDirectionalEvidence(c, p).unsupported, true);
+      assert.equal(
+        holderDirectionalEvidence(c, p).rows[0].unmatchedShares,
+        2883,
+      );
+      c.comparisonPositions = [
+        row,
+        { ...other, observedAt: new Date(+now - 120000).toISOString() },
+      ];
+      assert.equal(holderDirectionalEvidence(c, p).unsupported, false);
+      assert.equal(
+        holderDirectionalEvidence(c, p).rows[0].oppositeShares,
+        null,
+      );
+      c.comparisonPositions = [row];
+      assert.ok(canRecheckHolderLead(c, p));
+      const b = { ...c, key: "second" },
+        sports = { ...c, key: "sport", researchOnly: "sports_lead" as const };
+      const choose = (maxCalls: number) =>
+        chooseHolderResearchJevCandidates({
+          candidates: [sports, c, b],
+          policy: p,
+          apiKey: "fake",
+          maxSelections: 1,
+          maxCalls,
+          now,
+          fetchImpl: async (_, init) => {
+            const state = JSON.parse(String(init?.body)).state;
+            const paired = !!state.B;
+            return Response.json({
+              model: HOLDER_RESEARCH_JEV_MODEL,
+              usage: { cost: 0.0003 },
+              answers: {
+                preselect: {
+                  type: "choice",
+                  choice: "A",
+                  confidence: paired ? 0.5 : 0.8,
+                  probabilities: paired
+                    ? { A: 0.5, B: 0.3, none: 0.2 }
+                    : { A: 0.8, none: 0.2 },
+                },
+              },
+            });
+          },
+        });
+      const limited = await choose(1);
+      assert.equal(limited.votes.length, 1);
+      assert.deepEqual(limited.selectedKeys, []);
+      const picked = await choose(3);
+      assert.deepEqual(
+        picked.votes.map((v) => v.round),
+        ["primary", "recheck"],
+      );
+      assert.deepEqual(picked.selectedKeys, [c.key]);
+      assert.equal(
+        picked.votes.reduce((s, v) => s + v.chargedCostUsd, 0),
+        0.0006,
+      );
+      h.discoveryActivity.deltaShares = 0;
+      assert.equal(canRecheckHolderLead(c, p), false);
+      assert.deepEqual(
+        (await choose(2)).votes.map((v) => v.round),
+        ["primary", "sports"],
+      );
+    },
+  },
   {
     name: "one rejected Jev side yields to an independently screened sibling, not on new evidence or uncertainty",
     run: () => {
@@ -931,6 +1068,100 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         evaluateHolderResearchDecisionCache(later).reason,
         "confirmed_editorial_repeat",
       );
+      const context = buildHolderResearchDecisionCacheRecord({
+        candidate: exactCandidate,
+        policy: p,
+        model: p.model,
+        output: { status: "CONTEXT", rationale: "prior" },
+        researchQuestion: "What changed?",
+        researchSummary: "No development",
+        confirmedExactDuplicateOfNoteId: "delivered",
+        now: new Date("2026-10-01T10:30Z"),
+      });
+      const marks = {
+        ...current,
+        market: {
+          ...current.market,
+          livePriceCheck: quote("2026-10-01T12:30Z"),
+          sides: {
+            ...current.market.sides,
+            NO: { ...current.market.sides.NO, usd: 120000 },
+          },
+        },
+        comparisonPositions: [{ ...position, observedAt: "2026-10-01T12:00Z" }],
+      };
+      const runContext = (candidate: typeof c) =>
+        evaluateHolderResearchDecisionCache({
+          ...later,
+          candidate,
+          cachedDecision: context,
+          now: new Date("2026-10-01T12:30Z"),
+        });
+      assert.equal(runContext(marks).reason, "confirmed_editorial_repeat");
+      assert.equal(
+        runContext({
+          ...marks,
+          comparisonPositions: [
+            { ...marks.comparisonPositions[0], positionShares: 40001 },
+          ],
+        }).action,
+        "analyze",
+      );
+      assert.equal(
+        runContext({ ...marks, comparisonPositions: [] }).action,
+        "analyze",
+      );
+      assert.equal(
+        runContext({
+          ...marks,
+          market: {
+            ...marks.market,
+            livePriceCheck: quote("2026-10-01T12:30Z", 0.59),
+          },
+        }).action,
+        "analyze",
+      );
+      assert.equal(
+        evaluateHolderResearchDecisionCache({
+          ...later,
+          cachedDecision: context,
+        }).action,
+        "analyze",
+      );
+      assert.equal(
+        parseHolderResearchCachedDecision(JSON.stringify(context))
+          ?.researchQuestion,
+        "What changed?",
+      );
+      const cheapLeg = {
+        ...position,
+        side: "YES" as const,
+        strong: false,
+        currentPrice: 0.05,
+        positionShares: 10000,
+      };
+      const counterChanged = evaluateHolderResearchDecisionCache({
+        ...later,
+        cachedDecision: {
+          ...exact,
+          snapshot: {
+            ...exact.snapshot,
+            publicComparisonPositions: [position, cheapLeg],
+          },
+        },
+        candidate: {
+          ...current,
+          comparisonPositions: [
+            ...current.comparisonPositions,
+            {
+              ...cheapLeg,
+              positionShares: 60000,
+              observedAt: "2026-10-01T16:20Z",
+            },
+          ],
+        },
+      });
+      assert.equal(counterChanged.action, "analyze");
       const bystander = {
         ...position,
         walletId: "unrelated",

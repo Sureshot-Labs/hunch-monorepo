@@ -20,6 +20,19 @@ import {
   type XEditorialDraftSource,
 } from "./services/x-editorial-draft.js";
 
+for (const suffix of ["-pro", ":batch", "-preview"])
+  assert.equal(
+    isModernOpenAIReasoningModel("openai/gpt-6.3-astra" + suffix),
+    false,
+  );
+for (const [n, p, c] of [
+  [272000, 8, 40],
+  [272001, 16, 60],
+]) {
+  const pricing = getOpenRouterModelPricingPerM("openai/gpt-6.3-astra", n);
+  assert.equal(pricing?.inputPerM, p);
+  assert.equal(pricing?.outputPerM, c);
+}
 const legacy = "openai/gpt-5.5";
 assert.equal(
   buildHolderResearchResponseFormat({
@@ -140,6 +153,8 @@ for (const model of [
   "openai/gpt-6.1-sol:batch",
   "openai/gpt-6.2-sol",
   "openai/gpt-6.2-sol-20261117",
+  "openai/gpt-6.3-astra",
+  "openai/gpt-6.3-astra-20261210",
 ]) {
   assert.equal(isModernOpenAIReasoningModel(model), true);
   assert.equal(supportsOpenRouterReasoningEffort(model, "none"), false);
