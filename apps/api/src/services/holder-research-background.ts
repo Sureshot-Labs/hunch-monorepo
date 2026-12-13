@@ -440,6 +440,7 @@ export async function loadHolderResearchBackground(input: {
   candidates: HolderResearchCandidate[];
   apiKey: string;
   maxJevCalls: number;
+  onJevAttempt?: () => void;
   onCost?: (costUsd: number) => void;
   fetchImpl?: typeof fetch;
 }): Promise<{
@@ -631,6 +632,7 @@ export async function loadHolderResearchBackground(input: {
         let probabilities: Record<string, number> | null = null;
         if (ranked.length > 0 && remainingJevCalls > 0 && input.apiKey) {
           remainingJevCalls -= 1;
+          input.onJevAttempt?.();
           const vote = await voteOnBackground({
             candidate,
             items: ranked,

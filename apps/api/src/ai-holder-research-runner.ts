@@ -8,6 +8,7 @@ import {
   runHolderResearch,
   withPolicyOverrides,
   type HolderResearchRunArgs,
+  type HolderResearchRunOptions,
 } from "./ai-holder-research-run.js";
 import { pool } from "./db.js";
 import { env } from "./env.js";
@@ -44,6 +45,7 @@ type RunHistoryEntry = {
   triageEstimatedCostUsd?: number;
   triageChargedCostUsd?: number;
   jevChargedCostUsd?: number;
+  rejectedJevSides?: HolderResearchRunOptions["previousJevMisses"];
   result: "ok" | "dry_run" | "skipped" | "error";
 };
 
@@ -172,11 +174,18 @@ export async function runHolderResearchRunner(
     let jevBudgetAvailable = true;
     let jevMaxCalls = policy.maxCandidatesPerRun;
     let backgroundBudgetAvailable = true;
+    let previousJevMisses: HolderResearchRunOptions["previousJevMisses"];
     if (!args.ignoreBudget) {
       const now = Date.now();
       const history = (await readRunHistory(redis)).filter(
         (entry: RunHistoryEntry) => now - entry.ts <= 24 * 60 * 60 * 1_000,
       );
+      const last = history[0];
+      if (last?.result === "ok" && Array.isArray(last.rejectedJevSides)) {
+        previousJevMisses = last.rejectedJevSides.filter(
+          (item) => item && typeof item.key === "string",
+        );
+      }
       const spent = history.reduce(
         (sum: number, entry: RunHistoryEntry) =>
           sum +
@@ -286,6 +295,7 @@ export async function runHolderResearchRunner(
     let externalSearchChargedCostUsd = 0;
     try {
       const report = await runHolderResearch(args, {
+        previousJevMisses,
         decisionCacheRedis: redis,
         priceRefreshRedis: redis,
         backgroundRedis: redis,
@@ -324,6 +334,7 @@ export async function runHolderResearchRunner(
         triageEstimatedCostUsd: report.totals.triageEstimatedCostUsd,
         triageChargedCostUsd: report.totals.triageChargedCostUsd,
         jevChargedCostUsd: report.totals.jevChargedCostUsd,
+        rejectedJevSides: report.jevPreTriage.rejectedSides,
         result: report.dryRun ? "dry_run" : "ok",
       };
       await redis

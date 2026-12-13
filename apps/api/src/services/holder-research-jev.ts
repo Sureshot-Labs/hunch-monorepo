@@ -148,6 +148,8 @@ export function selectHolderResearchJevShortlist(input: {
   now?: Date;
   /** Look ahead past cached entries before charging an event a ballot slot. */
   lookahead?: boolean;
+  /** Keep alternate sides until we know which ones pass price and cache. */
+  reserveSides?: boolean;
 }): HolderResearchCandidate[] {
   const nowMs = (input.now ?? new Date()).getTime();
   const usedMarkets = new Set(
@@ -214,7 +216,8 @@ export function selectHolderResearchJevShortlist(input: {
     }
     shortlist.push(candidate);
     usedSides.add(sideKey(candidate));
-    if (!candidate.researchOnly) usedMarkets.add(candidate.market.marketId);
+    if (!candidate.researchOnly && !input.reserveSides)
+      usedMarkets.add(candidate.market.marketId);
   }
   const limit = input.policy.maxCandidatesPerRun * 4;
   const ballots = capHolderResearchJevEvents(
@@ -223,7 +226,150 @@ export function selectHolderResearchJevShortlist(input: {
     input.policy,
     input.lookahead,
   );
-  return ballots.slice(0, limit);
+  if (!input.reserveSides) return ballots.slice(0, limit);
+  // Two sides of the same book must not consume two market lookahead slots.
+  const markets = new Set<string>();
+  return ballots.filter((c) => {
+    const id = c.market.marketId;
+    if (markets.has(id)) return true;
+    if (markets.size >= limit) return false;
+    markets.add(id);
+    return true;
+  });
+}
+
+export type HolderJevMiss = {
+  key: string;
+  ask: number;
+  sharpUsd: number;
+  sharpHolders: number;
+};
+
+export function rejectedHolderJevSides(
+  candidates: HolderResearchCandidate[],
+  votes: HolderResearchJevVote[],
+) {
+  const keys = new Set(
+    votes.flatMap((v) =>
+      v.candidates
+        .filter((c) => c.verdict === "not_selected")
+        .map((c) => c.key),
+    ),
+  );
+  return candidates.flatMap((c): HolderJevMiss[] => {
+    if (
+      !keys.has(c.key) ||
+      !c.side ||
+      c.researchOnly ||
+      !c.market.livePriceCheck?.fresh
+    )
+      return [];
+    const ask = c.market.livePriceCheck.sideBuyPrices[c.side];
+    if (ask == null) return [];
+    const { sharpUsd, sharpHolders } = c.market.sides[c.side];
+    return [{ key: c.key, ask, sharpUsd, sharpHolders }];
+  });
+}
+
+function freshBeforeRepeats(
+  candidates: HolderResearchCandidate[],
+  enabled: boolean,
+) {
+  return [
+    ...diverseFirst(
+      candidates.filter((c) => !isUnchangedHolderResearchPublication(c)),
+      enabled,
+    ),
+    ...diverseFirst(
+      candidates.filter(isUnchangedHolderResearchPublication),
+      enabled,
+    ),
+  ];
+}
+
+// A one-ballot tie breaker, not a cached veto. Never invert a proposed trade:
+// only consider an independently eligible side of this very same market.
+function preferUnreviewedSides(
+  reserves: HolderResearchCandidate[],
+  previous: HolderJevMiss[],
+  policy: HolderResearchPolicy,
+) {
+  if (!previous.length) return reserves;
+  const misses = new Map(previous.map((m) => [m.key, m]));
+  const ordered = [...reserves];
+  for (const [i, c] of ordered.entries()) {
+    const miss = misses.get(c.key);
+    if (
+      !miss ||
+      !c.side ||
+      c.researchOnly ||
+      c.priorCheck ||
+      c.hasMaterialActivitySincePublication ||
+      holderDiscoveryPriority(c) ||
+      c.meaningfulDeltaReasons.length
+    )
+      continue;
+    const ask = c.market.livePriceCheck?.sideBuyPrices[c.side];
+    const side = c.market.sides[c.side];
+    if (
+      ask == null ||
+      !c.market.livePriceCheck?.fresh ||
+      !Number.isFinite(miss.ask) ||
+      Math.abs(ask - miss.ask) >= policy.minMeaningfulOddsDelta ||
+      side.sharpHolders !== miss.sharpHolders ||
+      side.sharpUsd !== miss.sharpUsd
+    )
+      continue;
+    const j = ordered.findIndex(
+      (other, index) =>
+        index > i &&
+        other.market.marketId === c.market.marketId &&
+        other.side &&
+        other.side !== c.side &&
+        !other.researchOnly &&
+        !misses.has(other.key) &&
+        !isUnchangedHolderResearchPublication(other),
+    );
+    if (j >= 0) [ordered[i], ordered[j]] = [ordered[j], c];
+  }
+  return ordered;
+}
+
+/** Count only actual triage inputs against the ballot and event caps.
+ * A screening reserve is never a nomination: Jev still has to vote. */
+export function planHolderResearchBallot(
+  ordinary: HolderResearchCandidate[],
+  reserves: HolderResearchCandidate[],
+  policy: HolderResearchPolicy,
+  previous: HolderJevMiss[] = [],
+) {
+  const baseline = freshBeforeRepeats(
+    ordinary,
+    policy.selectionEventDiversityEnabled,
+  ).slice(0, policy.maxCandidatesPerRun);
+  const slots = availableHolderResearchJevSlots(baseline.length, policy);
+  const markets = new Set(baseline.map((c) => c.market.marketId));
+  const theses = new Set(baseline.map((c) => c.thesisKey));
+  const alternatives = slots
+    ? preferUnreviewedSides(reserves, previous, policy).filter((c) => {
+        if (
+          theses.has(c.thesisKey) ||
+          (!c.researchOnly && markets.has(c.market.marketId))
+        )
+          return false;
+        theses.add(c.thesisKey);
+        if (!c.researchOnly) markets.add(c.market.marketId);
+        return true;
+      })
+    : [];
+  return {
+    baseline,
+    slots,
+    shortlist: capHolderResearchJevEvents(alternatives, baseline, policy).slice(
+      0,
+      policy.maxCandidatesPerRun * 4,
+    ),
+  };
 }
 
 // Cached candidates must not consume event slots ahead of an eligible sibling.
@@ -244,16 +390,7 @@ export function capHolderResearchJevEvents(
       (counts.get(c.market.eventId) ?? 0) <
         policy.selectionEventSoftCapPerEvent,
   );
-  const prioritized = [
-    ...diverseFirst(
-      candidates.filter((c) => !isUnchangedHolderResearchPublication(c)),
-      true,
-    ),
-    ...diverseFirst(
-      candidates.filter((c) => isUnchangedHolderResearchPublication(c)),
-      true,
-    ),
-  ];
+  const prioritized = freshBeforeRepeats(candidates, true);
   if (lookahead) return prioritized;
   return prioritized.filter((c) => {
     const id = c.market.eventId;

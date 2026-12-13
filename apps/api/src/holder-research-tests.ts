@@ -50,6 +50,8 @@ import {
   buildHolderResearchExternalSearchSystemPrompt,
   buildHolderResearchExternalSearchSystemPromptV2,
   classifyHolderResearchPreTriagePriceIssue,
+  applyHolderResearchScreeningQuotes,
+  orderHolderBackgroundChecks,
   extractCitations,
   extractMarkdownCitations,
   extractExternalResearchFoundSources,
@@ -131,6 +133,8 @@ import {
   HOLDER_RESEARCH_JEV_MODEL,
   selectHolderResearchJevShortlist,
   capHolderResearchJevEvents,
+  planHolderResearchBallot,
+  rejectedHolderJevSides,
 } from "./services/holder-research-jev.js";
 import {
   releaseHolderResearchRunLock,
@@ -181,6 +185,11 @@ import {
 } from "./services/wallet-market-type-metrics.js";
 import { parseWalletPositionRollupBackfillArgs } from "./wallet-position-rollup-backfill.js";
 import { refreshWalletPositionExposure } from "./wallet-intel-refresh.js";
+
+function fixtureValue<T>(value: T | null | undefined): T {
+  assert.ok(value != null, "expected fixture value");
+  return value;
+}
 
 function policy(overrides: Partial<HolderResearchPolicy> = {}) {
   return {
@@ -439,6 +448,234 @@ function longHorizonCandidate(p: HolderResearchPolicy) {
 
 const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
   {
+    name: "one rejected Jev side yields to an independently screened sibling, not on new evidence or uncertainty",
+    run: () => {
+      const p = policy({
+        minScore: 0,
+        maxPublishHorizonHours: 24,
+        maxCandidatesPerRun: 2,
+      });
+      const a = longHorizonCandidate(p);
+      a.market.livePriceCheck = {
+        checkedAt: new Date().toISOString(),
+        fresh: true,
+        sideBuyPrices: { YES: 0.55, NO: 0.45 },
+        yesProbability: 0.55,
+        blockersBySide: { YES: [], NO: [] },
+        tokenIds: ["yes", "no"],
+      };
+      const b = {
+        ...a,
+        key: "other",
+        thesisKey: "other",
+        side: "YES" as const,
+      };
+      const prior = rejectedHolderJevSides(
+        [a, b],
+        [
+          {
+            keys: [a.key, b.key],
+            reason: "none",
+            chargedCostUsd: 0,
+            providerCostUsd: 0,
+            selectedKey: null,
+            candidates: [
+              {
+                key: a.key,
+                verdict: "not_selected",
+                reason: "no_new_fact",
+                reasonSource: "jev",
+              },
+              {
+                key: b.key,
+                verdict: "uncertain",
+                reason: "uncertain",
+                reasonSource: "batch",
+              },
+            ],
+          },
+        ],
+      );
+      assert.equal(prior.length, 1);
+      assert.deepEqual(
+        planHolderResearchBallot([], [a, b], p, prior).shortlist,
+        [b],
+      );
+      assert.deepEqual(planHolderResearchBallot([], [a], p, prior).shortlist, [
+        a,
+      ]);
+      assert.deepEqual(
+        planHolderResearchBallot([], [a, b], p, [{ ...prior[0], ask: 0.25 }])
+          .shortlist,
+        [a],
+      );
+      const newMove = { ...a, hasMaterialActivitySincePublication: true };
+      assert.deepEqual(
+        planHolderResearchBallot([], [newMove, b], p, prior).shortlist,
+        [newMove],
+      );
+      const many = Array.from({ length: 5 }, (_, i) =>
+        [a, b].map((c) => ({
+          ...c,
+          key: c.key + i,
+          market: { ...c.market, marketId: "market" + i },
+        })),
+      ).flat();
+      const reserves = selectHolderResearchJevShortlist({
+        candidates: many,
+        baseline: [],
+        policy: p,
+        lookahead: true,
+        reserveSides: true,
+      });
+      assert.equal(new Set(reserves.map((c) => c.market.marketId)).size, 5);
+      assert.equal(reserves.length, 10);
+    },
+  },
+  {
+    name: "a cached soft rejection cannot displace editorial news verification at the paid boundary",
+    run: () => {
+      const p = policy({ maxCandidatesPerRun: 2 });
+      const a = sharpMinorityCandidate(p);
+      const b = sharpMinorityCandidate(p, { marketId: "regular" });
+      const c = sharpMinorityCandidate(p, { marketId: "editorial" });
+      const cache = new Map(
+        [b, c].map((candidate) => [
+          candidate.thesisKey,
+          JSON.stringify(
+            buildHolderResearchDecisionCacheRecord({
+              candidate,
+              output: { status: "SKIP", rationale: "prior" },
+              model: p.model,
+              policy: p,
+              editorialDuplicate: candidate === c,
+            }),
+          ),
+        ]),
+      );
+      assert.deepEqual(orderHolderBackgroundChecks([a], [b, c], cache), [
+        a,
+        c,
+        b,
+      ]);
+    },
+  },
+  {
+    name: "only survivors reserve Jev slots and event capacity; a reserve never becomes an ordinary nomination",
+    run: () => {
+      const p = policy({
+        maxCandidatesPerRun: 2,
+        triageBatchSize: 2,
+        triageMaxBatchesPerRun: 1,
+        selectionEventDiversityEnabled: true,
+        selectionEventSoftCapPerEvent: 1,
+      });
+      const a = sharpMinorityCandidate(p);
+      const b = sharpMinorityCandidate(p, {
+        marketId: "other",
+        eventId: "other-event",
+      });
+      const sibling = sharpMinorityCandidate(p, { marketId: "same-event" });
+      const second = sharpMinorityCandidate(p, { marketId: "same-event-2" });
+      const reserves = [sibling, second, b];
+      assert.equal(planHolderResearchBallot([a, b], reserves, p).slots, 0);
+      const refill = planHolderResearchBallot([b], reserves, p);
+      assert.equal(refill.slots, 1);
+      assert.deepEqual(refill.baseline, [b]);
+      assert.deepEqual(refill.shortlist, [sibling]);
+      assert.deepEqual(planHolderResearchBallot([b], [second], p).shortlist, [
+        second,
+      ]);
+      assert.deepEqual(
+        planHolderResearchBallot([a], [sibling], p).shortlist,
+        [],
+      );
+      assert.equal(
+        planHolderResearchBallot([], reserves, { ...p, triageBatchSize: 1 })
+          .slots,
+        1,
+      );
+      const opposite = {
+        ...sibling,
+        key: "other-side",
+        thesisKey: "other-side",
+        side: "YES" as const,
+      };
+      const noEventCap = { ...p, selectionEventDiversityEnabled: false };
+      assert.deepEqual(
+        planHolderResearchBallot([], [sibling, opposite], noEventCap).shortlist,
+        [sibling],
+      );
+      assert.deepEqual(
+        planHolderResearchBallot([], [opposite], noEventCap).shortlist,
+        [opposite],
+      );
+    },
+  },
+  {
+    name: "a checked book can recover a stale floor exclusion, never a cooldown or a research-only nomination",
+    run: () => {
+      const p = policy({
+        minScore: 0,
+        minPublishEntryPrice: 0.1,
+        preTriageActionabilityEnabled: true,
+      });
+      const stale = sharpMinorityCandidate(p, { yesProbability: 0.901 });
+      assert.equal(stale.side, "NO");
+      assert.equal(
+        selectHolderResearchCandidates([stale], p).selected.length,
+        0,
+      );
+      const quote = sharpMinorityCandidate(p, {
+        yesProbability: 0.9,
+        livePriceCheck: {
+          checkedAt: new Date().toISOString(),
+          fresh: true,
+          sideBuyPrices: { YES: 0.91, NO: 0.1 },
+          yesProbability: 0.9,
+          blockersBySide: { YES: [], NO: [] },
+          tokenIds: ["yes", "no"],
+        },
+      });
+      const observed = {
+        ...quote,
+        key: "different",
+        thesisKey: "opposite",
+        side: "YES" as const,
+        researchOnly: "sports_lead" as const,
+      };
+      const [fresh] = applyHolderResearchScreeningQuotes([stale], [observed]);
+      assert.ok(fresh);
+      assert.equal(fresh.side, "NO");
+      assert.equal(fresh.key, stale.key);
+      assert.equal(fresh.researchOnly, undefined);
+      assert.equal(
+        selectHolderResearchCandidates([fresh], p).selected.length,
+        1,
+      );
+      assert.equal(
+        selectHolderResearchCandidates(
+          [
+            {
+              ...fresh,
+              cooldownUntil: new Date(Date.now() + 3600000).toISOString(),
+            },
+          ],
+          p,
+        ).selected.length,
+        0,
+      );
+      assert.equal(
+        selectHolderResearchCandidates(
+          [{ ...fresh, researchOnly: "sports_lead" }],
+          p,
+        ).selected.length,
+        0,
+      );
+      assert.equal(stale.market.livePriceCheck, null);
+    },
+  },
+  {
     name: "fresh exact-side movements rank before repeats without overriding market gates, losing siblings or aging the cache",
     run: async () => {
       const p = policy();
@@ -479,7 +716,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         }),
       ];
       assert.equal(holderDiscovery(mixed, p)?.freshSupport, false);
-      const late = mixed.market.holders[0].discoveryActivity!;
+      const late = fixtureValue(mixed.market.holders[0].discoveryActivity);
       late.availableAt = "2026-12-10T11:31Z";
       const seen = holderDiscovery(
         mixed,
@@ -846,7 +1083,10 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           candidate: {
             ...current,
             comparisonPositions: [
-              { ...current.comparisonPositions[0]!, positionShares: 80_000 },
+              {
+                ...fixtureValue(current.comparisonPositions[0]),
+                positionShares: 80_000,
+              },
             ],
           },
         },
@@ -857,7 +1097,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
             market: { ...current.market, yesProbability: 0.99 },
           },
         },
-        { ...later, now: new Date(exact.forceEligibleAt!) },
+        { ...later, now: new Date(fixtureValue(exact.forceEligibleAt)) },
       ])
         assert.notEqual(
           evaluateHolderResearchDecisionCache(failOpen).reason,
@@ -966,7 +1206,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           holders: [holder("NO", { positionUsd: 32000 })],
         }),
         p,
-      ).find((x) => x.bucket === "sharp_side")!;
+      ).find((x) => x.bucket === "sharp_side");
       assert.ok(c);
       c.discovery = {
         unseen24h: true,
@@ -1012,7 +1252,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         }).map((x) => x.key),
         ["z"],
       );
-      const lead = raw[0]!;
+      const lead = fixtureValue(raw[0]);
       assert.equal(lead.researchOnly, "sports_lead");
       assert.equal(
         applyHolderResearchPublishQualityGate({
@@ -5665,6 +5905,17 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.ok(cooled);
       assert.deepEqual(cooled.meaningfulDeltaReasons, []);
       assert.ok(isUnchangedHolderResearchPublication(cooled));
+      const siblingPair = ["first", "second"].map((marketId) =>
+        sharpMinorityCandidate(p, { marketId, eventId: "fresh-event" }),
+      );
+      assert.deepEqual(
+        planHolderResearchBallot([...siblingPair, cooled], [], {
+          ...p,
+          maxCandidatesPerRun: 2,
+          selectionEventDiversityEnabled: true,
+        }).baseline,
+        siblingPair,
+      );
       const withReduction = {
         ...withPreviousNote,
         market: {
@@ -5688,7 +5939,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       };
       assert.equal(
         isUnchangedHolderResearchPublication(
-          applyHolderResearchCooldowns([withReduction], p)[0]!,
+          fixtureValue(applyHolderResearchCooldowns([withReduction], p)[0]),
         ),
         false,
       );
@@ -7977,7 +8228,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(reviewedHolderBackground([], null, false), null);
       assert.deepEqual(reviewedHolderBackground([], null, true)?.items, []);
       const manyFacts = Array.from({ length: 6 }, (_, n) => ({
-        ...ranked[0]!,
+        ...fixtureValue(ranked[0]),
         id: String(n),
       }));
       const allYes = Object.fromEntries(
@@ -8256,6 +8507,34 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(noteQueries, 1);
       assert.equal(pinReleased, true);
       assert.equal(result.chargedUsd, 0);
+      let remaining = 2;
+      const inputs = {
+        client,
+        redis,
+        apiKey: "offline",
+        fetchImpl: async () => {
+          throw new Error("offline test");
+        },
+        onJevAttempt: () => {
+          remaining -= 1;
+        },
+      };
+      await loadHolderResearchBackground({
+        ...inputs,
+        candidates: [candidate],
+        maxJevCalls: remaining,
+      });
+      assert.equal(
+        remaining,
+        1,
+        "even an unsuccessful attempt consumes a slot",
+      );
+      await loadHolderResearchBackground({
+        ...inputs,
+        candidates: [candidate, { ...candidate, key: "reserve" }],
+        maxJevCalls: remaining,
+      });
+      assert.equal(remaining, 0, "no more than two calls across both passes");
       assert.equal(
         result.byKey
           .get(candidate.key)
@@ -10773,7 +11052,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         "Binance BTC closing bracket $46–48k on Dec 12",
         "Binance BTC low approaches $40k touch threshold",
       ].map((title, i) => ({
-        ...background.items[0]!,
+        ...fixtureValue(background.items[0]),
         title,
         exact: true,
         score: 1,
@@ -10814,14 +11093,20 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         }),
         undefined,
       );
-      assert.equal(promote(assessed)?.items[0]?.title, reports[1]!.title);
-      assert.equal(promote(assessed)?.items[1]?.title, reports[0]!.title);
+      assert.equal(
+        promote(assessed)?.items[0]?.title,
+        fixtureValue(reports[1]).title,
+      );
+      assert.equal(
+        promote(assessed)?.items[1]?.title,
+        fixtureValue(reports[0]).title,
+      );
       const crowded = [
         ...Array.from({ length: 4 }, (_, i) => ({
-          ...reports[0]!,
+          ...fixtureValue(reports[0]),
           id: String(i),
         })),
-        { ...reports[1]!, id: "4" },
+        { ...fixtureValue(reports[1]), id: "4" },
       ];
       const mixed = {
         d0: 0.95,
