@@ -2,6 +2,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createIntegrationTestPool } from "./test-database-target.js";
+import {
+  QUOTE_BACKLOG_SQL,
+  readQuoteCompression,
+} from "./services/quote-compression-monitor.js";
 
 const db = await createIntegrationTestPool({
   max: 1,
@@ -17,6 +21,13 @@ const migration = readFileSync(
 const sixHours = readFileSync(
   new URL(
     "../../../packages/db/migrations/0311_raw_book_compression_six_hours.sql",
+    import.meta.url,
+  ),
+  "utf8",
+);
+const drain = readFileSync(
+  new URL(
+    "../../../packages/db/migrations/0312_raw_book_compression_drain.sql",
     import.meta.url,
   ),
   "utf8",
@@ -55,8 +66,9 @@ const compressedCount = async () =>
 const apply = async (sql = migration) => {
   await db.query("begin");
   try {
-    await db.query(sql);
+    const result = await db.query(sql);
     await db.query("commit");
+    return result;
   } catch (error) {
     await db.query("rollback");
     throw error;
@@ -66,6 +78,8 @@ try {
   // Missing optional policy is a no-op, not an availability-blocking assertion.
   await apply();
   await apply(sixHours);
+  await apply(drain);
+  assert.deepEqual((await readQuoteCompression(db)).issues, ["missing_policy"]);
   await db.query(
     `create table public.unified_book_top(token_id text not null,venue text not null,ts timestamptz not null,best_bid numeric,best_ask numeric,mid numeric,spread numeric,primary key(token_id,ts))`,
   );
@@ -127,7 +141,23 @@ try {
     "reapplication keeps schedule and job identity",
   );
   await apply(sixHours);
+  await apply(drain);
   assert.deepEqual(await jobRows(), after, "fixed schedules are not changed");
+  const verifySixHourSkip = async (label: string) => {
+    await db.query("begin");
+    try {
+      await db.query(
+        "select alter_job($1::int,schedule_interval=>interval '6 hours')",
+        [compId],
+      );
+      const original = await jobRows();
+      await db.query(drain);
+      assert.deepEqual(await jobRows(), original, label);
+    } finally {
+      await db.query("rollback");
+    }
+  };
+  await verifySixHourSkip("fixed six-hour policy unchanged");
   // A disabled installed job remains disabled; only its configuration is changed.
   await db.query("select alter_job($1::int,scheduled=>false)", [compId]);
   await apply();
@@ -137,7 +167,10 @@ try {
   );
   await db.query("select alter_job($1::int,fixed_schedule=>false)", [compId]);
   const disabled = await jobRows();
+  await verifySixHourSkip("paused six-hour policy unchanged");
   await apply(sixHours);
+  await apply(drain);
+  assert.ok((await readQuoteCompression(db)).issues.includes("paused"));
   assert.deepEqual(await jobRows(), disabled);
   await db.query(
     "select alter_job($1::int,scheduled=>true, next_start=>now()+interval '11 hours')",
@@ -275,23 +308,84 @@ try {
     ).rows[0].mid,
     "0.55",
   );
-  // Recompression uses the same one-chunk budget and has a recovery path.
+  // Reproduce starvation under 0311: the late rows use up a whole run.
   await db.query("call run_job($1::int)", [compId]);
   assert.equal(
     await compressedCount(),
     1,
     "partially compressed oldest chunk is repaired within the cap",
   );
+  const metricsPlan = (
+    await db.query(`explain(analyze,buffers,format json) ${QUOTE_BACKLOG_SQL}`)
+  ).rows[0]["QUERY PLAN"][0];
+  const lagged = await readQuoteCompression(db);
+  // Manual run_job need not update scheduler statistics on Timescale 2.14.
+  // Inspect the actual compressed days above, not the job's success flag.
+  assert.equal(lagged.job_id, compId);
+  assert.ok(lagged.eligible_chunks > 1 && lagged.eligible_bytes > 0);
+  assert.ok(lagged.issues.includes("overdue"));
+  assert.ok(lagged.issues.includes("policy_drift"));
+  await db.query(
+    "insert into public.unified_book_top values ('compression-fixture:1','polymarket',$1::timestamptz+interval '2 seconds',0.4,0.42,0.41,0.02)",
+    [start],
+  );
+  // Compare every field after the new policy handles another partial chunk.
+  await db.query(
+    "create temp table before_drain as select * from public.unified_book_top",
+  );
+  const capped = await jobRows();
+  // Execute and time the real migration on this disposable database only.
+  const plan = (await apply(`explain(analyze,buffers,format json) ${drain}`))
+    .rows[0]["QUERY PLAN"][0];
+  await apply(drain);
+  const expected = capped.map((row) => {
+    if (row.job_id !== compId) return row;
+    const config = { ...row.config };
+    delete config.maxchunks_to_compress;
+    return { ...row, config };
+  });
+  assert.deepEqual(
+    await jobRows(),
+    expected,
+    "remove only the cap, preserving next start and other jobs",
+  );
+  assert.equal(
+    await compressedCount(),
+    1,
+    "no synchronous compression in migration",
+  );
   await db.query("call run_job($1::int)", [compId]);
   assert.equal(
     await compressedCount(),
-    2,
-    "next ordinary invocation advances the backlog",
+    1 + lagged.eligible_chunks,
+    "one invocation drains the full backlog",
   );
-  const selector = `select job_id,config||jsonb_build_object('compress_after','3 days','maxchunks_to_compress',1) as proposed_config from timescaledb_information.jobs compression_job where compression_job.hypertable_schema='public' and compression_job.hypertable_name='unified_book_top' and compression_job.proc_name='policy_compression' and compression_job.config ? 'compress_after' and not(compression_job.config ? 'compress_created_before')`;
-  const plan = (
-    await db.query(`explain(analyze,buffers,format json) ${selector}`)
-  ).rows[0]["QUERY PLAN"][0];
+  const clear = await readQuoteCompression(db);
+  assert.equal(clear.eligible_chunks, 0);
+  assert.equal(clear.eligible_bytes, 0);
+  assert.equal(clear.oldest_lag_seconds, 0);
+  assert.deepEqual(clear.issues, []);
+  assert.equal(clear.status, clear.last_successful_finish ? "ok" : "pending");
+  const compared =
+    await db.query(`select count(*)::int as differing_quotes from (
+      (select * from public.unified_book_top except all select * from before_drain)
+      union all
+      (select * from before_drain except all select * from public.unified_book_top)
+    ) as quote_differences`);
+  assert.equal(compared.rows[0].differing_quotes, 0);
+  await db.query(
+    "call refresh_continuous_aggregate('public.quote_compression_test_1m',null,null)",
+  );
+  assert.equal(
+    Number(
+      (
+        await db.query(
+          "select sum(samples) as tick_count from public.quote_compression_test_1m",
+        )
+      ).rows[0].tick_count,
+    ),
+    1000002,
+  );
   console.log(
     JSON.stringify({
       test: "quote_compression_policy",
@@ -299,9 +393,12 @@ try {
       timescale: "2.14.2",
       rows: baseline.row_count,
       sixHourScheduleAndRetentionVerified: true,
-      boundedCompressionAndRecompression: true,
+      samePassBacklogDrained: lagged.eligible_chunks,
+      metricsExecutionMs: metricsPlan["Execution Time"],
+      metricsBufferHits: metricsPlan.Plan["Shared Hit Blocks"],
+      metricsBufferReads: metricsPlan.Plan["Shared Read Blocks"],
       lateWritesAndAggregates: true,
-      selectorExecutionMs: plan["Execution Time"],
+      migrationExecutionMs: plan["Execution Time"],
     }),
   );
 } finally {

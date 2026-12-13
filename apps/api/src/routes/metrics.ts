@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import { timingSafeEqual } from "node:crypto";
 import { env } from "../env.js";
 import { getMetrics } from "../metrics.js";
+import { quoteCompressionMetrics } from "../services/quote-compression-monitor.js";
 
 function readHeaderValue(
   headers: Record<string, unknown>,
@@ -51,7 +52,9 @@ export const metricsRoutes: FastifyPluginAsync = async (app) => {
       return reply.send({ error: "Unauthorized" });
     }
 
-    const m = getMetrics();
-    return reply.send(m);
+    return reply.send({
+      ...getMetrics(),
+      quote_compression: quoteCompressionMetrics(),
+    });
   });
 };
