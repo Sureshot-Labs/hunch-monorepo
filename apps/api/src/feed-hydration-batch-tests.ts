@@ -108,6 +108,78 @@ for (const overrides of [
   );
 }
 assert.equal((await fixture(ids, 0, {}, false)).bindings.length, 5);
+// A peer failure must drain both readers before either lease returns. A
+// subsequent request must still be able to use the spare reader.
+{
+  let releases = 0,
+    leases = 0,
+    imports = 0,
+    running = 0,
+    peak = 0;
+  let fail = true;
+  const metricTime = "2026-12-13 12:00:00.123456+00";
+  const pool = {
+    idleCount: 2,
+    waitingCount: 0,
+    async connect() {
+      leases++;
+      return {
+        async query(sql: string, params: unknown[] = []) {
+          if (sql.includes("pg_export_snapshot"))
+            return {
+              rows: [
+                {
+                  snapshot_id: "00000003-00000001-1",
+                  metric_as_of: metricTime,
+                },
+              ],
+            };
+          if (sql.startsWith("set transaction snapshot")) {
+            assert.equal(sql, "set transaction snapshot '00000003-00000001-1'");
+            imports++;
+          }
+          if (!sql.trim().startsWith("with ")) return { rows: [] };
+          if (pool.waitingCount === 0) {
+            assert.equal(params.at(-1), metricTime);
+            assert.doesNotMatch(sql, /metric.updated_at between now\(\)/);
+          }
+          const batch = params[0] as string[];
+          peak = Math.max(peak, ++running);
+          try {
+            if (batch[0] === ids[0])
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            else if (fail) throw Error("peer timeout");
+            return { rows: batch.map((event_id) => ({ event_id })) };
+          } finally {
+            running--;
+          }
+        },
+        release() {
+          assert.equal(running, 0);
+          releases++;
+        },
+      };
+    },
+  };
+  const read = () =>
+    fetchFeedMarketsBatched(pool as unknown as Pool, input, ids, {
+      compactResponseMetadata: true,
+    });
+  await assert.rejects(read(), /peer timeout/);
+  assert.equal(peak, 2);
+  assert.equal(releases, 2);
+  fail = false;
+  assert.deepEqual(
+    (await read()).map((row) => row.event_id),
+    ids,
+  );
+  assert.equal(imports, 2);
+  pool.waitingCount = 1;
+  await read();
+  assert.equal(imports, 2);
+  assert.equal(leases, 5);
+  assert.equal(releases, leases);
+}
 for (const size of [50, 51, 99]) {
   const operation = await fixture(ids.slice(0, size));
   assert.deepEqual(

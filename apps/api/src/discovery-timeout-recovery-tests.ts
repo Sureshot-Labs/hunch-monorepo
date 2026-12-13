@@ -67,7 +67,8 @@ test("failed Smart Money batch is split and checkpointed without repeating compl
     assert.ok(checkpoints < 100);
   }
   assert.equal(seen.size, 520);
-  assert.equal(requests[0].length, 200);
+  assert.equal(requests[0].length, 100);
+  assert.ok(requests.every((page) => page.length <= 100));
   assert.equal(progress.phase, "cards");
 });
 test("slow successful Smart Money reads shrink the next range, then recover without losing wallets", async () => {
@@ -85,11 +86,11 @@ test("slow successful Smart Money reads shrink the next range, then recover with
   progress.positionBatchSize = 500;
   const ids = Array.from({ length: 500 }, (_, i) => String(i));
   progress.wallets = ids.map((id) => discoveryTestWallet(id));
-  for (let step = 0; step < 3; step++)
+  for (let step = 0; step < 6; step++)
     await builder.step(progress, discoveryTestScope);
   assert.deepEqual(
     requests.map((page) => page.length),
-    [200, 100, 200],
+    [100, 50, 100, 100, 100, 50],
   );
   assert.deepEqual(requests.flat(), ids);
   assert.equal(progress.phase, "cards");

@@ -887,6 +887,42 @@ try {
     [],
   ];
   const fanoutPage = ["unselected-event", ...batchEvents.slice(0, 99)];
+  // Real independent backends must import the same repeatable-read snapshot.
+  const readers = await createIntegrationTestPool({
+    max: 3,
+    options: `-c search_path=${schemaName}`,
+  });
+  try {
+    const warm = await Promise.allSettled([
+      readers.connect(),
+      readers.connect(),
+      readers.connect(),
+    ]);
+    for (const reader of warm)
+      if (reader.status === "fulfilled") reader.value.release();
+    const unavailable = warm.find((reader) => reader.status === "rejected");
+    if (unavailable) throw unavailable.reason;
+    assert.equal(readers.idleCount, 3);
+    const options = { compactResponseMetadata: true };
+    const parallel = await fetchFeedMarketsBatched(
+      readers,
+      baseInputs,
+      fanoutPage,
+      options,
+    );
+    assert.equal(readers.idleCount, 3);
+    assert.deepEqual(
+      parallel,
+      await fetchFeedMarketsBatched(
+        fixturePool,
+        baseInputs,
+        fanoutPage,
+        options,
+      ),
+    );
+  } finally {
+    await readers.end();
+  }
   const planCases: Array<{
     eventIds: string[];
     input: FeedInputs;

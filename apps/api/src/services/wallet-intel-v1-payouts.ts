@@ -9,17 +9,20 @@ import type { PolymarketHoldingMarkRow } from "./polymarket-holding-marks.js";
 // Read the vendor record for closed holdings only, outside the live queue.
 export const WALLET_INTEL_V1_PAYOUT_SQL = `
 select market_row.id as market_id, market_row.condition_id, market_row.resolved_outcome,
-       source_row.raw->'clobTokenIds' as token_ids,
-       source_row.raw->>'outcomePrices' as raw_prices, source_row.outcome_prices
+       verified_source.payload->'clobTokenIds' as token_ids,
+       verified_source.payload->>'outcomePrices' as raw_prices, source_row.outcome_prices
 from unnest($1::text[]) as wanted_row(market_id)
 join unified_markets market_row on market_row.id = wanted_row.market_id
 join polymarket_markets source_row on source_row.id = market_row.venue_market_id
+-- Detoast once, not once per extraction and containment test. Keep all proof
+-- checks in this statement: reusing an earlier resolution is not safe.
+cross join lateral (select source_row.raw || '{}'::jsonb as payload offset 0) verified_source
 where market_row.venue = 'polymarket' and market_row.status = 'CLOSED'
   and market_row.metadata->>'version' = 'v1'
   and market_row.resolved_outcome in ('YES','NO') and market_row.resolved_outcome_pct is null
   and source_row.closed and not source_row.accepting_orders and not source_row.archived
   and source_row.condition_id = market_row.condition_id
-  and source_row.raw @> jsonb_build_object(
+  and verified_source.payload @> jsonb_build_object(
     'version','v1','id',source_row.id,'conditionId',market_row.condition_id,
     'closed',true,'acceptingOrders',false,'umaResolutionStatus','resolved')`;
 
