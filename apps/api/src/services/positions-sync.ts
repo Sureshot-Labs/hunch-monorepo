@@ -1016,7 +1016,7 @@ export type PrefetchedPolymarketOwnerBalances = {
 
 type InventoryOptions = Parameters<typeof readFollowedInventoryPages>[0];
 // One pool budget for the entire pass, including overlapping subscriptions and
-// repairs. A page runs three sequential, indexed SELECTs, never parallel RPCs.
+// repairs. A page runs sequential indexed SELECTs, never parallel RPCs.
 const LEDGER_READ_SLOTS = 4;
 
 export function createFollowedPrefetchProgress() {
@@ -1037,6 +1037,7 @@ type FollowedPrefetchProgress = ReturnType<
 export function createFollowedInventoryPass(
   checkpoint?: Pick<InventoryOptions, "redis" | "ttlMs">,
   poolSize = 0,
+  projectionChecks?: import("./wallet-intel-market-scope.js").CatalogProgress,
 ) {
   // A single shared ceiling, not per subscriber. Reserve at least half the
   // scheduled pool for the collector, other reads and draining late work.
@@ -1045,6 +1046,7 @@ export function createFollowedInventoryPass(
     values: new Map<string, bigint>(),
     pending: new Map<string, Promise<void>>(),
     catalog: createFollowedPositionCatalog(),
+    projectionChecks,
     ledgers: new Map<
       string,
       {
@@ -1110,6 +1112,7 @@ export async function followedHoldingLedgers(
         const work = loadPolymarketHoldingLedgers(db, page, {
           boundedTokenLookups: true,
           projectedIds: pass.catalog.projected,
+          projectionChecks: pass.projectionChecks,
           beforeRead: () => checkDeadline(budget.until),
         });
         const shared = { work, budget };

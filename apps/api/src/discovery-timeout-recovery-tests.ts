@@ -67,7 +67,31 @@ test("failed Smart Money batch is split and checkpointed without repeating compl
     assert.ok(checkpoints < 100);
   }
   assert.equal(seen.size, 520);
-  assert.equal(requests[0].length, 500);
+  assert.equal(requests[0].length, 200);
+  assert.equal(progress.phase, "cards");
+});
+test("slow successful Smart Money reads shrink the next range, then recover without losing wallets", async () => {
+  let now = discoveryTestNow;
+  const requests: string[][] = [];
+  const repo = new DiscoveryRepository({} as never);
+  repo.query = async (_sql, params) => {
+    requests.push(params[0] as string[]);
+    now += requests.length === 1 ? 3100 : 250;
+    return [{ positions: [], changes: [] }];
+  };
+  const builder = new DiscoveryBuilder(repo, "0xctf", () => now);
+  const progress = await builder.start("smart-money", discoveryTestScope, null);
+  progress.phase = "positions";
+  progress.positionBatchSize = 500;
+  const ids = Array.from({ length: 500 }, (_, i) => String(i));
+  progress.wallets = ids.map((id) => discoveryTestWallet(id));
+  for (let step = 0; step < 3; step++)
+    await builder.step(progress, discoveryTestScope);
+  assert.deepEqual(
+    requests.map((page) => page.length),
+    [200, 100, 200],
+  );
+  assert.deepEqual(requests.flat(), ids);
   assert.equal(progress.phase, "cards");
 });
 test("non-timeout and single-wallet failures retain position and have a retry path", async () => {

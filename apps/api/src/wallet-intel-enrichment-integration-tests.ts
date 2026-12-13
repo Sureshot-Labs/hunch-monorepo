@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createIntegrationTestPool } from "./test-database-target.js";
 import { buildPolymarketAssetBindings } from "@hunch/db";
-import { polymarketContextFromBinding } from "./services/polymarket-asset-context.js";
+import {
+  polymarketContextFromBinding,
+  loadPolymarketHoldingLedgers,
+} from "./services/polymarket-asset-context.js";
 import {
   positionAssetKey,
   positionStorageContract,
@@ -102,6 +105,60 @@ try {
  insert into unified_token_top_latest select 'other:'||fixture_row,now(),0.39,0.41,0.4 from generate_series(1,144000) fixture_row;
  analyze unified_markets; analyze unified_tokens; analyze unified_market_tokens; analyze polymarket_asset_bindings; analyze positions; analyze unified_token_top_latest;`);
   const diagnostics: { requested: number }[] = [];
+  {
+    const receipts = new Set<string>();
+    let hits = 0;
+    const projectionChecks = {
+      async checked(keys: string[]) {
+        return keys.map((k) => {
+          const hit = receipts.has(k);
+          if (hit) hits++;
+          return hit;
+        });
+      },
+      async remember(keys: string[]) {
+        keys.forEach((k) => receipts.add(k));
+      },
+    };
+    const page = ids.slice(-1000);
+    const truth = () =>
+      loadPolymarketHoldingLedgers(client, page, { boundedTokenLookups: true });
+    const projectedIds = new Set<string>();
+    const load = () =>
+      loadPolymarketHoldingLedgers(client, page, {
+        boundedTokenLookups: true,
+        projectionChecks,
+        projectedIds,
+      });
+    const baseline = await truth();
+    assert.deepEqual(await load(), baseline);
+    assert.ok(receipts.size > 1);
+    const projected = new Set(projectedIds);
+    projectedIds.clear();
+    assert.deepEqual(await load(), baseline);
+    assert.equal(hits, receipts.size);
+    assert.deepEqual(projectedIds, projected);
+    await client.query("savepoint projection_probe");
+    await client.query(
+      "update unified_markets set metadata='{}' where id='polymarket:fixture-27901'",
+    );
+    await client.query(
+      "delete from polymarket_asset_bindings where market_id='polymarket:fixture-27902' and protocol_version='v2'",
+    );
+    hits = 0;
+    const count = receipts.size;
+    assert.deepEqual(await load(), await truth());
+    assert.equal(
+      hits,
+      count - 2,
+      "only changed projection or binding needs verification",
+    );
+    await client.query("rollback to savepoint projection_probe");
+    projectionChecks.checked = async () => {
+      throw Error("offline");
+    };
+    assert.deepEqual(await load(), baseline);
+  }
   assert.deepEqual(await loadWalletIntelPolymarketLedgers(client, []), []);
   const ledgers = await loadWalletIntelPolymarketLedgers(client, ids, (d) =>
     diagnostics.push(d),
@@ -329,6 +386,13 @@ try {
     },
   } as unknown as Pick<Pool, "query">;
   await loadWalletIntelPolymarketLedgers(capture, ids.slice(-1000));
+  await loadPolymarketHoldingLedgers(capture, ids.slice(-1000), {
+    boundedTokenLookups: true,
+    projectionChecks: {
+      checked: async () => [],
+      remember: async () => {},
+    },
+  });
   await loadWalletIntelPolymarketMarks(capture, holdings.slice(0, 1000));
   const refs = await loadWalletIntelRefreshRefs(
     capture,

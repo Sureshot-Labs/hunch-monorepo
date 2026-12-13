@@ -91,8 +91,7 @@ export type DiscoveryBuildProgress = {
   smartParticipants?: Record<string, DiscoveryParticipant[]>;
   projectionRefreshedAt: string | null;
   ownerLookups?: { key: string; address: string; chain: string }[];
-  // Optional so existing Redis checkpoints remain readable. The normal batch
-  // stays 500; only a failed input range is bisected and checkpointed.
+  // Optional so existing Redis checkpoints remain readable.
   positionBatchSize?: number;
 };
 export type DiscoveryBuildStep = {
@@ -100,6 +99,11 @@ export type DiscoveryBuildStep = {
   snapshot?: DiscoverySnapshot;
   quickPool?: DiscoveryQuickPool;
 };
+
+// Only the heavy positions read is paged more finely. Never change the
+// selector, owner expansion or the as-of across checkpoints.
+const SMART_POSITION_PAGE = 200;
+const SMART_QUERY_MS = 5000;
 
 function publicResearch(
   rows: RawDiscoveryRow[],
@@ -382,7 +386,10 @@ export class DiscoveryBuilder {
     if (progress.phase === "positions") {
       const batchSize = Math.max(
         1,
-        Math.min(500, progress.positionBatchSize ?? 500),
+        Math.min(
+          SMART_POSITION_PAGE,
+          progress.positionBatchSize ?? SMART_POSITION_PAGE,
+        ),
       );
       const batch = progress.wallets.slice(
         progress.position,
@@ -393,11 +400,11 @@ export class DiscoveryBuilder {
         let input: RawDiscoveryRow | undefined;
         try {
           input = (
-            await this.repo.query(DISCOVERY_SMART_INPUTS_SQL, [
-              batch.map((w) => w.walletId),
-              asOf,
-              scope.venues,
-            ])
+            await this.repo.query(
+              DISCOVERY_SMART_INPUTS_SQL,
+              [batch.map((w) => w.walletId), asOf, scope.venues],
+              SMART_QUERY_MS,
+            )
           )[0];
         } catch (error) {
           console.warn("[discovery] input batch failed", {
@@ -419,6 +426,15 @@ export class DiscoveryBuilder {
           // before retrying. Completed wallets and the original as-of survive.
           return { progress };
         }
+        // Keep headroom on cold reads. Do not immediately double back into
+        // the range that just timed out after a marginally successful retry.
+        const elapsed = this.clock() - started;
+        progress.positionBatchSize =
+          elapsed >= SMART_QUERY_MS / 2
+            ? Math.max(1, Math.floor(batchSize / 2))
+            : elapsed < SMART_QUERY_MS / 4
+              ? Math.min(SMART_POSITION_PAGE, batchSize * 2)
+              : batchSize;
         for (const raw of Array.isArray(input?.positions)
           ? input.positions
           : []) {
@@ -452,8 +468,6 @@ export class DiscoveryBuilder {
             });
         }
       }
-      if (progress.positionBatchSize != null)
-        progress.positionBatchSize = Math.min(500, batchSize * 2);
       progress.position += batch.length;
       if (progress.position < progress.wallets.length) return { progress };
       progress.smart = aggregateSmartMoney(
