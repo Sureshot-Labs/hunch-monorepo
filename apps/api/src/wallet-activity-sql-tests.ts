@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import {
   fetchWalletActivitySummaries,
+  fetchWalletActivitySummaryPageDetails,
+  fetchWalletActivitySignalSummary,
   fetchWalletActivitySummaryStats,
   fetchWalletActivityTopChanges,
 } from "./services/wallet-activity-summary.js";
@@ -39,6 +41,25 @@ assert.ok(
 );
 assert.match(top.sql, /history_events[\s\S]*from wallet_activity_hourly/);
 assert.deepEqual(top.params, full.params);
+const details = await captureActivitySql((client) =>
+  fetchWalletActivitySummaryPageDetails(
+    client,
+    ids,
+    { ...options, windowHours: 720 },
+    5,
+  ),
+);
+const signals = await captureActivitySql((client) =>
+  fetchWalletActivitySignalSummary(client, ids, options),
+);
+assert.match(signals.sql, /enrichment_rank <= \$4/);
+assert.equal(details.sql.match(/events_window_all as \(/g)?.length, 1);
+assert.match(
+  details.sql,
+  /enrichment_rank <= greatest\(\$4::bigint, \$20::bigint\)/,
+);
+assert.equal(details.params[3], 3);
+assert.equal(details.params[19], 5);
 assert.doesNotMatch(stats.sql, /paged_summary|limit \$4/);
 assert.match(stats.sql, /left join baseline b/);
 assert.match(page.sql, /paged_summary as materialized/);

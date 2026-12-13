@@ -398,6 +398,53 @@ try {
     capture,
     holdings.slice(0, 2000),
   );
+  // Simulate out-of-order independent pages over the same fixture connection.
+  let concurrent = 0,
+    peak = 0;
+  const readerPool = {
+    options: { max: 4 },
+    connect: async () => ({
+      query: async (sql: string, params: unknown[]) => {
+        if (!sql.includes("canonical_token.token_id")) return { rows: [] };
+        const first = ++concurrent === 1;
+        peak = Math.max(peak, concurrent);
+        try {
+          if (first)
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          return await client.query(sql, params);
+        } finally {
+          concurrent--;
+        }
+      },
+      release() {},
+    }),
+  } as unknown as Pool;
+  const scheduled = await loadWalletIntelRefreshRefs(
+    client,
+    holdings,
+    readerPool,
+  );
+  assert.equal(peak, 2);
+  let attempts = 0;
+  const unavailable = {
+    options: { max: 4 },
+    connect: async () => {
+      if (++attempts === 2) throw Error("reader connection lost");
+      return readerPool.connect();
+    },
+  } as unknown as Pool;
+  const recovered = await loadWalletIntelRefreshRefs(
+    client,
+    holdings,
+    unavailable,
+  );
+  assert.equal(attempts, 2);
+  assert.equal(concurrent, 0);
+  assert.deepEqual([...recovered], [...scheduled]);
+  assert.deepEqual(
+    [...scheduled],
+    [...(await loadWalletIntelRefreshRefs(client, holdings))],
+  );
   assert.equal(refs.size, 1000);
   for (const row of rows.values()) {
     const entry = refs.get(row.market_id + ":" + row.outcome_side);
@@ -486,6 +533,7 @@ try {
   const snapshotAt = new Date("2026-01-02T00:00:00.000Z");
   let pageWrites = 0,
     failSecond = true;
+  const writtenKeys: string[] = [];
   const writer = {
     query: async (sql: string, params: unknown[]) => {
       if (sql === "BEGIN") return client.query("savepoint intel_pages");
@@ -493,6 +541,13 @@ try {
         return client.query("rollback to savepoint intel_pages");
       if (sql === "COMMIT")
         return client.query("release savepoint intel_pages");
+      if (
+        !failSecond &&
+        sql.includes("insert into wallet_position_snapshots")
+      ) {
+        for (const row of JSON.parse(String(params[0])))
+          writtenKeys.push(row.market_id + ":" + row.outcome_side);
+      }
       if (
         sql.includes("insert into wallet_position_snapshots") &&
         ++pageWrites === 2 &&
@@ -537,6 +592,8 @@ try {
     "snapshot retry reads marks once but checks hidden positions again",
   );
   assert.equal(pageWrites, 3);
+  assert.deepEqual(writtenKeys, [...writtenKeys].sort());
+  assert.equal(new Set(writtenKeys).size, 1200);
   const aggregated = await client.query(
     "select sum(shares)::int as total_shares,sum(jsonb_array_length(metadata->'assets'))::int as assets_count from pg_temp.wallet_position_snapshots where metadata->>'source'='followed_wallet' and snapshot_at=$1",
     [snapshotAt],

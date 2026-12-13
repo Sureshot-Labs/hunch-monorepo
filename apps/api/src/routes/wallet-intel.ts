@@ -6428,9 +6428,10 @@ async function loadWalletActivitySummaryPageContext(inputs: {
     null,
   );
   const historyDays = inputs.summaryOptions.signalConfig?.retentionDaysActivity;
-  // Longer windows or unlimited history retain separate statement budgets.
+  // Share the ranked input for bounded windows; retain separate statement
+  // budgets for unbounded history and windows beyond the normal 30 days.
   const activityMaps =
-    inputs.windowHours <= 24 &&
+    inputs.windowHours <= 720 &&
     historyDays != null &&
     historyDays > 0 &&
     historyDays <= 30

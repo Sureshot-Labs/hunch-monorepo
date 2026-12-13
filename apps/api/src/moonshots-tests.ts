@@ -534,6 +534,24 @@ const idea: Idea = { card, facts, score: 1, digest: ideaDigest(card, facts) };
 {
   assert.match(MOON_FLOW_SQL, /snapshotSource/);
   assert.match(MOON_FLOW_SQL, /d.created_at<=statement_timestamp\(\)/);
+  const { DiscoveryRepository } = await import("./repos/discovery.js");
+  const statements: string[] = [];
+  const repository = new DiscoveryRepository({
+    connect: async () => ({
+      query: async (sql: string) => {
+        statements.push(sql);
+        return { rows: [] };
+      },
+      release() {},
+    }),
+  } as never);
+  assert.deepEqual(await readMoonFlow(repository), { rows: [], failed: false });
+  assert.equal(statements.at(-3), "SET LOCAL enable_indexscan = off");
+  assert.equal(statements.at(-2), MOON_FLOW_SQL);
+  assert.equal(statements.at(-1), "ROLLBACK");
+  statements.length = 0;
+  await repository.query("select 1", []);
+  assert.ok(!statements.some((sql) => sql.includes("enable_indexscan")));
   const unavailable = await readMoonFlow({
     query: async () => {
       throw new Error("timeout");

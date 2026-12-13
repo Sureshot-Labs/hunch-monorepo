@@ -3348,6 +3348,7 @@ async function loadPolymarketWalletIntelTokenIndex(
     observe: (diagnostic) =>
       console.log("[wallets:intel:refresh] enrichment batch", diagnostic),
   });
+  const proofStartedAt = Date.now();
   const payouts = inputs.verifyClosedV1
     ? await loadWalletIntelV1Payouts(
         client,
@@ -3359,6 +3360,7 @@ async function loadPolymarketWalletIntelTokenIndex(
   if (payouts.size)
     console.log("[wallets:intel:refresh] closed V1 verification", {
       assets: payouts.size,
+      durationMs: Date.now() - proofStartedAt,
       confirmed: [...payouts.values()].filter((price) => price != null).length,
     });
   const result = new Map<string, TokenIndexEntry>();
@@ -3442,7 +3444,15 @@ async function snapshotWalletTokenBalances(
     group.push(candidate);
     grouped.set(key, group);
   }
-  for (const groups of chunkArray([...grouped.values()], SNAPSHOT_PAGE_SIZE)) {
+  // Keep adjacent wallet/venue/market keys on the same bounded write pages
+  // for index locality, without reordering contributions within a holding.
+  const holdingGroups =
+    grouped.size > SNAPSHOT_PAGE_SIZE
+      ? [...grouped.entries()]
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([, rows]) => rows)
+      : [...grouped.values()];
+  for (const groups of chunkArray(holdingGroups, SNAPSHOT_PAGE_SIZE)) {
     const chunk = groups.flat();
     if (chunk.length === 0) continue;
     const payload = chunk.map((row) => ({
@@ -4168,7 +4178,11 @@ export async function collectAutoTrackedWalletSnapshotRows(
       (["polymarket", "limitless", "kalshi"] as Venue[]).map(async (venue) => {
         prePriceTokenIndexByVenue[venue] =
           venue === "polymarket"
-            ? await loadWalletIntelRefreshRefs(client, polymarketBalances)
+            ? await loadWalletIntelRefreshRefs(
+                client,
+                polymarketBalances,
+                inputs.scheduledReader,
+              )
             : await loadTokenIndexEntriesForVenue(client, {
                 venue,
                 tokenIds: tokenIdsForIndexByVenue[venue],

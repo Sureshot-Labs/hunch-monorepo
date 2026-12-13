@@ -243,24 +243,39 @@ export class DiscoveryRepository {
     sql: string,
     params: unknown[],
     timeout = 5000,
+    source?: "moon_flow",
   ): Promise<RawDiscoveryRow[]> {
     const started = Date.now();
     try {
       return await discoveryReadOnly(
         this.pool,
-        async (client) => (await client.query(sql, params)).rows,
+        async (client) => {
+          // On PG16 the 24h flow aggregate was estimated at one row, walking
+          // the wallet index in wallet order for ~25k events. Prefer grouped
+          // heap reads only for this single statement; ROLLBACK resets it.
+          if (source === "moon_flow")
+            await client.query("SET LOCAL enable_indexscan = off");
+          return (await client.query(sql, params)).rows;
+        },
         timeout,
       );
     } catch (error) {
       console.warn("[discovery] SQL read failed", {
         stage:
-          sql === DISCOVERY_SMART_INPUTS_SQL
+          source ??
+          (sql === DISCOVERY_SMART_INPUTS_SQL
             ? "smart_inputs"
-            : sql === DISCOVERY_MARKET_QUOTES_SQL
-              ? "market_quotes"
-              : sql === DISCOVERY_MARKET_CARDS_SQL
-                ? "market_cards"
-                : "source",
+            : sql === DISCOVERY_OWNER_METADATA_SQL
+              ? "owner_metadata"
+              : sql === DISCOVERY_WALLET_PAGE_SQL
+                ? "wallet_page"
+                : sql === DISCOVERY_QUICK_POOL_SQL
+                  ? "quick_pool"
+                  : sql === DISCOVERY_MARKET_QUOTES_SQL
+                    ? "market_quotes"
+                    : sql === DISCOVERY_MARKET_CARDS_SQL
+                      ? "market_cards"
+                      : "source"),
         batch: Array.isArray(params[0]) ? params[0].length : undefined,
         elapsedMs: Date.now() - started,
         code:

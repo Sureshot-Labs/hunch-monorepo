@@ -45,7 +45,7 @@ try {
     a: Parameters<typeof compareWalletActivitySummaryStats>[0],
     b: Parameters<typeof compareWalletActivitySummaryStats>[1],
   ) => compareWalletActivitySummaryStats(a, b, "last_activity");
-  for (const windowHours of [1, 24, 168]) {
+  for (const windowHours of [1, 24, 168, 720]) {
     const options = { windowHours, topChanges: 3 };
     for (const [minActivityUsd, minActivityShares] of [
       [0, 0],
@@ -83,14 +83,17 @@ try {
     }
   }
   for (const retentionDaysActivity of [0, 7, 30]) {
-    for (const [topChanges, signalTop] of [
-      [1, 5],
-      [3, 5],
-      [10, 10],
-    ]) {
+    for (const [windowHours, topChanges, signalTop] of [
+      [24, 1, 5],
+      [24, 3, 5],
+      [24, 10, 10],
+      [720, 1, 5],
+      [720, 5, 1],
+      [720, 3, 3],
+    ] as const) {
       const options = {
-        windowHours: 24,
-        topChanges: topChanges!,
+        windowHours,
+        topChanges,
         signalConfig: { retentionDaysActivity },
       };
       for (const ids of [
@@ -102,7 +105,7 @@ try {
           fixtureClient(),
           ids,
           options,
-          signalTop!,
+          signalTop,
         );
         assert.deepEqual(
           actual.pageTopChangesMap,
@@ -112,7 +115,7 @@ try {
           actual.pageSignalSummaryMap,
           await fetchWalletActivitySignalSummary(fixtureClient(), ids, {
             ...options,
-            topChanges: signalTop!,
+            topChanges: signalTop,
           }),
         );
         checks++;
@@ -143,7 +146,7 @@ try {
         }),
       );
       const oldSql = statement.sql.replace(
-        /    -- These checks[\s\S]*?\n      and \(ew\.last_price is null or ew\.last_price <= \$5::numeric\)\n/,
+        / {4}-- These checks[\s\S]*?\n {6}and \(ew\.last_price is null or ew\.last_price <= \$5::numeric\)\n/,
         "",
       );
       assert.notEqual(statement.sql, oldSql);
@@ -251,36 +254,54 @@ try {
   // The legacy ORDER BY has no market-id tiebreaker. Preserve every row at
   // the boundary as eligible, rather than inventing a new tie selection rule.
   for (const topChanges of [2, 3]) {
-    const options = { windowHours: 24, topChanges };
-    const allLegacy = await fetchWalletActivitySummaries(
-      fixtureClient(true),
-      activityFixtureWalletIds,
-      { ...options, topChanges: 100 },
-    );
-    const actual = await fetchWalletActivityTopChanges(
-      fixtureClient(true),
-      activityFixtureWalletIds,
-      options,
-    );
-    for (const [walletId, changes] of actual) {
-      const referenceSummary = allLegacy.get(walletId);
-      assert.ok(referenceSummary);
-      const reference = referenceSummary.topChanges;
-      assert.equal(changes.length, Math.min(topChanges, reference.length));
-      changes.forEach((change) =>
-        assert.deepEqual(
-          change,
-          reference.find((row) => row.marketId === change.marketId),
-        ),
+    for (const windowHours of [24, 720]) {
+      const options = { windowHours, topChanges };
+      const allLegacy = await fetchWalletActivitySummaries(
+        fixtureClient(true),
+        activityFixtureWalletIds,
+        { ...options, topChanges: 100 },
+      );
+      const actual = await fetchWalletActivityTopChanges(
+        fixtureClient(true),
+        activityFixtureWalletIds,
+        options,
+      );
+      const combined = await fetchWalletActivitySummaryPageDetails(
+        fixtureClient(true),
+        activityFixtureWalletIds,
+        options,
+        5,
       );
       assert.deepEqual(
-        changes.map((row) => [row.stakeUsd, row.occurredAt]),
-        reference
-          .slice(0, topChanges)
-          .map((row) => [row.stakeUsd, row.occurredAt]),
+        combined.pageSignalSummaryMap,
+        await fetchWalletActivitySignalSummary(
+          fixtureClient(true),
+          activityFixtureWalletIds,
+          { ...options, topChanges: 5 },
+        ),
       );
+      for (const result of [actual, combined.pageTopChangesMap]) {
+        for (const [walletId, changes] of result) {
+          const referenceSummary = allLegacy.get(walletId);
+          assert.ok(referenceSummary);
+          const reference = referenceSummary.topChanges;
+          assert.equal(changes.length, Math.min(topChanges, reference.length));
+          changes.forEach((change) =>
+            assert.deepEqual(
+              change,
+              reference.find((row) => row.marketId === change.marketId),
+            ),
+          );
+          assert.deepEqual(
+            changes.map((row) => [row.stakeUsd, row.occurredAt]),
+            reference
+              .slice(0, topChanges)
+              .map((row) => [row.stakeUsd, row.occurredAt]),
+          );
+        }
+        checks++;
+      }
     }
-    checks++;
   }
   console.log(
     `wallet activity PostgreSQL equivalence: ${checks} cases passed (query-only fixtures)`,

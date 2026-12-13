@@ -790,7 +790,7 @@ export async function fetchActiveWalletActivityIds(
   return rows.map((row) => row.wallet_id);
 }
 
-function buildWalletActivityHistoryInputsSql(materialized = false): string {
+function buildWalletActivityHistoryInputsSql(): string {
   return `
   with wallet_set as (
     select unnest($1::uuid[]) as wallet_id
@@ -798,7 +798,7 @@ function buildWalletActivityHistoryInputsSql(materialized = false): string {
   window_start as (
     select now() - ($2::text || ' hours')::interval as ts
   ),
-  history as ${materialized ? "materialized " : ""}(
+  history as (
     with history_events as (
       select
         wah.wallet_id,
@@ -825,11 +825,10 @@ function buildWalletActivityHistoryInputsSql(materialized = false): string {
 }
 
 function buildWalletActivityBaseSql(
-  topChangesOnly = false,
-  useSharedHistory = false,
+  rankLimit?: "$4" | "greatest($4::bigint, $20::bigint)",
 ): string {
   return `
-  ${useSharedHistory ? "with" : buildWalletActivityHistoryInputsSql()}
+  ${buildWalletActivityHistoryInputsSql()}
   profiles as (
     select
       wp.wallet_id,
@@ -851,7 +850,7 @@ function buildWalletActivityBaseSql(
     join wallet_set ws on ws.wallet_id = wb.wallet_id
     where wb.window_days = $3::int
   ),
-  ${topChangesOnly ? "events_window_all" : "events_window"} as (
+  ${rankLimit ? "events_window_all" : "events_window"} as (
     select
       wah.wallet_id,
       wah.venue,
@@ -876,7 +875,7 @@ function buildWalletActivityBaseSql(
     group by wah.wallet_id, wah.venue, wah.market_id, wah.outcome_side
   ),
   ${
-    topChangesOnly
+    rankLimit
       ? `-- Keep every boundary tie eligible for the existing final row_number;
   -- metadata and classification do not participate in the top-change order.
   ranked_window as (
@@ -887,7 +886,7 @@ function buildWalletActivityBaseSql(
     from events_window_all ew
   ),
   events_window as materialized (
-    select * from ranked_window where enrichment_rank <= $4
+    select * from ranked_window where enrichment_rank <= ${rankLimit}
   ),`
       : ""
   }
@@ -1342,23 +1341,8 @@ const FETCH_WALLET_ACTIVITY_SUMMARY_STATS_PAGE_SQL =
 const FETCH_ACTIVE_WALLET_ACTIVITY_SUMMARY_PAGE_SQL =
   buildWalletActivitySummaryStatsSql("active");
 
-function buildWalletActivityTopChangesSql(useSharedHistory = false): string {
+function signalSummarySelect(topLimit: "$4" | "$20"): string {
   return `
-${buildWalletActivityBaseSql(true, useSharedHistory)}
-${FETCH_WALLET_ACTIVITY_RANKED_CLASSIFIED_SQL}
-${FETCH_WALLET_ACTIVITY_TOP_CHANGES_CTE_SQL}
-  select
-    tc.wallet_id,
-    tc.top_changes
-  from top_changes tc
-`;
-}
-
-function buildWalletActivitySignalSummarySql(useSharedHistory = false): string {
-  const topLimit = useSharedHistory ? "$20" : "$4";
-  return `
-${buildWalletActivityBaseSql(false, useSharedHistory)}
-${FETCH_WALLET_ACTIVITY_RANKED_CLASSIFIED_SQL}
   select
     cc.wallet_id,
     count(*) filter (
@@ -1398,14 +1382,24 @@ ${FETCH_WALLET_ACTIVITY_RANKED_CLASSIFIED_SQL}
 `;
 }
 
-const FETCH_WALLET_ACTIVITY_SUMMARY_TOP_CHANGES_SQL =
-  buildWalletActivityTopChangesSql();
-const FETCH_WALLET_ACTIVITY_SIGNAL_SUMMARY_SQL =
-  buildWalletActivitySignalSummarySql();
+const FETCH_WALLET_ACTIVITY_SUMMARY_TOP_CHANGES_SQL = `
+  ${buildWalletActivityBaseSql("$4")}
+  ${FETCH_WALLET_ACTIVITY_RANKED_CLASSIFIED_SQL}
+  ${FETCH_WALLET_ACTIVITY_TOP_CHANGES_CTE_SQL}
+  select tc.wallet_id, tc.top_changes from top_changes tc
+`;
+const FETCH_WALLET_ACTIVITY_SIGNAL_SUMMARY_SQL = `
+  ${buildWalletActivityBaseSql("$4")}
+  ${FETCH_WALLET_ACTIVITY_RANKED_CLASSIFIED_SQL}
+  ${signalSummarySelect("$4")}
+`;
+// Both consumers rank by the same activity, but have independent cutoffs.
+// Enrich the union of their prefixes once, then apply each original filter.
 const FETCH_WALLET_ACTIVITY_SUMMARY_PAGE_DETAILS_SQL = `
-  ${buildWalletActivityHistoryInputsSql(true)}
-  page_top_changes as (${buildWalletActivityTopChangesSql(true)}),
-  page_signal_summary as (${buildWalletActivitySignalSummarySql(true)})
+  ${buildWalletActivityBaseSql("greatest($4::bigint, $20::bigint)")}
+  ${FETCH_WALLET_ACTIVITY_RANKED_CLASSIFIED_SQL}
+  ${FETCH_WALLET_ACTIVITY_TOP_CHANGES_CTE_SQL},
+  page_signal_summary as (${signalSummarySelect("$20")})
   select coalesce(tc.wallet_id, ss.wallet_id) as wallet_id,
     tc.wallet_id is not null as has_top_changes,
     ss.wallet_id is not null as has_signal_summary,
@@ -1416,7 +1410,7 @@ const FETCH_WALLET_ACTIVITY_SUMMARY_PAGE_DETAILS_SQL = `
     ss.has_late_entry,
     ss.has_very_late_entry,
     ss.has_unusual_behavior
-  from page_top_changes tc
+  from top_changes tc
   full join page_signal_summary ss on ss.wallet_id = tc.wallet_id
 `;
 

@@ -1,4 +1,5 @@
-import type { Pool, PoolClient } from "@hunch/infra";
+import { tx, type Pool, type PoolClient } from "@hunch/infra";
+import { boundedPages } from "../lib/pg-bounded-pages.js";
 import {
   buildObservedCanonicalMarketTop,
   type PolymarketAssetContext,
@@ -3714,6 +3715,7 @@ export async function fetchFeedMarkets(
     transactionClient?: PoolClient;
     statementTimeoutMs?: number;
     compactResponseMetadata?: boolean;
+    representativeAsOf?: string;
   },
 ): Promise<FeedMarketRow[]> {
   if (eventIds.length === 0) return [];
@@ -4224,6 +4226,12 @@ export async function fetchFeedMarkets(
   withParts.push(`market_base as materialized (${marketBaseSql})`);
   withParts.push(...bookSnapshot.ctes);
   const withClause = `with ${withParts.join(",\n")}`;
+  // An imported MVCC snapshot does not inherit the exporter's now(). Keep
+  // microseconds by passing the server timestamp as text, not a JS Date.
+  const metricAsOf =
+    representativeVolume && options?.representativeAsOf
+      ? `${add(options.representativeAsOf)}::timestamptz`
+      : "now()";
   const marketSql = `
     ${withClause}
     select
@@ -4299,7 +4307,7 @@ export async function fetchFeedMarkets(
       representativeVolume
         ? `left join lateral (
       select metric.volume_24h from unified_market_trade_24h metric
-      where metric.market_id=m.id and metric.updated_at between now()-interval '1 hour' and now()
+      where metric.market_id=m.id and metric.updated_at between ${metricAsOf}-interval '1 hour' and ${metricAsOf}
       and metric.volume_24h>0 offset 0
     ) representative_trade on true`
         : ""
@@ -4320,6 +4328,10 @@ export async function fetchFeedMarkets(
     },
   );
 }
+
+// At most one spare reader per API pool, only for the two standard trending
+// batches. Under pressure keep the serial path and never queue a second lease.
+const hydratingWithPeer = new WeakSet<Pool>();
 
 /** Bound event fanout, not returned data. One snapshot/as-of and one overall
  * SQL budget retain the original rows, order, per-event cap and freshness.
@@ -4361,28 +4373,65 @@ export async function fetchFeedMarketsBatched(
   const deadline = performance.now() + feedFilterStatementTimeoutMs();
   try {
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-    const rows: FeedMarketRow[] = [];
-    for (let start = 0; start < eventIds.length; start += batchSize) {
+    const readPage = async (
+      reader: PoolClient,
+      index: number,
+      representativeAsOf?: string,
+    ) => {
       const remaining = Math.floor(deadline - performance.now());
       if (remaining <= 0)
         throw Object.assign(new Error("Feed hydration budget exhausted"), {
           code: "57014",
         });
-      rows.push(
-        ...(await fetchFeedMarkets(
-          pool,
-          inputs,
-          eventIds.slice(start, start + batchSize),
-          {
-            ...options,
-            transactionClient: client,
-            statementTimeoutMs: remaining,
-          },
-        )),
+      const start = index * batchSize;
+      return fetchFeedMarkets(
+        pool,
+        inputs,
+        eventIds.slice(start, start + batchSize),
+        {
+          ...options,
+          transactionClient: reader,
+          representativeAsOf,
+          statementTimeoutMs: remaining,
+        },
       );
+    };
+    const pages = Math.ceil(eventIds.length / batchSize);
+    let rows: FeedMarketRow[][];
+    if (
+      batchSize === 50 &&
+      pages === 2 &&
+      pool.idleCount >= 2 &&
+      pool.waitingCount === 0 &&
+      !hydratingWithPeer.has(pool)
+    ) {
+      hydratingWithPeer.add(pool);
+      try {
+        rows = await tx(pool, async (peer) => {
+          await peer.query(
+            "set transaction isolation level repeatable read, read only",
+          );
+          const { snapshot_id: snapshot, metric_as_of: asOf } = (
+            await client.query(
+              "select pg_export_snapshot() as snapshot_id, now()::text as metric_as_of",
+            )
+          ).rows[0];
+          if (!/^[0-9a-f]{8}-[0-9a-f]{8}-[0-9]+$/i.test(snapshot) || !asOf)
+            throw Error("Invalid feed snapshot");
+          await peer.query(`set transaction snapshot '${snapshot}'`);
+          // Wait for both readers even on error before rolling back their snapshot.
+          return boundedPages(pages, 2, (index) =>
+            readPage(index === 0 ? client : peer, index, asOf),
+          );
+        });
+      } finally {
+        hydratingWithPeer.delete(pool);
+      }
+    } else {
+      rows = await boundedPages(pages, 1, (index) => readPage(client, index));
     }
     await client.query("COMMIT");
-    return rows;
+    return rows.flat();
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {});
     throw error;

@@ -168,6 +168,25 @@ export const WALLET_INTEL_REFRESH_REFS_SQL = `
 export async function loadWalletIntelRefreshRefs(
   db: Db,
   holdings: readonly Holding[],
+  scheduledReader?: Pool,
+) {
+  if (!scheduledReader) return readRefreshRefs(db, holdings);
+  try {
+    return await readRefreshRefs(db, holdings, scheduledReader);
+  } catch {
+    // readIntelPages has drained all in-flight work. An unavailable auxiliary
+    // connection must not turn a best-effort price request into a lost cycle.
+    console.warn(
+      "[wallets:intel:refresh] retrying price refs on primary reader",
+    );
+    return readRefreshRefs(db, holdings);
+  }
+}
+
+async function readRefreshRefs(
+  db: Db,
+  holdings: readonly Holding[],
+  scheduledReader?: Pool,
 ) {
   const wanted = new Map<
     string,
@@ -202,37 +221,49 @@ export async function loadWalletIntelRefreshRefs(
     wanted.set(key, group);
   }
   const groups = [...wanted.values()];
-  for (let i = 0; i < groups.length; i += WALLET_INTEL_ENRICHMENT_BATCH) {
-    const page = groups.slice(i, i + WALLET_INTEL_ENRICHMENT_BATCH);
-    const classified = new Set<string>();
-    try {
-      const { rows } = await db.query<{
-        market_id: string;
-        outcome_side: "YES" | "NO";
-        token_id: string | null;
-        status: string;
-      }>(WALLET_INTEL_REFRESH_REFS_SQL, [
-        page.map((g) => g.marketId),
-        page.map((g) => g.side),
-      ]);
-      for (const row of rows) {
-        const key = row.market_id + ":" + row.outcome_side;
-        // A known inactive side is not a projection miss. Do not send it
-        // through the legacy fallback and back into the urgent refresh lane.
-        if (row.status !== "ACTIVE" || row.token_id) classified.add(key);
-        if (row.status === "ACTIVE" && row.token_id)
-          refs.set(key, {
-            marketId: row.market_id,
-            side: row.outcome_side,
-            venue: "polymarket",
-            tokenId: row.token_id,
-            price: null,
-          });
+  // Scheduled collection already has bounded independent readers. Preserve
+  // input order when reducing pages so the urgent queue stays deterministic.
+  const pages = await readIntelPages(
+    Math.ceil(groups.length / WALLET_INTEL_ENRICHMENT_BATCH),
+    db,
+    scheduledReader,
+    async (reader, index) => {
+      const start = index * WALLET_INTEL_ENRICHMENT_BATCH;
+      const page = groups.slice(start, start + WALLET_INTEL_ENRICHMENT_BATCH);
+      try {
+        const { rows } = await reader.query<{
+          market_id: string;
+          outcome_side: "YES" | "NO";
+          token_id: string | null;
+          status: string;
+        }>(WALLET_INTEL_REFRESH_REFS_SQL, [
+          page.map((g) => g.marketId),
+          page.map((g) => g.side),
+        ]);
+        return { page, rows };
+      } catch {
+        console.warn(
+          "[wallets:intel:refresh] canonical price lookup failed; falling back to marks",
+        );
+        return { page, rows: [] };
       }
-    } catch {
-      console.warn(
-        "[wallets:intel:refresh] canonical price lookup failed; falling back to marks",
-      );
+    },
+  );
+  for (const { page, rows } of pages) {
+    const classified = new Set<string>();
+    for (const row of rows) {
+      const key = row.market_id + ":" + row.outcome_side;
+      // A known inactive side is not a projection miss. Do not send it
+      // through the legacy fallback and back into the urgent refresh lane.
+      if (row.status !== "ACTIVE" || row.token_id) classified.add(key);
+      if (row.status === "ACTIVE" && row.token_id)
+        refs.set(key, {
+          marketId: row.market_id,
+          side: row.outcome_side,
+          venue: "polymarket",
+          tokenId: row.token_id,
+          price: null,
+        });
     }
     for (const group of page)
       if (!classified.has(group.marketId + ":" + group.side))
@@ -242,6 +273,7 @@ export async function loadWalletIntelRefreshRefs(
   if (legacy.length) {
     const rows = await loadWalletIntelPolymarketMarks(db, legacy, {
       isolateBatchErrors: true,
+      scheduledReader,
     });
     for (const row of rows.values()) {
       if (row.status !== "ACTIVE") continue;

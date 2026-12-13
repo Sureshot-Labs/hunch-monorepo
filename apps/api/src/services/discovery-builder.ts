@@ -102,7 +102,9 @@ export type DiscoveryBuildStep = {
 
 // Only the heavy positions read is paged more finely. Never change the
 // selector, owner expansion or the as-of across checkpoints.
-const SMART_POSITION_PAGE = 200;
+// Cold snapshot validation still hit the 5s deadline at 200 owners. Keep
+// the same cursor and retry smaller reads without rebounding into that range.
+const SMART_POSITION_PAGE = 100;
 const SMART_QUERY_MS = 5000;
 
 function publicResearch(

@@ -3,7 +3,7 @@ import type { DiscoveryRepository } from "../repos/discovery.js";
 import { publicSourcesSql } from "../repos/trader-collections.js";
 import { IDEAS_MS, MOON_MIN_HORIZON_DAYS } from "./moonshots-domain.js";
 
-// One pass over the last day's BRIN ranges. Do not pre-filter by delta price:
+// One pass over the last day's changes. Do not pre-filter by delta price:
 // a later reduction at another price must cancel the earlier increase.
 // The creation clock matters for replay: a 12:00 snapshot can arrive at 12:40.
 export function moonFlowCtes(at: "$1::timestamptz" | "statement_timestamp()") {
@@ -50,7 +50,12 @@ FROM flow_candidates f GROUP BY f.event_id ORDER BY max(f.increases) DESC,f.even
 
 export async function readMoonFlow(repo: Pick<DiscoveryRepository, "query">) {
   try {
-    const families = await repo.query(MOON_FLOW_SQL, []);
+    const families = await repo.query(
+      MOON_FLOW_SQL,
+      [],
+      undefined,
+      "moon_flow",
+    );
     const rows: Record<string, unknown>[] = families.flatMap(
       (f) => f.siblings as Record<string, unknown>[],
     );
