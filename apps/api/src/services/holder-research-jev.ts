@@ -240,6 +240,7 @@ export function selectHolderResearchJevShortlist(input: {
 
 export type HolderJevMiss = {
   key: string;
+  priorCheckedAt: string | null;
   ask: number;
   sharpUsd: number;
   sharpHolders: number;
@@ -267,7 +268,15 @@ export function rejectedHolderJevSides(
     const ask = c.market.livePriceCheck.sideBuyPrices[c.side];
     if (ask == null) return [];
     const { sharpUsd, sharpHolders } = c.market.sides[c.side];
-    return [{ key: c.key, ask, sharpUsd, sharpHolders }];
+    return [
+      {
+        key: c.key,
+        priorCheckedAt: c.priorCheck?.checkedAt ?? null,
+        ask,
+        sharpUsd,
+        sharpHolders,
+      },
+    ];
   });
 }
 
@@ -303,7 +312,9 @@ function preferUnreviewedSides(
       !miss ||
       !c.side ||
       c.researchOnly ||
-      c.priorCheck ||
+      // An expired cache entry is history, not a new decision every hour.
+      // Any changed or newly loaded baseline gets a fresh ballot first.
+      miss.priorCheckedAt !== (c.priorCheck?.checkedAt ?? null) ||
       c.hasMaterialActivitySincePublication ||
       holderDiscoveryPriority(c) ||
       c.meaningfulDeltaReasons.length

@@ -2515,6 +2515,18 @@ export function orderHolderResearchTriageLookahead<T>(
   ];
 }
 
+export function mayRotateHolderJevSide(
+  reason: HolderResearchDecisionCacheEvaluation["reason"] | undefined,
+  hasNewBackground: boolean,
+) {
+  // Publication deltas and cache deltas use different baselines.
+  return (
+    !hasNewBackground &&
+    reason !== "meaningful_delta" &&
+    reason !== "new_external_context"
+  );
+}
+
 export function orderHolderBackgroundChecks(
   ordinary: HolderResearchCandidate[],
   reserves: HolderResearchCandidate[],
@@ -3111,6 +3123,7 @@ export async function runHolderResearch(
     }
 
     const cacheEligibleCandidates: HolderResearchCandidate[] = [];
+    const newBackgroundKeys = new Set<string>();
     for (const candidate of screened) {
       if (
         policy.sideChangeRequiresEvidence &&
@@ -3155,6 +3168,7 @@ export async function runHolderResearch(
             policy.externalSearchWindowHours,
           );
           if (updated) {
+            newBackgroundKeys.add(candidate.key);
             backgroundByKey.set(candidate.key, updated);
             const report = backgroundContext.selectedByKey.find(
               (entry) => entry.key === candidate.key,
@@ -3216,7 +3230,12 @@ export async function runHolderResearch(
       cacheEligibleCandidates.filter((c) => ordinaryKeys.has(c.key)),
       cacheEligibleCandidates.filter((c) => !ordinaryKeys.has(c.key)),
       policy,
-      options.previousJevMisses,
+      options.previousJevMisses?.filter((miss) =>
+        mayRotateHolderJevSide(
+          rechecks.get(miss.key)?.reason,
+          newBackgroundKeys.has(miss.key),
+        ),
+      ),
     );
     let extraCandidates: HolderResearchCandidate[] = [];
     if (!jevPreTriage.skippedReason && env.openRouterKey) {

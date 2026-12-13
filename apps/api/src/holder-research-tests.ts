@@ -52,6 +52,7 @@ import {
   classifyHolderResearchPreTriagePriceIssue,
   applyHolderResearchScreeningQuotes,
   orderHolderBackgroundChecks,
+  mayRotateHolderJevSide,
   extractCitations,
   extractMarkdownCitations,
   extractExternalResearchFoundSources,
@@ -497,6 +498,34 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         ],
       );
       assert.equal(prior.length, 1);
+      assert.equal(mayRotateHolderJevSide("meaningful_delta", false), false);
+      assert.equal(mayRotateHolderJevSide("cooldown_expired", true), false);
+      assert.equal(mayRotateHolderJevSide("cooldown_expired", false), true);
+      assert.equal(mayRotateHolderJevSide("force_recheck", false), true);
+      const oldCheck = {
+        checkedAt: "2026-12-11T12:30:25Z",
+        status: "SKIP" as const,
+        editorialDuplicate: false,
+        snapshot: buildHolderResearchDecisionSnapshot(a, p),
+      };
+      const historical = { ...a, priorCheck: oldCheck };
+      const known = [{ ...prior[0], priorCheckedAt: oldCheck.checkedAt }];
+      assert.deepEqual(
+        planHolderResearchBallot([], [historical, b], p, known).shortlist,
+        [b],
+      );
+      assert.deepEqual(
+        planHolderResearchBallot([], [historical, b], p, prior).shortlist,
+        [historical],
+      );
+      const changed = {
+        ...a,
+        priorCheck: { ...oldCheck, checkedAt: "2026-12-12T13:30:25Z" },
+      };
+      assert.deepEqual(
+        planHolderResearchBallot([], [changed, b], p, known).shortlist,
+        [changed],
+      );
       assert.deepEqual(
         planHolderResearchBallot([], [a, b], p, prior).shortlist,
         [b],
