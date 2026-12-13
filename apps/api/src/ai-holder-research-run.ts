@@ -139,8 +139,9 @@ import {
   type HolderResearchSelectionDiagnostics,
 } from "./services/holder-research.js";
 import {
-  availableHolderResearchJevSlots,
-  capHolderResearchJevEvents,
+  planHolderResearchBallot,
+  rejectedHolderJevSides,
+  type HolderJevMiss,
   chooseHolderResearchJevCandidates,
   HOLDER_RESEARCH_JEV_MODEL,
   selectHolderResearchJevShortlist,
@@ -240,6 +241,7 @@ export type HolderResearchRunOptions = {
   backgroundRedis?: ReturnType<typeof createRedisClient> | null;
   jevBudgetAvailable?: boolean;
   jevMaxCalls?: number;
+  previousJevMisses?: HolderJevMiss[];
   backgroundBudgetAvailable?: boolean;
   onJevCost?: (costUsd: number) => void;
   onExternalSearchCost?: (costUsd: number) => void;
@@ -506,6 +508,13 @@ type HolderResearchRunReport = {
     lateSupportSides?: number;
     newSides?: number;
     earlyExclusions?: Array<{ key: string; reasons: string[] }>;
+    screening: {
+      ordinaryBeforeCache: number;
+      ordinaryAfterCache: number;
+      jevSlots: number;
+      recoveredOnPrice: string[];
+      triageKeys: string[];
+    };
     loaded: number;
     directional: number;
     ordinaryEligible: number;
@@ -530,6 +539,7 @@ type HolderResearchRunReport = {
     liveCapacityDropped: number;
     skippedReason: string | null;
     votes: HolderResearchJevVote[];
+    rejectedSides: HolderJevMiss[];
   };
   backgroundContext: {
     enabled: boolean;
@@ -2505,6 +2515,51 @@ export function orderHolderResearchTriageLookahead<T>(
   ];
 }
 
+export function orderHolderBackgroundChecks(
+  ordinary: HolderResearchCandidate[],
+  reserves: HolderResearchCandidate[],
+  cached: Map<string, string | null>,
+) {
+  const editorial: HolderResearchCandidate[] = [];
+  const previous: HolderResearchCandidate[] = [];
+  for (const c of reserves) {
+    const record = parseHolderResearchCachedDecision(
+      cached.get(c.thesisKey) ?? null,
+    );
+    if (record) (record.editorialDuplicate ? editorial : previous).push(c);
+  }
+  // Give editorial cases first access to the bounded semantic review. Cover
+  // the remainder with exact news retrieval even when no more votes fit.
+  return [...ordinary, ...editorial, ...previous];
+}
+
+/** A refreshed book covers both sides, but never transfers a nomination,
+ * evidence bucket, or research-only flag between candidates. */
+export function applyHolderResearchScreeningQuotes(
+  candidates: HolderResearchCandidate[],
+  checked: HolderResearchCandidate[],
+) {
+  const byMarket = new Map(
+    checked
+      .filter((c) => c.market.livePriceCheck)
+      .map((c) => [c.market.marketId, c.market]),
+  );
+  return candidates.map((candidate) => {
+    const fresh = byMarket.get(candidate.market.marketId);
+    if (!fresh) return candidate;
+    const updated = {
+      ...candidate,
+      market: {
+        ...candidate.market,
+        livePriceCheck: fresh.livePriceCheck,
+        yesProbability: fresh.yesProbability,
+        marketMovementContext: fresh.marketMovementContext,
+      },
+    };
+    return { ...updated, inputDigest: buildHolderResearchInputDigest(updated) };
+  });
+}
+
 async function applyFreshPriceChecksToCandidates(params: {
   candidates: HolderResearchCandidate[];
   client: {
@@ -2764,24 +2819,10 @@ export async function runHolderResearch(
       policy,
     );
 
-    const selection = selectHolderResearchCandidates(
+    const initialSelection = selectHolderResearchCandidates(
       candidates,
       selectionPolicy,
-    );
-    if (policy.singleGameSportsClusterOnly) {
-      toolCalls.push({
-        name: "sports_specialist_selection",
-        count: selection.selected.filter((candidate) =>
-          hasHolderResearchSportsSpecialist(candidate, policy),
-        ).length,
-        status: "ok",
-      });
-    }
-    // Reserve the first input-cap slots for ordinary candidates, while keeping
-    // the remaining lookahead candidates available to replace cache hits.
-    const baselineCandidates = selection.selected.slice(
-      0,
-      policy.maxCandidatesPerRun,
+      observedAt,
     );
     const jevPreTriage: HolderResearchRunReport["jevPreTriage"] = {
       enabled: policy.jevPreTriageEnabled,
@@ -2792,12 +2833,8 @@ export async function runHolderResearch(
       liveCapacityDropped: 0,
       skippedReason: null,
       votes: [],
+      rejectedSides: [],
     };
-    let extraCandidates: HolderResearchCandidate[] = [];
-    const jevSlots = availableHolderResearchJevSlots(
-      baselineCandidates.length,
-      policy,
-    );
     if (
       !policy.jevPreTriageEnabled ||
       !policy.triageEnabled ||
@@ -2809,129 +2846,36 @@ export async function runHolderResearch(
       jevPreTriage.skippedReason = "budget";
     } else if (!env.openRouterKey) {
       jevPreTriage.skippedReason = "provider_key_missing";
-    } else if (jevSlots === 0) {
-      jevPreTriage.skippedReason = "triage_input_full";
-    } else {
-      let shortlist = selectHolderResearchJevShortlist({
-        candidates,
-        baseline: baselineCandidates,
-        policy,
-        now: observedAt,
-        lookahead: true,
-      });
-      if (policy.decisionCacheEnabled && options.decisionCacheRedis) {
-        const cacheFiltered: HolderResearchCandidate[] = [];
-        try {
-          await enrichHolderPublicComparison(client, shortlist, policy);
-        } catch {
-          // The authoritative post-price path will retry; do not trust an
-          // editorial cache without its current public/quantity baseline.
-        }
-        for (const candidate of shortlist) {
-          try {
-            const raw = await options.decisionCacheRedis.get(
-              buildHolderResearchDecisionCacheKey(candidate.thesisKey),
-            );
-            const cached = parseHolderResearchCachedDecision(raw);
-            const evaluation = evaluateHolderResearchDecisionCache({
-              candidate,
-              cachedDecision: cached,
-              policy,
-            });
-            if (
-              evaluation.action === "skip" &&
-              !(
-                cached?.editorialDuplicate && policy.backgroundContextEnabled
-              ) &&
-              candidate.publicationHistory?.status === "ok" &&
-              !candidate.comparisonPositionsUnavailable
-            ) {
-              continue;
-            }
-            cacheFiltered.push(
-              applyHolderResearchPreviousDecisionContext(candidate, evaluation),
-            );
-            continue;
-          } catch {
-            // The normal post-price-check cache path remains authoritative.
-          }
-          cacheFiltered.push(candidate);
-        }
-        shortlist = cacheFiltered;
-      }
-      shortlist = capHolderResearchJevEvents(
-        shortlist,
-        baselineCandidates,
-        policy,
-      );
-      if (shortlist.length === 0) {
-        jevPreTriage.skippedReason = "no_soft_candidates";
-      } else {
-        try {
-          const withActivity = await enrichHolderResearchFirstObservedActivity(
-            client,
-            shortlist,
-            policy,
-            observedAt,
-          );
-          jevPreTriage.considered = withActivity.length;
-          const decision = await chooseHolderResearchJevCandidates({
-            candidates: withActivity,
-            maxSelections: jevSlots,
-            maxCalls: options.jevMaxCalls,
-            policy,
-            apiKey: env.openRouterKey,
-          });
-          jevPreTriage.votes = decision.votes;
-          const reviewed = new Set(decision.votes.flatMap((v) => v.keys));
-          jevPreTriage.reviewed = reviewed.size;
-          jevPreTriage.notReviewedKeys = withActivity
-            .filter((c) => !reviewed.has(c.key))
-            .map((c) => c.key);
-          options.onJevCost?.(
-            decision.votes.reduce((sum, vote) => sum + vote.chargedCostUsd, 0),
-          );
-          const selectedKeys = new Set(
-            decision.selectedKeys.slice(0, jevSlots),
-          );
-          extraCandidates = withActivity
-            .filter((candidate) => selectedKeys.has(candidate.key))
-            .map((candidate) => ({
-              ...candidate,
-              jevPreTriage: {
-                model: HOLDER_RESEARCH_JEV_MODEL,
-                selectedAt: observedAt.toISOString(),
-              },
-            }));
-          jevPreTriage.added = extraCandidates.length;
-        } catch (error) {
-          jevPreTriage.skippedReason = "pretriage_error";
-          console.warn("[holder-research] Jev pretriage skipped", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
     }
-    const selectedForEnrichment = orderHolderResearchTriageLookahead(
-      selection.selected,
-      extraCandidates,
+    const reservesFor = (poolCandidates: HolderResearchCandidate[]) =>
+      jevPreTriage.skippedReason
+        ? []
+        : selectHolderResearchJevShortlist({
+            candidates: poolCandidates,
+            baseline: [],
+            policy,
+            now: observedAt,
+            lookahead: true,
+            reserveSides: true,
+          });
+    // One bounded price request, shared by observation and selection. Avoid
+    // using both sides of the same contract to crowd out other markets.
+    const quotedMarkets = new Set<string>();
+    const quotePriority = orderHolderResearchTriageLookahead(
+      initialSelection.selected,
+      reservesFor(candidates),
       policy.maxCandidatesPerRun,
-    );
-    const selectedWithContext = await enrichHolderResearchHolderContext(
-      client,
-      selectedForEnrichment,
-      policy,
-    );
-    const selectedWithTypeMetrics = await enrichHolderResearchMarketTypeMetrics(
-      client,
-      selectedWithContext,
-    );
+    ).filter((c) => {
+      if (quotedMarkets.has(c.market.marketId)) return false;
+      quotedMarkets.add(c.market.marketId);
+      return true;
+    });
     let observationPool: HolderResearchObservationCandidate[] = [];
-    let priceCheckCandidates = selectedWithTypeMetrics;
+    let priceCheckCandidates = quotePriority;
     if (observeV2 && !policy.dryRun) {
       observationPool = buildHolderResearchObservationPool({
         candidates,
-        requiredCandidates: selectedWithTypeMetrics.slice(
+        requiredCandidates: quotePriority.slice(
           0,
           policy.livePriceCheckMaxCandidatesPerRun,
         ),
@@ -2976,151 +2920,66 @@ export async function runHolderResearch(
       policy,
       redis: options.priceRefreshRedis,
     });
-    const freshByThesis = new Map(
-      priceCheck.candidates.map((candidate) => [
-        candidate.thesisKey,
+    const technicalSkips: HolderResearchRunReport["technicalSkips"] = [];
+    const checked = priceCheck.candidates.slice(
+      0,
+      policy.livePriceCheckMaxCandidatesPerRun,
+    );
+    const checkedMarkets = new Set(checked.map((c) => c.market.marketId));
+    const withPrices = applyHolderResearchScreeningQuotes(candidates, checked);
+    const isUsable = (candidate: HolderResearchCandidate) => {
+      if (!policy.livePriceCheckEnabled) return true;
+      const reason = classifyHolderResearchPreTriagePriceIssue(
         candidate,
-      ]),
+        priceCheck.status,
+        checkedMarkets.has(candidate.market.marketId),
+      );
+      if (!reason) return true;
+      technicalSkips.push({
+        key: candidate.key,
+        reason,
+        detail: priceCheck.detail,
+      });
+      return false;
+    };
+    // Report failed quotes even when the new price removes an early nominee.
+    const rejected = new Set(
+      applyHolderResearchScreeningQuotes(quotePriority, checked)
+        .filter((c) => !isUsable(c))
+        .map((c) => c.thesisKey),
     );
-    const selectedWithFreshPrices = selectedWithTypeMetrics.map((candidate) => {
-      const fresh = freshByThesis.get(candidate.thesisKey);
-      if (!fresh) return candidate;
-      // Observation rows can represent a different selection bucket on the
-      // same thesis. Never replace the nominee's eligibility/provenance.
-      if (
-        fresh.key === candidate.key &&
-        fresh.researchOnly === candidate.researchOnly &&
-        fresh.jevPreTriage === candidate.jevPreTriage
-      )
-        return fresh;
-      const updated = {
-        ...candidate,
-        market: {
-          ...candidate.market,
-          livePriceCheck: fresh.market.livePriceCheck,
-          yesProbability: fresh.market.yesProbability,
-          marketMovementContext: fresh.market.marketMovementContext,
-        },
-      };
-      return {
-        ...updated,
-        inputDigest: buildHolderResearchInputDigest(updated),
-      };
-    });
-    const initiallyPriceCheckedTheses = new Set(
-      priceCheckCandidates
-        .slice(0, policy.livePriceCheckMaxCandidatesPerRun)
-        .map((candidate) => candidate.thesisKey),
+    const refreshedCandidates = withPrices.filter(
+      (c) => !rejected.has(c.thesisKey),
     );
-    if (observationPool.length > 0) {
-      observationPool = observationPool.map((entry) => ({
-        ...entry,
-        candidate:
-          freshByThesis.get(entry.candidate.thesisKey) ?? entry.candidate,
-      }));
-    }
-    if (observeV2 && !policy.dryRun) {
-      try {
-        const observationWrite =
-          await persistHolderResearchCandidateObservations(client, {
-            runId,
-            observedAt,
-            observations: observationPool,
-            policy,
-          });
-        const supplyHealth = await loadHolderResearchSupplyHealth(
-          client,
-          observedAt,
-        );
-        const pruned = await pruneHolderResearchCandidateObservations(client);
-        toolCalls.push({
-          name: "candidate_observations_v2",
-          count: observationWrite.written,
-          status: "ok",
-          detail: `mode=${policy.pipelineV2Mode} status=${supplyHealth.status} coverageDays=${supplyHealth.coverageDays} median7d=${supplyHealth.medianCandidatesPerDay} zeroDays=${supplyHealth.consecutiveZeroDays} pruned=${pruned.deleted}`,
-        });
-        if (supplyHealth.status === "degraded") {
-          console.warn("[holder-research] candidate supply health degraded", {
-            coverageDays: supplyHealth.coverageDays,
-            medianCandidatesPerDay: supplyHealth.medianCandidatesPerDay,
-            consecutiveZeroDays: supplyHealth.consecutiveZeroDays,
-            days: supplyHealth.days,
-          });
-        }
-      } catch (error) {
-        toolCalls.push({
-          name: "candidate_observations_v2",
-          count: 0,
-          status: "error",
-          detail: error instanceof Error ? error.message : String(error),
-        });
-        console.warn("[holder-research] candidate observations unavailable", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    } else {
+    const selection = selectHolderResearchCandidates(
+      refreshedCandidates,
+      selectionPolicy,
+      observedAt,
+    );
+    if (policy.singleGameSportsClusterOnly) {
       toolCalls.push({
-        name: "candidate_observations_v2",
-        count: 0,
-        status: "skipped",
-        detail: policy.dryRun
-          ? "dry-run does not write telemetry"
-          : "pipelineV2Mode=off",
+        name: "sports_specialist_selection",
+        count: selection.selected.filter((candidate) =>
+          hasHolderResearchSportsSpecialist(candidate, policy),
+        ).length,
+        status: "ok",
       });
     }
-    const calibrationMemo = policy.calibrationMemoEnabled
-      ? await loadHolderResearchCalibrationMemo(client, policy)
-      : [];
-    toolCalls.push({
-      name: "holder_context",
-      count:
-        policy.maxHolderContextHoldersPerCandidate > 0 &&
-        policy.maxHolderContextPositionsPerHolder > 0
-          ? selectedWithContext.reduce(
-              (sum, candidate) =>
-                sum +
-                candidate.market.holders.filter(
-                  (holder) => holder.relatedOpenPositions.length > 0,
-                ).length,
-              0,
-            )
-          : 0,
-      status:
-        policy.maxHolderContextHoldersPerCandidate > 0 &&
-        policy.maxHolderContextPositionsPerHolder > 0
-          ? "ok"
-          : "skipped",
-    });
-    toolCalls.push({
-      name: "market_type_metrics",
-      count: selectedWithFreshPrices.reduce(
-        (sum, candidate) =>
-          sum +
-          candidate.market.holders.filter(
-            (holder) => holder.marketTypeMetrics30d != null,
-          ).length,
-        0,
-      ),
-      status: "ok",
-    });
-    toolCalls.push({
-      name: "live_price_check",
-      count: priceCheckCandidates.length,
-      status: priceCheck.status,
-      detail: `${priceCheck.detail} selected=${selectedWithFreshPrices.length}`,
-    });
-    toolCalls.push({
-      name: "calibration_memo",
-      count: calibrationMemo.length,
-      status: policy.calibrationMemoEnabled ? "ok" : "skipped",
-      detail:
-        calibrationMemo.length > 0
-          ? calibrationMemo.join(" ")
-          : policy.calibrationMemoEnabled
-            ? "no evaluated notes yet"
-            : "policy disabled",
-    });
-
+    const primary = selection.selected.filter(isUsable);
+    const reservePool = reservesFor(refreshedCandidates).filter(isUsable);
+    const byThesis = new Map(checked.map((c) => [c.thesisKey, c]));
+    // The decision snapshot includes related positions. Comparing a cached
+    // snapshot against an unenriched one would manufacture a change.
+    const screened = await enrichHolderResearchHolderContext(
+      client,
+      [...primary, ...reservePool].map((c) => {
+        const observed = byThesis.get(c.thesisKey);
+        return observed?.key === c.key ? { ...c, market: observed.market } : c;
+      }),
+      policy,
+    );
+    const ordinary = screened.slice(0, primary.length);
+    const reserves = screened.slice(primary.length);
     const decisions: HolderResearchModelDecision[] = [];
     const externalResearchByKey = new Map<string, ExternalResearchResult>();
     const triageDecisions: HolderResearchRunReport["triageDecisions"] = [];
@@ -3139,22 +2998,18 @@ export async function runHolderResearch(
     let triageCost = zeroCost();
     let externalSearchCalls = 0;
     let externalSearchCostOnFailureUsd = 0;
-    const technicalSkips: HolderResearchRunReport["technicalSkips"] = [];
+
     try {
-      await enrichHolderPublicComparison(
-        client,
-        selectedWithFreshPrices,
-        policy,
-      );
+      await enrichHolderPublicComparison(client, screened, policy);
       toolCalls.push({
         name: "public_thesis_history",
-        count: selectedWithFreshPrices.length,
+        count: screened.length,
         status: "ok",
         detail:
           "last 4 actual deliveries and exact-key quantity snapshots; shared by cache and models",
       });
     } catch (error) {
-      for (const candidate of selectedWithFreshPrices)
+      for (const candidate of screened)
         if (!candidate.publicationHistory)
           candidate.publicationHistory = { status: "unavailable", items: [] };
       toolCalls.push({
@@ -3176,13 +3031,40 @@ export async function runHolderResearch(
     let backgroundByKey = new Map<string, HolderBackground>();
     let reviewedBackground = new Map<string, HolderBackground>();
     const rechecks = new Map<string, HolderResearchDecisionCacheEvaluation>();
-    const backgroundCandidates = selectedWithFreshPrices
-      .filter(
-        (candidate) =>
-          !policy.sideChangeRequiresEvidence ||
-          candidate.publicationHistory?.status === "ok",
-      )
-      .slice(0, policy.maxCandidatesPerRun);
+    // Read each thesis once. Prior decisions can reopen on a new fact;
+    // don't pay to rank news for unvoted reserves with no prior decision.
+    const cacheReads = new Map<string, string | null>();
+    if (policy.decisionCacheEnabled && options.decisionCacheRedis) {
+      for (const candidate of screened) {
+        if (
+          candidate.comparisonPositionsUnavailable ||
+          cacheReads.has(candidate.thesisKey)
+        )
+          continue;
+        try {
+          const raw = await options.decisionCacheRedis.get(
+            buildHolderResearchDecisionCacheKey(candidate.thesisKey),
+          );
+          cacheReads.set(candidate.thesisKey, raw ?? null);
+        } catch {
+          decisionCache.status = "error";
+          decisionCache.errors += 1;
+        }
+      }
+    }
+    let remainingBackgroundCalls =
+      options.backgroundBudgetAvailable === false
+        ? 0
+        : Math.min(8, policy.maxCandidatesPerRun);
+    const backgroundCandidates = orderHolderBackgroundChecks(
+      ordinary,
+      reserves,
+      cacheReads,
+    ).filter(
+      (candidate) =>
+        !policy.sideChangeRequiresEvidence ||
+        candidate.publicationHistory?.status === "ok",
+    );
     if (!policy.backgroundContextEnabled || !args.callModel || policy.dryRun) {
       backgroundContext.skippedReason = "disabled_or_dry_run";
     } else if (!options.backgroundRedis) {
@@ -3199,10 +3081,10 @@ export async function runHolderResearch(
           redis: options.backgroundRedis,
           candidates: backgroundCandidates,
           apiKey: env.openRouterKey ?? "",
-          maxJevCalls:
-            options.backgroundBudgetAvailable === false
-              ? 0
-              : Math.min(8, backgroundCandidates.length),
+          maxJevCalls: remainingBackgroundCalls,
+          onJevAttempt: () => {
+            remainingBackgroundCalls -= 1;
+          },
           onCost: (costUsd) => {
             backgroundContext.chargedCostUsd = costUsd;
             options.onJevCost?.(
@@ -3229,7 +3111,7 @@ export async function runHolderResearch(
     }
 
     const cacheEligibleCandidates: HolderResearchCandidate[] = [];
-    for (const candidate of selectedWithFreshPrices) {
+    for (const candidate of screened) {
       if (
         policy.sideChangeRequiresEvidence &&
         candidate.publicationHistory?.status !== "ok"
@@ -3244,15 +3126,12 @@ export async function runHolderResearch(
       let cacheEvaluation: HolderResearchDecisionCacheEvaluation | null = null;
       if (
         policy.decisionCacheEnabled &&
-        options.decisionCacheRedis &&
+        cacheReads.has(candidate.thesisKey) &&
         !candidate.comparisonPositionsUnavailable
       ) {
         decisionCache.checked += 1;
-        const cacheKey = buildHolderResearchDecisionCacheKey(
-          candidate.thesisKey,
-        );
         try {
-          const rawCached = await options.decisionCacheRedis.get(cacheKey);
+          const rawCached = cacheReads.get(candidate.thesisKey) ?? null;
           const cachedDecision = parseHolderResearchCachedDecision(rawCached);
           cacheEvaluation = evaluateHolderResearchDecisionCache({
             checkedBackground:
@@ -3328,32 +3207,189 @@ export async function runHolderResearch(
         applyHolderResearchPreviousDecisionContext(candidate, cacheEvaluation),
       );
     }
-    const triageInputCandidates: HolderResearchCandidate[] = [];
-    for (const candidate of diverseFirst(
-      cacheEligibleCandidates,
-      policy.selectionEventDiversityEnabled,
-    )) {
-      if (triageInputCandidates.length >= policy.maxCandidatesPerRun) break;
-      // Lookahead replacements outside the bounded initial refresh were not
-      // checked, not shown to lack a price. The final research step refreshes
-      // each selected candidate before any model call or publication.
-      const reason = policy.livePriceCheckEnabled
-        ? classifyHolderResearchPreTriagePriceIssue(
-            candidate,
-            priceCheck.status,
-            initiallyPriceCheckedTheses.has(candidate.thesisKey),
-          )
-        : null;
-      if (reason) {
-        technicalSkips.push({
-          key: candidate.key,
-          reason,
-          detail: priceCheck.detail,
-        });
-        continue;
+    const ordinaryKeys = new Set(ordinary.map((c) => c.key));
+    const {
+      baseline,
+      slots: jevSlots,
+      shortlist,
+    } = planHolderResearchBallot(
+      cacheEligibleCandidates.filter((c) => ordinaryKeys.has(c.key)),
+      cacheEligibleCandidates.filter((c) => !ordinaryKeys.has(c.key)),
+      policy,
+      options.previousJevMisses,
+    );
+    let extraCandidates: HolderResearchCandidate[] = [];
+    if (!jevPreTriage.skippedReason && env.openRouterKey) {
+      if (jevSlots === 0) {
+        jevPreTriage.skippedReason = "triage_input_full";
+      } else if (shortlist.length === 0) {
+        jevPreTriage.skippedReason = "no_soft_candidates";
+      } else {
+        try {
+          const withActivity = await enrichHolderResearchFirstObservedActivity(
+            client,
+            shortlist,
+            policy,
+            observedAt,
+          );
+          jevPreTriage.considered = withActivity.length;
+          const decision = await chooseHolderResearchJevCandidates({
+            candidates: withActivity,
+            maxSelections: jevSlots,
+            maxCalls: options.jevMaxCalls,
+            policy,
+            apiKey: env.openRouterKey,
+          });
+          jevPreTriage.votes = decision.votes;
+          jevPreTriage.rejectedSides = rejectedHolderJevSides(
+            withActivity,
+            decision.votes,
+          );
+          const reviewed = new Set(decision.votes.flatMap((v) => v.keys));
+          jevPreTriage.reviewed = reviewed.size;
+          jevPreTriage.notReviewedKeys = withActivity
+            .filter((c) => !reviewed.has(c.key))
+            .map((c) => c.key);
+          options.onJevCost?.(
+            backgroundContext.chargedCostUsd +
+              decision.votes.reduce(
+                (sum, vote) => sum + vote.chargedCostUsd,
+                0,
+              ),
+          );
+          const selectedKeys = new Set(
+            decision.selectedKeys.slice(0, jevSlots),
+          );
+          extraCandidates = withActivity
+            .filter((candidate) => selectedKeys.has(candidate.key))
+            .map((candidate) => ({
+              ...candidate,
+              jevPreTriage: {
+                model: HOLDER_RESEARCH_JEV_MODEL,
+                selectedAt: observedAt.toISOString(),
+              },
+            }));
+          jevPreTriage.added = extraCandidates.length;
+        } catch (error) {
+          jevPreTriage.skippedReason = "pretriage_error";
+          console.warn("[holder-research] Jev pretriage skipped", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
-      triageInputCandidates.push(candidate);
     }
+    const triageInputCandidates = await enrichHolderResearchMarketTypeMetrics(
+      client,
+      [...baseline, ...extraCandidates],
+    );
+    const selectedWithFreshPrices = [...ordinary, ...extraCandidates];
+    for (const candidate of triageInputCandidates)
+      byThesis.set(candidate.thesisKey, candidate);
+    observationPool = observationPool.map((entry) => ({
+      ...entry,
+      candidate: byThesis.get(entry.candidate.thesisKey) ?? entry.candidate,
+    }));
+    if (observeV2 && !policy.dryRun) {
+      try {
+        const observationWrite =
+          await persistHolderResearchCandidateObservations(client, {
+            runId,
+            observedAt,
+            observations: observationPool,
+            policy,
+          });
+        const supplyHealth = await loadHolderResearchSupplyHealth(
+          client,
+          observedAt,
+        );
+        const pruned = await pruneHolderResearchCandidateObservations(client);
+        toolCalls.push({
+          name: "candidate_observations_v2",
+          count: observationWrite.written,
+          status: "ok",
+          detail: `mode=${policy.pipelineV2Mode} status=${supplyHealth.status} coverageDays=${supplyHealth.coverageDays} median7d=${supplyHealth.medianCandidatesPerDay} zeroDays=${supplyHealth.consecutiveZeroDays} pruned=${pruned.deleted}`,
+        });
+        if (supplyHealth.status === "degraded") {
+          console.warn("[holder-research] candidate supply health degraded", {
+            coverageDays: supplyHealth.coverageDays,
+            medianCandidatesPerDay: supplyHealth.medianCandidatesPerDay,
+            consecutiveZeroDays: supplyHealth.consecutiveZeroDays,
+            days: supplyHealth.days,
+          });
+        }
+      } catch (error) {
+        toolCalls.push({
+          name: "candidate_observations_v2",
+          count: 0,
+          status: "error",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+        console.warn("[holder-research] candidate observations unavailable", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    } else {
+      toolCalls.push({
+        name: "candidate_observations_v2",
+        count: 0,
+        status: "skipped",
+        detail: policy.dryRun
+          ? "dry-run does not write telemetry"
+          : "pipelineV2Mode=off",
+      });
+    }
+    const calibrationMemo = policy.calibrationMemoEnabled
+      ? await loadHolderResearchCalibrationMemo(client, policy)
+      : [];
+    toolCalls.push({
+      name: "holder_context",
+      count:
+        policy.maxHolderContextHoldersPerCandidate > 0 &&
+        policy.maxHolderContextPositionsPerHolder > 0
+          ? screened.reduce(
+              (sum, candidate) =>
+                sum +
+                candidate.market.holders.filter(
+                  (holder) => holder.relatedOpenPositions.length > 0,
+                ).length,
+              0,
+            )
+          : 0,
+      status:
+        policy.maxHolderContextHoldersPerCandidate > 0 &&
+        policy.maxHolderContextPositionsPerHolder > 0
+          ? "ok"
+          : "skipped",
+    });
+    toolCalls.push({
+      name: "market_type_metrics",
+      count: triageInputCandidates.reduce(
+        (sum, candidate) =>
+          sum +
+          candidate.market.holders.filter(
+            (holder) => holder.marketTypeMetrics30d != null,
+          ).length,
+        0,
+      ),
+      status: "ok",
+    });
+    toolCalls.push({
+      name: "live_price_check",
+      count: priceCheckCandidates.length,
+      status: priceCheck.status,
+      detail: `${priceCheck.detail} selected=${selectedWithFreshPrices.length}`,
+    });
+    toolCalls.push({
+      name: "calibration_memo",
+      count: calibrationMemo.length,
+      status: policy.calibrationMemoEnabled ? "ok" : "skipped",
+      detail:
+        calibrationMemo.length > 0
+          ? calibrationMemo.join(" ")
+          : policy.calibrationMemoEnabled
+            ? "no evaluated notes yet"
+            : "policy disabled",
+    });
     const missingBackgroundCandidates = triageInputCandidates.filter(
       (candidate) => !backgroundByKey.has(candidate.key),
     );
@@ -3370,11 +3406,11 @@ export async function runHolderResearch(
           client,
           redis: options.backgroundRedis,
           candidates: missingBackgroundCandidates,
-          // The first bounded pass owns the reserved Jev call budget. Cache
-          // replacements still receive retrieved context without extra votes.
-          apiKey: "",
-          maxJevCalls: 0,
-          onCost: (costUsd) =>
+          // Only the unused share of the original reservation is available.
+          apiKey: env.openRouterKey ?? "",
+          maxJevCalls: remainingBackgroundCalls,
+          onCost: (costUsd) => {
+            backgroundContext.chargedCostUsd = priorCost + costUsd;
             options.onJevCost?.(
               jevPreTriage.votes.reduce(
                 (sum, vote) => sum + vote.chargedCostUsd,
@@ -3382,11 +3418,17 @@ export async function runHolderResearch(
               ) +
                 priorCost +
                 costUsd,
-            ),
+            );
+          },
         });
         for (const [key, context] of result.byKey)
           backgroundByKey.set(key, context);
-        backgroundContext.chargedCostUsd += result.chargedUsd;
+        for (const [key, context] of result.reviewedByKey)
+          reviewedBackground.set(key, context);
+        if (backgroundContext.skippedReason === "no_candidates")
+          backgroundContext.skippedReason =
+            options.backgroundBudgetAvailable === false ? "jev_budget" : null;
+        backgroundContext.chargedCostUsd = priorCost + result.chargedUsd;
         backgroundContext.considered += result.considered;
         backgroundContext.selected += result.selected;
         backgroundContext.selectedByKey.push(
@@ -3404,7 +3446,7 @@ export async function runHolderResearch(
       }
     }
     const selectionDiagnostics = buildHolderResearchSelectionDiagnostics(
-      candidates,
+      withPrices,
       triageInputCandidates,
       selectionPolicy,
     );
@@ -4429,7 +4471,7 @@ export async function runHolderResearch(
             0,
           ),
         candidatesLoaded: candidates.length,
-        selected: selectedWithTypeMetrics.length,
+        selected: selectedWithFreshPrices.length,
         published: persistence?.persisted ?? 0,
         publishDecisions: decisions.filter(
           (decision) => decision.output.status === "PUBLISH",
@@ -4478,6 +4520,24 @@ export async function runHolderResearch(
         telemetry: entry.selectionTelemetry,
       })),
       candidateFunnel: {
+        screening: {
+          ordinaryBeforeCache: ordinary.length,
+          ordinaryAfterCache: cacheEligibleCandidates.filter((c) =>
+            ordinaryKeys.has(c.key),
+          ).length,
+          jevSlots,
+          recoveredOnPrice: ordinary
+            .filter(
+              (c) =>
+                c.market.livePriceCheck?.fresh &&
+                initialSelection.skipped.some(
+                  (s) =>
+                    s.candidate.key === c.key && s.reason === "actionability",
+                ),
+            )
+            .map((c) => c.key),
+          triageKeys: triageInputCandidates.map((c) => c.key),
+        },
         lateSupportSides: new Set(
           candidates
             .filter((c) => c.discovery?.lateSupport)
@@ -4493,7 +4553,7 @@ export async function runHolderResearch(
             .filter((c) => c.discovery?.unseen24h)
             .map((c) => c.thesisKey),
         ).size,
-        earlyExclusions: candidates
+        earlyExclusions: withPrices
           .filter(
             (c) =>
               c.side &&
@@ -4524,7 +4584,7 @@ export async function runHolderResearch(
             candidate.side != null && candidate.direction !== "mixed",
         ).length,
         ordinaryEligible: selectionDiagnostics.primaryEligible,
-        horizonOnly: candidates.filter((candidate) => {
+        horizonOnly: withPrices.filter((candidate) => {
           const blockers = buildHolderResearchCandidateActionability(
             candidate,
             policy,
@@ -4563,7 +4623,7 @@ export async function runHolderResearch(
       triageErrors,
       triageDecisions,
       technicalSkips,
-      selected: selectedWithTypeMetrics.map((candidate) => ({
+      selected: selectedWithFreshPrices.map((candidate) => ({
         key: candidate.key,
         bucket: candidate.bucket,
         score: candidate.score,
