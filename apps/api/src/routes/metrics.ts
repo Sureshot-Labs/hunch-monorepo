@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { env } from "../env.js";
 import { getMetrics } from "../metrics.js";
 import { quoteCompressionMetrics } from "../services/quote-compression-monitor.js";
+import { storageMetrics } from "../services/storage-monitor.js";
 
 function readHeaderValue(
   headers: Record<string, unknown>,
@@ -55,6 +56,7 @@ export const metricsRoutes: FastifyPluginAsync = async (app) => {
     return reply.send({
       ...getMetrics(),
       quote_compression: quoteCompressionMetrics(),
+      storage_maintenance: storageMetrics(),
     });
   });
 };

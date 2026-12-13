@@ -1,6 +1,10 @@
 import type { Pool, PoolClient } from "pg";
 import { pathToFileURL } from "node:url";
-import { fetchGammaEntityById, normalizeGammaLifecycle } from "@hunch/shared";
+import {
+  fetchGammaEntityById,
+  GammaUnissuedMarketError,
+  normalizeGammaLifecycle,
+} from "@hunch/shared";
 import { createClient } from "redis";
 import {
   kalshiRepairPayloadError,
@@ -326,6 +330,8 @@ async function validatePolymarket(
       buildPolymarketSourceRepair(market),
     );
   } catch (error) {
+    if (error instanceof GammaUnissuedMarketError)
+      return buildValidation(candidate, null, "gamma_unissued_v1");
     return buildValidation(
       candidate,
       null,

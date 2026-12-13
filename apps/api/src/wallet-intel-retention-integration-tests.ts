@@ -1,7 +1,10 @@
 // @api-integration
 import assert from "node:assert/strict";
 import { createIntegrationTestPool } from "./test-database-target.js";
-import { sweepExpiredPages } from "./services/wallet-intel-retention.js";
+import {
+  sweepExpiredPages,
+  WALLET_SWEEP_HEARTBEAT,
+} from "./services/wallet-intel-retention.js";
 
 import { clearSelectedMarketHolderSnapshots } from "./wallet-intel-refresh.js";
 
@@ -24,10 +27,13 @@ try {
       `insert into ${table} select '2025-01-01',repeat('x',100) from generate_series(1,5000)`,
     );
     let mark: string | null = null;
+    let completed = false;
     const store = {
       get: async () => mark,
-      set: async (_key: string, v: string) => {
-        mark = v;
+      set: async (key: string, v: string) => {
+        if (key === WALLET_SWEEP_HEARTBEAT)
+          completed = Number.isFinite(Date.parse(v));
+        else mark = v;
       },
     };
     assert.equal(await sweepExpiredPages(client, table, cutoff, store, 0), 0);
@@ -45,6 +51,7 @@ try {
     }
     assert.equal(removed, 5000);
     assert.equal(mark, "0");
+    assert.equal(completed, table === "wallet_position_snapshots");
     assert.deepEqual(
       (await client.query(`select payload from ${table}`)).rows,
       [{ payload: "keep" }],

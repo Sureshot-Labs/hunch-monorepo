@@ -1,5 +1,6 @@
 import type { FastifyBaseLogger } from "fastify";
 import { tx, type Pool } from "@hunch/infra";
+import { collectStorage } from "./storage-monitor.js";
 
 // Measure the intended window, not the last job result. Partially compressed
 // late-write chunks are not whole days of raw data. Anything older than raw
@@ -106,6 +107,7 @@ export function quoteCompressionMetrics() {
 export function startQuoteCompressionMonitor(
   pool: Pool,
   log: Pick<FastifyBaseLogger, "info" | "warn">,
+  cache?: Parameters<typeof collectStorage>[1],
 ) {
   let active: Promise<void> | undefined;
   const sample = async () => {
@@ -126,9 +128,18 @@ export function startQuoteCompressionMonitor(
   };
   const tick = () => {
     if (!active)
-      active = sample().finally(() => {
-        active = undefined;
-      });
+      active = sample()
+        .then(async () => {
+          if (!cache) return;
+          const data = await collectStorage(pool, cache);
+          const fields = { event: "storage_maintenance", ...data };
+          if (data.status === "unavailable" || data.status === "warning")
+            log.warn(fields, "Storage maintenance needs attention");
+          else log.info(fields, "Storage maintenance");
+        })
+        .finally(() => {
+          active = undefined;
+        });
   };
   const timer = setInterval(tick, 15 * 60_000);
   timer.unref();

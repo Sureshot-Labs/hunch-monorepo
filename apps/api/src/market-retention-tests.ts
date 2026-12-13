@@ -378,6 +378,156 @@ await test("unified retention protects Limitless token_yes/token_no position var
   }
 });
 
+// The executable global sweep deliberately accepts no venue override.
+// Exercise real deletion only in an empty, explicitly named throwaway DB.
+if (
+  process.env.HUNCH_TEST_EXPECT_DATABASE?.startsWith("hunch_retention_test_")
+) {
+  await test("scheduled sweep advances over protected rows; rollback and dry-run preserve the checkpoint", async () => {
+    const blank = await pool.query(
+      "select current_database() as db_name,not exists(select 1 from unified_markets) and not exists(select 1 from market_retention_progress) as empty_fixture",
+    );
+    assert.equal(blank.rows[0].db_name, process.env.HUNCH_TEST_EXPECT_DATABASE);
+    assert.equal(blank.rows[0].empty_fixture, true);
+    const userId = await createTestUser();
+    const prefix = "sweep-" + crypto.randomUUID();
+    const ids = ["a", "b", "c"].map((s) => prefix + s);
+    const tokens = ids.map(() => numericTokenId());
+    for (const [i, marketId] of ids.entries())
+      await insertUnifiedLimitlessMarket({ marketId, rawTokenId: tokens[i] });
+
+    const { collectPage, readCursor, saveCursor, START, remainingToday } =
+      await import("./lib/market-retention-sweep.js");
+    const initial = await collectPage(pool, START, 90, 10, 1);
+    assert.equal(initial.ids.length, 3);
+    const [held, unheld, newer] = initial.ids;
+    await pool.query(
+      "update unified_markets set close_time=now() where id=$1",
+      [newer],
+    );
+    await pool.query(
+      `insert into positions(user_id,wallet_address,venue,position_scope,token_id,side,size,average_price,unrealized_pnl,realized_pnl,last_updated_at,created_at,updated_at)
+      values ($1,$2,'limitless','own',$3,'LONG',1,.5,0,0,now(),now(),now())`,
+      [userId, randomEvmAddress(), "limitless:" + tokens[ids.indexOf(held)]],
+    );
+    const client = await pool.connect();
+    try {
+      await client.query("begin");
+      await saveCursor(client, await collectPage(client, START, 90, 1, 1), 0);
+      assert.notDeepEqual(await readCursor(client), START);
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
+    const args = ["--sweep", "--cutoff-days=90", "--limit=1", "--json"];
+    const run = (write: boolean) =>
+      runApiScriptJson("market-retention-selector.ts", [
+        ...args,
+        ...(write ? ["--execute", "--confirm-delete"] : []),
+      ]);
+    const preview = await run(false);
+    assert.equal(preview.scannedCandidates, 1);
+    assert.deepEqual(await readCursor(pool), START);
+    assert.deepEqual(summaryRows(preview, "batches")[0].removableSamples, []);
+    await run(true);
+    assert.notDeepEqual(await readCursor(pool), START);
+    assert.equal(
+      (await pool.query("select count(*) from unified_markets")).rows[0].count,
+      "3",
+    );
+    assert.equal(await remainingToday(pool), 49999);
+    await pool.query(
+      "update market_retention_progress set candidates_today=50000 where singleton",
+    );
+    const pausedAt = await readCursor(pool);
+    assert.equal((await run(true)).scannedCandidates, 0);
+    assert.deepEqual(await readCursor(pool), pausedAt);
+    await pool.query(
+      "update market_retention_progress set updated_at=now()-interval '1 day' where singleton",
+    );
+    assert.equal(await remainingToday(pool), 50000);
+    await run(true);
+    assert.equal(await remainingToday(pool), 49999);
+    assert.deepEqual(await readCursor(pool), START);
+    const survivors = await pool.query("select id from unified_markets");
+    assert.deepEqual(
+      new Set(survivors.rows.map((r) => r.id)),
+      new Set([held, newer]),
+    );
+    assert.notEqual(held, unheld);
+    const { confirmOrphans } = await import("./lib/retention-locks.js");
+    const cleanup = await pool.connect();
+    const writer = await pool.connect();
+    try {
+      const eventId = "race-" + prefix;
+      await pool.query(
+        "insert into unified_events(id,venue,venue_event_id,title,status,slug) values ($1,'limitless',$1,'Race test','ACTIVE',$1)",
+        [eventId],
+      );
+      await cleanup.query("begin isolation level read committed");
+      await cleanup.query("set local lock_timeout='3s'");
+      await cleanup.query(
+        "create temp table tmp_market_retention_orphan_events (event_id text,venue text) on commit drop",
+      );
+      await cleanup.query(
+        "insert into tmp_market_retention_orphan_events values ($1,'limitless')",
+        [eventId],
+      );
+      const pid = (
+        await cleanup.query("select pg_backend_pid() as backend_pid")
+      ).rows[0].backend_pid;
+      await writer.query("begin");
+      await writer.query(
+        "update unified_markets set event_id=$1,status='ACTIVE' where id=$2",
+        [eventId, newer],
+      );
+      const pending = confirmOrphans(cleanup, "unified").then(
+        () => null,
+        (e) => e,
+      );
+      let waiting = false;
+      const until = Date.now() + 1800;
+      while (Date.now() < until && !waiting) {
+        waiting = (
+          await writer.query(
+            "select pg_backend_pid()=any(pg_blocking_pids($1::int)) as waiting",
+            [pid],
+          )
+        ).rows[0].waiting;
+      }
+      await writer.query("commit");
+      assert.equal(await pending, null);
+      assert.ok(waiting, "orphan check waited on sibling FK");
+      assert.equal(
+        (
+          await cleanup.query(
+            "select * from tmp_market_retention_orphan_events",
+          )
+        ).rowCount,
+        0,
+      );
+      await cleanup.query(
+        "create temp table tmp_market_source_retention_orphan_events(venue text,source_event_id text) on commit drop",
+      );
+      await confirmOrphans(cleanup, "limitless");
+      await confirmOrphans(cleanup, "polymarket");
+      await cleanup.query("rollback");
+      await pool.query("update unified_markets set event_id=$1 where id=$2", [
+        "event-" + newer,
+        newer,
+      ]);
+      await pool.query("delete from unified_events where id=$1", [eventId]);
+    } finally {
+      await cleanup.query("rollback");
+      await writer.query("rollback");
+      cleanup.release();
+      writer.release();
+    }
+    for (const id of ids) await cleanupUnifiedRetentionTest(userId, id, []);
+    await pool.query("delete from market_retention_progress where singleton");
+  });
+}
+
 await test("retention preserves failed Telegram intents with submit evidence", async () => {
   const rawTokenId = numericTokenId();
   const marketId = `retention-telegram-setup:${crypto.randomUUID()}`;

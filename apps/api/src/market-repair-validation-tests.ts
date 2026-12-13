@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fetchGammaEntityById, GammaUnissuedMarketError } from "@hunch/shared";
 import {
   kalshiRepairPayloadError,
   lookupLimitlessRepairMarket,
@@ -37,7 +38,11 @@ for (const status of [undefined, null, "", "unknown_new_status"])
 
 for (const reason of ["gamma_active", "limitless_active", "dflow_active"])
   assert.equal(repairValidationState(null, reason), "verified");
-for (const reason of ["gamma_not_found", "limitless_not_found"])
+for (const reason of [
+  "gamma_not_found",
+  "limitless_not_found",
+  "gamma_unissued_v1",
+])
   assert.equal(repairValidationState(null, reason), "deferred");
 for (const reason of [
   "gamma_error:timeout",
@@ -50,6 +55,84 @@ assert.equal(
   repairValidationState("SETTLED", "limitless_resolved"),
   "verified",
 );
+
+const originalFetch = globalThis.fetch;
+try {
+  const shape = {
+    id: "2290078",
+    question: "Temperature?",
+    version: "v1",
+    conditionId: "",
+    active: true,
+    closed: false,
+    archived: false,
+    ready: false,
+    funded: false,
+    volume: "0",
+    liquidity: "0",
+    outcomes: '["Yes", "No"]',
+  };
+  const probe = (...responses: unknown[]) => {
+    let n = 0;
+    globalThis.fetch = async () => {
+      const row = responses[n++];
+      return row === 500
+        ? new Response("provider error", { status: 500 })
+        : Response.json(row ?? []);
+    };
+    return fetchGammaEntityById(
+      { baseUrl: "https://gamma.invalid" },
+      "markets",
+      shape.id,
+    );
+  };
+  await assert.rejects(probe(shape, [shape], []), GammaUnissuedMarketError);
+  for (const rows of [
+    [500, [shape]],
+    [shape, 500],
+  ])
+    await assert.rejects(
+      probe(...rows),
+      (e: unknown) =>
+        e instanceof Error && !(e instanceof GammaUnissuedMarketError),
+    );
+  const complete = {
+    ...shape,
+    clobTokenIds: '["a","b"]',
+    conditionId: "issued",
+  };
+  assert.deepEqual(await probe(shape, [complete]), complete);
+  for (const changed of [
+    { volume: "1" },
+    { funded: true },
+    { volumeNum: 10 },
+    { outcome_prices: "[]" },
+    { accepting_orders: false },
+    { clobTokenIds: null, acceptingOrders: false },
+    { clobTokenIds: "[]", acceptingOrders: false },
+    { ready: true },
+    { conditionId: "issued" },
+    { version: "v2" },
+    { question: "" },
+    { id: "bad" },
+    { outcomes: "[]" },
+    { closed: true },
+    { acceptingOrders: false },
+  ]) {
+    const bad = { ...shape, ...changed };
+    await probeSingle(bad, shape);
+    await probeSingle(shape, bad);
+  }
+  async function probeSingle(a: unknown, b: unknown) {
+    await assert.rejects(
+      probe(a, [b]),
+      (e: unknown) =>
+        e instanceof Error && !(e instanceof GammaUnissuedMarketError),
+    );
+  }
+} finally {
+  globalThis.fetch = originalFetch;
+}
 
 const candidate = { slug: "old-slug", venue_market_id: "123" };
 const calls: string[] = [];

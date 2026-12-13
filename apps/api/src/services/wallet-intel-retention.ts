@@ -1,5 +1,8 @@
 import type { PoolClient } from "pg";
 
+export const WALLET_SWEEP_HEARTBEAT =
+  "wallet-intel:retention:v1:positions-completed";
+
 const columns = {
   wallet_position_snapshots: "snapshot_at",
   wallet_activity_events: "occurred_at",
@@ -64,6 +67,10 @@ export async function sweepExpiredPages(
     if (progress && page < end)
       await new Promise((resolve) => setTimeout(resolve, 20));
   }
+  if (progress && table === "wallet_position_snapshots" && page === pages)
+    await progress
+      .set(WALLET_SWEEP_HEARTBEAT, new Date().toISOString())
+      .catch(() => {});
   console.log("[wallets:intel:refresh] retention progress", {
     table,
     start,

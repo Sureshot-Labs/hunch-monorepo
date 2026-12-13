@@ -74,6 +74,36 @@ function record(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value);
 }
 
+// Still an invalid trading/settlement payload. Only maintenance distinguishes
+// this exact unissued v1 shape from transport failures or malformed markets.
+export class GammaUnissuedMarketError extends Error {}
+
+function isUnissuedMarket(m: Record<string, unknown>): boolean {
+  return (
+    m.version === "v1" &&
+    m.active === true &&
+    m.closed === false &&
+    m.archived === false &&
+    m.ready === false &&
+    m.funded === false &&
+    m.conditionId === "" &&
+    !("clobTokenIds" in m) &&
+    !("acceptingOrders" in m) &&
+    !("accepting_orders" in m) &&
+    !("clob_token_ids" in m) &&
+    !("outcome_prices" in m) &&
+    (m.volumeNum === undefined || m.volumeNum === 0) &&
+    (m.liquidityNum === undefined || m.liquidityNum === 0) &&
+    !("outcomePrices" in m) &&
+    (m.volume === "0" || m.volume === 0) &&
+    (m.liquidity === "0" || m.liquidity === 0) &&
+    typeof m.question === "string" &&
+    !!m.question.trim() &&
+    typeof m.outcomes === "string" &&
+    /^\[\s*"Yes"\s*,\s*"No"\s*\]$/.test(m.outcomes)
+  );
+}
+
 // null means confirmed absence, NOT an HTTP/parse failure. Never accept an
 // unrelated first result from a list endpoint as the requested contract.
 export async function fetchGammaEntityById(
@@ -111,6 +141,8 @@ export async function fetchGammaEntityById(
       if (!rows) throw new Error(`Invalid Gamma ${entity} response for ${id}`);
       const match = rows.find((row) => record(row) && String(row.id) === id);
       if (record(match)) {
+        if (entity === "markets" && isUnissuedMarket(match))
+          throw new GammaUnissuedMarketError(`Unissued Gamma market ${id}`);
         if (
           entity === "markets" &&
           (typeof match.question !== "string" ||
@@ -118,7 +150,11 @@ export async function fetchGammaEntityById(
             typeof match.active !== "boolean" ||
             typeof match.closed !== "boolean" ||
             !("outcomes" in match) ||
-            (match.version !== "v2" && !("clobTokenIds" in match)) ||
+            (match.version !== "v2" &&
+              (!("clobTokenIds" in match) ||
+                (match.conditionId === "" &&
+                  match.ready === false &&
+                  match.funded === false))) ||
             (match.version === "v2" &&
               (typeof match.resolutionStatus !== "string" ||
                 !readPolymarketIndexedAssets(match).protocol)))
@@ -128,7 +164,10 @@ export async function fetchGammaEntityById(
       }
       if (rows.length) throw new Error(`Gamma ${entity} ID mismatch for ${id}`);
     } catch (error) {
-      if (!(error instanceof GammaHttpError && error.status === 404))
+      if (
+        !(error instanceof GammaHttpError && error.status === 404) &&
+        (!(error instanceof GammaUnissuedMarketError) || !failure)
+      )
         failure = error;
     }
   }
