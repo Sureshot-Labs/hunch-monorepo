@@ -191,7 +191,13 @@ echo "[market-maintenance] repair venues: ${REPAIR_VENUES}"
 echo "[market-maintenance] source retention venues: ${SOURCE_RETENTION_VENUES}"
 
 run_unified_retention() {
+  local sweep_flags=()
+  # Never move the production cursor during a custom-age/manual cleanup.
+  if [[ "${RETENTION_CUTOFF_DAYS}" == "90" ]]; then
+    sweep_flags=(--sweep)
+  fi
   run_step "unified retention" run_api_script market-retention-selector.js \
+    "${sweep_flags[@]}" \
     "${delete_args[@]}" \
     --cutoff-days="${RETENTION_CUTOFF_DAYS}" \
     --limit="${RETENTION_LIMIT}" \

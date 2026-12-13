@@ -1,4 +1,5 @@
 import type { PoolClient } from "pg";
+import { confirmOrphans } from "./lib/retention-locks.js";
 import { pool } from "./db.js";
 import {
   hasCliFlag as hasFlag,
@@ -522,6 +523,8 @@ async function materializeOrphanSourceEvents(
     `,
   );
 
+  await confirmOrphans(client, "limitless");
+  await confirmOrphans(client, "polymarket");
   return countTempRows(
     client,
     "source_orphan_events",
@@ -617,7 +620,8 @@ async function buildReport(args: Args) {
 async function executeDeletion(args: Args) {
   const client = await pool.connect();
   try {
-    await client.query("begin");
+    await client.query("begin isolation level read committed");
+    await client.query("SET LOCAL lock_timeout='3s'");
     await client.query("select set_config('statement_timeout', $1, true)", [
       `${args.statementTimeoutSec}s`,
     ]);

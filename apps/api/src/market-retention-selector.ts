@@ -1,4 +1,5 @@
 import type { PoolClient } from "pg";
+import { confirmOrphans } from "./lib/retention-locks.js";
 import { pathToFileURL } from "node:url";
 import {
   matchingProtectedReferences,
@@ -12,7 +13,18 @@ import {
   readPositiveInt,
 } from "./lib/cli-args.js";
 
+import {
+  collectPage,
+  readCursor,
+  remainingToday,
+  saveCursor,
+  readBudget,
+  transactionCandidates,
+  type SweepCursor,
+} from "./lib/market-retention-sweep.js";
+
 type Args = {
+  sweep?: boolean;
   confirmDelete: boolean;
   cutoffDays: number;
   execute: boolean;
@@ -96,6 +108,7 @@ function parseArgs(argvInput: string[]): Args {
       : readPositiveInt(argv, "retention-days", DEFAULT_CUTOFF_DAYS);
 
   return {
+    sweep: hasFlag(argv, "sweep"),
     confirmDelete: hasFlag(argv, "confirm-delete"),
     cutoffDays,
     execute: hasFlag(argv, "execute"),
@@ -125,6 +138,7 @@ Options:
   --venue <venue[,venue]>       Optional venue filter. Repeatable.
   --status <status[,status]>    Optional status filter. Default: ${DEFAULT_STATUSES.join(",")}
   --statement-timeout-sec <sec> Query timeout. Default: 180
+  --sweep                       Resume the global 90-day cron sweep. Dry runs don't advance the cursor.
   --json                        Emit one JSON report.
   --execute                     Delete selected rows. Requires --confirm-delete.
   --confirm-delete              Required together with --execute.
@@ -150,6 +164,15 @@ function queryParams(args: Args): Array<number | string[] | null> {
 }
 
 function assertExecutionFlags(args: Args): void {
+  if (
+    args.sweep &&
+    (args.cutoffDays !== 90 ||
+      args.venues.length ||
+      args.statuses.join() !== DEFAULT_STATUSES.join())
+  )
+    throw new Error(
+      "Use --sweep only with the unfiltered 90-day schedule. Omit it for manual scopes.",
+    );
   if (args.execute === args.confirmDelete) return;
 
   throw new Error(
@@ -303,12 +326,15 @@ export function protectedRefsSql(
     union
     select distinct c.market_id, 'wallet_position_snapshots' as reason
     from ${candidatePoolTable} c
-    join wallet_position_snapshots ws on ws.venue = c.venue and ws.market_id = c.market_id
+    where exists (select 1 from wallet_position_snapshots ws where ws.venue = c.venue and ws.market_id = c.market_id)
     union
     select distinct c.market_id, 'wallet_position_exposure_open_positions' as reason
-    from wallet_position_exposure exposure
-    cross join lateral jsonb_array_elements(exposure.open_positions) position
-    join ${candidatePoolTable} c on c.market_id = position->>'marketId'
+    from ${candidatePoolTable} c
+    join (
+      select distinct item->>'marketId' as exposed_id
+      from wallet_position_exposure exposure
+      cross join lateral jsonb_array_elements(exposure.open_positions) item
+    ) open_markets on open_markets.exposed_id=c.market_id
     union
     select distinct c.market_id, 'holder_research_candidate_observations' as reason
     from ${candidatePoolTable} c
@@ -329,7 +355,8 @@ export function protectedRefsSql(
     union
     select distinct c.market_id, 'wallet_activity_hourly' as reason
     from ${candidatePoolTable} c
-    join wallet_activity_hourly wh on wh.venue = c.venue and wh.market_id = c.market_id
+    join (select distinct venue,market_id from wallet_activity_hourly) wh
+      on wh.venue = c.venue and wh.market_id = c.market_id
     union
     select distinct c.market_id, 'wallet_activity_cache' as reason
     from ${candidatePoolTable} c
@@ -337,7 +364,7 @@ export function protectedRefsSql(
     union
     select distinct c.market_id, 'unified_market_activity_snapshots_1h' as reason
     from ${candidatePoolTable} c
-    join unified_market_activity_snapshots_1h mas on mas.venue = c.venue and mas.market_id = c.market_id
+    where exists (select 1 from unified_market_activity_snapshots_1h mas where mas.venue = c.venue and mas.market_id = c.market_id)
     union
     select distinct c.market_id, 'limitless_fee_receivables_market' as reason
     from ${candidatePoolTable} c
@@ -472,6 +499,14 @@ function refTokensSql(
   `;
 }
 
+const scopedMarketSql = `SELECT m.id AS market_id,m.venue,m.status::text AS status,m.event_id,m.title,
+ coalesce(m.close_time,m.expiration_time,(SELECT e.end_date FROM public.unified_events e WHERE e.id=m.event_id)) AS terminal_at
+ FROM public.unified_markets m
+ WHERE m.id=ANY($5::text[]) AND m.status = ANY($1::text[]::unified_status[])
+ AND ($2::text[] IS NULL OR m.venue=ANY($2::text[]))
+ AND coalesce(m.close_time,m.expiration_time,(SELECT e.end_date FROM public.unified_events e WHERE e.id=m.event_id))
+   < now()-make_interval(days => $3::int)`;
+
 function candidateCte(
   options: {
     includeMatchingHistory?: boolean;
@@ -483,9 +518,14 @@ function candidateCte(
     includeTelegramTradeIntents?: boolean;
     includePolymarketAssetBindings?: boolean;
   } = {},
+  swept = false,
 ): string {
   return `
   with raw_candidate_pool as materialized (
+    ${
+      swept
+        ? scopedMarketSql
+        : `
     select
       m.id as market_id,
       m.venue,
@@ -528,6 +568,8 @@ function candidateCte(
       and m.expiration_time is null
       and e.end_date is not null
       and e.end_date < now() - make_interval(days => $3::int)
+    `
+    }
   ),
   candidate_pool as materialized (
     select *
@@ -766,6 +808,7 @@ async function protectedRefOptions(client: PoolClient): Promise<{
 export async function queryBatchSummary(
   client: PoolClient,
   args: Args,
+  ids?: string[],
 ): Promise<BatchSummaryRow[]> {
   const options = await protectedRefOptions(client);
   const includeCuratedPosts = await relationExists(
@@ -782,7 +825,7 @@ export async function queryBatchSummary(
       : "";
   const { rows } = await client.query<BatchSummaryRow>(
     `
-      ${candidateCte(options)},
+      ${candidateCte(options, !!ids)},
       derived_refs as materialized (
         ${socialLikesDerivedRefsSql("candidate_pool")}
         union all
@@ -953,7 +996,7 @@ export async function queryBatchSummary(
       }
       order by section, venue nulls first, status nulls first, label
     `,
-    queryParams(args),
+    ids ? [...queryParams(args), ids] : queryParams(args),
   );
 
   return rows;
@@ -962,11 +1005,12 @@ export async function queryBatchSummary(
 async function queryRemovableSamples(
   client: PoolClient,
   args: Args,
+  ids?: string[],
 ): Promise<SampleRow[]> {
   const options = await protectedRefOptions(client);
   const { rows } = await client.query<SampleRow>(
     `
-      ${candidateCte(options)}
+      ${candidateCte(options, !!ids)}
       select
         c.market_id,
         c.venue,
@@ -981,9 +1025,9 @@ async function queryRemovableSamples(
       where p.market_id is null
       group by c.market_id, c.venue, c.status, c.event_id, c.title, c.terminal_at
       order by c.terminal_at asc, c.market_id asc
-      limit $5::int
+      limit ${ids ? "$6" : "$5"}::int
     `,
-    [...queryParams(args), args.sampleLimit],
+    [...queryParams(args), ...(ids ? [ids] : []), args.sampleLimit],
   );
 
   return rows;
@@ -1114,23 +1158,36 @@ async function queryProtectedRefCounts(
 async function materializeDeletionSet(
   client: PoolClient,
   args: Args,
+  ids?: string[],
 ): Promise<DeleteCountRow[]> {
   const options = await protectedRefOptions(client);
+  // Fresh, non-mutating selection on every attempt. No ID outside this set
+  // can be added by a concurrent write between selection and confirmation.
+  const preview = await client.query<{ market_id: string }>(
+    `
+     ${candidateCte(options, !!ids)}
+     select c.market_id from candidate_pool c
+     left join protected_market_ids p on p.market_id=c.market_id
+     where p.market_id is null
+  `,
+    ids ? [...queryParams(args), ids] : queryParams(args),
+  );
+  const locked = await client.query<{ id: string }>(
+    `
+    select id from unified_markets where id=any($1::text[])
+    order by id for update skip locked
+  `,
+    [preview.rows.map((row) => row.market_id)],
+  );
+  // New READ COMMITTED snapshot under the FK parent locks. Refresh status,
+  // deadline and token bindings; the reference check below uses those rows.
   await client.query(
     `
-      create temp table tmp_market_retention_removable_markets on commit drop as
-      ${candidateCte(options)}
-      select
-        c.market_id,
-        c.venue,
-        c.status,
-        c.event_id,
-        c.terminal_at
-      from candidate_pool c
-      left join protected_market_ids p on p.market_id = c.market_id
-      where p.market_id is null
-    `,
-    queryParams(args),
+    create temp table tmp_market_retention_removable_markets on commit drop as
+    ${scopedMarketSql}
+    limit $4::int
+  `,
+    [...queryParams(args), locked.rows.map((row) => row.id)],
   );
 
   await client.query(
@@ -1377,7 +1434,9 @@ async function runMarketDeletes(client: PoolClient): Promise<DeleteCountRow[]> {
       `
         delete from unified_markets x
         using tmp_market_retention_removable_markets r
-        where x.id = r.market_id
+        where x.id = r.market_id and x.status::text=r.status and x.event_id is not distinct from r.event_id
+          and x.venue=r.venue and coalesce(x.close_time,x.expiration_time,
+            (select e.end_date from unified_events e where e.id=x.event_id))=r.terminal_at
       `,
     ),
   );
@@ -1401,6 +1460,7 @@ async function materializeOrphanEvents(
     `,
   );
 
+  await confirmOrphans(client, "unified");
   return countTempRows(
     client,
     "orphan_events",
@@ -1551,23 +1611,65 @@ export async function queryPostDeleteValidation(
   return rows;
 }
 
-async function executeDeletion(args: Args) {
+async function executeDeletion(
+  args: Args,
+  sweep?: { cursor?: SweepCursor; reads: number; previewed: number },
+) {
   const client = await pool.connect();
 
   try {
-    await client.query("begin");
+    await client.query(
+      args.execute ? "begin isolation level read committed" : "begin read only",
+    );
+    await client.query("SET LOCAL lock_timeout='3s'");
     await client.query("select set_config('statement_timeout', $1, true)", [
       `${args.statementTimeoutSec}s`,
     ]);
 
-    const lockResult = await client.query<{ locked: boolean }>(
-      "select pg_try_advisory_xact_lock(hashtext('market_retention_delete')) as locked",
-    );
-    if (!lockResult.rows[0]?.locked) {
-      throw new Error("Retention delete aborted: another cleanup is running");
+    if (args.execute) {
+      const lockResult = await client.query<{ locked: boolean }>(
+        "select pg_try_advisory_xact_lock(hashtext('market_retention_delete')) as locked",
+      );
+      if (!lockResult.rows[0]?.locked) {
+        throw new Error("Retention delete aborted: another cleanup is running");
+      }
     }
-
-    const selectionCounts = await materializeDeletionSet(client, args);
+    if (sweep) {
+      const room = Math.max(
+        0,
+        (await remainingToday(client)) - sweep.previewed,
+      );
+      args = { ...args, limit: Math.min(args.limit, room) };
+    }
+    const page = sweep
+      ? await collectPage(
+          client,
+          sweep.cursor ?? (await readCursor(client)),
+          args.cutoffDays,
+          args.limit,
+          sweep.reads,
+        )
+      : undefined;
+    const ids = page?.ids;
+    if (page && (!page.ids.length || !args.execute)) {
+      const preview = page.ids.length
+        ? {
+            batchSummary: await queryBatchSummary(client, args, ids),
+            removableSamples: await queryRemovableSamples(client, args, ids),
+          }
+        : {};
+      if (args.execute && args.limit > 0) await saveCursor(client, page, 0);
+      await client.query("commit");
+      return {
+        args,
+        selectionCounts: [],
+        deleteCounts: [],
+        postDeleteValidation: [],
+        page,
+        ...preview,
+      };
+    }
+    const selectionCounts = await materializeDeletionSet(client, args, ids);
     const marketDeleteCounts = await runMarketDeletes(client);
     const orphanEventCount = await materializeOrphanEvents(client);
     const eventDeleteCounts = await runEventDeletes(client);
@@ -1599,11 +1701,20 @@ async function executeDeletion(args: Args) {
       );
     }
     const postDeleteValidation = await queryPostDeleteValidation(client);
-
+    if (page)
+      await saveCursor(
+        client,
+        page,
+        Number(
+          marketDeleteCounts.find((item) => item.label === "unified_markets")
+            ?.rows ?? 0,
+        ),
+      );
     await client.query("commit");
 
     return {
       args,
+      page,
       selectionCounts,
       deleteCounts: [
         ...marketDeleteCounts,
@@ -1631,6 +1742,48 @@ async function main(): Promise<void> {
   assertExecutionFlags(args);
   const startedAt = Date.now();
 
+  if (args.sweep) {
+    let remaining = args.limit,
+      reads = readBudget;
+    let cursor: SweepCursor | undefined;
+    const batches = [];
+    while (remaining > 0 && reads > 0) {
+      const result = await executeDeletion(
+        { ...args, limit: Math.min(remaining, transactionCandidates) },
+        { cursor, reads, previewed: args.execute ? 0 : args.limit - remaining },
+      );
+      const { page, ...report } = result;
+      if (!page) throw Error("missing sweep page");
+      const { ids, next, ...bounds } = page;
+      const progress = {
+        ...bounds,
+        block: next.block,
+        candidates: ids.length,
+        budgetExhausted: result.args.limit === 0,
+      };
+      batches.push({ ...report, progress });
+      if (!args.json) {
+        console.log("[market:retention:select] sweep", progress);
+        console.table(result.selectionCounts);
+        console.table(result.deleteCounts);
+        if ("batchSummary" in result) console.table(result.batchSummary);
+        if ("removableSamples" in result)
+          console.table(result.removableSamples);
+      }
+      remaining -= ids.length;
+      reads -= page.reads;
+      if (page.wrapped || page.reads === 0) break;
+      if (!args.execute) cursor = next;
+    }
+    const summary = {
+      durationMs: Date.now() - startedAt,
+      readOnly: !args.execute,
+      scannedCandidates: args.limit - remaining,
+    };
+    if (args.json) console.log(JSON.stringify({ args, batches, ...summary }));
+    else console.log("[market:retention:select] done", summary);
+    return;
+  }
   if (args.execute) {
     const result = await executeDeletion(args);
 

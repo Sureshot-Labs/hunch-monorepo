@@ -41,7 +41,7 @@ export function kalshiRepairPayloadError(
 
 /** Missing upstream records are not proof of closure. Keep them unchanged and
  * revisit on the next sweep, without starving later pages. Unknown failures
- * remain errors; only explicit not-found results are deferred. */
+ * remain errors; an explicitly unissued market is not a closure either. */
 export function repairValidationState(
   targetStatus: string | null,
   reason: string,
@@ -51,7 +51,11 @@ export function repairValidationState(
     ["gamma_active", "limitless_active", "dflow_active"].includes(reason)
   )
     return "verified";
-  if (["gamma_not_found", "limitless_not_found"].includes(reason))
+  if (
+    ["gamma_not_found", "gamma_unissued_v1", "limitless_not_found"].includes(
+      reason,
+    )
+  )
     return "deferred";
   return "error";
 }

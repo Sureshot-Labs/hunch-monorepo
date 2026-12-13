@@ -25,7 +25,7 @@ export async function start() {
   app.addHook("onClose", async () => stopMoonshots());
   app.addHook("onClose", startKalshiPositionChecks());
   app.addHook("onClose", startTokenQuotes());
-  app.addHook("onClose", startQuoteCompressionMonitor(pool, app.log));
+  app.addHook("onClose", startQuoteCompressionMonitor(pool, app.log, getRedis));
   const addr = await app.listen({ port: env.port, host: env.host });
   discoveryService.start();
   startTraderCollections();
