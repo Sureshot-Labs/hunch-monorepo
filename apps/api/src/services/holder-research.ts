@@ -300,7 +300,7 @@ export type HolderResearchCandidate = {
   /** Confirmed same share quantities versus this exact publication, not just unchanged dollar marks. */
   unchangedPublicationQuantities?: boolean;
   hasMaterialActivitySincePublication?: boolean;
-  /** May compete for a Jev research slot only; not a publishable signal. */
+  /** Jev research only unless a small mover independently passes live review. */
   researchOnly?: "fresh_small_side" | "sports_lead";
   priorCheck?: Pick<
     HolderResearchCachedDecision,
@@ -611,6 +611,7 @@ const PUBLISHABLE_HOLDER_RESEARCH_BUCKETS = new Set<HolderResearchBucket>([
 ]);
 
 export type HolderResearchDecisionSnapshot = {
+  contractKey?: string;
   exposureBasis?: "directional_v1";
   publicComparisonPositions?: HolderPublicPosition[];
   publicBaselineNoteId?: string | null;
@@ -2097,6 +2098,101 @@ export function classifyHolderResearchHunchStrength(input: {
   };
 }
 
+// The standard side floor still governs discovery. After Jev, require the
+// actual mover, a substantial share delta and live corroboration. A 30-day
+// mean resolved stake is a size reference, not the price of this trade.
+export function relativeHolderEntry(
+  c: HolderResearchCandidate,
+  p: HolderResearchPolicy,
+  ids?: string[],
+  now = new Date(),
+) {
+  const side = c.side;
+  if (
+    c.researchOnly !== "fresh_small_side" ||
+    !side ||
+    c.bucket !== "sharp_side" ||
+    !c.jevPreTriage ||
+    !c.market.livePriceCheck?.fresh ||
+    !holderResearchCurrentAsk(c, now) ||
+    c.market.livePriceCheck.blockersBySide[side].length ||
+    c.publicationHistory?.status !== "ok" ||
+    c.comparisonPositionsUnavailable ||
+    c.lostDirectionalSupport ||
+    !c.discovery?.freshSupport
+  )
+    return null;
+  const positions = holderResearchPublicPositions(c, p);
+  for (const h of c.market.holders) {
+    const evidenceId = buildHolderEvidenceId(h);
+    const move = h.discoveryActivity;
+    const samples = h.resolvedEdgeSampleCount30d ?? 0;
+    const stake = h.resolvedStakeUsd30d ?? 0;
+    if (
+      !isConfirmedSharpSideHolder(h, side, p, +now) ||
+      !c.evidence.some((e) => e.id === evidenceId) ||
+      (ids && !ids.includes(evidenceId)) ||
+      samples < Math.max(1, p.strongResolvedEdgeSampleCount30d) ||
+      !(stake > 0) ||
+      stake < p.strongResolvedStakeUsd30d ||
+      move?.action !== "BUY" ||
+      !newDiscoveryMove(move, move.lastSeen, +now) ||
+      !isRecentHolderResearchTimestamp(
+        move.at,
+        p.activityLookbackHours,
+        +now,
+      ) ||
+      !h.positionSnapshotAt ||
+      h.livePositionConfirmedAt !== h.positionSnapshotAt ||
+      Date.parse(h.positionSnapshotAt) < Date.parse(move.at ?? "") ||
+      !(h.positionShares && h.positionShares > 0) ||
+      !(
+        move.deltaShares &&
+        move.deltaShares > 0 &&
+        move.deltaShares <= h.positionShares
+      ) ||
+      !(
+        move.usd &&
+        move.usd >=
+          Math.max(
+            p.minMeaningfulHolderUsdDelta,
+            h.positionUsd * p.minMeaningfulHolderPctDelta,
+          )
+      )
+    )
+      continue;
+    const leg = positions.find(
+      (x) => x.walletId === h.walletId && x.side === side,
+    );
+    const opposite = positions.find(
+      (x) => x.walletId === h.walletId && x.side !== side,
+    );
+    if (
+      leg?.positionShares !== h.positionShares ||
+      (opposite &&
+        (opposite.positionShares !== 0 ||
+          !(
+            Date.parse(opposite.observedAt ?? "") <=
+            Date.parse(h.positionSnapshotAt)
+          )))
+    )
+      continue;
+    const mean = stake / samples;
+    if (h.positionUsd >= 2 * mean)
+      return {
+        evidenceId,
+        meanResolvedStakeUsd30d: roundDecisionUsd(mean),
+        multiple: roundDecisionNumber(h.positionUsd / mean, 2),
+        observedIncreaseShares: move.deltaShares,
+        // A historical exit is not a contemporaneous observation.
+        oppositeObserved:
+          Date.parse(opposite?.observedAt ?? "") ===
+          Date.parse(h.positionSnapshotAt),
+      };
+  }
+  return null;
+}
+
 export function evaluateHolderResearchPublishRiskGates(input: {
   candidate: HolderResearchCandidate;
   policy: HolderResearchPolicy;
@@ -2104,7 +2200,10 @@ export function evaluateHolderResearchPublishRiskGates(input: {
 }): HolderResearchActionabilityBlocker[] {
   const blockers: HolderResearchActionabilityBlocker[] = [];
   const price = estimatedHolderResearchActionPrice(input.candidate);
-  if (input.candidate.researchOnly)
+  if (
+    input.candidate.researchOnly &&
+    !relativeHolderEntry(input.candidate, input.policy, input.evidenceIds)
+  )
     blockers.push(
       input.candidate.researchOnly === "sports_lead"
         ? "research_only_sports_lead"
@@ -2377,7 +2476,7 @@ export function buildHolderResearchCandidateActionability(
 
   const actionabilityEnabled = Boolean(policy.preTriageActionabilityEnabled);
   const isPrimaryResearchCandidate =
-    !candidate.researchOnly &&
+    (!candidate.researchOnly || !!relativeHolderEntry(candidate, policy)) &&
     !blockers.includes("single_game_sports_cluster_required") &&
     (!actionabilityEnabled || blockers.length === 0);
   const expiryBoost = isPrimaryResearchCandidate
@@ -2834,18 +2933,37 @@ export function withHolderPublicComparison(
   json: Record<string, unknown>,
   candidate: HolderResearchCandidate,
   policy: HolderResearchPolicy,
+  useV2 = true,
 ): Record<string, unknown> {
   const history = candidate.publicationHistory ?? {
     status: "unavailable" as const,
     items: [],
   };
+  const entry = relativeHolderEntry(candidate, policy);
+  const evidence = buildHolderResearchPromptEvidenceRecordsV2(
+    candidate,
+    policy,
+  );
+  const changes = holderChangeBrief(candidate, policy);
+  if (!useV2)
+    for (const row of changes.holders)
+      row.evidenceId = evidence.find(
+        (e) => e.promptId === row.evidenceId,
+      )?.sourceId;
+  const moverId = useV2
+    ? evidence.find((e) => e.sourceId === entry?.evidenceId)?.promptId
+    : entry?.evidenceId;
+  const relativeEntry =
+    entry && moverId ? { ...entry, evidenceId: moverId } : null;
   return {
     ...json,
-    observedChanges: holderChangeBrief(candidate, policy),
+    observedChanges: changes,
     publicationPolicy: {
-      ...(candidate.researchOnly
-        ? { researchOnly: candidate.researchOnly, maxDisposition: "CONTEXT" }
-        : {}),
+      ...(relativeEntry
+        ? { relativeEntry }
+        : candidate.researchOnly
+          ? { researchOnly: candidate.researchOnly, maxDisposition: "CONTEXT" }
+          : {}),
       singleGameSportsClusterOnly: policy.singleGameSportsClusterOnly,
       sportsSpecialistException:
         policy.singleGameSportsClusterOnly &&
@@ -3107,6 +3225,23 @@ export function assessHolderCandidateSideChange(
   });
 }
 
+function holderContractKey({ market: m }: HolderResearchCandidate) {
+  return shortHash(
+    JSON.stringify([
+      m.marketId,
+      m.eventId,
+      m.marketTitle,
+      m.eventTitle,
+      m.outcomes,
+      m.marketDescription,
+      m.eventDescription,
+      m.resolutionSource,
+      m.closeTime,
+      m.expirationTime,
+    ]),
+  );
+}
+
 export function buildHolderResearchDecisionSnapshot(
   candidate: HolderResearchCandidate,
   policy?: HolderResearchPolicy,
@@ -3121,6 +3256,7 @@ export function buildHolderResearchDecisionSnapshot(
   return {
     version: 1,
     exposureBasis: "directional_v1",
+    contractKey: holderContractKey(candidate),
     publicComparisonPositions: policy
       ? holderResearchPublicPositions(candidate, policy)
       : undefined,
@@ -3611,12 +3747,21 @@ export function evaluateHolderResearchDecisionCache(input: {
         )
       : null;
   const unchangedQuantities = comparison === "same";
-  const currentAsk =
-    input.checkedBackground &&
-    cached.confirmedExactDuplicateOfNoteId &&
-    input.candidate.market.livePriceCheck?.fresh
-      ? holderResearchCurrentAsk(input.candidate, now)?.ask
-      : null;
+  const currentAsk = input.candidate.market.livePriceCheck?.fresh
+    ? holderResearchCurrentAsk(input.candidate, now)?.ask
+    : null;
+  if (
+    cached.snapshot.contractKey &&
+    cached.snapshot.contractKey !== snapshot.contractKey
+  )
+    meaningfulDeltaReasons.push("contract_changed");
+  if (
+    currentAsk != null &&
+    cached.reviewedAsk != null &&
+    Math.abs(currentAsk - cached.reviewedAsk) >=
+      input.policy.minMeaningfulOddsDelta - DECISION_DELTA_EPSILON
+  )
+    meaningfulDeltaReasons.push("executable_ask_changed");
   if (
     input.candidate.discovery?.freshSupport &&
     (cached.observedBuyKeys
@@ -4001,11 +4146,9 @@ export function buildHolderResearchDecisionCacheRecord(input: {
     researchQuestion: input.researchQuestion?.slice(0, 180),
     researchSummary: input.researchSummary?.slice(0, 320),
     confirmedExactDuplicateOfNoteId: input.confirmedExactDuplicateOfNoteId,
-    reviewedAsk:
-      input.confirmedExactDuplicateOfNoteId &&
-      input.candidate.market.livePriceCheck?.fresh
-        ? holderResearchCurrentAsk(input.candidate, now)?.ask
-        : undefined,
+    reviewedAsk: input.candidate.market.livePriceCheck?.fresh
+      ? holderResearchCurrentAsk(input.candidate, now)?.ask
+      : undefined,
     editorialDuplicate: input.editorialDuplicate === true,
     status: input.output.status,
     model: input.model,
@@ -4020,6 +4163,97 @@ export function buildHolderResearchDecisionCacheRecord(input: {
     digest: buildHolderResearchDecisionDigest(snapshot),
     rationale: input.output.rationale,
   };
+}
+
+// The last *review*, not an older published note, is the comparison anchor.
+// A deferral never refreshes its TTL. Periodic rediscovery still works at
+// forceEligibleAt; uncertain coverage falls back to normal verification.
+export function reviewedThesisUnchanged(
+  c: HolderResearchCandidate,
+  previous: HolderResearchDecisionCacheEvaluation,
+  p: HolderResearchPolicy,
+  now = new Date(),
+) {
+  const prior = previous.cachedDecision;
+  if (
+    !prior ||
+    (prior.status !== "CONTEXT" && !prior.editorialDuplicate) ||
+    !["cooldown_expired", "meaningful_delta"].includes(previous.reason) ||
+    prior.candidateKey !== c.thesisKey ||
+    !prior.reviewedAsk ||
+    !(Date.parse(prior.checkedAt) <= +now) ||
+    !(Date.parse(prior.forceEligibleAt ?? "") > +now) ||
+    c.comparisonPositionsUnavailable ||
+    c.publicationHistory?.status !== "ok" ||
+    c.market.livePriceCheck?.fresh !== true ||
+    !c.side ||
+    prior.snapshot.publicBaselineNoteId !==
+      (c.publicationHistory.items[0]?.noteId ?? null) ||
+    prior.snapshot.contractKey !== holderContractKey(c) ||
+    previous.meaningfulDeltaReasons.some(
+      (r) =>
+        !r.startsWith("side_exposure_move:") &&
+        !r.startsWith("holder_position_move:") &&
+        r !== "odds_move",
+    )
+  )
+    return false;
+  const ask = holderResearchCurrentAsk(c, now)?.ask;
+  if (
+    ask == null ||
+    Math.abs(ask - prior.reviewedAsk) >=
+      p.minMeaningfulOddsDelta - DECISION_DELTA_EPSILON
+  )
+    return false;
+  const current = buildHolderResearchDecisionSnapshot(c, p);
+  const ids = new Set(
+    [...prior.snapshot.evidenceHolders, ...current.evidenceHolders].map(
+      (h) => h.walletId,
+    ),
+  );
+  for (const leg of [
+    ...publicSnapshotPositions(prior.snapshot),
+    ...publicSnapshotPositions(current),
+    ...publicSnapshotPositions(c.publicationHistory.items[0]?.decisionSnapshot),
+  ])
+    if (leg.strong) ids.add(leg.walletId);
+  const positions = publicSnapshotPositions(current);
+  for (const id of ids) {
+    if (!positions.some((row) => row.walletId === id)) return false;
+    for (const row of positions.filter((row) => row.walletId === id)) {
+      // snapshot_zero is written once on exit. Ignore its clock only if the
+      // identical historical zero was already known at the previous review.
+      if (
+        row.positionShares === 0 &&
+        publicSnapshotPositions(prior.snapshot).some(
+          (old) =>
+            old.walletId === id &&
+            old.side === row.side &&
+            old.positionShares === 0 &&
+            old.observedAt === row.observedAt,
+        )
+      )
+        continue;
+      if (
+        !isRecentHolderResearchTimestamp(
+          row.observedAt,
+          p.candidateLookbackHours,
+          +now,
+        ) ||
+        Date.parse(row.observedAt ?? "") < Date.parse(prior.checkedAt)
+      )
+        return false;
+    }
+  }
+  return (
+    compareObservedQuantities(
+      prior.snapshot,
+      current,
+      p,
+      (leg) => ids.has(leg.walletId),
+      true,
+    ) === "same"
+  );
 }
 
 export function buildHolderResearchThesisKey(
@@ -8217,7 +8451,14 @@ export async function persistHolderResearchNotes(
   for (const decision of params.decisions) {
     if (decision.output.status !== "PUBLISH") continue;
     const candidate = decision.candidate;
-    if (candidate.researchOnly) {
+    if (
+      candidate.researchOnly &&
+      !relativeHolderEntry(
+        candidate,
+        params.policy,
+        decision.output.evidence_ids,
+      )
+    ) {
       recordHolderResearchPublicationRejection(
         stats,
         candidate.researchOnly === "sports_lead"
@@ -8989,6 +9230,7 @@ export function buildHolderContextFacts(input: {
   policy: HolderResearchPolicy;
   externalResearch: HolderResearchExternalResearchV2 | null;
   backgroundSources?: Array<{
+    materialUpdate?: boolean;
     sourceUrl: string | null;
     publishedAt: string | null;
     confirmation?: string;
@@ -9050,17 +9292,23 @@ export function buildHolderContextFacts(input: {
   const sources = {
     status: research?.status ?? "not_requested",
     verdict: research?.status === "ok" ? research.verdict : null,
-    brief:
-      research?.status === "ok"
-        ? [
-            research.summary.replace(/\s+/g, " ").trim(),
-            research.timing,
-            canonicalOdds,
-          ]
-        : null,
+    // Search prose is generated afresh. Keep the facts, not their retelling.
+    brief: research?.status === "ok" ? [research.timing, canonicalOdds] : null,
     freshFact:
-      research?.status === "ok" && research.freshFact
-        ? { ...research.freshFact, eventAt: date(research.freshFact.eventAt) }
+      research?.status === "ok" &&
+      research.freshFact &&
+      !research.freshFact.trackerUpdateOnly
+        ? {
+            sourceUrl: research.freshFact.sourceUrl,
+            eventAt: date(research.freshFact.eventAt),
+            matchesExactContract: research.freshFact.matchesExactContract,
+            supportsSelectedSide: research.freshFact.supportsSelectedSide,
+            // With no event identity keep text: two undated developments
+            // on a rolling page cannot safely be assumed identical.
+            undated: research.freshFact.eventAt
+              ? null
+              : research.freshFact.fact,
+          }
         : null,
     citations:
       research?.status === "ok"
@@ -9075,7 +9323,7 @@ export function buildHolderContextFacts(input: {
     background: [
       ...new Set(
         (input.backgroundSources ?? [])
-          .filter((s) => s.sourceUrl)
+          .filter((s) => s.sourceUrl && s.materialUpdate !== false)
           .map((s) =>
             JSON.stringify([
               s.sourceUrl,

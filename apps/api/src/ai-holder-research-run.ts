@@ -118,6 +118,8 @@ import {
   buildHolderResearchWalletTargets,
   holderEvidenceFreshness,
   isSharpHolder,
+  isUnchangedHolderResearchPublication,
+  reviewedThesisUnchanged,
   holderDirectionalEvidence,
   buildHolderResearchTriageCandidatePromptJson,
   buildHolderResearchTriageCandidatePromptJsonV2,
@@ -2034,7 +2036,12 @@ async function callHolderResearchTriageModel(params: {
       : buildHolderResearchTriageCandidatePromptJson(candidate, params.policy);
     return withHolderResearchBackground(
       withEventPublicationHistory(
-        withHolderPublicComparison(original, candidate, params.policy),
+        withHolderPublicComparison(
+          original,
+          candidate,
+          params.policy,
+          params.useV2,
+        ),
         buildEventPublicationHistory({
           enabled: params.policy.eventPublicationHistoryEnabled,
           available: params.eventHistoryAvailable ?? false,
@@ -2325,6 +2332,7 @@ async function callHolderResearchModel(params: {
         originalCandidateJson,
         params.candidate,
         params.policy,
+        params.useV2,
       ),
       params.backgroundContext,
       "final",
@@ -2611,6 +2619,7 @@ async function synthesizeCandidate(params: {
         originalCandidateJson,
         params.candidate,
         params.policy,
+        params.useV2,
       ),
       params.backgroundContext,
       "final",
@@ -2686,6 +2695,122 @@ export function orderHolderResearchTriageLookahead<T>(
     ...jevExtras,
     ...ordinary.slice(inputCap),
   ];
+}
+
+// Quotes cover both sides. Inspect the complete loaded pool before cutting
+// the quote batch: the catalogue price itself can be the stale blocker.
+export function holderQuotePool(
+  candidates: HolderResearchCandidate[],
+  policy: HolderResearchPolicy,
+  now: Date,
+) {
+  // This is a ranking pass only. The downstream quote, ballot and paid
+  // budgets stay independent of the number already loaded from Postgres.
+  return selectHolderResearchCandidates(
+    candidates,
+    {
+      ...policy,
+      maxCandidatesPerRun: policy.maxCandidatePool,
+      maxAgentCallsPerRun: policy.maxCandidatePool,
+    },
+    now,
+  );
+}
+
+export function recentlyReviewedTheses(
+  cacheReads: ReadonlyMap<string, string | null>,
+  observedAt: Date,
+) {
+  const recent = new Set<string>();
+  for (const [k, v] of cacheReads) {
+    const prior = parseHolderResearchCachedDecision(v);
+    if (!prior || k !== prior.candidateKey || prior.status === "PUBLISH")
+      continue;
+    const until =
+      prior.status === "CONTEXT" || prior.editorialDuplicate
+        ? prior.forceEligibleAt
+        : prior.nextEligibleAt;
+    if (Date.parse(until ?? "") > +observedAt) recent.add(k);
+  }
+  return recent;
+}
+
+export function prioritizeHolderBooks(
+  candidates: HolderResearchCandidate[],
+  ordinary: HolderResearchCandidate[],
+  reserves: HolderResearchCandidate[],
+  policy: HolderResearchPolicy,
+  now: Date,
+  recent: ReadonlySet<string>,
+) {
+  const capacity = policy.livePriceCheckMaxCandidatesPerRun;
+  const baseline = new Set(ordinary.map((c) => c.key));
+  const priceRecovery = candidates
+    .filter((c) => {
+      if (
+        !c.side ||
+        c.score < policy.minScore ||
+        Date.parse(c.cooldownUntil ?? "") > +now
+      )
+        return false;
+      const blockers = buildHolderResearchCandidateActionability(
+        c,
+        policy,
+      ).likelyFinalGateBlockers;
+      return (
+        blockers.length > 0 &&
+        blockers.every(
+          (b) =>
+            b === "entry_price_below_publish_floor" ||
+            b === "action_price_too_high" ||
+            b === "live_price_missing_side" ||
+            b === "live_price_too_high",
+        )
+      );
+    })
+    .sort((a, b) => b.score - a.score);
+  const seen = new Set<string>();
+  const fresh = (c: HolderResearchCandidate) =>
+    c.discovery?.freshSupport === true;
+  const ranked = orderHolderResearchTriageLookahead(
+    ordinary,
+    reserves,
+    policy.maxCandidatesPerRun,
+  );
+  const repeats = (c: HolderResearchCandidate) =>
+    !fresh(c) &&
+    (recent.has(c.thesisKey) || isUnchangedHolderResearchPublication(c));
+  const ready = ranked.filter((c) => !repeats(c));
+  const delayed = ranked.filter(repeats);
+  // Preserve ordinary priority; alternate through otherwise unused quote
+  // capacity instead of rechecking the highest gross exposures every hour.
+  const recovery = diverseFirst(
+    priceRecovery,
+    policy.selectionEventDiversityEnabled,
+  );
+  const start = recovery.length
+    ? Math.floor(+now / 3600000) % recovery.length
+    : 0;
+  const probe = [...recovery.slice(start), ...recovery.slice(0, start)];
+  const first = ready.filter((c) => baseline.has(c.key) || fresh(c));
+  const order = [
+    ...first,
+    ...ready.filter(
+      (c) => !first.includes(c) && c.researchOnly !== "sports_lead",
+    ),
+    ...probe.slice(0, Math.max(1, Math.floor(capacity / 4))),
+    ...delayed.filter((c) => baseline.has(c.key)),
+    ...ready,
+    ...delayed,
+    ...probe,
+  ];
+  return order
+    .filter((c) => {
+      if (seen.has(c.market.marketId)) return false;
+      seen.add(c.market.marketId);
+      return true;
+    })
+    .slice(0, capacity);
 }
 
 export function mayRotateHolderJevSide(
@@ -3009,11 +3134,7 @@ export async function runHolderResearch(
       policy,
     );
 
-    const initialSelection = selectHolderResearchCandidates(
-      candidates,
-      selectionPolicy,
-      observedAt,
-    );
+    const initialSelection = holderQuotePool(candidates, policy, observedAt);
     const jevPreTriage: HolderResearchRunReport["jevPreTriage"] = {
       enabled: policy.jevPreTriageEnabled,
       considered: 0,
@@ -3050,16 +3171,41 @@ export async function runHolderResearch(
           });
     // One bounded price request, shared by observation and selection. Avoid
     // using both sides of the same contract to crowd out other markets.
-    const quotedMarkets = new Set<string>();
-    const quotePriority = orderHolderResearchTriageLookahead(
+    const cacheReads = new Map<string, string | null>();
+    const readTheses = async (pool: HolderResearchCandidate[]) => {
+      const redis = options.decisionCacheRedis;
+      if (!redis || !policy.decisionCacheEnabled) return;
+      const keys = [...new Set(pool.map((c) => c.thesisKey))].filter(
+        (k) => !cacheReads.has(k),
+      );
+      for (let i = 0; i < keys.length; i += 16) {
+        await Promise.all(
+          keys.slice(i, i + 16).map(async (k) => {
+            try {
+              cacheReads.set(
+                k,
+                (await redis.get(buildHolderResearchDecisionCacheKey(k))) ??
+                  null,
+              );
+            } catch {
+              decisionCache.status = "error";
+              decisionCache.errors++;
+            }
+          }),
+        );
+      }
+    };
+    const reserveBooks = reservesFor(candidates);
+    await readTheses([...initialSelection.selected, ...reserveBooks]);
+    const recent = recentlyReviewedTheses(cacheReads, observedAt);
+    const quotePriority = prioritizeHolderBooks(
+      candidates,
       initialSelection.selected,
-      reservesFor(candidates),
-      policy.maxCandidatesPerRun,
-    ).filter((c) => {
-      if (quotedMarkets.has(c.market.marketId)) return false;
-      quotedMarkets.add(c.market.marketId);
-      return true;
-    });
+      reserveBooks,
+      policy,
+      observedAt,
+      recent,
+    );
     let observationPool: HolderResearchObservationCandidate[] = [];
     let priceCheckCandidates = quotePriority;
     if (observeV2 && !policy.dryRun) {
@@ -3139,7 +3285,10 @@ export async function runHolderResearch(
         .map((c) => c.thesisKey),
     );
     const refreshedCandidates = withPrices.filter(
-      (c) => !rejected.has(c.thesisKey),
+      (c) =>
+        !rejected.has(c.thesisKey) &&
+        (!policy.livePriceCheckEnabled ||
+          checkedMarkets.has(c.market.marketId)),
     );
     const selection = selectHolderResearchCandidates(
       refreshedCandidates,
@@ -3230,26 +3379,12 @@ export async function runHolderResearch(
     const rechecks = new Map<string, HolderResearchDecisionCacheEvaluation>();
     // Read each thesis once. Prior decisions can reopen on a new fact;
     // don't pay to rank news for unvoted reserves with no prior decision.
-    const cacheReads = new Map<string, string | null>();
-    if (policy.decisionCacheEnabled && options.decisionCacheRedis) {
-      for (const candidate of screened) {
-        if (
-          pairedBelowFloor.has(candidate.key) ||
-          candidate.comparisonPositionsUnavailable ||
-          cacheReads.has(candidate.thesisKey)
-        )
-          continue;
-        try {
-          const raw = await options.decisionCacheRedis.get(
-            buildHolderResearchDecisionCacheKey(candidate.thesisKey),
-          );
-          cacheReads.set(candidate.thesisKey, raw ?? null);
-        } catch {
-          decisionCache.status = "error";
-          decisionCache.errors += 1;
-        }
-      }
-    }
+    await readTheses(
+      screened.filter(
+        (c) =>
+          !pairedBelowFloor.has(c.key) && !c.comparisonPositionsUnavailable,
+      ),
+    );
     let remainingBackgroundCalls =
       options.backgroundBudgetAvailable === false
         ? 0
@@ -3361,6 +3496,21 @@ export async function runHolderResearch(
               (entry) => entry.key === candidate.key,
             );
             if (report) report.items = updated.items;
+          }
+          if (
+            !updated &&
+            cacheEvaluation.action === "analyze" &&
+            !backgroundContext.skippedReason &&
+            reviewedBackground.has(candidate.key) &&
+            reviewedThesisUnchanged(candidate, cacheEvaluation, policy)
+          ) {
+            cacheEvaluation = {
+              ...cacheEvaluation,
+              action: "skip",
+              reason: "confirmed_editorial_repeat",
+              nextEligibleAt:
+                cacheEvaluation.cachedDecision?.forceEligibleAt ?? null,
+            };
           }
           if (cacheEvaluation.action === "skip" && updated) {
             cacheEvaluation = {
