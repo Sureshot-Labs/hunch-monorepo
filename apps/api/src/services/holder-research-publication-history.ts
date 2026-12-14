@@ -249,6 +249,7 @@ export type HolderPublicationChange = {
 
 /** USD repricing, missing rows and a rating change are not position changes. */
 export function holderPublicPositionChanges(input: {
+  singleGame?: boolean;
   baseline: HolderPublicNote;
   current: HolderPublicPosition[];
   minUsd: number;
@@ -259,6 +260,7 @@ export function holderPublicPositionChanges(input: {
     previous: publicSnapshotPositions(input.baseline.decisionSnapshot),
     current: input.current,
     after: input.baseline.publishedAt,
+    pairedFlipFrom: input.singleGame ? input.baseline.side : undefined,
     minUsd: input.minUsd,
     minPct: input.minPct,
     now: input.now,
@@ -266,6 +268,7 @@ export function holderPublicPositionChanges(input: {
 }
 
 export function compareHolderPositionQuantities(input: {
+  pairedFlipFrom?: Side;
   previous: HolderPublicPosition[];
   current: HolderPublicPosition[];
   after?: string;
@@ -283,7 +286,6 @@ export function compareHolderPositionQuantities(input: {
     );
     if (
       !previous ||
-      !previous.strong ||
       previous.positionShares == null ||
       position.positionShares == null ||
       previous.positionShares < 0 ||
@@ -313,9 +315,41 @@ export function compareHolderPositionQuantities(input: {
           p.side !== position.side &&
           p.observedAt &&
           Date.parse(p.observedAt) === atMs,
-      )?.positionShares;
-    const priorOpposite = counter(before, previousMs);
-    const nextOpposite = counter(input.current, observedMs);
+      );
+    const priorLeg = counter(before, previousMs);
+    const priorOpposite = priorLeg?.positionShares;
+    const nextOpposite = counter(input.current, observedMs)?.positionShares;
+    // Independently refreshed legs are not a synchronized net position.
+    // A known hedge from another timestamp must not silently become zero.
+    const unsyncedHedge = (rows: HolderPublicPosition[], atMs: number) =>
+      rows.some(
+        (p) =>
+          p.walletId === position.walletId &&
+          p.side !== position.side &&
+          (p.positionShares ?? 0) > 0 &&
+          Date.parse(p.observedAt ?? "") !== atMs,
+      );
+    if (
+      input.pairedFlipFrom &&
+      (unsyncedHedge(before, previousMs) ||
+        unsyncedHedge(input.current, observedMs))
+    )
+      return [];
+    if (
+      !previous.strong &&
+      !(
+        input.pairedFlipFrom &&
+        priorLeg?.side === input.pairedFlipFrom &&
+        priorLeg.strong &&
+        (priorOpposite ?? 0) > 0 &&
+        previous.positionShares === 0 &&
+        nextOpposite != null &&
+        nextOpposite >= 0 &&
+        position.strong &&
+        position.positionShares > nextOpposite
+      )
+    )
+      return [];
     // One observed hedge and one unknown leg cannot establish a reversal.
     if (
       ((priorOpposite ?? 0) > 0 || (nextOpposite ?? 0) > 0) &&
@@ -356,6 +390,7 @@ export function compareHolderPositionQuantities(input: {
 }
 
 export function holderPublicationPromptContext(input: {
+  singleGame?: boolean;
   history: HolderContractHistory;
   positions: HolderPublicPosition[];
   minUsd: number;
@@ -378,6 +413,7 @@ export function holderPublicationPromptContext(input: {
       ),
     verifiedPositionChanges: latest
       ? holderPublicPositionChanges({
+          singleGame: input.singleGame,
           baseline: latest,
           current: input.positions,
           minUsd: input.minUsd,
@@ -389,6 +425,7 @@ export function holderPublicationPromptContext(input: {
 
 export function assessHolderSideChange(input: {
   enabled: boolean;
+  singleGame?: boolean;
   side: Side;
   history: HolderContractHistory;
   comparison: HolderPublicationComparison;
@@ -436,6 +473,7 @@ export function assessHolderSideChange(input: {
       reason: "side_change_comparison_missing",
     };
   const positions = holderPublicPositionChanges({
+    singleGame: input.singleGame,
     baseline,
     current: input.positions,
     minUsd: input.minUsd,
@@ -466,9 +504,44 @@ export function assessHolderSideChange(input: {
         ]
       : []),
   ];
-  const selected = changes.filter((change) =>
-    comparison.evidenceIds.includes(change.id),
-  );
+  const selected = changes.filter((change) => {
+    if (!comparison.evidenceIds.includes(change.id)) return false;
+    if (!input.singleGame) return true;
+    // Exiting the old team is not a bet on the other team. Nor is a
+    // smaller hedge an addition of shares on the new side.
+    if (change.kind === "external_fact") {
+      const research = record(input.externalResearch);
+      return (
+        record(research.freshFact).supportsSelectedSide === true &&
+        research.verdict !== "supports_opposite_side"
+      );
+    }
+    if (
+      change.side !== input.side ||
+      change.afterShares == null ||
+      change.beforeShares == null ||
+      change.afterShares <= change.beforeShares
+    )
+      return false;
+    const sameLeg = (p: HolderPublicPosition) =>
+      p.walletId === change.walletId && p.side === change.side;
+    const prev = publicSnapshotPositions(baseline.decisionSnapshot).find(
+      sameLeg,
+    );
+    const next = input.positions.find(sameLeg);
+    if (
+      prev?.positionShares == null ||
+      !prev.currentPrice ||
+      next?.positionShares == null
+    )
+      return false;
+    const added = next.positionShares - prev.positionShares;
+    return (
+      added > 0 &&
+      added >= prev.positionShares * input.minPct &&
+      added * prev.currentPrice >= input.minUsd
+    );
+  });
   return {
     ...result,
     evidence: selected,

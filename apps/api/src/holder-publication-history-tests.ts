@@ -89,6 +89,101 @@ const input = {
   now,
 };
 assert.equal(assessHolderSideChange(input).allowed, true);
+assert.equal(
+  assessHolderSideChange({
+    ...input,
+    singleGame: true,
+    positions: [
+      after,
+      {
+        ...after,
+        side: "YES",
+        positionShares: 65000,
+        observedAt: "2026-10-03T06:01:00Z",
+      },
+    ],
+  }).allowed,
+  false,
+);
+const zeroLeg = { ...before, strong: false, positionShares: 0 };
+const oldStrong = { ...before, side: "YES" as const };
+const flip = {
+  ...input,
+  singleGame: true,
+  history: {
+    ...input.history,
+    items: [
+      {
+        ...baseline,
+        decisionSnapshot: { publicComparisonPositions: [oldStrong, zeroLeg] },
+      },
+    ],
+  },
+  positions: [
+    after,
+    {
+      ...oldStrong,
+      observedAt: after.observedAt,
+      positionShares: 0,
+      strong: false,
+    },
+  ],
+};
+assert.equal(assessHolderSideChange(flip).allowed, true);
+assert.equal(
+  assessHolderSideChange({ ...flip, positions: [after] }).allowed,
+  false,
+);
+assert.equal(
+  assessHolderSideChange({
+    ...flip,
+    history: {
+      ...input.history,
+      items: [
+        {
+          ...baseline,
+          decisionSnapshot: { publicComparisonPositions: [oldStrong] },
+        },
+      ],
+    },
+  }).allowed,
+  false,
+);
+assert.equal(
+  assessHolderSideChange({ ...flip, singleGame: false }).allowed,
+  false,
+);
+assert.equal(
+  holderPublicationPromptContext(flip).verifiedPositionChanges.some(
+    (change) => change.id === input.comparison.evidenceIds[0],
+  ),
+  true,
+);
+assert.equal(
+  assessHolderSideChange({ ...input, singleGame: true }).allowed,
+  true,
+);
+// FURIA: old YES went from 28,311.94 to zero. A NO purchase was not evidenced.
+const exitOnly = {
+  ...input,
+  side: "YES" as const,
+  positions: [{ ...after, positionShares: 0, strong: false }],
+};
+assert.equal(
+  assessHolderSideChange({
+    ...exitOnly,
+    history: { ...input.history, items: [{ ...baseline, side: "NO" }] },
+    singleGame: true,
+  }).allowed,
+  false,
+);
+assert.equal(
+  assessHolderSideChange({
+    ...exitOnly,
+    history: { ...input.history, items: [{ ...baseline, side: "NO" }] },
+  }).allowed,
+  true,
+);
 const pairedHistory = {
   ...input.history,
   items: [
@@ -251,6 +346,21 @@ const external = {
   },
 };
 assert.equal(assessHolderSideChange(external).allowed, true);
+assert.equal(
+  assessHolderSideChange({ ...external, singleGame: true }).allowed,
+  true,
+);
+assert.equal(
+  assessHolderSideChange({
+    ...external,
+    singleGame: true,
+    externalResearch: {
+      ...research,
+      freshFact: { ...research.freshFact, supportsSelectedSide: false },
+    },
+  }).allowed,
+  false,
+);
 for (const freshFact of [
   { ...research.freshFact, eventAt: "2026-10-02T05:00:00Z" },
   { ...research.freshFact, trackerUpdateOnly: true },
