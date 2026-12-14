@@ -63,6 +63,9 @@ import {
   decideEarlyEditorialRepeat,
   maybeWriteDecisionCache,
   orderHolderResearchTriageLookahead,
+  prioritizeHolderBooks,
+  recentlyReviewedTheses,
+  holderQuotePool,
   parseHolderResearchRunArgs,
   parseHolderResearchTriageModelContent,
   parseHolderResearchTriageModelContentV2,
@@ -94,6 +97,9 @@ import {
   buildHolderResearchActorSummary,
   buildDeterministicHolderResearchDecision,
   buildHolderResearchDecisionCacheRecord,
+  relativeHolderEntry,
+  withHolderPublicComparison,
+  reviewedThesisUnchanged,
   buildHolderResearchDecisionCacheKey,
   buildHolderResearchDecisionSnapshot,
   buildHolderResearchDecisionFeaturesV2,
@@ -452,6 +458,282 @@ function longHorizonCandidate(p: HolderResearchPolicy) {
 }
 
 const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
+  {
+    name: "Jev relative entry: real S991 scale, no relief for stale, hedged or unverified increases",
+    run() {
+      const p = policy(),
+        now = new Date(),
+        at = new Date(+now - 2700000).toISOString();
+      const c = longHorizonCandidate(p);
+      c.market.closeTime = new Date(+now + 3600000).toISOString();
+      c.researchOnly = "fresh_small_side";
+      c.jevPreTriage = { model: "jev", selectedAt: now.toISOString() };
+      c.publicationHistory = { status: "ok", items: [] };
+      const h = c.market.holders[0];
+      Object.assign(h, {
+        positionUsd: 7740.95,
+        positionShares: 11818.24,
+        positionSnapshotAt: at,
+        livePositionConfirmedAt: at,
+        resolvedStakeUsd30d: 99113.97,
+        resolvedWinRateEdge30d: 0.1457,
+        resolvedEdgeZScore30d: 1.871,
+        resolvedEdgeSampleCount30d: 27,
+        trades30d: 53,
+      });
+      h.discoveryActivity = {
+        at,
+        action: "BUY",
+        deltaShares: 11818.24,
+        usd: 7740.95,
+        lastSeen: null,
+      };
+      c.discovery = holderDiscovery(c, p);
+      c.market.sides.NO.usd = c.market.sides.NO.sharpUsd = h.positionUsd;
+      c.market.livePriceCheck = {
+        fresh: true,
+        checkedAt: now.toISOString(),
+        sideBuyPrices: { NO: 0.73, YES: 0.28 },
+        yesProbability: 0.27,
+        blockersBySide: { YES: [], NO: [] },
+        tokenIds: ["no"],
+        tops: {
+          YES: null,
+          NO: { asOf: now.toISOString(), ask: 0.73, bid: 0.71, tokenId: "no" },
+        },
+      };
+      const ids = c.evidence.map((e) => e.id);
+      assert.equal(relativeHolderEntry(c, p, ids)?.multiple, 2.11);
+      for (const v2 of [false, true]) {
+        const brief = withHolderPublicComparison({}, c, p, v2) as {
+          observedChanges: { holders: { evidenceId: string }[] };
+          publicationPolicy: { relativeEntry: { evidenceId: string } };
+        };
+        const allowed = v2 ? listHolderResearchPromptEvidenceIdsV2(c, p) : ids;
+        const moverId = brief.publicationPolicy.relativeEntry.evidenceId;
+        assert.ok(allowed.includes(moverId));
+        assert.equal(brief.observedChanges.holders[0].evidenceId, moverId);
+      }
+      assert.equal(relativeHolderEntry(c, p, ids)?.oppositeObserved, false);
+      const exit = {
+        walletId: h.walletId,
+        side: "YES" as const,
+        positionShares: 0,
+        strong: false,
+        currentPrice: 0.27,
+        observedAt: new Date(+now - 30 * 86400000).toISOString(),
+      };
+      assert.equal(
+        relativeHolderEntry({ ...c, comparisonPositions: [exit] }, p, ids)
+          ?.oppositeObserved,
+        false,
+      );
+      assert.equal(relativeHolderEntry(c, p, []), null);
+      assert.equal(
+        relativeHolderEntry({ ...c, jevPreTriage: undefined }, p),
+        null,
+      );
+      assert.equal(
+        relativeHolderEntry({ ...c, comparisonPositionsUnavailable: true }, p),
+        null,
+      );
+      assert.equal(
+        relativeHolderEntry({ ...c, researchOnly: "sports_lead" }, p),
+        null,
+      );
+      assert.equal(
+        relativeHolderEntry(
+          {
+            ...c,
+            comparisonPositions: [
+              {
+                walletId: h.walletId,
+                side: "YES",
+                positionShares: 9500,
+                currentPrice: 0.27,
+                strong: false,
+                observedAt: at,
+              },
+            ],
+          },
+          p,
+        ),
+        null,
+      );
+      for (const prompt of [
+        buildHolderResearchSystemPrompt(),
+        buildHolderResearchSystemPromptV2(),
+      ])
+        assert.match(prompt, /holder-led thesis FIRST/);
+      assert.ok(
+        !buildHolderResearchCandidateActionability(
+          c,
+          p,
+        ).likelyFinalGateBlockers.includes("research_only_side_exposure"),
+      );
+      h.resolvedStakeUsd30d = 200000;
+      assert.equal(relativeHolderEntry(c, p), null);
+      h.resolvedStakeUsd30d = 99114;
+      h.livePositionConfirmedAt = null;
+      assert.equal(relativeHolderEntry(c, p), null);
+      h.livePositionConfirmedAt = at;
+      h.discoveryActivity.deltaShares = 0;
+      assert.equal(relativeHolderEntry(c, p), null);
+    },
+  },
+  {
+    name: "Pre-price refill rotates beyond the ordinary shortlist without duplicate books",
+    run() {
+      const p = policy({
+        minScore: 0,
+        livePriceCheckMaxCandidatesPerRun: 2,
+        minPublishEntryPrice: 0.1,
+      });
+      const a = sharpMinorityCandidate(p),
+        b = sharpMinorityCandidate(p, { marketId: "new" }),
+        d = sharpMinorityCandidate(p, {
+          marketId: "stale-price",
+          yesProbability: 0.92,
+        });
+      const now = new Date();
+      const rank = (cap: number) =>
+        prioritizeHolderBooks(
+          [a, b, d],
+          [a],
+          [b, b],
+          { ...p, livePriceCheckMaxCandidatesPerRun: cap },
+          now,
+          new Set([a.thesisKey]),
+        ).map((x) => x.market.marketId);
+      assert.deepEqual(rank(1), ["new"]);
+      assert.deepEqual(rank(3), ["new", "stale-price", a.market.marketId]);
+      const many = Array.from({ length: 17 }, (_, i) =>
+        sharpMinorityCandidate(p, {
+          marketId: "ordinary-" + i,
+          eventId: "event-" + i,
+        }),
+      );
+      const ordinary = holderQuotePool(many, p, now).selected;
+      assert.equal(ordinary.length, 17);
+      const paid = new Map(
+        ordinary.slice(0, 16).map((candidate) => [
+          candidate.thesisKey,
+          JSON.stringify(
+            buildHolderResearchDecisionCacheRecord({
+              candidate,
+              output: { status: "CONTEXT", rationale: "prior" },
+              model: p.model,
+              policy: p,
+              now: new Date(+now - 7 * 3600000),
+            }),
+          ),
+        ]),
+      );
+      assert.equal(
+        recentlyReviewedTheses(paid, new Date(+now + 48 * 3600000)).size,
+        0,
+      );
+      const books = prioritizeHolderBooks(
+        many,
+        ordinary,
+        [],
+        { ...p, livePriceCheckMaxCandidatesPerRun: 16 },
+        now,
+        recentlyReviewedTheses(paid, now),
+      );
+      assert.equal(books.length, 16);
+      assert.equal(books[0].thesisKey, ordinary[16].thesisKey);
+    },
+  },
+  {
+    name: "Repeated context: compare the last paid ask, holdings and contract, not the publication or clock",
+    run() {
+      const p = policy();
+      const now = new Date(),
+        before = new Date(+now - 7 * 3600000);
+      const c = sharpMinorityCandidate(p);
+      const h = c.market.holders[0];
+      c.publicationHistory = { status: "ok", items: [] };
+      h.positionShares = 20000;
+      h.positionSnapshotAt = before.toISOString();
+      c.comparisonPositions = [
+        {
+          walletId: h.walletId,
+          side: "YES",
+          positionShares: 0,
+          strong: false,
+          currentPrice: 0.23,
+          observedAt: new Date(+now - 30 * 86400000).toISOString(),
+        },
+      ];
+      const quote = (at: Date, ask: number) => ({
+        fresh: true,
+        checkedAt: at.toISOString(),
+        tokenIds: ["no"],
+        sideBuyPrices: { NO: ask, YES: null },
+        yesProbability: 1 - ask,
+        blockersBySide: { YES: [], NO: [] },
+        tops: {
+          YES: null,
+          NO: { ask, asOf: at.toISOString(), bid: ask - 0.01, tokenId: "no" },
+        },
+      });
+      c.market.livePriceCheck = quote(before, 0.78);
+      const cache = buildHolderResearchDecisionCacheRecord({
+        candidate: c,
+        policy: p,
+        model: p.model,
+        output: { status: "CONTEXT", rationale: "prior" },
+        now: before,
+      });
+      const cachedDecision = parseHolderResearchCachedDecision(
+        JSON.stringify(cache),
+      );
+      const defer = () =>
+        reviewedThesisUnchanged(
+          c,
+          evaluateHolderResearchDecisionCache({
+            candidate: c,
+            cachedDecision,
+            policy: p,
+            now,
+            checkedBackground: true,
+          }),
+          p,
+          now,
+        );
+      h.positionSnapshotAt = now.toISOString();
+      c.market.livePriceCheck = quote(now, 0.8);
+      assert.equal(defer(), true);
+      c.market.livePriceCheck = quote(now, 0.83);
+      assert.equal(defer(), false);
+      const duringCooldown = new Date(+before + 2 * 3600000);
+      const evaluateEarly = () =>
+        evaluateHolderResearchDecisionCache({
+          candidate: c,
+          cachedDecision,
+          policy: p,
+          now: duringCooldown,
+          checkedBackground: true,
+        });
+      c.market.livePriceCheck = quote(duringCooldown, 0.83);
+      assert.equal(evaluateEarly().action, "analyze");
+      c.market.livePriceCheck = quote(duringCooldown, 0.78);
+      assert.equal(evaluateEarly().action, "skip");
+      c.market.marketDescription = "Changed";
+      assert.equal(evaluateEarly().action, "analyze");
+      c.market.marketDescription = null;
+      c.market.livePriceCheck = quote(now, 0.78);
+      h.positionSnapshotAt = new Date(+before - 60000).toISOString();
+      assert.equal(defer(), false);
+      h.positionSnapshotAt = now.toISOString();
+      h.positionShares = 45000;
+      assert.equal(defer(), false);
+      h.positionShares = 20000;
+      c.market.marketDescription = "Changed settlement";
+      assert.equal(defer(), false);
+    },
+  },
   {
     name: "Astra reserves real request bytes, holds ambiguous sends and charges malformed paid output once",
     run() {

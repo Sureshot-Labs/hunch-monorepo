@@ -221,6 +221,61 @@ assert.equal(
   ),
   true,
 );
+assert.equal(
+  holderContextFactsUnchanged(
+    make(candidate, { externalResearch: odds }),
+    make(candidate, {
+      externalResearch: { ...odds, summary: "Same checks in new words." },
+    }),
+    policy,
+  ),
+  true,
+  "rewriting the search brief cannot bump public Context",
+);
+assert.equal(
+  holderContextFactsUnchanged(
+    make(candidate, { externalResearch: odds }),
+    make(candidate, {
+      externalResearch: { ...odds, verdict: "supports_opposite_side" },
+    }),
+    policy,
+  ),
+  false,
+  "a different supported assessment still gets reviewed",
+);
+const delayed = {
+  fact: "The vote was delayed.",
+  sourceUrl: "https://example.com/a",
+  eventAt: "2026-10-29T11:00:00Z",
+  matchesExactContract: true,
+  supportsSelectedSide: true,
+  trackerUpdateOnly: false,
+};
+const withFact = (changes: Partial<typeof delayed>) =>
+  make(candidate, {
+    externalResearch: { ...odds, freshFact: { ...delayed, ...changes } },
+  });
+assert.ok(
+  holderContextFactsUnchanged(
+    withFact({}),
+    withFact({ fact: "The vote was postponed." }),
+    policy,
+  ),
+);
+assert.ok(
+  !holderContextFactsUnchanged(
+    withFact({}),
+    withFact({ eventAt: "2026-10-29T12:00:00Z" }),
+    policy,
+  ),
+);
+assert.ok(
+  !holderContextFactsUnchanged(
+    withFact({}),
+    withFact({ supportsSelectedSide: false }),
+    policy,
+  ),
+);
 const wrongSide = structuredClone(facts);
 wrongSide.snapshot.side = "NO";
 wrongSide.snapshot.key = wrongSide.snapshot.key.replace(/YES$/, "NO");
