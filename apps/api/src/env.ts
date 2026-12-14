@@ -1616,6 +1616,7 @@ export const env = {
     process.env.ACROSS_API_BASE?.trim() || "https://app.across.to/api",
   acrossApiKey: process.env.ACROSS_API_KEY?.trim() || "",
   coingeckoApiKey: process.env.COINGECKO_API_KEY?.trim() || "",
+  fortunaApiKey: process.env.FORTUNA_API_KEY?.trim() || "",
   acrossIntegratorId: process.env.ACROSS_INTEGRATOR_ID?.trim() || "",
   bridgeAcrossEnabled:
     parseOptionalBool(process.env.BRIDGE_ACROSS_ENABLED) ?? false,

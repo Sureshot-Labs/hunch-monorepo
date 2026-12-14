@@ -97,6 +97,7 @@ export const SECRET_BUNDLE_KEYS: Record<BundleName, readonly string[]> = {
     "ACROSS_API_KEY",
     "RELAY_API_KEY",
     "COINGECKO_API_KEY",
+    "FORTUNA_API_KEY",
     "HUNCH_TELEGRAM_BOT_TOKEN",
     "HUNCH_SIGNAL_BOT_INTERNAL_API_TOKEN",
     "XAI_API_KEY",
@@ -779,17 +780,19 @@ function sanitizeEnv(
   const output: string[] = [];
   let sawMode = false;
   let sawBundles = false;
-  for (const line of raw.split(/\r?\n/u)) {
-    const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/u);
-    const commentedMatch = line.match(/^\s*#+\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/u);
-    if (match && secretKeys.has(match[1])) continue;
-    if (commentedMatch && secretKeys.has(commentedMatch[1])) continue;
-    if (match?.[1] === "HUNCH_SECRETS_MODE") {
+  for (const line of raw.split(/\r\n?|\n/u)) {
+    // dotenv accepts both "export KEY=value" and "KEY: value".
+    const assignment = line.match(
+      /^\s*(#+\s*)?(?:export\s+)?([\w.-]+)(?:\s*=|:\s)/u,
+    );
+    if (assignment && secretKeys.has(assignment[2])) continue;
+    const activeKey = assignment?.[1] ? undefined : assignment?.[2];
+    if (activeKey === "HUNCH_SECRETS_MODE") {
       sawMode = true;
       output.push("HUNCH_SECRETS_MODE=optional");
       continue;
     }
-    if (match?.[1] === "HUNCH_SECRET_BUNDLES") {
+    if (activeKey === "HUNCH_SECRET_BUNDLES") {
       sawBundles = true;
       output.push(`HUNCH_SECRET_BUNDLES=${options.bundleRefs}`);
       continue;
