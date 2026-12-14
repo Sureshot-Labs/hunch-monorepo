@@ -58,6 +58,7 @@ import {
   extractMarkdownCitations,
   extractExternalResearchFoundSources,
   hasNewDatedHolderBackground,
+  protectHolderBallot,
   prioritizeNewHolderBackground,
   stillConfirmedAfterLiveCheck,
   decideEarlyEditorialRepeat,
@@ -98,6 +99,7 @@ import {
   buildDeterministicHolderResearchDecision,
   buildHolderResearchDecisionCacheRecord,
   relativeHolderEntry,
+  relativeHolderLead,
   withHolderPublicComparison,
   reviewedThesisUnchanged,
   buildHolderResearchDecisionCacheKey,
@@ -145,6 +147,7 @@ import {
   selectHolderResearchJevShortlist,
   capHolderResearchJevEvents,
   planHolderResearchBallot,
+  seatHolderResearchBallot,
   rejectedHolderJevSides,
 } from "./services/holder-research-jev.js";
 import {
@@ -504,6 +507,120 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       };
       const ids = c.evidence.map((e) => e.id);
       assert.equal(relativeHolderEntry(c, p, ids)?.multiple, 2.11);
+      const observed = {
+        ...c,
+        jevPreTriage: undefined,
+        market: {
+          ...c.market,
+          holders: [
+            {
+              ...h,
+              livePositionConfirmedAt: null,
+              positionSnapshotAt: null,
+              positionShares: null,
+            },
+          ],
+        },
+        comparisonPositions: [
+          {
+            walletId: h.walletId,
+            side: "NO" as const,
+            positionShares: 11818.24,
+            observedAt: at,
+            currentPrice: 0.655,
+            strong: true,
+          },
+        ],
+      };
+      assert.equal(relativeHolderEntry(observed, p), null);
+      assert.equal(relativeHolderLead(observed, p)?.multiple, 2.11);
+      assert.equal(canRecheckHolderLead(observed, p), true);
+      assert.equal(
+        canRecheckHolderLead({ ...observed, comparisonPositions: [] }, p),
+        false,
+      );
+      assert.equal(
+        canRecheckHolderLead(
+          {
+            ...observed,
+            comparisonPositions: [
+              ...observed.comparisonPositions,
+              {
+                ...observed.comparisonPositions[0],
+                side: "YES",
+                positionShares: 10,
+              },
+            ],
+          },
+          p,
+        ),
+        false,
+      );
+      const tight = {
+        ...p,
+        maxCandidatesPerRun: 1,
+        triageBatchSize: 1,
+        triageMaxBatchesPerRun: 1,
+      };
+      const ordinary = sharpMinorityCandidate(p, {
+        marketId: "other",
+        eventId: "other-event",
+      });
+      const repeat = {
+        ...ordinary,
+        market: {
+          ...ordinary.market,
+          previousNote: {
+            noteId: "old",
+            title: "previous",
+            createdAt: at,
+            cooldownUntil: null,
+            inputDigest: null,
+            walletTargets: [],
+            decisionSnapshot: buildHolderResearchDecisionSnapshot(ordinary, p),
+          },
+        },
+      };
+      const plan = planHolderResearchBallot([repeat], [observed], tight);
+      const sibling = {
+        ...repeat,
+        market: { ...repeat.market, eventId: observed.market.eventId },
+      };
+      const constrained = {
+        ...tight,
+        selectionEventDiversityEnabled: true,
+        selectionEventSoftCapPerEvent: 1,
+        maxCandidatesPerRun: 2,
+      };
+      assert.deepEqual(
+        planHolderResearchBallot([sibling, repeat], [observed], constrained)
+          .shortlist,
+        [observed],
+      );
+      assert.equal(
+        planHolderResearchBallot([sibling, repeat], [], {
+          ...constrained,
+          triageEnabled: false,
+        }).baseline.length,
+        2,
+      );
+      assert.equal(plan.slots, 1);
+      assert.deepEqual(seatHolderResearchBallot(plan, [], new Set()), [repeat]);
+      assert.deepEqual(seatHolderResearchBallot(plan, [c], new Set()), [c]);
+      assert.equal(
+        planHolderResearchBallot([ordinary], [observed], tight).slots,
+        0,
+      );
+      assert.equal(
+        planHolderResearchBallot(
+          [repeat],
+          [observed],
+          tight,
+          [],
+          new Set([repeat.key]),
+        ).slots,
+        0,
+      );
       for (const v2 of [false, true]) {
         const brief = withHolderPublicComparison({}, c, p, v2) as {
           observedChanges: { holders: { evidenceId: string }[] };
@@ -643,6 +760,73 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       assert.equal(books.length, 16);
       assert.equal(books[0].thesisKey, ordinary[16].thesisKey);
+    },
+  },
+  {
+    name: "A new qualified mover retains its own metrics without rotating the evidence set",
+    run() {
+      const p = policy({
+          livePriceCheckMaxCandidatesPerRun: 1,
+          minPublishEntryPrice: 0.1,
+        }),
+        now = new Date();
+      const incumbent = holder("NO", { resolvedWinRateEdge30d: 0.33 });
+      const mover = holder("NO", {
+        walletId: "mover",
+        discoveryActivity: {
+          action: "BUY",
+          at: now.toISOString(),
+          lastSeen: null,
+          usd: 6000,
+          deltaShares: 9000,
+        },
+      });
+      const c = sharpMinorityCandidate(p, { holders: [incumbent, mover] });
+      const before = buildHolderResearchDecisionSnapshot(c, p);
+      assert.equal(
+        holderDirectionalEvidence(c, p).rows[1].mover?.edge30d,
+        0.16,
+      );
+      c.discovery = holderDiscovery(c, p);
+      fixtureValue(mover.discoveryActivity).lastSeen = now.toISOString();
+      const next = sharpMinorityCandidate(p, c.market);
+      assert.deepEqual(buildHolderResearchDecisionSnapshot(next, p), before);
+      assert.equal(holderDirectionalEvidence(next, p).rows[1].mover, undefined);
+      fixtureValue(mover.discoveryActivity).lastSeen = null;
+      c.market.yesProbability = 0.92;
+      c.bucket = "sharp_side";
+      c.researchOnly = "fresh_small_side";
+      assert.equal(
+        selectHolderResearchJevShortlist({
+          candidates: [c],
+          baseline: [],
+          policy: p,
+        }).length,
+        0,
+      );
+      const other = sharpMinorityCandidate(p, { marketId: "ordinary" });
+      const probe = (jev: boolean, paid: boolean) =>
+        prioritizeHolderBooks(
+          [other, c],
+          [other],
+          [],
+          p,
+          now,
+          new Set(paid ? [other.thesisKey] : []),
+          jev,
+        );
+      assert.deepEqual(probe(false, true), [other]);
+      assert.deepEqual(probe(true, false), [other]);
+      assert.deepEqual(probe(true, true), [c]);
+      c.market.yesProbability = 0.65;
+      assert.equal(
+        selectHolderResearchJevShortlist({
+          candidates: [c],
+          baseline: [],
+          policy: p,
+        }).length,
+        1,
+      );
     },
   },
   {
@@ -1346,6 +1530,159 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         checkedBackground: true,
         now: new Date("2026-10-01T17:30Z"),
       };
+      const delivery = fixtureValue(current.publicationHistory?.items[0]);
+      const roundTrip = (ask: number, anchor = 0.59) => ({
+        ...current,
+        market: {
+          ...current.market,
+          livePriceCheck: quote(later.now.toISOString(), ask),
+        },
+        publicationHistory: {
+          status: "ok" as const,
+          items: [
+            {
+              ...delivery,
+              priceSnapshot: {
+                version: 1 as const,
+                marketId: delivery.marketId,
+                venue: current.market.venue,
+                side: delivery.side,
+                preparedAt: delivery.publishedAt,
+                quoteAsOf: delivery.publishedAt,
+                ask: anchor,
+                bid: null,
+                quoteQuality: "quoted_ask" as const,
+                quoteSource: "native_ask" as const,
+                displayPrice: anchor,
+                displayPriceSource: "delivery_target" as const,
+              },
+            },
+          ],
+        },
+      });
+      const returned = roundTrip(0.58);
+      const published = {
+        ...returned,
+        market: {
+          ...returned.market,
+          previousNote: { ...previousNote([]), noteId: delivery.noteId },
+        },
+      };
+      const updated: HolderBackground = {
+        role: "optional_context_not_holder_evidence",
+        items: [
+          {
+            role: "external_source_summary",
+            title: "New report",
+            summary: "New development",
+            relation: "exact",
+            publishedAt: "2026-10-01T11:30Z",
+            sourceUrl: "https://example.com/fact",
+          },
+        ],
+      };
+      assert.equal(
+        protectHolderBallot(published, updated, p, undefined, later.now),
+        true,
+      );
+      assert.equal(
+        protectHolderBallot(published, undefined, p, undefined, later.now),
+        true,
+      );
+      assert.equal(
+        protectHolderBallot(
+          published,
+          { ...updated, items: [] },
+          p,
+          undefined,
+          later.now,
+        ),
+        false,
+      );
+      const opposing = {
+        ...position,
+        walletId: "other",
+        side: "YES" as const,
+        observedAt: "2026-10-01T08:30Z",
+      };
+      const changed = {
+        ...published,
+        publicationHistory: {
+          ...published.publicationHistory,
+          items: [
+            {
+              ...published.publicationHistory.items[0],
+              decisionSnapshot: {
+                ...exact.snapshot,
+                publicComparisonPositions: [opposing],
+              },
+            },
+          ],
+        },
+        comparisonPositions: [
+          ...current.comparisonPositions,
+          {
+            ...opposing,
+            positionShares: 25000,
+            observedAt: "2026-10-01T16:30Z",
+          },
+        ],
+      };
+      assert.equal(
+        protectHolderBallot(
+          changed,
+          { ...updated, items: [] },
+          p,
+          undefined,
+          later.now,
+        ),
+        true,
+      );
+      const deferReturn = (candidate: typeof current, prior = exact) =>
+        reviewedThesisUnchanged(
+          candidate,
+          evaluateHolderResearchDecisionCache({
+            ...later,
+            candidate,
+            cachedDecision: prior,
+          }),
+          p,
+          later.now,
+        );
+      assert.equal(deferReturn(returned), true);
+      assert.equal(deferReturn(roundTrip(0.64)), false);
+      assert.equal(deferReturn(roundTrip(0.57, 0.54)), false);
+      assert.equal(
+        deferReturn(returned, {
+          ...exact,
+          confirmedExactDuplicateOfNoteId: "other",
+        }),
+        false,
+      );
+      assert.equal(
+        deferReturn({
+          ...returned,
+          comparisonPositions: [
+            { ...current.comparisonPositions[0], positionShares: 40001 },
+          ],
+        }),
+        false,
+      );
+      assert.equal(
+        deferReturn({ ...returned, comparisonPositions: [] }),
+        false,
+      );
+      assert.equal(
+        deferReturn({ ...returned, comparisonPositionsUnavailable: true }),
+        false,
+      );
+      assert.equal(
+        deferReturn(returned, {
+          ...exact,
+          forceEligibleAt: later.now.toISOString(),
+        }),
+        false,
+      );
       assert.equal(
         evaluateHolderResearchDecisionCache(later).reason,
         "confirmed_editorial_repeat",

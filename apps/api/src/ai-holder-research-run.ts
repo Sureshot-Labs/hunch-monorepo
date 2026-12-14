@@ -147,6 +147,7 @@ import {
 } from "./services/holder-research.js";
 import {
   planHolderResearchBallot,
+  seatHolderResearchBallot,
   rejectedHolderJevSides,
   type HolderJevMiss,
   chooseHolderResearchJevCandidates,
@@ -363,6 +364,48 @@ export function hasNewDatedHolderBackground(
     checkedAt,
     windowHours,
     now,
+  );
+}
+
+// PUBLISH clears the cache. A delivery is still a dated baseline, not
+// permission to displace a contract whose news check is missing or newer.
+export function protectHolderBallot(
+  candidate: HolderResearchCandidate,
+  background: HolderBackground | undefined,
+  policy: HolderResearchPolicy,
+  prior?: HolderResearchDecisionCacheEvaluation,
+  now = new Date(),
+) {
+  const sent = candidate.publicationHistory?.items[0];
+  if (
+    !background ||
+    candidate.comparisonPositionsUnavailable ||
+    candidate.publicationHistory?.status !== "ok" ||
+    !sent ||
+    sent.side !== candidate.side ||
+    sent.noteId !== candidate.market.previousNote?.noteId ||
+    (prior &&
+      (prior.reason !== "cooldown_expired" ||
+        prior.meaningfulDeltaReasons.length))
+  )
+    return true;
+  const anchor = prior?.cachedDecision?.checkedAt ?? sent.publishedAt;
+  const before = latestHolderResearchDeliveredAsk(candidate);
+  const after = holderResearchCurrentAsk(candidate, now)?.ask;
+  return (
+    !Number.isFinite(Date.parse(anchor)) ||
+    Date.parse(anchor) > +now ||
+    (before != null &&
+      after != null &&
+      Math.abs(before - after) >= policy.minMeaningfulOddsDelta - 1e-9) ||
+    buildHolderResearchPublicContext(candidate, policy).verifiedPositionChanges
+      .length > 0 ||
+    hasNewDatedHolderBackground(
+      background,
+      anchor,
+      policy.externalSearchWindowHours,
+      now,
+    )
   );
 }
 
@@ -2742,9 +2785,12 @@ export function prioritizeHolderBooks(
   policy: HolderResearchPolicy,
   now: Date,
   recent: ReadonlySet<string>,
+  jevAvailable = false,
 ) {
   const capacity = policy.livePriceCheckMaxCandidatesPerRun;
   const baseline = new Set(ordinary.map((c) => c.key));
+  const fresh = (c: HolderResearchCandidate) =>
+    c.discovery?.freshSupport === true;
   const priceRecovery = candidates
     .filter((c) => {
       if (
@@ -2757,9 +2803,15 @@ export function prioritizeHolderBooks(
         c,
         policy,
       ).likelyFinalGateBlockers;
+      // Stale price estimates can hide a new mover from both ordinary
+      // selection and Jev. Only spend a book slot; rerun every gate after it.
+      const priceGates =
+        jevAvailable && fresh(c) && c.researchOnly === "fresh_small_side"
+          ? blockers.filter((b) => b !== "research_only_side_exposure")
+          : blockers;
       return (
-        blockers.length > 0 &&
-        blockers.every(
+        priceGates.length > 0 &&
+        priceGates.every(
           (b) =>
             b === "entry_price_below_publish_floor" ||
             b === "action_price_too_high" ||
@@ -2770,8 +2822,6 @@ export function prioritizeHolderBooks(
     })
     .sort((a, b) => b.score - a.score);
   const seen = new Set<string>();
-  const fresh = (c: HolderResearchCandidate) =>
-    c.discovery?.freshSupport === true;
   const ranked = orderHolderResearchTriageLookahead(
     ordinary,
     reserves,
@@ -2795,6 +2845,7 @@ export function prioritizeHolderBooks(
   const first = ready.filter((c) => baseline.has(c.key) || fresh(c));
   const order = [
     ...first,
+    ...recovery.filter(fresh),
     ...ready.filter(
       (c) => !first.includes(c) && c.researchOnly !== "sports_lead",
     ),
@@ -3205,6 +3256,7 @@ export async function runHolderResearch(
       policy,
       observedAt,
       recent,
+      !jevPreTriage.skippedReason,
     );
     let observationPool: HolderResearchObservationCandidate[] = [];
     let priceCheckCandidates = quotePriority;
@@ -3560,11 +3612,22 @@ export async function runHolderResearch(
       );
     }
     const ordinaryKeys = new Set(ordinary.map((c) => c.key));
-    const {
-      baseline,
-      slots: jevSlots,
-      shortlist,
-    } = planHolderResearchBallot(
+    const protectedKeys = new Set(newBackgroundKeys);
+    for (const c of cacheEligibleCandidates) {
+      if (
+        isUnchangedHolderResearchPublication(c) &&
+        protectHolderBallot(
+          c,
+          backgroundContext.skippedReason
+            ? undefined
+            : reviewedBackground.get(c.key),
+          policy,
+          rechecks.get(c.key),
+        )
+      )
+        protectedKeys.add(c.key);
+    }
+    const ballot = planHolderResearchBallot(
       cacheEligibleCandidates.filter((c) => ordinaryKeys.has(c.key)),
       cacheEligibleCandidates.filter((c) => !ordinaryKeys.has(c.key)),
       policy,
@@ -3574,7 +3637,9 @@ export async function runHolderResearch(
           newBackgroundKeys.has(miss.key),
         ),
       ),
+      protectedKeys,
     );
+    const { slots: jevSlots, shortlist } = ballot;
     let extraCandidates: HolderResearchCandidate[] = [];
     if (!jevPreTriage.skippedReason && env.openRouterKey) {
       if (jevSlots === 0) {
@@ -3637,7 +3702,7 @@ export async function runHolderResearch(
     }
     const triageInputCandidates = await enrichHolderResearchMarketTypeMetrics(
       client,
-      [...baseline, ...extraCandidates],
+      seatHolderResearchBallot(ballot, extraCandidates, protectedKeys),
     );
     const selectedWithFreshPrices = [...ordinary, ...extraCandidates];
     for (const candidate of triageInputCandidates)
@@ -4116,7 +4181,12 @@ export async function runHolderResearch(
             .filter((entry) => entry.decision.action === action)
             .map((entry) => entry.candidate),
           policy.selectionEventDiversityEnabled,
-        ),
+        ).sort((a, b) => {
+          const delayed = (c: HolderResearchCandidate) =>
+            !protectedKeys.has(c.key) &&
+            isUnchangedHolderResearchPublication(c);
+          return Number(delayed(a)) - Number(delayed(b));
+        }),
       )
       .sort(
         (a, b) =>
