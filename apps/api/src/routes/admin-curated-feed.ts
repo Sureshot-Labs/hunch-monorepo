@@ -13,7 +13,7 @@ import {
   curatedIdParams,
   curatedListQuery,
   curatedMarketQuery,
-  curatedMarketSchema,
+  editorMarketSchema,
   curatedPolymarketEventQuery,
   curatedPolymarketEventSchema,
   curatedPostCreate,
@@ -31,10 +31,13 @@ import {
   listCurated,
   listCuratedPolymarketEventMarkets,
   readCuratedMarket,
+  addQuotes,
+  editorMarkets,
   saveCuratedProfile,
 } from "../services/curated-feed.js";
 import { SocialError } from "../services/social-primitives.js";
 
+import { candidates } from "../services/editorial-search.js";
 import { inbox } from "../services/fortuna-inbox.js";
 import {
   addSources,
@@ -144,6 +147,14 @@ export function registerAdminCuratedFeedRoutes(
     (req, res) =>
       send(req, res, () => inbox(db, req.query.filter, req.query.after)),
   );
+  router.get(
+    path + "/draft/:id",
+    { preHandler: read, schema: { params: curatedIdParams } },
+    (req, res) =>
+      send(req, res, async () => ({
+        lead: (await inbox(db, "linked", 0, req.params.id)).items[0] ?? null,
+      })),
+  );
   router.post(
     path + "/sources",
     {
@@ -247,7 +258,13 @@ export function registerAdminCuratedFeedRoutes(
     `${prefix}/posts`,
     {
       preHandler: read,
-      schema: { querystring: curatedListQuery, response: { 200: postList } },
+      schema: {
+        querystring: curatedListQuery.extend({
+          status: z.enum(["draft", "published", "removed"]).optional(),
+          q: z.string().trim().max(120).optional(),
+        }),
+        response: { 200: postList },
+      },
     },
     (request, reply) =>
       send(request, reply, async () =>
@@ -255,16 +272,51 @@ export function registerAdminCuratedFeedRoutes(
       ),
   );
   router.get(
+    prefix + "/markets",
+    {
+      preHandler: read,
+      schema: {
+        querystring: z.object({ q: z.string().trim().min(2).max(240) }),
+        response: { 200: z.object({ items: z.array(editorMarketSchema) }) },
+      },
+    },
+    (req, res) =>
+      send(req, res, async () => {
+        const matches = await candidates(
+          db,
+          req.query.q,
+          new Date().toISOString(),
+          [],
+          false,
+        );
+        return {
+          items: await editorMarkets(
+            db,
+            matches.map((m) => m.id),
+          ),
+        };
+      }),
+  );
+  router.get(
     `${prefix}/market`,
     {
       preHandler: read,
       schema: {
         querystring: curatedMarketQuery,
-        response: { 200: curatedMarketSchema },
+        response: { 200: editorMarketSchema },
       },
     },
     (request, reply) =>
-      send(request, reply, () => readCuratedMarket(db, request.query.marketId)),
+      send(
+        request,
+        reply,
+        async () =>
+          (
+            await addQuotes(db, [
+              await readCuratedMarket(db, request.query.marketId),
+            ])
+          )[0],
+      ),
   );
   router.get(
     `${prefix}/polymarket-event`,

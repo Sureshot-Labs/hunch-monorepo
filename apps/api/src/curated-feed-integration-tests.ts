@@ -127,7 +127,7 @@ try {
   );
   await db.query(
     `insert into unified_markets(id,venue,venue_market_id,event_id,title,status,market_type,outcomes)
-     values($1,'limitless',$1,$2,'A fixture market','ACTIVE','binary','["YES","NO"]')`,
+     values($1,'limitless',$1,$2,'A fixture market','ACTIVE','binary','["Up","Down"]')`,
     [marketId, eventId],
   );
   await db.query(
@@ -142,6 +142,19 @@ try {
         'ACTIVE','binary',case when candidate_no=32 then $2 else 'other-'||candidate_no end
       from generate_series(1,32) fixture(candidate_no)`,
     [polymarketEventId, candidateSlug],
+  );
+  const lookup = await call("GET", "/market?marketId=" + marketId);
+  assert.equal(lookup.statusCode, 200, lookup.body);
+  assert.deepEqual(lookup.json().outcomes, ["Up", "Down"]);
+  const search = await call("GET", "/markets?q=Alexandria");
+  assert.equal(search.statusCode, 200, search.body);
+  assert.ok(
+    search
+      .json()
+      .items.some(
+        (item: { eventTitle: string; slug: string }) =>
+          item.eventTitle === "Fixture election" && item.slug === candidateSlug,
+      ),
   );
   const eventRoute = `/polymarket-event?eventSlug=${eventSlug}`;
   const allEventMarkets = await call("GET", eventRoute);
@@ -350,6 +363,22 @@ try {
       })
     ).statusCode,
     409,
+  );
+  const linkedLead = await call("GET", "/inbox/draft/" + postIds[0]);
+  assert.equal(linkedLead.statusCode, 200, linkedLead.body);
+  assert.equal(linkedLead.json().lead.url, input.sourceUrl);
+  const page = await call("GET", "/posts?status=draft&q=Editorial&limit=1");
+  assert.equal(page.statusCode, 200, page.body);
+  assert.ok(page.json().nextCursor);
+  assert.equal(
+    (
+      await call(
+        "GET",
+        "/posts?status=draft&q=Editorial&limit=1&cursor=" +
+          encodeURIComponent(page.json().nextCursor),
+      )
+    ).json().items.length,
+    1,
   );
   const listingClient = await db.connect();
   try {

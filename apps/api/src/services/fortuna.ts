@@ -6,6 +6,7 @@ const account = z.object({
   slug: z.string().min(1),
   x_handle: z.string().nullable(),
   display_name: z.string().nullable(),
+  avatar_url: z.string().nullish(),
 });
 const search = z.object({
   results: z.object({ accounts: z.object({ data: z.array(account) }) }),
@@ -14,6 +15,9 @@ const search = z.object({
 // Keep the author's post separate from Fortuna's inference. A match is
 // neither a verified trade nor a Hunch market ID.
 const attribution = z.object({
+  prediction: z.string().nullish(),
+  reasoning: z.string().nullish(),
+  avatar_url: z.string().nullish(),
   repost: z.object({ kind: z.string() }).nullish(),
 });
 const posts = z.object({
@@ -27,6 +31,7 @@ const posts = z.object({
               external_id: z.string(),
               url: z.string().nullish(),
               content: z.string(),
+              avatar_url: z.string().nullish(),
               account_slug: z.string(),
               handle: z.string(),
               posted_at: z.iso.datetime({ offset: true }),

@@ -155,27 +155,11 @@ export async function classify(
     if (!key) throw new SocialError("fortuna_ai_unavailable", 503);
     const policy = await activePolicy(db);
     const { count, body } = packLeads(rows, policy.model);
-    const raw = decisions.safeParse(
-      await billed(db, Math.round(policy.dayBudgetUsd * 1e6), 10000, () =>
-        request("https://openrouter.ai/api/alpha/decisions", {
-          method: "POST",
-          headers: {
-            Authorization: "Bearer " + key,
-            "Content-Type": "application/json",
-            "X-Title": "Hunch editorial inbox",
-          },
-          redirect: "error",
-          signal: AbortSignal.timeout(20000),
-          body: JSON.stringify(body),
-        }),
-      ),
-    );
-    if (!raw.success || !jevResponseModelMatches(policy.model, raw.data.model))
-      throw new SocialError("fortuna_ai_response", 502);
+    const answers = await askJev(db, key, request, policy, body);
     const batch = rows.splice(0, count);
     let invalid = false;
     for (const [i, row] of batch.entries()) {
-      const result = choice.safeParse(raw.data.answers["p" + i]);
+      const result = choice.safeParse(answers["p" + i]);
       if (!result.success) {
         invalid = true;
         continue;
@@ -183,7 +167,7 @@ export async function classify(
       const saved = await db.query(
         `update fortuna_inbox set decision=$3,model_revision=$4,prompt_version='strict-v1'
  where tweet_id=$1 and content_hash=$2 and decision='pending' and not dismissed and draft_id is null`,
-        [row.tweet_id, row.content_hash, result.data.choice, raw.data.model],
+        [row.tweet_id, row.content_hash, result.data.choice, policy.model],
       );
       classified += saved.rowCount ?? 0;
       scope.onProgress?.(classified);
@@ -260,4 +244,33 @@ export async function suggestCopy(
   if (!parsed.success) throw new SocialError("fortuna_ai_response", 502);
   const text = parsed.data.choices[0].message.content;
   return { text: text === "SKIP" ? null : text };
+}
+
+export async function askJev(
+  db: DbQuery,
+  key: string,
+  request: typeof fetch,
+  policy: Awaited<ReturnType<typeof activePolicy>>,
+  body: unknown,
+) {
+  if (!key) throw new SocialError("fortuna_ai_unavailable", 503);
+  const raw = decisions.safeParse(
+    await billed(db, Math.round(policy.dayBudgetUsd * 1e6), 10000, () =>
+      request("https://openrouter.ai/api/alpha/decisions", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + key,
+          "Content-Type": "application/json",
+          "X-Title": "Hunch editorial inbox",
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify(body),
+      }),
+    ),
+  );
+  if (!raw.success || !jevResponseModelMatches(policy.model, raw.data.model))
+    throw new SocialError("fortuna_ai_response", 502);
+
+  return raw.data.answers;
 }
