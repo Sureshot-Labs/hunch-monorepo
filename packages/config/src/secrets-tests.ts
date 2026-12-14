@@ -355,6 +355,31 @@ test("strict mode loads bundle values over dotenv", async () => {
   }
 });
 
+test("the API bundle provides Fortuna without requiring a local key", async () => {
+  const before = snapshotEnv();
+  try {
+    delete process.env.FORTUNA_API_KEY;
+    process.env.HUNCH_SECRETS_MODE = "strict";
+    process.env.HUNCH_SECRET_BUNDLES = "aws-sm:/hunch/prod/api";
+    process.env.HUNCH_SECRET_REQUIRED_KEYS = "";
+    process.env.AWS_REGION = "eu-north-1";
+    process.env.AWS_ACCESS_KEY_ID = "test";
+    process.env.AWS_SECRET_ACCESS_KEY = "test";
+    const result = await loadRuntimeSecrets({
+      envPath: path.join(tempDir(), ".env"),
+      logger: silentLogger,
+      fetchImpl: async () =>
+        Response.json({
+          SecretString: JSON.stringify({ FORTUNA_API_KEY: "fortuna-test" }),
+        }),
+    });
+    assert.deepEqual(result.keysLoaded, ["FORTUNA_API_KEY"]);
+    assert.equal(process.env.FORTUNA_API_KEY, "fortuna-test");
+  } finally {
+    restoreEnv(before);
+  }
+});
+
 test("bundle builder writes only allowlisted secret keys", () => {
   const dir = tempDir();
   const envPath = path.join(dir, ".env");
@@ -365,6 +390,11 @@ test("bundle builder writes only allowlisted secret keys", () => {
       "AGG_APP_ID=agg-app-id",
       "DFLOW_API_KEY=dflow-secret",
       "COINGECKO_API_KEY=coingecko-secret",
+      "export FORTUNA_API_KEY=fortuna-test-export",
+      "FORTUNA_API_KEY: fortuna-test-colon",
+      "# export FORTUNA_API_KEY=fortuna-test-comment",
+      "export FORTUNA_PUBLIC_FLAG=true",
+      "FORTUNA_API_KEY=fortuna-test",
       "HUNCH_SIGNAL_BOT_ADMIN_USER_IDS=123,456",
       "HUNCH_SIGNAL_BOT_INTERNAL_API_TOKEN=internal-api-token",
       "HUNCH_SIGNAL_BOT_TOKEN=signal-bot-secret",
@@ -394,6 +424,12 @@ test("bundle builder writes only allowlisted secret keys", () => {
   ]);
   assert.equal(result.bundles.api.includes("DFLOW_API_KEY"), true);
   assert.equal(result.bundles.api.includes("COINGECKO_API_KEY"), true);
+  assert.deepEqual(
+    Object.keys(result.bundles).filter((name) =>
+      result.bundles[name].includes("FORTUNA_API_KEY"),
+    ),
+    ["api"],
+  );
   assert.equal(result.bundles.api.includes("HUNCH_TELEGRAM_BOT_TOKEN"), true);
   assert.equal(result.bundles.ops.includes("AGG_APP_ID"), true);
   assert.equal(result.bundles["indexer-dflow"].includes("DFLOW_API_KEY"), true);
@@ -425,6 +461,9 @@ test("bundle builder writes only allowlisted secret keys", () => {
   assert.equal(sanitized.includes("AGG_APP_ID="), false);
   assert.equal(sanitized.includes("DFLOW_API_KEY="), false);
   assert.equal(sanitized.includes("COINGECKO_API_KEY="), false);
+  assert.equal(sanitized.includes("FORTUNA_API_KEY"), false);
+  assert.equal(sanitized.includes("fortuna-test"), false);
+  assert.equal(sanitized.includes("export FORTUNA_PUBLIC_FLAG=true"), true);
   assert.equal(sanitized.includes("LIMITLESS_WS_SESSION="), false);
   assert.equal(sanitized.includes("POLYMARKET_BUILDER_API_SECRET="), false);
   assert.equal(sanitized.includes("POLYMARKET_RELAYER_PRIVATE_KEY="), false);
