@@ -2107,12 +2107,41 @@ export function relativeHolderEntry(
   ids?: string[],
   now = new Date(),
 ) {
+  if (!c.jevPreTriage) return null;
+  return relativeMover(c, p, now, { ids });
+}
+
+// For screening only: a DB snapshot can warrant a Jev vote, never a public
+// signal. The final gate requires nomination AND a fresh live observation.
+export function relativeHolderLead(
+  c: HolderResearchCandidate,
+  p: HolderResearchPolicy,
+  now = new Date(),
+) {
+  if (c.researchOnly !== "fresh_small_side") return null;
+  const move = relativeMover(c, p, now);
+  if (
+    !move ||
+    buildHolderResearchCandidateActionability(
+      c,
+      p,
+    ).likelyFinalGateBlockers.some((b) => b !== "research_only_side_exposure")
+  )
+    return null;
+  return move;
+}
+
+function relativeMover(
+  c: HolderResearchCandidate,
+  p: HolderResearchPolicy,
+  now: Date,
+  live?: { ids?: string[] },
+) {
   const side = c.side;
   if (
     c.researchOnly !== "fresh_small_side" ||
     !side ||
     c.bucket !== "sharp_side" ||
-    !c.jevPreTriage ||
     !c.market.livePriceCheck?.fresh ||
     !holderResearchCurrentAsk(c, now) ||
     c.market.livePriceCheck.blockersBySide[side].length ||
@@ -2129,9 +2158,11 @@ export function relativeHolderEntry(
     const samples = h.resolvedEdgeSampleCount30d ?? 0;
     const stake = h.resolvedStakeUsd30d ?? 0;
     if (
-      !isConfirmedSharpSideHolder(h, side, p, +now) ||
+      h.side !== side ||
+      !isSharpHolder(h, p) ||
+      (live && !isConfirmedSharpSideHolder(h, side, p, +now)) ||
       !c.evidence.some((e) => e.id === evidenceId) ||
-      (ids && !ids.includes(evidenceId)) ||
+      (live?.ids && !live.ids.includes(evidenceId)) ||
       samples < Math.max(1, p.strongResolvedEdgeSampleCount30d) ||
       !(stake > 0) ||
       stake < p.strongResolvedStakeUsd30d ||
@@ -2142,15 +2173,7 @@ export function relativeHolderEntry(
         p.activityLookbackHours,
         +now,
       ) ||
-      !h.positionSnapshotAt ||
-      h.livePositionConfirmedAt !== h.positionSnapshotAt ||
-      Date.parse(h.positionSnapshotAt) < Date.parse(move.at ?? "") ||
-      !(h.positionShares && h.positionShares > 0) ||
-      !(
-        move.deltaShares &&
-        move.deltaShares > 0 &&
-        move.deltaShares <= h.positionShares
-      ) ||
+      !(move.deltaShares && move.deltaShares > 0) ||
       !(
         move.usd &&
         move.usd >=
@@ -2168,12 +2191,26 @@ export function relativeHolderEntry(
       (x) => x.walletId === h.walletId && x.side !== side,
     );
     if (
-      leg?.positionShares !== h.positionShares ||
+      !leg?.positionShares ||
+      !(leg.positionShares >= move.deltaShares) ||
+      !isRecentHolderResearchTimestamp(
+        leg.observedAt,
+        p.candidateLookbackHours,
+        +now,
+      ) ||
+      !(Date.parse(leg.observedAt ?? "") >= Date.parse(move.at ?? "")) ||
+      (live &&
+        (!h.positionSnapshotAt ||
+          h.livePositionConfirmedAt !== h.positionSnapshotAt ||
+          Date.parse(h.positionSnapshotAt) !==
+            Date.parse(leg.observedAt ?? "") ||
+          leg.positionShares !== h.positionShares ||
+          Date.parse(h.positionSnapshotAt) < Date.parse(move.at ?? ""))) ||
       (opposite &&
         (opposite.positionShares !== 0 ||
           !(
             Date.parse(opposite.observedAt ?? "") <=
-            Date.parse(h.positionSnapshotAt)
+            Date.parse(leg.observedAt ?? "")
           )))
     )
       continue;
@@ -2187,7 +2224,7 @@ export function relativeHolderEntry(
         // A historical exit is not a contemporaneous observation.
         oppositeObserved:
           Date.parse(opposite?.observedAt ?? "") ===
-          Date.parse(h.positionSnapshotAt),
+          Date.parse(leg.observedAt ?? ""),
       };
   }
   return null;
@@ -3058,6 +3095,25 @@ export function holderDirectionalEvidence(
       deltaShares: delta,
       deltaAt: move?.at ?? null,
       deltaUsdAbs: move?.usd ?? null,
+      // Attach the mover's own stats, not the side leader's. The identity
+      // of the evidence baseline must not rotate when the BUY becomes seen.
+      ...(move?.action === "BUY" &&
+      (delta ?? 0) > 0 &&
+      (move.usd ?? 0) >= policy.minMeaningfulHolderUsdDelta &&
+      newDiscoveryMove(move, move.lastSeen, now) &&
+      isRecentHolderResearchTimestamp(
+        move.at,
+        policy.activityLookbackHours,
+        now,
+      )
+        ? {
+            mover: {
+              positionUsd: h.positionUsd,
+              edge30d: h.resolvedWinRateEdge30d,
+              samples30d: h.resolvedEdgeSampleCount30d,
+            },
+          }
+        : {}),
       unmatchedDelta:
         pairedChange ??
         (opposite != null && Date.parse(move?.at ?? "") === Date.parse(at ?? "")
@@ -4165,7 +4221,8 @@ export function buildHolderResearchDecisionCacheRecord(input: {
   };
 }
 
-// The last *review*, not an older published note, is the comparison anchor.
+// Compare holdings and terms to the last review. A price round trip may
+// also use the last actual delivery, but only after its exact repeat verdict.
 // A deferral never refreshes its TTL. Periodic rediscovery still works at
 // forceEligibleAt; uncertain coverage falls back to normal verification.
 export function reviewedThesisUnchanged(
@@ -4194,16 +4251,31 @@ export function reviewedThesisUnchanged(
       (r) =>
         !r.startsWith("side_exposure_move:") &&
         !r.startsWith("holder_position_move:") &&
-        r !== "odds_move",
+        r !== "odds_move" &&
+        r !== "executable_ask_changed",
     )
   )
     return false;
   const ask = holderResearchCurrentAsk(c, now)?.ask;
-  if (
-    ask == null ||
-    Math.abs(ask - prior.reviewedAsk) >=
-      p.minMeaningfulOddsDelta - DECISION_DELTA_EPSILON
-  )
+  if (ask == null) return false;
+  const threshold = p.minMeaningfulOddsDelta - DECISION_DELTA_EPSILON;
+  if (Math.abs(ask - prior.reviewedAsk) >= threshold) {
+    const sent = c.publicationHistory.items[0];
+    const anchor = latestHolderResearchDeliveredAsk(c);
+    if (
+      !sent ||
+      sent.side !== c.side ||
+      sent.marketId !== c.market.marketId ||
+      prior.confirmedExactDuplicateOfNoteId !== sent.noteId ||
+      !(Date.parse(sent.publishedAt) <= Date.parse(prior.checkedAt)) ||
+      anchor == null ||
+      Math.abs(anchor - prior.reviewedAsk) < threshold ||
+      Math.abs(anchor - ask) >= threshold ||
+      c.discovery?.freshSupport ||
+      holderDiscovery(c, p, prior.checkedAt, +now)?.reduced
+    )
+      return false;
+  } else if (previous.meaningfulDeltaReasons.includes("executable_ask_changed"))
     return false;
   const current = buildHolderResearchDecisionSnapshot(c, p);
   const ids = new Set(

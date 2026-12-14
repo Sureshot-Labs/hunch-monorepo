@@ -9,6 +9,7 @@ import {
   holderDiscoveryPriority,
   holderChangeBrief,
   holderDirectionalEvidence,
+  relativeHolderLead,
   type HolderResearchCandidate,
 } from "./holder-research.js";
 import type { HolderResearchPolicy } from "./runtime-policies.js";
@@ -365,36 +366,89 @@ export function planHolderResearchBallot(
   reserves: HolderResearchCandidate[],
   policy: HolderResearchPolicy,
   previous: HolderJevMiss[] = [],
+  protectedKeys: ReadonlySet<string> = new Set(),
 ) {
   const baseline = freshBeforeRepeats(
     ordinary,
     policy.selectionEventDiversityEnabled,
-  ).slice(0, policy.maxCandidatesPerRun);
-  const slots = availableHolderResearchJevSlots(baseline.length, policy);
+  ).slice(
+    0,
+    policy.triageEnabled
+      ? availableHolderResearchJevSlots(0, policy)
+      : policy.maxCandidatesPerRun,
+  );
+  const free = availableHolderResearchJevSlots(baseline.length, policy);
+  // Offer at most one occupied seat. Keep the original in place until a
+  // verified small mover actually wins Jev's vote, even on provider failure.
+  const replaceable =
+    !free && policy.triageEnabled && policy.jevPreTriageEnabled
+      ? [...baseline]
+          .reverse()
+          .find(
+            (c) =>
+              isUnchangedHolderResearchPublication(c) &&
+              !protectedKeys.has(c.key),
+          )
+      : undefined;
+  const small = new Set(
+    reserves.filter((c) => relativeHolderLead(c, policy)).map((c) => c.key),
+  );
   const markets = new Set(baseline.map((c) => c.market.marketId));
   const theses = new Set(baseline.map((c) => c.thesisKey));
-  const alternatives = slots
-    ? sportsLast(preferUnreviewedSides(reserves, previous, policy)).filter(
-        (c) => {
-          if (
-            theses.has(c.thesisKey) ||
-            (!c.researchOnly && markets.has(c.market.marketId))
-          )
-            return false;
-          theses.add(c.thesisKey);
-          if (!c.researchOnly) markets.add(c.market.marketId);
-          return true;
-        },
-      )
-    : [];
+  const alternatives =
+    free || replaceable
+      ? sportsLast(preferUnreviewedSides(reserves, previous, policy)).filter(
+          (c) => {
+            if (!free && !small.has(c.key)) return false;
+            if (
+              theses.has(c.thesisKey) ||
+              (!c.researchOnly && markets.has(c.market.marketId))
+            )
+              return false;
+            theses.add(c.thesisKey);
+            if (!c.researchOnly) markets.add(c.market.marketId);
+            return true;
+          },
+        )
+      : [];
+  const prioritized = alternatives.sort(
+    (a, b) => Number(small.has(b.key)) - Number(small.has(a.key)),
+  );
+  const shortlist = capHolderResearchJevEvents(
+    prioritized,
+    baseline.filter((c) => c !== replaceable),
+    policy,
+  ).slice(0, policy.maxCandidatesPerRun * 4);
+  const offer = replaceable && shortlist.length ? replaceable : undefined;
   return {
     baseline,
-    slots,
-    shortlist: capHolderResearchJevEvents(alternatives, baseline, policy).slice(
-      0,
-      policy.maxCandidatesPerRun * 4,
-    ),
+    offer,
+    priorityKeys: small,
+    slots: free + Number(!!offer),
+    shortlist,
   };
+}
+
+// A nomination can move ahead of an unchanged repeat, never ahead of a
+// fresh ordinary question. Caller supplies only actual Jev winners.
+export function seatHolderResearchBallot(
+  plan: ReturnType<typeof planHolderResearchBallot>,
+  winners: HolderResearchCandidate[],
+  protectedKeys: ReadonlySet<string>,
+) {
+  const accepted = winners
+    .filter((c) => plan.shortlist.some((item) => item.key === c.key))
+    .slice(0, plan.slots);
+  if (!accepted.length) return plan.baseline;
+  const kept = plan.baseline.filter((c) => c.key !== plan.offer?.key);
+  const repeat = (c: HolderResearchCandidate) =>
+    isUnchangedHolderResearchPublication(c) && !protectedKeys.has(c.key);
+  return [
+    ...kept.filter((c) => !repeat(c)),
+    ...accepted.filter((c) => plan.priorityKeys.has(c.key)),
+    ...kept.filter(repeat),
+    ...accepted.filter((c) => !plan.priorityKeys.has(c.key)),
+  ];
 }
 
 // Cached candidates must not consume event slots ahead of an eligible sibling.
@@ -522,6 +576,8 @@ export function canRecheckHolderLead(
   p: HolderResearchPolicy,
   now = Date.now(),
 ) {
+  if (c.researchOnly === "fresh_small_side")
+    return !!relativeHolderLead(c, p, new Date(now));
   if (
     c.researchOnly ||
     !c.side ||
@@ -621,6 +677,11 @@ export async function chooseHolderResearchJevCandidates(input: {
                       features.selectedSide?.sharpHolderCount ?? 0,
                     sharpSideUsd: features.selectedSide?.sharpUsd ?? 0,
                     investigationOnly: candidate.researchOnly ?? null,
+                    observedPositionVsMeanStake: relativeHolderLead(
+                      candidate,
+                      input.policy,
+                      input.now,
+                    )?.multiple,
                     latestObservedChanges: holderChangeBrief(
                       candidate,
                       input.policy,
