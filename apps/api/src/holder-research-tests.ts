@@ -1098,6 +1098,94 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           now: new Date("2026-10-01T12:30Z"),
         });
       assert.equal(runContext(marks).reason, "confirmed_editorial_repeat");
+      // Reconstruct Dec 14 Fed Jan +25bps, normalized to this fixture's side.
+      // Recorded ask, lead quantity and check times; other untracked balances
+      // intentionally vary. A skipped decision must not renew its own clock.
+      let replayCache: ReturnType<
+        typeof buildHolderResearchDecisionCacheRecord
+      > | null = null;
+      const evaluated: number[] = [];
+      for (const hour of [6, 9, 10, 11, 12, 13, 14]) {
+        const hourAt = Date.UTC(2026, 11, 14, hour);
+        const at = new Date(hourAt + 1_800_000 + 5000);
+        const replay = {
+          ...marks,
+          market: {
+            ...marks.market,
+            livePriceCheck: quote(at.toISOString(), 0.78),
+          },
+          comparisonPositions: [
+            {
+              ...position,
+              observedAt: new Date(hourAt).toISOString(),
+              positionShares: 8672.396588,
+            },
+            {
+              ...position,
+              walletId: "other",
+              strong: false,
+              observedAt: new Date(hourAt).toISOString(),
+              positionShares: 100000 + hour,
+            },
+          ],
+        };
+        const decision = evaluateHolderResearchDecisionCache({
+          policy: p,
+          candidate: replay,
+          cachedDecision: replayCache,
+          now: at,
+          checkedBackground: true,
+        });
+        if (decision.action === "skip") continue;
+        evaluated.push(hour);
+        replayCache = buildHolderResearchDecisionCacheRecord({
+          policy: p,
+          candidate: replay,
+          model: p.model,
+          output: { status: "CONTEXT", rationale: "prior" },
+          now: new Date(hourAt + 1_843_000),
+          confirmedExactDuplicateOfNoteId: "delivered",
+        });
+      }
+      assert.deepEqual(evaluated, [6, 13]);
+      // Same thesis from a different discovery bucket. A rotating non-evidence
+      // wallet must not reopen an otherwise unchanged exact-side review.
+      const peer = {
+        ...marks.comparisonPositions[0],
+        walletId: "peer",
+        strong: false,
+      };
+      const rotated = {
+        ...marks,
+        bucket: "sharp_side" as const,
+        key: "different-route",
+        comparisonPositions: [...marks.comparisonPositions, peer],
+      };
+      assert.equal(runContext(rotated).reason, "confirmed_editorial_repeat");
+      assert.equal(
+        runContext({
+          ...rotated,
+          comparisonPositions: [
+            ...marks.comparisonPositions,
+            { ...peer, strong: true },
+          ],
+        }).action,
+        "analyze",
+      );
+      const incomplete = runContext({ ...marks, comparisonPositions: [] });
+      assert.equal(incomplete.reason, "quantity_unavailable");
+      assert.deepEqual(incomplete.meaningfulDeltaReasons, [
+        "side_exposure_move:NO",
+      ]);
+      assert.equal(
+        runContext({
+          ...marks,
+          comparisonPositions: [
+            { ...marks.comparisonPositions[0], positionShares: 0 },
+          ],
+        }).reason,
+        "meaningful_delta",
+      );
       assert.equal(
         runContext({
           ...marks,
@@ -1208,6 +1296,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           items: [
             {
               ...delivered,
+              publishedAt: "2026-10-01T10:01Z",
               decisionSnapshot: {
                 publicComparisonPositions: [
                   { ...formerLead, strong: true },
@@ -1247,6 +1336,66 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         items: [],
       };
       const verified = { ...later, previous, reviewed };
+      const recentUnknown = {
+        ...later,
+        now: new Date("2026-10-01T12:30Z"),
+        cachedDecision: context,
+        candidate: {
+          ...marks,
+          liveQuantitiesComplete: true,
+          comparisonPositions: [],
+        },
+      };
+      const missing = evaluateHolderResearchDecisionCache(recentUnknown);
+      assert.equal(missing.reason, "quantity_unavailable");
+      assert.equal(
+        stillConfirmedAfterLiveCheck({
+          ...recentUnknown,
+          previous: missing,
+          reviewed,
+        }),
+        true,
+      );
+      const recovered = {
+        ...recentUnknown,
+        candidate: {
+          ...recentUnknown.candidate,
+          publicationHistory: afterDowngrade.publicationHistory,
+          comparisonPositions: [
+            ...marks.comparisonPositions,
+            {
+              ...formerLead,
+              positionShares: 0,
+              observedAt: "2026-10-01T10:27Z",
+            },
+          ],
+        },
+      };
+      const restored = evaluateHolderResearchDecisionCache(recovered);
+      assert.equal(restored.action, "analyze");
+      assert.ok(
+        restored.meaningfulDeltaReasons.includes("recovered_delivery_change"),
+      );
+      assert.equal(
+        stillConfirmedAfterLiveCheck({
+          ...recovered,
+          previous: missing,
+          reviewed,
+        }),
+        false,
+      );
+      assert.equal(
+        stillConfirmedAfterLiveCheck({
+          ...recentUnknown,
+          previous: missing,
+          reviewed,
+          candidate: {
+            ...recentUnknown.candidate,
+            comparisonPositions: [...marks.comparisonPositions, cheapLeg],
+          },
+        }),
+        false,
+      );
       assert.equal(stillConfirmedAfterLiveCheck(verified), true);
       assert.equal(
         stillConfirmedAfterLiveCheck({

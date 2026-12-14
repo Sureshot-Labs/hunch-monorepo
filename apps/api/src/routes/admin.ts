@@ -25,6 +25,7 @@ import {
 } from "../lib/usdc.js";
 import { withRewardsUserAdvisoryXactLock } from "../lib/rewards-user-lock.js";
 import { getRedisStatus } from "../redis.js";
+import { readEditorialFlows } from "../services/editorial-flows-runtime.js";
 import {
   fetchActiveDebridgeConfig,
   insertDebridgeConfig,
@@ -2725,6 +2726,25 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         },
         rewardsHotWallets,
       });
+    },
+  );
+
+  z.get(
+    "/admin/editorial/fast-flows",
+    {
+      preHandler: createAdminMiddleware({
+        requiredAdminPermission: "analytics:read",
+        allowLegacyFallback: false,
+      }),
+    },
+    async (_request, reply) => {
+      reply.header("Cache-Control", "private, no-store");
+      try {
+        const { redis } = await getRedisStatus();
+        return await readEditorialFlows(redis);
+      } catch {
+        return reply.code(503).send({ error: "editorial_flows_unavailable" });
+      }
     },
   );
 

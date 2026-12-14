@@ -106,6 +106,7 @@ export function validatePendingHolderPublication(input: {
   const parsed = holderPublicationComparisonSchema.safeParse(saved?.comparison);
   return assessHolderSideChange({
     enabled: policy.sideChangeRequiresEvidence,
+    singleGame: note.marketSegment?.endsWith("_game"),
     side: input.side,
     history: input.history,
     comparison: parsed.success ? parsed.data : null,

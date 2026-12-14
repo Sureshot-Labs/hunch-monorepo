@@ -380,13 +380,14 @@ export function stillConfirmedAfterLiveCheck(input: {
     !reviewed ||
     !candidate.liveQuantitiesComplete ||
     !cached?.confirmedExactDuplicateOfNoteId ||
-    previous?.reason !== "meaningful_delta" ||
-    !previous.meaningfulDeltaReasons.includes(
-      "quantity_comparison_changed_or_missing",
-    ) ||
+    (previous?.reason !== "quantity_unavailable" &&
+      !(
+        previous?.reason === "meaningful_delta" &&
+        previous.meaningfulDeltaReasons.includes("tracked_position_changed")
+      )) ||
     previous.meaningfulDeltaReasons.some(
       (reason) =>
-        reason !== "quantity_comparison_changed_or_missing" &&
+        reason !== "tracked_position_changed" &&
         !reason.startsWith("side_exposure_move:") &&
         !reason.startsWith("holder_position_move:"),
     ) ||
@@ -408,7 +409,25 @@ export function stillConfirmedAfterLiveCheck(input: {
     afterLiveCheck: true,
     now,
   });
-  return verified.reason === "confirmed_editorial_repeat";
+  if (verified.reason === "confirmed_editorial_repeat") return true;
+  // If a leg is still unobservable, do not pay to rediscover the same
+  // editorial conclusion. Do not write/extend the cache; a new observation,
+  // price, fact, holder or the original deadline reopens the case.
+  const latest = candidate.publicationHistory?.items[0];
+  const at = (now ?? new Date()).getTime();
+  const ask = holderResearchCurrentAsk(candidate, now)?.ask;
+  return (
+    verified.reason === "quantity_unavailable" &&
+    previous.reason === "quantity_unavailable" &&
+    candidate.publicationHistory?.status === "ok" &&
+    latest?.noteId === cached.confirmedExactDuplicateOfNoteId &&
+    cached.snapshot.publicBaselineNoteId === latest.noteId &&
+    cached.reviewedAsk != null &&
+    ask != null &&
+    Math.abs(cached.reviewedAsk - ask) < policy.minMeaningfulOddsDelta - 1e-9 &&
+    at >= Date.parse(cached.checkedAt) &&
+    at < Date.parse(cached.nextEligibleAt ?? "")
+  );
 }
 
 export function classifyHolderResearchPriceIssue(
@@ -590,6 +609,7 @@ type HolderResearchRunReport = {
     reason:
       | "decision_cache"
       | "editorial_cooldown"
+      | "quantity_unavailable"
       | "confirmed_editorial_repeat";
     lastCheckedAt: string | null;
     nextEligibleAt: string | null;
@@ -3358,6 +3378,7 @@ export async function runHolderResearch(
               ...decisionCacheReportEntry(candidate, cacheEvaluation),
               reason:
                 cacheEvaluation.reason === "editorial_cooldown" ||
+                cacheEvaluation.reason === "quantity_unavailable" ||
                 cacheEvaluation.reason === "confirmed_editorial_repeat"
                   ? cacheEvaluation.reason
                   : "decision_cache",
@@ -3852,7 +3873,13 @@ export async function runHolderResearch(
           }
           if (triageDecision.action === "skip") {
             triage.skip += 1;
-            if (editorialRepeat === "defer") continue;
+            const recheck = rechecks.get(candidate.key);
+            if (
+              editorialRepeat === "defer" ||
+              (recheck?.reason === "quantity_unavailable" &&
+                Date.now() < Date.parse(recheck.nextEligibleAt ?? ""))
+            )
+              continue;
             await maybeWriteDecisionCache({
               redis: options.decisionCacheRedis,
               policy,
@@ -3984,9 +4011,21 @@ export async function runHolderResearch(
       publicContextPersistence.baselineReadErrors += 1;
     }
     let remainingLiveChecks = policy.maxLiveChecksPerRun;
+    const paidTheses = new Set<string>();
     for (const selectedCandidate of finalCandidates) {
       if (finalModelCalls >= policy.maxAgentCallsPerRun) break;
       if (publicationProgress.stopped) break;
+      // Bucket is a discovery route, not a distinct trading thesis.
+      if (paidTheses.has(selectedCandidate.thesisKey)) {
+        editorialDeferredBeforeSearch++;
+        toolCalls.push({
+          name: "same_thesis_before_search",
+          count: 1,
+          status: "ok",
+          detail: selectedCandidate.key,
+        });
+        continue;
+      }
       if (
         policy.sideChangeRequiresEvidence &&
         selectedCandidate.publicationHistory?.status !== "ok"
@@ -4085,6 +4124,7 @@ export async function runHolderResearch(
         });
         continue;
       }
+      paidTheses.add(candidate.thesisKey);
       const researchNeed = triageDecision?.research_need ?? "none";
       let externalResearch: ExternalResearchResult | null = null;
       if (

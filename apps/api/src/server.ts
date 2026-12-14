@@ -1,4 +1,5 @@
 import { buildApp } from "./app.js";
+import { startEditorialFlows } from "./services/editorial-flows-runtime.js";
 import { startQuoteCompressionMonitor } from "./services/quote-compression-monitor.js";
 import { startTokenQuotes } from "./account-value/token-quote-runtime.js";
 import { startKalshiPositionChecks } from "./services/kalshi-position-check.js";
@@ -26,6 +27,10 @@ export async function start() {
   app.addHook("onClose", startKalshiPositionChecks());
   app.addHook("onClose", startTokenQuotes());
   app.addHook("onClose", startQuoteCompressionMonitor(pool, app.log, getRedis));
+  app.addHook(
+    "onClose",
+    startEditorialFlows(env.polymarketDataApiBase, app.log),
+  );
   const addr = await app.listen({ port: env.port, host: env.host });
   discoveryService.start();
   startTraderCollections();

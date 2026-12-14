@@ -17,6 +17,7 @@ import {
   assessHolderSideChange,
   compareHolderPositionQuantities,
   holderPublicationPromptContext,
+  holderPublicPositionChanges,
   loadHolderComparisonPositions,
   loadHolderPublicHistory,
   latestHolderComparisonPositions,
@@ -676,6 +677,7 @@ export type HolderResearchDecisionCacheEvaluation = {
     | "decision_cache"
     | "editorial_cooldown"
     | "confirmed_editorial_repeat"
+    | "quantity_unavailable"
     | "meaningful_delta"
     | "force_recheck"
     | "cooldown_expired"
@@ -3034,6 +3036,9 @@ export function buildHolderResearchPublicContext(
   policy: HolderResearchPolicy,
 ) {
   return holderPublicationPromptContext({
+    singleGame:
+      classifyHolderResearchMarketType(candidate.market) ===
+      "single_game_sports",
     history: candidate.publicationHistory ?? {
       status: "unavailable",
       items: [],
@@ -3085,6 +3090,9 @@ export function assessHolderCandidateSideChange(
 ) {
   return assessHolderSideChange({
     enabled: policy.sideChangeRequiresEvidence,
+    singleGame:
+      classifyHolderResearchMarketType(candidate.market) ===
+      "single_game_sports",
     side: candidate.side ?? "YES",
     history: candidate.publicationHistory ?? {
       status: "unavailable",
@@ -3570,7 +3578,7 @@ export function evaluateHolderResearchDecisionCache(input: {
   // wallet that shrank/exited or lost its rating and all evidence holders.
   const sameDelivery =
     input.checkedBackground &&
-    cached.status === "SKIP" &&
+    (cached.status === "SKIP" || cached.status === "CONTEXT") &&
     !!cached.confirmedExactDuplicateOfNoteId &&
     cached.confirmedExactDuplicateOfNoteId ===
       cached.snapshot.publicBaselineNoteId &&
@@ -3592,15 +3600,17 @@ export function evaluateHolderResearchDecisionCache(input: {
   }
   const relevant = (p: HolderPublicPosition) =>
     !sameDelivery || tracked.has(p.walletId);
-  const unchangedQuantities =
-    (cached.editorialDuplicate || contextRepeat) &&
-    matchingObservedQuantities(
-      cached.snapshot,
-      snapshot,
-      input.policy,
-      relevant,
-      contextRepeat,
-    );
+  const comparison =
+    cached.editorialDuplicate || contextRepeat
+      ? compareObservedQuantities(
+          cached.snapshot,
+          snapshot,
+          input.policy,
+          relevant,
+          contextRepeat,
+        )
+      : null;
+  const unchangedQuantities = comparison === "same";
   const currentAsk =
     input.checkedBackground &&
     cached.confirmedExactDuplicateOfNoteId &&
@@ -3632,13 +3642,71 @@ export function evaluateHolderResearchDecisionCache(input: {
     lastAdd <= now.getTime()
   )
     meaningfulDeltaReasons.push("fresh_sharp_increase");
+  if (comparison === "changed")
+    meaningfulDeltaReasons.push("tracked_position_changed");
+  if (comparison === "new_leg")
+    meaningfulDeltaReasons.push("newly_observed_leg");
+  const baseline = input.candidate.publicationHistory?.items[0];
+  if (sameDelivery && baseline && checkedAtMs != null) {
+    // The last review can have a hole where the original delivery did not.
+    // Check recovered observations (including exits to zero) against it.
+    const observed = holderPublicPositionChanges({
+      baseline,
+      current: snapshot.publicComparisonPositions ?? [],
+      minUsd: input.policy.minMeaningfulHolderUsdDelta,
+      minPct: input.policy.minMeaningfulHolderPctDelta,
+      now,
+    });
+    if (
+      observed.some(
+        (change) =>
+          !cached.snapshot.publicComparisonPositions?.some(
+            (p) =>
+              p.walletId === change.walletId &&
+              p.side === change.side &&
+              p.positionShares != null,
+          ),
+      )
+    )
+      meaningfulDeltaReasons.push("recovered_delivery_change");
+  }
+  // Missing coverage is a reason for a bounded live lookup, NOT a new fact.
+  // Keep the original deadline and allow independent changes through.
   if (
-    (cached.editorialDuplicate || contextRepeat) &&
-    !unchangedQuantities &&
+    comparison === "unknown" &&
     ((cached.snapshot.publicComparisonPositions?.length ?? 0) > 0 ||
-      (snapshot.publicComparisonPositions?.length ?? 0) > 0)
-  )
-    meaningfulDeltaReasons.push("quantity_comparison_changed_or_missing");
+      (snapshot.publicComparisonPositions?.length ?? 0) > 0) &&
+    (forceAtMs == null || now.getTime() < forceAtMs) &&
+    meaningfulDeltaReasons.every(
+      (reason) =>
+        reason.startsWith("side_exposure_move:") ||
+        reason.startsWith("holder_position_move:"),
+    )
+  ) {
+    const deferMissing =
+      sameDelivery &&
+      input.candidate.publicationHistory?.status === "ok" &&
+      !input.candidate.comparisonPositionsUnavailable &&
+      meaningfulDeltaReasons.length === 0 &&
+      checkedAtMs != null &&
+      now.getTime() >= checkedAtMs &&
+      now.getTime() < (parseDateMs(cached.nextEligibleAt) ?? 0) &&
+      cached.reviewedAsk != null &&
+      currentAsk != null &&
+      Math.abs(cached.reviewedAsk - currentAsk) <
+        input.policy.minMeaningfulOddsDelta - DECISION_DELTA_EPSILON;
+    return {
+      action: deferMissing ? "skip" : "analyze",
+      reason: "quantity_unavailable",
+      snapshot,
+      digest,
+      cachedDecision: cached,
+      cachedStatus: cached.status,
+      lastCheckedAt: cached.checkedAt,
+      nextEligibleAt: cached.nextEligibleAt,
+      meaningfulDeltaReasons,
+    };
+  }
   if (
     ((cached.editorialDuplicate && cached.status === "SKIP") ||
       (contextRepeat &&
@@ -3647,7 +3715,6 @@ export function evaluateHolderResearchDecisionCache(input: {
         now.getTime() < (parseDateMs(cached.nextEligibleAt) ?? 0) &&
         SIDE_KEYS.every(
           (s) =>
-            snapshot.sides[s].wallets === cached.snapshot.sides[s].wallets &&
             snapshot.sides[s].sharpHolders ===
               cached.snapshot.sides[s].sharpHolders &&
             (snapshot.publicComparisonPositions ?? []).filter(
@@ -3790,7 +3857,7 @@ export function evaluateHolderResearchDecisionCache(input: {
   };
 }
 
-function matchingObservedQuantities(
+export function compareObservedQuantities(
   previous: HolderResearchDecisionSnapshot,
   current: HolderResearchDecisionSnapshot,
   policy: Pick<
@@ -3800,65 +3867,69 @@ function matchingObservedQuantities(
   relevant: (position: HolderPublicPosition) => boolean = () => true,
   exact = false,
 ) {
-  const quantities = (s: HolderResearchDecisionSnapshot) => {
-    const positions = publicSnapshotPositions(s).filter(relevant);
-    if (
-      !positions.some((p) => p.strong && (p.positionShares ?? 0) > 0) ||
-      positions.some(
-        (p) => p.positionShares == null || parseDateMs(p.observedAt) == null,
-      ) ||
-      s.evidenceHolders.some(
-        (h) =>
-          !positions.some(
-            (p) =>
-              p.walletId === h.walletId &&
-              p.side === h.side &&
-              (p.positionShares ?? 0) > 0,
-          ),
-      )
-    )
-      return null;
-    return positions;
-  };
-  const before = quantities(previous);
-  const after = quantities(current);
-  return (
-    before != null &&
-    after != null &&
-    before.length === after.length &&
-    before.every((p) => {
-      const n = after.find(
-        (q) => q.walletId === p.walletId && q.side === p.side,
-      );
-      if (
-        !n ||
-        p.strong !== n.strong ||
-        n.positionShares == null ||
-        p.positionShares == null ||
-        p.positionShares > 0 !== n.positionShares > 0
-      )
-        return false;
-      const delta = Math.abs(n.positionShares - p.positionShares);
-      if (
-        exact ||
-        !p.strong ||
-        before.some((q) => q.walletId === p.walletId && q.side !== p.side)
-      )
-        return delta === 0;
-      // At most $1/share. Even without a price, dust cannot be material;
-      // if its value might be material we let the candidate through.
-      const price =
-        p.currentPrice != null && p.currentPrice > 0 && p.currentPrice < 1
-          ? p.currentPrice
-          : 1;
-      return (
-        delta === 0 ||
-        delta <
-          Math.abs(p.positionShares) * policy.minMeaningfulHolderPctDelta ||
-        delta * price < policy.minMeaningfulHolderUsdDelta
-      );
-    })
+  const before = publicSnapshotPositions(previous).filter(relevant);
+  const after = publicSnapshotPositions(current).filter(relevant);
+  const incomplete = (
+    s: HolderResearchDecisionSnapshot,
+    positions: HolderPublicPosition[],
+  ) =>
+    !positions.some((p) => p.strong && (p.positionShares ?? 0) > 0) ||
+    positions.some(
+      (p) => p.positionShares == null || parseDateMs(p.observedAt) == null,
+    ) ||
+    s.evidenceHolders.some(
+      (h) =>
+        !positions.some(
+          (p) =>
+            p.walletId === h.walletId &&
+            p.side === h.side &&
+            (p.positionShares ?? 0) > 0,
+        ),
+    );
+  // One missing leg must not mask a known change to another leg. A newly
+  // observed positive balance is not a proven BUY but needs a hedge check.
+  let unknown =
+    before.length !== after.length ||
+    incomplete(previous, before) ||
+    incomplete(current, after);
+  const newLeg = after.some(
+    (n) =>
+      (n.positionShares ?? 0) > 0 &&
+      !before.some(
+        (p) =>
+          p.walletId === n.walletId &&
+          p.side === n.side &&
+          p.positionShares != null,
+      ),
   );
+  const same = before.every((p) => {
+    const n = after.find((q) => q.walletId === p.walletId && q.side === p.side);
+    if (!n || n.positionShares == null || p.positionShares == null) {
+      unknown = true;
+      return true;
+    }
+    if (p.strong !== n.strong || p.positionShares > 0 !== n.positionShares > 0)
+      return false;
+    const delta = Math.abs(n.positionShares - p.positionShares);
+    if (
+      exact ||
+      !p.strong ||
+      before.some((q) => q.walletId === p.walletId && q.side !== p.side)
+    )
+      return delta === 0;
+    // At most $1/share. Even without a price, dust cannot be material;
+    // if its value might be material we let the candidate through.
+    const price =
+      p.currentPrice != null && p.currentPrice > 0 && p.currentPrice < 1
+        ? p.currentPrice
+        : 1;
+    return (
+      delta === 0 ||
+      delta < Math.abs(p.positionShares) * policy.minMeaningfulHolderPctDelta ||
+      delta * price < policy.minMeaningfulHolderUsdDelta
+    );
+  });
+  return !same ? "changed" : newLeg ? "new_leg" : unknown ? "unknown" : "same";
 }
 
 export function applyHolderResearchPreviousDecisionContext(
@@ -5818,7 +5889,11 @@ export function applyHolderResearchCooldowns(
       meaningfulDeltaReasons,
       unchangedPublicationQuantities:
         previous.decisionSnapshot != null &&
-        matchingObservedQuantities(previous.decisionSnapshot, snapshot, policy),
+        compareObservedQuantities(
+          previous.decisionSnapshot,
+          snapshot,
+          policy,
+        ) === "same",
       hasMaterialActivitySincePublication: candidate.market.holders.some(
         (h) => {
           const activity = h.discoveryActivity;
