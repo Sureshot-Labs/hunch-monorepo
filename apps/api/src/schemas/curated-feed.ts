@@ -112,9 +112,25 @@ export const curatedMarketSchema = z.object({
   availability: z.enum(["open", "closed", "unavailable"]),
   side: side.nullable(),
 });
+export const editorMarketSchema = curatedMarketSchema.extend({
+  eventTitle: z.string().nullable().optional(),
+  question: z.string().nullable().optional(),
+  deadline: z.string().nullable().optional(),
+  volume: z.number().nullable().optional(),
+  venue: z.string().optional(),
+  slug: z.string().nullable().optional(),
+  rules: z.string().nullable().optional(),
+  outcomes: z.array(z.string()).optional(),
+  quotes: z
+    .record(
+      z.string(),
+      z.object({ ask: z.number().nullable(), asOf: z.string().nullable() }),
+    )
+    .optional(),
+});
 export const curatedPolymarketEventSchema = z.object({
   eventTitle: z.string(),
-  items: z.array(curatedMarketSchema),
+  items: z.array(editorMarketSchema),
   hasMore: z.boolean(),
 });
 export const curatedAuthorSchema = z.object({
@@ -141,13 +157,14 @@ export const curatedAdminProfileSchema = curatedAuthorSchema.extend({
 });
 export const curatedAdminPostSchema = z.object({
   sourceLocked: z.boolean(),
+  sourceKind: z.string().nullable().optional(),
   id: uuid,
   profileId: uuid,
   profileRevision: revision,
   revision,
   body: z.string(),
   sourceUrl: z.string().nullable(),
-  market: curatedMarketSchema,
+  market: editorMarketSchema,
   author: curatedAuthorSchema,
   status: z.enum(["draft", "published", "removed"]),
   publishedAt: z.string().nullable(),

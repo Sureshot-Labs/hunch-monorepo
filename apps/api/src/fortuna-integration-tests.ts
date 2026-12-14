@@ -1,5 +1,6 @@
 // @api-integration
 import assert from "node:assert/strict";
+import { mentions, inspectTraders } from "./services/fortuna-research.js";
 import { createIntegrationTestPool } from "./test-database-target.js";
 import {
   addSources,
@@ -141,6 +142,33 @@ try {
     );
   }
   await db.query("insert into fortuna_run(singleton) values(true)");
+  const addr = "0x" + "a".repeat(40);
+  assert.deepEqual(
+    mentions(
+      "A trader bought 15,000 YES shares on Bitcoin. @a_user Wallet: alphaЖ " +
+        addr +
+        "f",
+    ),
+    [],
+  );
+  assert.deepEqual(mentions("Wallet: alice.\n> New.Jeans: $55k " + addr), [
+    addr,
+    "alice",
+    "new.jeans",
+  ]);
+  assert.deepEqual(
+    await inspectTraders(
+      db,
+      [
+        { address: addr, id: "a", username: "abc" },
+        { address: "0x" + "b".repeat(40), id: "b", username: "abc" },
+      ],
+      ["abc"],
+      now.toISOString(),
+      [{ slug: "s", id: "id" }],
+    ),
+    [],
+  );
   assert.equal(asTweet("https://x.com.evil.cc/foo/status/12"), null);
   assert.equal(normalizePost({ ...post, external_id: "222" }), null);
   assert.equal(normalizePost({ ...post, handle: "another" }), null);
@@ -190,6 +218,7 @@ try {
   assert.ok(resumed);
   const data = await inbox(db, "all", 0);
   assert.equal(data.ready, 1);
+  assert.equal(data.items[0].notes[0].prediction, "inferred");
   assert.equal(data.items[0].id, id);
   assert.equal(data.items[0].category, "intel");
   assert.equal(data.items[0].fromFeed, true);

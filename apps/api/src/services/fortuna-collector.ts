@@ -5,6 +5,14 @@ import { createFortunaClient, FortunaError } from "./fortuna.js";
 import { classify, activePolicy } from "./fortuna-ai.js";
 import { SocialError } from "./social-primitives.js";
 
+import { linkApproved } from "./fortuna-research.js";
+function avatar(value?: string | null) {
+  return value &&
+    /^https:\/\/pbs\.twimg\.com\/profile_images\/[\w./-]+$/i.test(value) &&
+    value.length < 500
+    ? value
+    : null;
+}
 export const channels = [
   "feed",
   "Polymarket",
@@ -39,6 +47,11 @@ export function asTweet(url: string) {
 type Client = ReturnType<typeof createFortunaClient>;
 type Feed = Awaited<ReturnType<Client["feedPage"]>>["items"][number];
 type Post = Awaited<ReturnType<Client["searchPosts"]>>["items"][number];
+function clip(value: string, n: number) {
+  return Array.from(value.replaceAll("\0", "").replace(/[\uD800-\uDFFF]/gu, ""))
+    .slice(0, n)
+    .join("");
+}
 export function normalizePost(
   item: Feed | Post,
   authors?: Map<string, string>,
@@ -77,19 +90,40 @@ export function normalizePost(
     at: item.posted_at,
     hash: createHash("sha256").update(text).digest("hex"),
     slugs,
+    notes: theses
+      .flatMap((t) =>
+        t.prediction && (!t.match || t.match.market.venue === "polymarket")
+          ? [
+              {
+                prediction: clip(t.prediction, 600),
+                reasoning: t.reasoning ? clip(t.reasoning, 900) : null,
+                slug:
+                  t.match?.market.slug && slugs.includes(t.match.market.slug)
+                    ? t.match.market.slug
+                    : null,
+              },
+            ]
+          : [],
+      )
+      .slice(0, 8),
+    avatar: avatar(item.avatar_url),
     fromFeed: !search,
     quote: theses.some((t) => t.repost?.kind === "quote"),
   };
 }
 type RecordInput = NonNullable<ReturnType<typeof normalizePost>>;
 export async function saveLead(db: DbQuery, p: RecordInput) {
+  const mergedHints =
+    "array(select distinct pm_slug from unnest(lead.market_slugs||excluded.market_slugs) as hint(pm_slug) order by pm_slug limit 12)";
   // Search is the original; don't replace it with a truncated derivative from Feed.
   const { rows } = await db.query<{ tweet_id: string }>(
     `insert into fortuna_inbox as lead
- (tweet_id,author_handle,source_url,source_at,original_text,content_hash,from_feed,is_quote,market_slugs)
- values($1,$2,$3,$4,$5,$6,$7,$8,$9)
+ (tweet_id,author_handle,source_url,source_at,original_text,content_hash,from_feed,is_quote,market_slugs,fortuna_notes)
+ values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
  on conflict(tweet_id) do update set
- market_slugs=array(select distinct pm_slug from unnest(lead.market_slugs||excluded.market_slugs) as hint(pm_slug) order by pm_slug limit 12),
+ fortuna_notes=case when not excluded.from_feed and excluded.content_hash<>lead.content_hash then excluded.fortuna_notes else coalesce((select jsonb_agg(note) from (select distinct note from jsonb_array_elements(lead.fortuna_notes||excluded.fortuna_notes) as terms(note) order by note limit 8) clipped),'[]'::jsonb) end,
+ match_report=case when (not excluded.from_feed and excluded.content_hash<>lead.content_hash) or not lead.market_slugs @> ${mergedHints} then null else lead.match_report end,
+ market_slugs=${mergedHints},
  from_feed=lead.from_feed or excluded.from_feed,is_quote=lead.is_quote or excluded.is_quote,
  original_text=case when excluded.from_feed then lead.original_text else excluded.original_text end,
  content_hash=case when excluded.from_feed then lead.content_hash else excluded.content_hash end,
@@ -106,6 +140,7 @@ export async function saveLead(db: DbQuery, p: RecordInput) {
       p.fromFeed,
       p.quote,
       [...new Set(p.slugs)].slice(0, 12),
+      JSON.stringify(p.notes),
     ],
   );
   return rows.length;
@@ -203,8 +238,13 @@ async function collect(
         const account = await client.findAccount(row.handle);
         slug = account?.slug.toLowerCase() ?? null;
         await db.query(
-          "update fortuna_sources set checked_at=now(),account_slug=$2,display_name=$3 where handle=$1",
-          [row.handle, slug, account?.display_name ?? null],
+          "update fortuna_sources set checked_at=now(),account_slug=$2,display_name=$3,avatar_url=coalesce($4,avatar_url) where handle=$1",
+          [
+            row.handle,
+            slug,
+            account?.display_name ?? null,
+            avatar(account?.avatar_url),
+          ],
         );
       } catch (e) {
         if (
@@ -274,6 +314,11 @@ async function collect(
               continue;
             }
             await saveLead(db, p);
+            if (p.avatar)
+              await db.query(
+                "update fortuna_sources set avatar_url=$2 where handle=$1 and avatar_url is distinct from $2",
+                [p.handle, p.avatar],
+              );
           }
           progress = {
             ...progress,
@@ -407,6 +452,11 @@ export async function beginCheck(
             "update fortuna_inbox set decision='review' where tweet_id=$1 and decision='skip' and not dismissed and draft_id is null",
             [summary.imported],
           );
+        if (job.url ? summary.imported : summary.pages > 0)
+          await linkApproved(db, settings.aiKey, settings.request, {
+            id: summary.imported,
+            handle: job.handle,
+          });
       } catch (e) {
         summary.issues.push(issue(e));
       }

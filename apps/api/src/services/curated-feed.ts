@@ -1,3 +1,4 @@
+import { parseMarketOutcomes } from "./wallet-intel-helpers.js";
 import { tx, type Pool } from "@hunch/infra";
 import type { DbQuery } from "../db.js";
 import { readDflowNativeAcceptingOrders } from "../lib/market-availability.js";
@@ -34,6 +35,7 @@ type ProfileRow = {
 type State = "draft" | "published" | "removed";
 type PostRow = {
   source_locked: boolean;
+  source_kind?: string | null;
   id: string;
   profile_id: string;
   revision: number;
@@ -55,15 +57,26 @@ type PostRow = {
   live_market: LiveMarket | null;
 };
 
-type LiveMarket = MarketDescriptor &
-  Parameters<typeof publicHunchAcceptingOrders>[0] & {
+type LiveMarket = MarketDescriptor & {
+  venue: string;
+  closeTime: string | null;
+  expirationTime: string | null;
+  eventEndTime: string | null;
+  eventTitle: string | null;
+  question: string | null;
+  volume: number | null;
+  slug: string | null;
+  outcomes: unknown;
+  rules: string | null;
+} & Parameters<typeof publicHunchAcceptingOrders>[0] & {
     dflowAcceptingOrders: unknown;
     resolvedOutcomePct: number | null;
   };
 
-const marketProjection = `jsonb_build_object(
-  'marketId',market_row.id,'eventId',market_row.event_id,
-  'title',market_row.title,'image',coalesce(market_row.image,market_row.icon),
+const projection = (admin: boolean) => `jsonb_build_object(
+ 'marketId',market_row.id,'eventId',market_row.event_id,
+ 'title',market_row.title,'image',coalesce(market_row.image,market_row.icon${admin ? ",event_row.image,event_row.icon" : ""}),
+ ${admin ? "'question',case when market_row.venue='polymarket' then market_row.metadata->>'question' end,'eventTitle',event_row.title,'volume',market_row.volume_total::float8,'slug',market_row.slug,'outcomes',market_row.outcomes,'rules',left(market_row.description,550)," : ""}
   'venue',market_row.venue,'status',market_row.status,
   'closeTime',market_row.close_time,'expirationTime',market_row.expiration_time,
   'eventStatus',event_row.status,'eventEndTime',event_row.end_date,
@@ -71,6 +84,7 @@ const marketProjection = `jsonb_build_object(
   'pmAcceptingOrders',polymarket_row.accepting_orders,
   'dflowAcceptingOrders',case when market_row.venue='kalshi' then market_row.metadata->'dflowNativeAcceptingOrders' end)`;
 
+const marketProjection = projection(true);
 const marketJoins = `left join unified_events event_row on event_row.id=market_row.event_id
   left join polymarket_markets polymarket_row on market_row.venue='polymarket' and polymarket_row.id=market_row.venue_market_id`;
 
@@ -93,13 +107,53 @@ function describeMarket(row: LiveMarket): Omit<CuratedMarket, "side"> {
   };
 }
 
+function adminMarket(row: LiveMarket) {
+  const outcomes = parseMarketOutcomes(row.outcomes) ?? [];
+  return {
+    ...describeMarket(row),
+    side: null,
+    slug: row.slug,
+    venue: row.venue,
+    eventTitle: row.eventTitle,
+    question: row.question,
+    volume: row.volume,
+    deadline: row.closeTime ?? row.expirationTime ?? row.eventEndTime ?? null,
+    rules: row.rules,
+    outcomes,
+  };
+}
+import { loadClusterMarketNativeQuotes } from "./cluster-execution-quotes.js";
+export async function addQuotes<T extends CuratedMarket>(
+  db: DbQuery,
+  markets: T[],
+) {
+  const quotes = await loadClusterMarketNativeQuotes(
+    db,
+    markets.filter((m) => m.availability === "open").map((m) => m.marketId),
+  );
+  return markets.map((m) => {
+    const q = quotes.get(m.marketId);
+    return q?.orderable ? { ...m, quotes: { YES: q.yes, NO: q.no } } : m;
+  });
+}
+export async function editorMarkets(db: DbQuery, ids: string[]) {
+  if (!ids.length) return [];
+  const { rows } = await db.query<{ market: LiveMarket }>(
+    `select ${marketProjection} as market from unified_markets market_row ${marketJoins} where market_row.id=any($1::text[]) order by array_position($1::text[],market_row.id)`,
+    [ids],
+  );
+  return addQuotes(
+    db,
+    rows.map((r) => adminMarket(r.market)),
+  );
+}
 export async function readCuratedMarket(db: DbQuery, id: string) {
   const { rows } = await db.query<{ market: LiveMarket }>(
     `select ${marketProjection} as market from unified_markets market_row ${marketJoins} where market_row.id=$1`,
     [id],
   );
   if (!rows[0]) throw new SocialError("curated_market_not_found", 404);
-  return { ...describeMarket(rows[0].market), side: null };
+  return adminMarket(rows[0].market);
 }
 
 export async function listCuratedPolymarketEventMarkets(
@@ -128,10 +182,10 @@ export async function listCuratedPolymarketEventMarkets(
   );
   return {
     eventTitle: event.title,
-    items: rows.slice(0, limit).map(({ market }) => ({
-      ...describeMarket(market),
-      side: null,
-    })),
+    items: await addQuotes(
+      db,
+      rows.slice(0, limit).map(({ market }) => adminMarket(market)),
+    ),
     hasMore: rows.length > limit,
   };
 }
@@ -159,9 +213,11 @@ async function loadProfiles(db: DbQuery, ids: string[]) {
   return rows.map(mapProfile);
 }
 
-function mapPost(row: PostRow) {
+function mapPost(row: PostRow, admin: boolean) {
   const market = row.live_market
-    ? describeMarket(row.live_market)
+    ? admin
+      ? adminMarket(row.live_market)
+      : describeMarket(row.live_market)
     : {
         marketId: row.market_id,
         eventId: row.market_snapshot?.eventId ?? null,
@@ -173,6 +229,7 @@ function mapPost(row: PostRow) {
     id: row.id,
     profileId: row.profile_id,
     sourceLocked: row.source_locked,
+    sourceKind: row.source_kind ?? null,
     profileRevision: row.profile_revision,
     revision: row.revision,
     status: row.status,
@@ -193,9 +250,9 @@ function mapPost(row: PostRow) {
 async function loadPosts(db: DbQuery, ids: string[], publicOnly: boolean) {
   if (!ids.length) return [];
   const { rows } = await db.query<PostRow>(
-    `select post.*,${publicOnly ? "false" : "exists(select 1 from fortuna_inbox lead where lead.draft_id=post.id)"} as source_locked,post.published_at::text as published_at,post.updated_at::text as updated_at,
+    `select post.*,${publicOnly ? "false" : "exists(select 1 from fortuna_inbox lead where lead.draft_id=post.id)"} as source_locked,${publicOnly ? "null" : "(select case when lead.from_feed then 'Fortuna Feed' else 'Fortuna Search' end from fortuna_inbox lead where lead.draft_id=post.id)"} as source_kind,post.published_at::text as published_at,post.updated_at::text as updated_at,
        profile.display_name,profile.x_handle,profile.revision as profile_revision,asset.public_url as avatar_url,
-       case when market_row.id is not null then ${marketProjection} end as live_market
+       case when market_row.id is not null then ${projection(!publicOnly)} end as live_market
      from curated_feed_posts post join curated_feed_profiles profile on profile.id=post.profile_id
      left join content_assets asset on asset.status='ready' and asset.id=
        case when post.published_at is not null then post.author_avatar_asset_id else profile.avatar_asset_id end
@@ -204,7 +261,15 @@ async function loadPosts(db: DbQuery, ids: string[], publicOnly: boolean) {
      where post.id=any($1::uuid[]) ${publicOnly ? "and post.status='published'" : ""}`,
     [ids],
   );
-  return rows.map(mapPost);
+  const posts = rows.map((row) => mapPost(row, !publicOnly));
+  if (!publicOnly) {
+    const markets = await addQuotes(
+      db,
+      posts.map((p) => p.market),
+    );
+    return posts.map((post, i) => ({ ...post, market: markets[i] }));
+  }
+  return posts;
 }
 
 export async function loadCuratedFeedItems(db: DbQuery, ids: string[]) {
@@ -244,16 +309,26 @@ export async function getCuratedPost(db: DbQuery, id: string) {
 export async function listCurated<T extends "profiles" | "posts">(
   db: DbQuery,
   target: T,
-  input: { cursor?: string; limit: number },
+  input: { cursor?: string; limit: number; status?: string; q?: string },
 ) {
-  const scope = socialFingerprint(["curated-admin", target]);
+  const scope = socialFingerprint([
+    "curated-admin",
+    target,
+    ...(input.status || input.q ? [input.status ?? "", input.q ?? ""] : []),
+  ]);
   const cursor = decodeSocialCursor(input.cursor, scope);
   const { rows } = await db.query<{ id: string; created_at: string }>(
     `select item.id,item.created_at::text as created_at
-      from ${target === "profiles" ? "curated_feed_profiles" : "curated_feed_posts"} item
-      ${cursor ? "where (item.created_at,item.id)<($2::timestamptz,$3::uuid)" : ""}
+      from ${target === "profiles" ? "curated_feed_profiles" : "curated_feed_posts"} item ${target === "posts" ? "join curated_feed_profiles writer_row on writer_row.id=item.profile_id" : ""}
+      where ($2::timestamptz is null or (item.created_at,item.id)<($2::timestamptz,$3::uuid))
+      ${target === "posts" ? `and ($4::text is null or item.status=$4) and ($5::text is null or strpos(lower(concat_ws(' ',item.body,coalesce(item.author_x_handle,writer_row.x_handle),coalesce(item.author_display_name,writer_row.display_name),item.market_snapshot->>'title',item.source_url)),lower($5))>0)` : ""}
       order by item.created_at desc,item.id desc limit $1`,
-    [input.limit + 1, ...(cursor ? [cursor.timestamp, cursor.id] : [])],
+    [
+      input.limit + 1,
+      cursor?.timestamp ?? null,
+      cursor?.id ?? null,
+      ...(target === "posts" ? [input.status ?? null, input.q || null] : []),
+    ],
   );
   const page = rows.slice(0, input.limit);
   const last = page.at(-1);
