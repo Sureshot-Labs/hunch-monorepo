@@ -65,7 +65,18 @@ export const curatedProfileCreate = curatedProfileInput
 export const curatedProfilePatch = curatedProfileInput
   .extend({ expectedRevision: revision })
   .strict();
-export const curatedPostCreate = curatedPostInput.extend({ id: uuid }).strict();
+export const curatedPostCreate = curatedPostInput
+  .extend({
+    id: uuid,
+    lead: z
+      .object({
+        id: z.string().regex(/^[1-9]\d{0,19}$/),
+        hash: z.string().regex(/^[a-f0-9]{64}$/),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
 export const curatedPostPatch = curatedPostInput
   .extend({ expectedRevision: revision })
   .strict();
@@ -129,6 +140,7 @@ export const curatedAdminProfileSchema = curatedAuthorSchema.extend({
   revision,
 });
 export const curatedAdminPostSchema = z.object({
+  sourceLocked: z.boolean(),
   id: uuid,
   profileId: uuid,
   profileRevision: revision,

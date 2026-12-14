@@ -91,7 +91,18 @@ import {
   type MoonshotsPolicy,
 } from "./moonshots-policy.js";
 
+import { DEFAULT_JEV_MODEL } from "../lib/jev-model-identity.js";
+const fortunaPolicy = z
+  .object({
+    enabled: z.boolean(),
+    dayBudgetUsd: z.number().min(0).max(10).multipleOf(0.01),
+    model: z.enum([DEFAULT_JEV_MODEL, "typesafe/jev-1.13-20260917"]),
+    writer: z.literal("openai/gpt-6.2-sol"),
+  })
+  .strict();
+export type FortunaPolicy = z.infer<typeof fortunaPolicy>;
 export const INTEL_POLICY_KEYS = [
+  "fortuna",
   "moonshots",
   "auth_access",
   "wallet_intel_signals",
@@ -118,6 +129,7 @@ export const INTEL_POLICY_KEYS = [
 export type IntelPolicyKey = (typeof INTEL_POLICY_KEYS)[number];
 
 type PolicySource<K extends IntelPolicyKey> = K extends
+  | "fortuna"
   | "moonshots"
   | "signal_post_copy"
   | "social"
@@ -693,6 +705,7 @@ export type WalletIntelAttributionPolicy = {
 };
 
 type IntelPolicyMap = {
+  fortuna: FortunaPolicy;
   moonshots: MoonshotsPolicy;
   auth_access: AuthAccessPolicy;
   wallet_intel_signals: WalletIntelSignalsPolicy;
@@ -1469,6 +1482,7 @@ const authAccessSchema = z
   .partial();
 
 const policySchemas = {
+  fortuna: fortunaPolicy.partial(),
   moonshots: moonshotsPolicySchema.partial(),
   auth_access: authAccessSchema,
   wallet_intel_signals: walletIntelSignalsSchema,
@@ -1821,6 +1835,12 @@ function getDefaults(): IntelPolicyMap {
       projectionUmapMinDist: env.aiMarketMapProjectionUmapMinDist,
       projectionSeed: env.aiMarketMapProjectionSeed,
       projectionBudgetMs: env.aiMarketMapProjectionBudgetMs,
+    },
+    fortuna: {
+      enabled: true,
+      dayBudgetUsd: 0.1,
+      model: DEFAULT_JEV_MODEL,
+      writer: "openai/gpt-6.2-sol",
     },
     moonshots: { ...DEFAULT_MOONSHOTS_POLICY },
     map_search: {
@@ -3390,6 +3410,8 @@ function normalizeMerged<K extends IntelPolicyKey>(
       return normalizeMarketMapPolicy(
         merged as MarketMapPolicy,
       ) as IntelPolicyMap[K];
+    case "fortuna":
+      return fortunaPolicy.parse(merged) as IntelPolicyMap[K];
     case "moonshots":
       return moonshotsPolicySchema.parse(merged) as IntelPolicyMap[K];
     case "map_search":
@@ -3549,7 +3571,8 @@ function resolveFromRow<K extends IntelPolicyKey>(
   if (!row) {
     return {
       key,
-      source: (key === "moonshots" ||
+      source: (key === "fortuna" ||
+      key === "moonshots" ||
       key === "ai_embeddings" ||
       key === "market_matching" ||
       key === "venue_lifecycle" ||
@@ -3587,7 +3610,8 @@ function resolveFromRow<K extends IntelPolicyKey>(
     }
     return {
       key,
-      source: (key === "moonshots" ||
+      source: (key === "fortuna" ||
+      key === "moonshots" ||
       key === "ai_embeddings" ||
       key === "market_matching" ||
       key === "venue_lifecycle" ||
@@ -3692,6 +3716,7 @@ export async function resolveAllIntelPolicies(
       byKey.get("ai_embeddings") ?? null,
     ),
     market_map: resolveFromRow("market_map", byKey.get("market_map") ?? null),
+    fortuna: resolveFromRow("fortuna", byKey.get("fortuna") ?? null),
     moonshots: resolveFromRow("moonshots", byKey.get("moonshots") ?? null),
     map_search: resolveFromRow("map_search", byKey.get("map_search") ?? null),
     map_signals: resolveFromRow(

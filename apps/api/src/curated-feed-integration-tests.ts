@@ -288,11 +288,40 @@ try {
     ).statusCode,
     404,
   );
+  const lead = { id: "12345", hash: "a".repeat(64) };
+  await db.query(
+    "insert into fortuna_inbox(tweet_id,author_handle,source_url,source_at,original_text,content_hash,from_feed,is_quote,market_slugs) values('12345',$1,$2,now(),'fixture',$3,true,false,'{}')",
+    [handle, input.sourceUrl, lead.hash],
+  );
+  assert.equal(
+    (await call("GET", "/inbox", undefined, "legacy")).statusCode,
+    403,
+  );
+  assert.equal(
+    (await call("GET", "/inbox?filter=pending"))
+      .json()
+      .items.find((row: { id: string }) => row.id === lead.id).profileId,
+    profileId,
+  );
+  assert.equal(
+    (await call("PATCH", "/inbox", { ...lead, dismissed: true })).statusCode,
+    200,
+  );
+  assert.equal(
+    (await call("POST", "/posts", { ...input, id: postIds[0], lead }))
+      .statusCode,
+    409,
+  );
+  assert.equal(
+    (await call("PATCH", "/inbox", { ...lead, dismissed: false })).statusCode,
+    200,
+  );
   for (const id of postIds) {
     const draft = readPost(
       await call("POST", "/posts", {
         ...input,
         id,
+        ...(id === postIds[0] ? { lead } : {}),
         sourceUrl: input.sourceUrl.replace("x.com", "X.COM:443"),
       }),
     );
@@ -300,6 +329,28 @@ try {
     assert.equal(draft.profileRevision, 1);
     assert.equal(draft.sourceUrl, input.sourceUrl);
   }
+  assert.equal(
+    (await call("POST", "/posts", { ...input, id: randomUUID(), lead }))
+      .statusCode,
+    409,
+  );
+  assert.equal(
+    (await call("GET", "/inbox?filter=pending"))
+      .json()
+      .items.some((row: { id: string }) => row.id === lead.id),
+    false,
+  );
+  assert.ok(readPost(await call("GET", "/posts/" + postIds[0])).sourceLocked);
+  assert.equal(
+    (
+      await call("PATCH", "/posts/" + postIds[0], {
+        ...input,
+        sourceUrl: null,
+        expectedRevision: 1,
+      })
+    ).statusCode,
+    409,
+  );
   const listingClient = await db.connect();
   try {
     await listingClient.query("begin");
@@ -600,6 +651,10 @@ try {
       actor,
     ]);
     await db.query("delete from ai_notes where id=$1", [hunchId]);
+    await db.query(
+      "delete from fortuna_inbox where tweet_id='12345' and author_handle=$1",
+      [handle],
+    );
     await db.query("delete from curated_feed_posts where id=any($1::uuid[])", [
       postIds,
     ]);

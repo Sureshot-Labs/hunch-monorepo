@@ -1,3 +1,4 @@
+import { startInbox } from "./services/fortuna-collector.js";
 import { buildApp } from "./app.js";
 import { startEditorialFlows } from "./services/editorial-flows-runtime.js";
 import { startQuoteCompressionMonitor } from "./services/quote-compression-monitor.js";
@@ -31,6 +32,15 @@ export async function start() {
     "onClose",
     startEditorialFlows(env.polymarketDataApiBase, app.log),
   );
+  if (env.contentEnabled && env.fortunaApiKey)
+    app.addHook(
+      "onClose",
+      startInbox(
+        pool,
+        { apiKey: env.fortunaApiKey, aiKey: env.openRouterKey },
+        (reason) => app.log.warn({ reason }, "Fortuna inbox partial"),
+      ),
+    );
   const addr = await app.listen({ port: env.port, host: env.host });
   discoveryService.start();
   startTraderCollections();
