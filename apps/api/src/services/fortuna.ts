@@ -13,7 +13,49 @@ const search = z.object({
 
 // Keep the author's post separate from Fortuna's inference. A match is
 // neither a verified trade nor a Hunch market ID.
-const thesis = z.object({
+const attribution = z.object({
+  repost: z.object({ kind: z.string() }).nullish(),
+});
+const posts = z.object({
+  results: z.object({
+    posts: z.object({
+      data: z
+        .array(
+          z.object({
+            post: z.object({
+              platform: z.string(),
+              external_id: z.string(),
+              url: z.string().nullish(),
+              content: z.string(),
+              account_slug: z.string(),
+              handle: z.string(),
+              posted_at: z.iso.datetime({ offset: true }),
+              theses: z
+                .array(
+                  attribution.extend({
+                    match: z
+                      .object({
+                        market: z.object({
+                          venue: z.string(),
+                          slug: z.string().nullable(),
+                        }),
+                      })
+                      .nullish(),
+                  }),
+                )
+                .nullish(),
+            }),
+          }),
+        )
+        .max(50),
+      page: z.object({
+        has_more: z.boolean(),
+        next_cursor: z.string().nullable(),
+      }),
+    }),
+  }),
+});
+const thesis = attribution.extend({
   id: z.int(),
   account_slug: z.string().min(1),
   handle: z.string(),
@@ -125,6 +167,55 @@ export function createFortunaClient(apiKey: string, request = fetch) {
         results.accounts.data.find((a) => a.x_handle?.toLowerCase() === name) ??
         null
       );
+    },
+    async searchPosts(
+      q: string,
+      scope?: {
+        accounts: readonly string[];
+        since: number;
+        until: number;
+        cursor?: string;
+      },
+    ) {
+      if (
+        !q.trim() ||
+        (scope &&
+          (!scope.accounts.length ||
+            scope.accounts.some((a) => !/^[a-z0-9_.-]+$/i.test(a)) ||
+            scope.until <= scope.since))
+      )
+        throw new FortunaError("input");
+      const {
+        results: {
+          posts: { data, page },
+        },
+      } = await get("search", posts, {
+        q,
+        types: "posts",
+        mode: "lexical",
+        limit: "50",
+        ...(scope
+          ? {
+              accounts: scope.accounts.join(","),
+              since: String(scope.since),
+              until: String(scope.until),
+              ...(scope.cursor ? { cursor: scope.cursor } : {}),
+            }
+          : {}),
+      });
+      if (
+        (scope &&
+          data.some(
+            (r) => !scope.accounts.includes(r.post.account_slug.toLowerCase()),
+          )) ||
+        (page.has_more &&
+          (!page.next_cursor?.trim() || page.next_cursor === scope?.cursor))
+      )
+        throw new FortunaError("response");
+      return {
+        items: data.map((r) => r.post),
+        nextCursor: page.has_more ? page.next_cursor : null,
+      };
     },
     // One bounded request per page. Reuse the same Unix-second window and
     // opaque cursor. No implicit retries against the monthly quota.

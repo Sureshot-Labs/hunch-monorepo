@@ -33,6 +33,7 @@ type ProfileRow = {
 };
 type State = "draft" | "published" | "removed";
 type PostRow = {
+  source_locked: boolean;
   id: string;
   profile_id: string;
   revision: number;
@@ -171,6 +172,7 @@ function mapPost(row: PostRow) {
   return {
     id: row.id,
     profileId: row.profile_id,
+    sourceLocked: row.source_locked,
     profileRevision: row.profile_revision,
     revision: row.revision,
     status: row.status,
@@ -191,7 +193,7 @@ function mapPost(row: PostRow) {
 async function loadPosts(db: DbQuery, ids: string[], publicOnly: boolean) {
   if (!ids.length) return [];
   const { rows } = await db.query<PostRow>(
-    `select post.*,post.published_at::text as published_at,post.updated_at::text as updated_at,
+    `select post.*,${publicOnly ? "false" : "exists(select 1 from fortuna_inbox lead where lead.draft_id=post.id)"} as source_locked,post.published_at::text as published_at,post.updated_at::text as updated_at,
        profile.display_name,profile.x_handle,profile.revision as profile_revision,asset.public_url as avatar_url,
        case when market_row.id is not null then ${marketProjection} end as live_market
      from curated_feed_posts post join curated_feed_profiles profile on profile.id=post.profile_id
@@ -378,7 +380,7 @@ export async function createCuratedPost(
   pool: Pool,
   actor: string,
   id: string,
-  input: CuratedPostInput,
+  input: CuratedPostInput & { lead?: { id: string; hash: string } },
 ) {
   const body = cleanBody(input.body);
   return tx(pool, async (db) => {
@@ -400,6 +402,13 @@ export async function createCuratedPost(
         market,
       ],
     );
+    if (input.lead) {
+      const result = await db.query(
+        `update fortuna_inbox set draft_id=$1 where tweet_id=$2 and content_hash=$3 and source_url=$4 and draft_id is null and not dismissed`,
+        [id, input.lead.id, input.lead.hash, input.sourceUrl],
+      );
+      if (!result.rowCount) throw new SocialError("fortuna_changed", 409);
+    }
     await audit(db, actor, "curated_post_created", id, 1);
     return (await loadPosts(db, [id], false))[0];
   });
@@ -421,7 +430,7 @@ export async function changeCuratedPost(
     const {
       rows: [current],
     } = await db.query<PostRow>(
-      "select * from curated_feed_posts where id=$1 for update",
+      "select post.*,exists(select 1 from fortuna_inbox lead where lead.draft_id=post.id) as source_locked from curated_feed_posts post where post.id=$1 for update of post",
       [id],
     );
     if (!current) throw new SocialError("curated_post_not_found", 404);
@@ -448,6 +457,12 @@ export async function changeCuratedPost(
             marketId: current.market_id,
             side: current.outcome_side,
           };
+    if (
+      current.source_locked &&
+      (input.sourceUrl !== current.source_url ||
+        input.profileId !== current.profile_id)
+    )
+      throw new SocialError("fortuna_source_locked", 409);
     const status =
       change.kind === "publish"
         ? "published"

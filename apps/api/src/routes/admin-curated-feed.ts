@@ -35,9 +35,18 @@ import {
 } from "../services/curated-feed.js";
 import { SocialError } from "../services/social-primitives.js";
 
+import { inbox } from "../services/fortuna-inbox.js";
+import {
+  addSources,
+  asHandle,
+  beginCheck,
+  type Settings,
+} from "../services/fortuna-collector.js";
+import { suggestCopy } from "../services/fortuna-ai.js";
 type Permission = "content:read" | "content:write" | "content:publish";
 type Dependencies = {
   db: Pool;
+  fortuna?: Settings;
   authorize: (permission: Permission) => preHandlerHookHandler;
   canPublish: (request: FastifyRequest) => boolean;
 };
@@ -86,7 +95,7 @@ export function registerAdminCuratedFeedRoutes(
   app: FastifyInstance,
   dependencies: Dependencies,
 ) {
-  const z = app.withTypeProvider<ZodTypeProvider>();
+  const router = app.withTypeProvider<ZodTypeProvider>();
   const { db, authorize, canPublish } = dependencies;
   const read = authorize("content:read");
   const write = authorize("content:write");
@@ -103,7 +112,127 @@ export function registerAdminCuratedFeedRoutes(
       return failure(reply, error);
     }
   }
-  z.get(
+  const settings = dependencies.fortuna ?? { apiKey: "", aiKey: "" };
+  const lead = z
+    .object({
+      id: z.string().regex(/^[1-9]\d{0,19}$/),
+      hash: z.string().regex(/^[a-f0-9]{64}$/),
+    })
+    .strict();
+  const path = prefix + "/inbox";
+  router.get(
+    path,
+    {
+      preHandler: read,
+      schema: {
+        querystring: z.object({
+          filter: z
+            .enum([
+              "all",
+              "thesis",
+              "intel",
+              "review",
+              "pending",
+              "skip",
+              "dismissed",
+            ])
+            .default("all"),
+          after: z.coerce.number().int().min(0).max(1000000).default(0),
+        }),
+      },
+    },
+    (req, res) =>
+      send(req, res, () => inbox(db, req.query.filter, req.query.after)),
+  );
+  router.post(
+    path + "/sources",
+    {
+      preHandler: write,
+      schema: {
+        body: z
+          .object({ handles: z.array(z.string().max(120)).min(1).max(50) })
+          .strict(),
+      },
+    },
+    (req, res) =>
+      send(req, res, async () => ({
+        added: await addSources(db, req.body.handles),
+      })),
+  );
+  router.patch(
+    path + "/sources",
+    {
+      preHandler: write,
+      schema: {
+        body: z
+          .object({ handle: z.string().max(120), enabled: z.boolean() })
+          .strict(),
+      },
+    },
+    (req, res) =>
+      send(req, res, async () => {
+        const saved = await db.query(
+          "update fortuna_sources set enabled=$2 where handle=$1",
+          [asHandle(req.body.handle), req.body.enabled],
+        );
+        if (!saved.rowCount) throw new SocialError("fortuna_not_found", 404);
+        return { ok: true };
+      }),
+  );
+  router.post(
+    path + "/check",
+    {
+      preHandler: write,
+      schema: {
+        body: z
+          .object({
+            handle: z.string().min(1).max(120).optional(),
+            url: z.string().min(1).max(512).optional(),
+          })
+          .strict()
+          .refine((b) => !(b.handle && b.url)),
+      },
+    },
+    (req, res) =>
+      send(req, res, async () => {
+        const job = await beginCheck(db, settings, req.body);
+        void job.done.catch(() =>
+          req.log.error({ runId: job.id }, "Fortuna check interrupted"),
+        );
+        return { id: job.id };
+      }),
+  );
+  router.post(
+    path + "/summary",
+    { preHandler: write, schema: { body: lead } },
+    (req, res) =>
+      send(req, res, () =>
+        suggestCopy(
+          db,
+          settings.aiKey,
+          req.body.id,
+          req.body.hash,
+          settings.request,
+        ),
+      ),
+  );
+  router.patch(
+    path,
+    {
+      preHandler: write,
+      schema: { body: lead.extend({ dismissed: z.boolean() }) },
+    },
+    (req, res) =>
+      send(req, res, async () => {
+        const result = await db.query(
+          "update fortuna_inbox set dismissed=$3 where tweet_id=$1 and content_hash=$2 and draft_id is null",
+          [req.body.id, req.body.hash, req.body.dismissed],
+        );
+        if (!result.rowCount) throw new SocialError("fortuna_changed", 409);
+        return { ok: true };
+      }),
+  );
+  router.get(
     `${prefix}/profiles`,
     {
       preHandler: read,
@@ -114,7 +243,7 @@ export function registerAdminCuratedFeedRoutes(
         profileList.parse(await listCurated(db, "profiles", request.query)),
       ),
   );
-  z.get(
+  router.get(
     `${prefix}/posts`,
     {
       preHandler: read,
@@ -125,7 +254,7 @@ export function registerAdminCuratedFeedRoutes(
         postList.parse(await listCurated(db, "posts", request.query)),
       ),
   );
-  z.get(
+  router.get(
     `${prefix}/market`,
     {
       preHandler: read,
@@ -137,7 +266,7 @@ export function registerAdminCuratedFeedRoutes(
     (request, reply) =>
       send(request, reply, () => readCuratedMarket(db, request.query.marketId)),
   );
-  z.get(
+  router.get(
     `${prefix}/polymarket-event`,
     {
       preHandler: read,
@@ -151,7 +280,7 @@ export function registerAdminCuratedFeedRoutes(
         listCuratedPolymarketEventMarkets(db, request.query),
       ),
   );
-  z.get(
+  router.get(
     `${prefix}/profiles/:id`,
     {
       preHandler: read,
@@ -162,7 +291,7 @@ export function registerAdminCuratedFeedRoutes(
         profile: await getCuratedProfile(db, request.params.id),
       })),
   );
-  z.get(
+  router.get(
     `${prefix}/posts/:id`,
     {
       preHandler: read,
@@ -173,7 +302,7 @@ export function registerAdminCuratedFeedRoutes(
         post: await getCuratedPost(db, request.params.id),
       })),
   );
-  z.post(
+  router.post(
     `${prefix}/profiles`,
     {
       preHandler: write,
@@ -192,7 +321,7 @@ export function registerAdminCuratedFeedRoutes(
         ),
       })),
   );
-  z.patch(
+  router.patch(
     `${prefix}/profiles/:id`,
     {
       preHandler: write,
@@ -213,7 +342,7 @@ export function registerAdminCuratedFeedRoutes(
         ),
       })),
   );
-  z.post(
+  router.post(
     `${prefix}/posts`,
     {
       preHandler: write,
@@ -224,7 +353,7 @@ export function registerAdminCuratedFeedRoutes(
         post: await createCuratedPost(db, id, request.body.id, request.body),
       })),
   );
-  z.patch(
+  router.patch(
     `${prefix}/posts/:id`,
     {
       preHandler: write,
@@ -250,7 +379,7 @@ export function registerAdminCuratedFeedRoutes(
       })),
   );
   for (const kind of ["publish", "remove"] as const) {
-    z.post(
+    router.post(
       `${prefix}/posts/:id/${kind}`,
       {
         preHandler: publish,

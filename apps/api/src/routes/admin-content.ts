@@ -98,6 +98,7 @@ export const adminContentRoutes: FastifyPluginAsync = async (app) => {
     allowLegacyFallback: false,
   });
   registerAdminCuratedFeedRoutes(app, {
+    fortuna: { apiKey: env.fortunaApiKey, aiKey: env.openRouterKey },
     db: contentPool,
     authorize: (permission) =>
       permission === "content:read"

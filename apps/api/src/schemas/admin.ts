@@ -670,6 +670,7 @@ export const adminIntelPolicyKeySchema = z.enum([
   "api_cache_warm",
   "market_map",
   "map_search",
+  "fortuna",
   "moonshots",
   "map_signals",
   "holder_research",
