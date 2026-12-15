@@ -2790,7 +2790,7 @@ export function prioritizeHolderBooks(
   const capacity = policy.livePriceCheckMaxCandidatesPerRun;
   const baseline = new Set(ordinary.map((c) => c.key));
   const fresh = (c: HolderResearchCandidate) =>
-    c.discovery?.freshSupport === true;
+    c.discovery?.freshSupport === true || c.discovery?.freshFlow === true;
   const priceRecovery = candidates
     .filter((c) => {
       if (
@@ -3169,23 +3169,6 @@ export async function runHolderResearch(
 
   const client = await pool.connect();
   try {
-    const loadedCandidates = await loadHolderResearchCandidates(
-      client,
-      policy,
-      mmThresholds,
-    );
-    toolCalls.push({
-      name: "candidate_scan",
-      count: loadedCandidates.length,
-      status: "ok",
-    });
-    const candidates = await enrichHolderResearchSportsSpecialists(
-      client,
-      loadedCandidates,
-      policy,
-    );
-
-    const initialSelection = holderQuotePool(candidates, policy, observedAt);
     const jevPreTriage: HolderResearchRunReport["jevPreTriage"] = {
       enabled: policy.jevPreTriageEnabled,
       considered: 0,
@@ -3209,6 +3192,26 @@ export async function runHolderResearch(
     } else if (!env.openRouterKey) {
       jevPreTriage.skippedReason = "provider_key_missing";
     }
+    // Do not spend limited scan slots on Jev-only leads when Jev cannot run.
+    const loadedCandidates = await loadHolderResearchCandidates(
+      client,
+      jevPreTriage.skippedReason
+        ? { ...policy, jevPreTriageEnabled: false }
+        : policy,
+      mmThresholds,
+    );
+    toolCalls.push({
+      name: "candidate_scan",
+      count: loadedCandidates.length,
+      status: "ok",
+    });
+    const candidates = await enrichHolderResearchSportsSpecialists(
+      client,
+      loadedCandidates,
+      policy,
+    );
+
+    const initialSelection = holderQuotePool(candidates, policy, observedAt);
     const reservesFor = (poolCandidates: HolderResearchCandidate[]) =>
       jevPreTriage.skippedReason
         ? []

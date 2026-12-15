@@ -44,12 +44,16 @@ export function holderDiscovery(
   const priced = increases.filter((r) => r.usd != null);
   const fresh = priced.filter(
     (r) =>
-      r.usd! >= policy.minMeaningfulHolderUsdDelta &&
+      r.usd != null &&
+      r.usd >= policy.minMeaningfulHolderUsdDelta &&
       newDiscoveryMove(r, r.lastSeen, nowMs),
   );
   const added = priced.reduce((total, row) => total + (row.usd ?? 0), 0);
   return {
     unseen24h: rows.every((row) => !row.lastSeen),
+    ...(priced.some((r) => r.flowLead && newDiscoveryMove(r, r.lastSeen, nowMs))
+      ? { freshFlow: true }
+      : {}),
     freshSupport: fresh.length > 0,
     ...(fresh.some(
       (r) => r.lastSeen && Date.parse(r.at) <= Date.parse(r.lastSeen),

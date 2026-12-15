@@ -108,6 +108,43 @@ try {
     getIntelPolicyDefaults("holder_research"),
   );
   assert.deepEqual(rescan.map((m) => m.marketId).sort(), ["mixed", "ordinary"]);
+  // A relative increase and a two-wallet accumulation can reach research,
+  // never ordinary publication, even below the single move cutoff.
+  await db.query(`
+    insert into unified_markets(id,venue,title,status,category,close_time,best_bid,best_ask,last_price,volume_24h,liquidity)
+      select fixture_id,'polymarket','Diplomatic talks?','ACTIVE','Politics',now()+interval '3 days',.44,.45,.45,100000,50000 from unnest(array['outlier','cohort','ineligible','stale']) fixture(fixture_id);
+    update wallet_intel_selector_snapshot set metrics_resolved_stake_usd_30d=400000;
+    insert into wallet_position_snapshots select w.id,'polymarket',m.id,'YES',case when m.id in ('outlier','stale') then 9000 else 6000 end,now(),20000 from wallets w cross join unified_markets m where m.id='cohort' or (m.id in ('outlier','ineligible','stale') and w.label='fixture');
+    insert into wallet_activity_events select 2,s.venue,s.wallet_id,s.market_id,s.outcome_side,3000,6500,'BUY','delta',case when s.market_id='stale' then now()-interval '1 hour' else now() end,now() from wallet_position_snapshots s where s.market_id in ('outlier','cohort','stale','ineligible');
+  `);
+  const flowPolicy = {
+    ...getIntelPolicyDefaults("holder_research"),
+    holderResearchPositionSource: "legacy" as const,
+  };
+  const flow = await loadHolderResearchCandidateMarkets(db, flowPolicy);
+  const withoutJev = await loadHolderResearchCandidateMarkets(db, {
+    ...flowPolicy,
+    maxCandidatePool: 1,
+    jevPreTriageEnabled: false,
+  });
+  assert.equal(withoutJev.length, 1);
+  assert.ok(!withoutJev[0].smallExposureDiscoveryOnly);
+  assert.deepEqual(
+    flow
+      .filter((m) => m.smallExposureDiscoveryOnly)
+      .map((m) => m.marketId)
+      .sort(),
+    ["cohort", "outlier"],
+  );
+  for (const entry of flow.filter((m) => m.smallExposureDiscoveryOnly)) {
+    const leads = buildHolderResearchCandidatesFromMarket(entry, flowPolicy);
+    assert.equal(leads.length, 1);
+    assert.equal(leads[0].researchOnly, "fresh_small_side");
+    assert.equal(
+      selectHolderResearchCandidates(leads, flowPolicy).selected.length,
+      0,
+    );
+  }
   // Production stores SELL quantities as absolute magnitudes. Both legs are
   // observed at the same instant; the opposite is below the holder USD floor.
   await db.query(`

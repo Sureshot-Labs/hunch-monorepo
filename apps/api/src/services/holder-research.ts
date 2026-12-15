@@ -204,6 +204,9 @@ export type HolderResearchHolder = {
   latestSupportingActivityAt?: string | null;
   livePositionConfirmedAt?: string | null;
   discoveryActivity?: {
+    // A verified, unusually large relative increase or concurrent cohort.
+    // Research ranking only; never a substitute for live confirmation.
+    flowLead?: boolean;
     deltaShares?: number | null;
     unmatchedDelta?: number | null;
     lastSeen: string | null;
@@ -314,6 +317,7 @@ export type HolderResearchCandidate = {
   discovery?: {
     unseen24h: boolean;
     freshSupport: boolean;
+    freshFlow?: boolean;
     lateSupport?: boolean;
     latestIncreaseAt: string | null;
     increased: number;
@@ -2179,6 +2183,7 @@ function relativeMover(
         move.usd >=
           Math.max(
             p.minMeaningfulHolderUsdDelta,
+            c.market.sides[side].usd * p.minMeaningfulHolderPctDelta,
             h.positionUsd * p.minMeaningfulHolderPctDelta,
           )
       )
@@ -3011,6 +3016,7 @@ export function withHolderPublicComparison(
     publicationPriceComparison: {
       latestDeliveredSide: history.items[0]?.side ?? null,
       latestDeliveredAt: history.items[0]?.publishedAt ?? null,
+      latestDeliveredQuoteAt: history.items[0]?.quoteSentAt ?? null,
       latestDeliveredAsk: latestHolderResearchDeliveredAsk(candidate),
       proposedSide: candidate.side,
       proposedQuote: holderResearchCurrentAsk(candidate),
@@ -3234,7 +3240,7 @@ export function latestHolderResearchDeliveredAsk(
     marketId: candidate.market.marketId,
     venue: candidate.market.venue,
     side: latest.side,
-    sentAt: latest.publishedAt,
+    sentAt: latest.quoteSentAt ?? latest.publishedAt,
   }).price;
 }
 
@@ -3819,7 +3825,8 @@ export function evaluateHolderResearchDecisionCache(input: {
   )
     meaningfulDeltaReasons.push("executable_ask_changed");
   if (
-    input.candidate.discovery?.freshSupport &&
+    (input.candidate.discovery?.freshSupport ||
+      input.candidate.discovery?.freshFlow) &&
     (cached.observedBuyKeys
       ? input.candidate.market.holders.some((holder) => {
           const move = holder.discoveryActivity;
@@ -3827,7 +3834,8 @@ export function evaluateHolderResearchDecisionCache(input: {
             holder.side === input.candidate.side &&
             move?.action === "BUY" &&
             move.usd != null &&
-            move.usd >= input.policy.minMeaningfulHolderUsdDelta &&
+            (move.usd >= input.policy.minMeaningfulHolderUsdDelta ||
+              move.flowLead === true) &&
             newDiscoveryMove(move, move.lastSeen, now.getTime()) &&
             !cached.observedBuyKeys?.includes(holderBuyKey(holder))
           );
@@ -4221,8 +4229,8 @@ export function buildHolderResearchDecisionCacheRecord(input: {
   };
 }
 
-// Compare holdings and terms to the last review. A price round trip may
-// also use the last actual delivery, but only after its exact repeat verdict.
+// Only after checking news: a repricing alone is not a new thesis after
+// an exact repeat verdict. Never restart the original forced review clock.
 // A deferral never refreshes its TTL. Periodic rediscovery still works at
 // forceEligibleAt; uncertain coverage falls back to normal verification.
 export function reviewedThesisUnchanged(
@@ -4261,18 +4269,16 @@ export function reviewedThesisUnchanged(
   const threshold = p.minMeaningfulOddsDelta - DECISION_DELTA_EPSILON;
   if (Math.abs(ask - prior.reviewedAsk) >= threshold) {
     const sent = c.publicationHistory.items[0];
-    const anchor = latestHolderResearchDeliveredAsk(c);
+    const activity = holderDiscovery(c, p, prior.checkedAt, +now);
     if (
       !sent ||
       sent.side !== c.side ||
       sent.marketId !== c.market.marketId ||
       prior.confirmedExactDuplicateOfNoteId !== sent.noteId ||
       !(Date.parse(sent.publishedAt) <= Date.parse(prior.checkedAt)) ||
-      anchor == null ||
-      Math.abs(anchor - prior.reviewedAsk) < threshold ||
-      Math.abs(anchor - ask) >= threshold ||
-      c.discovery?.freshSupport ||
-      holderDiscovery(c, p, prior.checkedAt, +now)?.reduced
+      latestHolderResearchDeliveredAsk(c) == null ||
+      activity?.increased ||
+      activity?.reduced
     )
       return false;
   } else if (previous.meaningfulDeltaReasons.includes("executable_ask_changed"))
@@ -4528,7 +4534,7 @@ export function buildHolderResearchCandidatesFromMarket(
           newDiscoveryMove(change, change.lastSeen, now.getTime()) &&
           change.usd != null &&
           change.usd > 0 &&
-          change.usd >= minimum
+          (change.usd >= minimum || change.flowLead === true)
         );
       });
       // Cite the actual mover, not a higher-scoring holder who stayed put.
@@ -4805,6 +4811,7 @@ export function isUnchangedHolderResearchPublication(
   return (
     candidate.market.previousNote?.decisionSnapshot != null &&
     !candidate.discovery?.freshSupport &&
+    !candidate.discovery?.freshFlow &&
     !candidate.hasMaterialActivitySincePublication &&
     candidate.meaningfulDeltaReasons.every(
       (reason) =>
@@ -4836,7 +4843,8 @@ function compareHolderResearchCandidates(
 export function holderDiscoveryPriority(candidate: HolderResearchCandidate) {
   return (
     Number(candidate.discovery?.unseen24h === true) +
-    2 * Number(candidate.discovery?.freshSupport === true)
+    2 * Number(candidate.discovery?.freshSupport === true) +
+    2 * Number(candidate.discovery?.freshFlow === true)
   );
 }
 
@@ -5246,6 +5254,7 @@ function parseHolderRows(row: HolderResearchMarketRow): HolderResearchHolder[] {
         discoveryActivity:
           record.qualifiedForDiscovery === true
             ? {
+                flowLead: record.flowLead === true,
                 lastSeen: toIso(safeText(record.lastSeen)),
                 availableAt: toIso(safeText(record.moveAvailableAt)),
                 at: toIso(safeText(record.moveAt)),
@@ -5667,7 +5676,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       ),
       ranked_side_credentials as (
         select
-          op.wallet_id, op.venue, op.position_shares,op.opposite_shares,op.snapshot_at,
+          op.wallet_id, op.venue, op.position_shares,op.opposite_shares,op.snapshot_at,op.position_usd,
           op.market_id,
           op.side,
           op.metrics_resolved_win_rate_edge_30d as best_edge,
@@ -5732,6 +5741,8 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       sharp_activity as materialized (
         select distinct on (sc.market_id, sc.side, sc.wallet_id)
           sc.market_id, sc.side, sc.wallet_id, seen.observed_at as last_seen,
+          sc.position_usd, sc.position_shares, sc.snapshot_at, sc.opposite_shares,
+          sc.best_sample_count, sc.best_resolved_stake_usd,
           movement.occurred_at as move_at, movement.created_at as move_available_at,
           movement.move_action, movement.move_usd,movement.move_shares,movement.net_move_shares,
           coalesce(movement.move_action = 'BUY' and movement.move_usd >= $14::numeric
@@ -5778,15 +5789,33 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
             else leg.gross_move_usd end as move_usd
         ) movement
       ),
+      -- Second discovery path, BEFORE the exposure cut. Reuse the indexed
+      -- latest delta per qualified wallet; do not scan the activity table
+      -- again or count both legs, old observations, or mark-only changes.
+      flow_movers as (
+        select sa.market_id,sa.side,sa.wallet_id,
+          (sa.best_resolved_stake_usd > 0 and sa.best_sample_count > 0
+            and sa.position_usd * sa.best_sample_count >= 2 * sa.best_resolved_stake_usd)
+          or (count(*) over side_flow >= 2 and sum(sa.move_usd) over side_flow >= $14::numeric)
+          as flow_lead
+        from sharp_activity sa
+        where $15::boolean and sa.move_action='BUY' and sa.move_shares>0
+          and sa.move_shares<=sa.position_shares and sa.move_usd>0
+          and sa.move_usd>=sa.position_usd*$16::numeric
+          and sa.move_at=sa.snapshot_at and coalesce(sa.opposite_shares,0)=0
+          and (sa.last_seen is null or greatest(sa.move_at,sa.move_available_at)>sa.last_seen)
+        window side_flow as (partition by sa.market_id,sa.side,sa.snapshot_at)
+      ),
       ranked_holders as (
         select
           op.*,
+          fm.flow_lead,
           sa.wallet_id is not null as qualified_for_discovery,
           sa.last_seen, sa.move_at, sa.move_available_at, sa.move_action, sa.move_usd, sa.move_shares,sa.net_move_shares, sa.fresh_support,
           row_number() over (
             partition by op.market_id
             order by
-              sa.fresh_support desc nulls last,
+              sa.fresh_support desc nulls last, coalesce(fm.flow_lead,false) desc,
               (
                 op.position_usd >= $2::numeric
                 and not coalesce(op.mm_suspected, false)
@@ -5800,16 +5829,19 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           ) as holder_rank
         from open_positions op
         left join sharp_activity sa on sa.market_id=op.market_id and sa.side=op.side and sa.wallet_id=op.wallet_id
+        left join flow_movers fm on fm.market_id=op.market_id and fm.side=op.side and fm.wallet_id=op.wallet_id
       ),
       top_holders as (
         select
           market_id,
           bool_or(coalesce(fresh_support,false)) as has_fresh_support,
+          bool_or(coalesce(flow_lead,false)) filter(where holder_rank<=8) as has_flow_lead,
           max(move_usd) filter(where fresh_support and side='YES') as fresh_yes_usd,
           max(move_usd) filter(where fresh_support and side='NO') as fresh_no_usd,
           jsonb_agg(
             jsonb_build_object(
               'qualifiedForDiscovery', qualified_for_discovery,
+              'flowLead', flow_lead,
               'moveAvailableAt', move_available_at,
               'lastSeen', last_seen, 'moveAt', move_at, 'moveAction', move_action, 'moveUsd', move_usd,'moveShares',move_shares,'netMoveShares',net_move_shares,
               'walletId', wallet_id,
@@ -5930,11 +5962,13 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       left join unified_market_activity_metrics_24h mam on mam.market_id = um.id
       where ${trackableSql}
         and ((${ordinaryExposureSql}) or ($15::boolean and (
+          th.has_flow_lead or
           th.fresh_yes_usd >= greatest($14::numeric, coalesce(yes.usd,0)*$16::numeric) or
           th.fresh_no_usd >= greatest($14::numeric, coalesce(no.usd,0)*$16::numeric)
         )))
       order by
         th.has_fresh_support desc,
+        th.has_flow_lead desc nulls last,
         (coalesce(yes.sharp_holders, 0) + coalesce(no.sharp_holders, 0)) desc,
         (coalesce(yes.usd, 0) + coalesce(no.usd, 0)) desc
       limit $10::integer
@@ -6567,6 +6601,7 @@ export async function enrichHolderResearchLivePositions(
       ) {
         discoveryActivity = {
           ...discoveryActivity,
+          flowLead: false,
           action: live.positionShares > prior.positionShares ? "BUY" : "SELL",
           at: liveAt,
           deltaShares: live.positionShares - prior.positionShares,

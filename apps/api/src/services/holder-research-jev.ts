@@ -87,8 +87,8 @@ export type HolderResearchJevVote = {
   providerCostUsd: number | null;
 };
 
-// Ask about the evidence for each option in the SAME decision request. These
-// labels explain the comparison; they neither rank nor veto an investigation.
+// Ask about the evidence for each option in the SAME decision request.
+// A concrete reason can earn a lower research threshold, never publication.
 const leadReasons = {
   specific_lead: "A concrete, checkable new development for this exact side.",
   no_new_fact: "No new side-specific fact beyond already known exposure.",
@@ -552,10 +552,19 @@ export function parseHolderJevChoice(
       .map((choice) => probabilities[choice] as number),
   );
   const margin = chosen - runnerUp;
+  // Only an explicit, contract-specific proposed lead gets the exploratory
+  // floor. Preserve "none", the margin test and all validation above.
+  const reason = (
+    payload as { answers?: Record<string, { type?: string; choice?: string }> }
+  ).answers?.["why_" + answer.choice];
+  const minimum =
+    reason?.type === "choice" && reason.choice === "specific_lead"
+      ? 0.45
+      : 0.55;
   const code =
     answer.choice === "none"
       ? "accepted"
-      : answer.confidence < 0.55
+      : answer.confidence < minimum
         ? "low_confidence"
         : margin < 0.05
           ? "close_vote"

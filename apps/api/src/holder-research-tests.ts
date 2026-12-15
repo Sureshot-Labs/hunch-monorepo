@@ -507,6 +507,30 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       };
       const ids = c.evidence.map((e) => e.id);
       assert.equal(relativeHolderEntry(c, p, ids)?.multiple, 2.11);
+      // The discovery-only path cannot waive the original side-level floor.
+      const observedBuy = h.discoveryActivity;
+      const smallFlow = (usd: number) => ({
+        ...c,
+        market: {
+          ...c.market,
+          sides: {
+            ...c.market.sides,
+            NO: { ...c.market.sides.NO, usd: 24000 },
+          },
+          holders: [
+            {
+              ...h,
+              discoveryActivity: {
+                ...observedBuy,
+                flowLead: true,
+                usd,
+              },
+            },
+          ],
+        },
+      });
+      assert.equal(relativeHolderEntry(smallFlow(5100), p, ids), null);
+      assert.ok(relativeHolderEntry(smallFlow(6000), p, ids));
       const observed = {
         ...c,
         jevPreTriage: undefined,
@@ -1650,8 +1674,17 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           later.now,
         );
       assert.equal(deferReturn(returned), true);
-      assert.equal(deferReturn(roundTrip(0.64)), false);
-      assert.equal(deferReturn(roundTrip(0.57, 0.54)), false);
+      // Even a large price move is not a new thesis. No verified receipt,
+      // no suppression; unknown or changed shares below also force review.
+      assert.equal(deferReturn(roundTrip(0.64)), true);
+      assert.equal(deferReturn(roundTrip(0.57, 0.54)), true);
+      assert.equal(
+        deferReturn({
+          ...returned,
+          publicationHistory: current.publicationHistory,
+        }),
+        false,
+      );
       assert.equal(
         deferReturn(returned, {
           ...exact,
@@ -8658,6 +8691,24 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
   {
     name: "holder research prompt supports bounded outcome hypotheses with truthful public copy",
     run: () => {
+      for (const finalPrompt of [
+        buildHolderResearchSystemPrompt(),
+        buildHolderResearchSystemPromptV2(),
+      ]) {
+        assert.ok(finalPrompt.split(/\s+/).length <= 1200);
+        assert.match(
+          finalPrompt,
+          /No news confirmation or proof of mispricing is required/,
+        );
+        assert.match(finalPrompt, /Never fill a quota or bypass a gate/);
+        assert.match(finalPrompt, /Price drift alone is not a new thesis/);
+        assert.match(finalPrompt, /Marked position value is not money spent/);
+        assert.match(finalPrompt, /publicationPolicy\.maxDisposition/);
+        assert.match(
+          finalPrompt,
+          /publicationComparison\.reason is one short PUBLIC sentence/,
+        );
+      }
       const prompt = buildHolderResearchSystemPrompt();
       assert.match(prompt, /Do not invent facts, identities, credentials/i);
       assert.match(prompt, /candidate\.move/i);
@@ -11274,6 +11325,29 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         obsoleteModel.votes[0]?.diagnostic?.code,
         "unexpected_model",
       );
+      for (const [confidence, reason, accepted] of [
+        [0.45, "specific_lead", true],
+        [0.44, "specific_lead", false],
+        [0.54, "no_new_fact", false],
+        [0.49, "opposing_evidence", false],
+      ] as const) {
+        const vote = parseHolderJevChoice(
+          {
+            model: HOLDER_RESEARCH_JEV_MODEL,
+            answers: {
+              preselect: {
+                type: "choice",
+                choice: "A",
+                confidence,
+                probabilities: { A: 0.73, none: 0.27 },
+              },
+              why_A: { type: "choice", choice: reason },
+            },
+          },
+          ["A"],
+        );
+        assert.equal(vote.choice, accepted ? "A" : null);
+      }
       for (const [confidence, score, code] of [
         [0.54, 0.8, "low_confidence"],
         [0.91, 0.51, "close_vote"],

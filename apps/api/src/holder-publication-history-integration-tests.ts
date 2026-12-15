@@ -136,6 +136,57 @@ try {
   assert.equal(redirected?.side, "YES");
   assert.equal(redirected?.priceSnapshot, null);
   assert.equal(history.items[0]?.priceSnapshot, null);
+  // A later matching quote is usable at its own timestamp, without
+  // retroactively repricing or reordering the first public delivery.
+  for (const [seq, minutes, side, ask] of [
+    [302, 1, "NO", 0.9],
+    [303, 2, "YES", 1],
+    [304, 3, "YES", 0.603],
+    [305, 4, "YES", 0.8],
+  ] as const) {
+    const when = new Date(
+      Date.parse("2026-10-05T11:00:00Z") + minutes * 60000,
+    ).toISOString();
+    await client.query(
+      `insert into signal_bot_messages values($1,$2,'another','initial',$3,$4,$5)`,
+      [
+        id(seq),
+        id(5),
+        seq,
+        when,
+        JSON.stringify({
+          publicationSnapshotV1: {
+            version: 1,
+            marketId: "polymarket:colts",
+            venue: "polymarket",
+            side,
+            ask,
+            bid: null,
+            displayPrice: ask,
+            preparedAt: when,
+            quoteAsOf: when,
+            quoteSource: "native_ask",
+            quoteQuality: "quoted_ask",
+          },
+        }),
+      ],
+    );
+  }
+  const firstPrice = async (at: Date) =>
+    (await loadHolderPublicHistory(db, ["polymarket:colts"], at)).get(
+      "polymarket:colts",
+    )?.items[0];
+  assert.equal(
+    (await firstPrice(new Date("2026-10-05T11:02:30Z")))?.priceSnapshot,
+    null,
+  );
+  const corrected = await firstPrice(asOf);
+  assert.equal(corrected?.publishedAt, history.items[0]?.publishedAt);
+  assert.equal((corrected?.priceSnapshot as { ask: number }).ask, 0.603);
+  assert.equal(
+    Date.parse(corrected?.quoteSentAt ?? ""),
+    Date.parse("2026-10-05T11:03:00Z"),
+  );
   // Event siblings, future deliveries, and unsent rows cannot become baseline.
   assert.deepEqual(
     (

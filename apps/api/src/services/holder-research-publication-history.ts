@@ -1,4 +1,5 @@
 import type { DbQuery } from "../db.js";
+import { readFrozenPublicationEntry } from "./signal-publication-snapshot.js";
 import type { HolderPublicationComparison } from "../schemas/holder-publication-comparison.js";
 import {
   buildHolderResearchExternalFactReason,
@@ -23,6 +24,7 @@ export type HolderPublicNote = {
   summary: string;
   sideLabel: string | null;
   priceSnapshot: unknown;
+  quoteSentAt?: string;
   decisionSnapshot: unknown;
   externalResearch: unknown;
 };
@@ -53,6 +55,44 @@ export function latestHolderComparisonPositions(
   return [...latest.values()];
 }
 
+// Delivery chronology belongs to the note. An executable price belongs to
+// one contract, side and receipt. Keep both clocks; never borrow a CTA price.
+export const HOLDER_DELIVERY_SQL = `
+  select min(sent.sent_at) as sent_at,
+    jsonb_agg(jsonb_build_object('sentAt',sent.sent_at,'snapshot',sent.metrics->'publicationSnapshotV1')
+      order by sent.sent_at, sent.id) filter (
+        where sent.metrics#>>'{publicationSnapshotV1,marketId}'=n.source_id
+          and sent.metrics#>>'{publicationSnapshotV1,side}'=case n.direction when 'up' then 'YES' else 'NO' end
+      ) as price_receipts
+  from signal_bot_messages sent
+  where sent.note_id = n.id
+    and sent.message_kind in ('initial', 'research_update')
+    and sent.telegram_message_id is not null
+    and coalesce(sent.metrics->>'status', 'sent') = 'sent'
+    and coalesce(sent.metrics->>'contentProfile', '') <> 'x_editorial_draft_v1'
+    and sent.sent_at <= $2::timestamptz
+  having count(*) > 0
+`;
+
+export type HolderPriceReceipt = { sentAt: string; snapshot: unknown };
+export function firstHolderQuote(
+  marketId: string,
+  side: string,
+  receipts?: HolderPriceReceipt[] | null,
+) {
+  return receipts?.find(
+    (r) =>
+      readFrozenPublicationEntry({
+        snapshot: r.snapshot,
+        legacyPrice: null,
+        marketId,
+        venue: marketId.split(":")[0],
+        side: side === "YES" || side === "NO" ? side : null,
+        sentAt: r.sentAt,
+      }).quality === "quoted_ask",
+  );
+}
+
 /** Exact candidate markets only. One row per note, earliest ordinary delivery. */
 export const HOLDER_PUBLIC_HISTORY_SQL = `
   select history_row.*
@@ -62,22 +102,12 @@ export const HOLDER_PUBLIC_HISTORY_SQL = `
       case n.direction when 'up' then 'YES' else 'NO' end as side,
       delivery_row.sent_at::text as "publishedAt", n.title, n.description as summary,
       n.metrics #>> '{sideCopy,label}' as "sideLabel",
-      delivery_row.metrics->'publicationSnapshotV1' as "priceSnapshot",
+      delivery_row.price_receipts as "priceReceipts",
       n.lineage->'decision_snapshot' as "decisionSnapshot",
       n.model_meta->'external_research' as "externalResearch"
     from ai_note_targets market_target
     join ai_notes n on n.id = market_target.note_id
-    cross join lateral (
-      select sent.sent_at, sent.metrics
-      from signal_bot_messages sent
-      where sent.note_id = n.id
-        and sent.message_kind in ('initial', 'research_update')
-        and sent.telegram_message_id is not null
-        and coalesce(sent.metrics->>'status', 'sent') = 'sent'
-        and coalesce(sent.metrics->>'contentProfile', '') <> 'x_editorial_draft_v1'
-        and sent.sent_at <= $2::timestamptz
-      order by sent.sent_at, sent.id limit 1
-    ) delivery_row
+    cross join lateral (${HOLDER_DELIVERY_SQL}) delivery_row
     where market_target.target_kind = 'market'
       and market_target.target_id = requested_market.market_id
       and market_target.is_primary = true
@@ -101,13 +131,19 @@ export async function loadHolderPublicHistory(
     ids.map((id) => [id, { status: "ok", items: [] }]),
   );
   if (!ids.length) return result;
-  const { rows } = await db.query<HolderPublicNote>(HOLDER_PUBLIC_HISTORY_SQL, [
-    ids,
-    asOf.toISOString(),
-    excludeNoteId,
-  ]);
-  for (const row of rows)
-    result.get(row.marketId)?.items.push(normalizeHolderPublicNote(row));
+  const { rows } = await db.query<
+    Omit<HolderPublicNote, "priceSnapshot"> & {
+      priceReceipts: HolderPriceReceipt[] | null;
+    }
+  >(HOLDER_PUBLIC_HISTORY_SQL, [ids, asOf.toISOString(), excludeNoteId]);
+  for (const { priceReceipts, ...row } of rows) {
+    const quote = firstHolderQuote(row.marketId, row.side, priceReceipts);
+    result.get(row.marketId)?.items.push({
+      ...row,
+      priceSnapshot: quote?.snapshot ?? null,
+      quoteSentAt: quote?.sentAt,
+    });
+  }
   return result;
 }
 

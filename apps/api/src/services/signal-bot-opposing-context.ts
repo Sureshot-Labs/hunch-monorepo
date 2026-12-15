@@ -16,7 +16,7 @@ import {
 export function buildSignalBotOpposingView(
   side: "NO" | "YES",
   labels?: { current: string; previous: string },
-  reason?: string,
+  comparisonReason?: string,
 ): {
   markdown: string;
   richBlock: TelegramInputRichBlock;
@@ -24,6 +24,15 @@ export function buildSignalBotOpposingView(
   const label = `Opposing view · ${labels?.current ?? side} vs earlier ${labels?.previous ?? (side === "YES" ? "NO" : "YES")}`;
   const caveat =
     "Separate holder thesis; not proof the earlier trader changed sides.";
+  // Keep the side comparison, but never render machine evidence references
+  // or internal policy names as public prose, in either Telegram format.
+  const reason =
+    comparisonReason &&
+    !/\b(?:position:[^\s:]+:|external:|0x[0-9a-f]{40}\b|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|sideChangeRequiresEvidence|publicationPolicy|verifiedPositionChanges|evidenceIds|evidence_\d+\b|baselineNoteId|updateEvidence|research_only_side_exposure)/i.test(
+      comparisonReason,
+    )
+      ? comparisonReason
+      : null;
   return {
     markdown: `*${escapeTelegramMarkdownV2(label)}*${reason ? `\n${escapeTelegramMarkdownV2(`What changed: ${reason}`)}` : ""}\n${formatTelegramItalic(caveat)}`,
     richBlock: telegramRichParagraph(
