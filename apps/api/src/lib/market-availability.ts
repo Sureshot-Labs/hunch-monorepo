@@ -1,3 +1,16 @@
+import { CATALOG_ONLY_VENUES } from "@hunch/shared";
+
+// These catalog rows may be read by canonical ID, but must not be inferred
+// from an unqualified ticker, advertised, or routed to an exchange adapter.
+export function catalogOnly(venue: string | null | undefined) {
+  return CATALOG_ONLY_VENUES.some((name) => name === venue);
+}
+export function listedVenueSql(alias: string) {
+  return CATALOG_ONLY_VENUES.map(
+    (name) => alias + ".venue <> '" + name + "'",
+  ).join(" and ");
+}
+
 export type PolymarketOrderabilityMode = "grace" | "trust_accepting_orders";
 
 type ComputeAcceptingOrdersInput = {
@@ -89,6 +102,7 @@ export function computeAcceptingOrders(
 
   const venue =
     typeof input.venue === "string" ? input.venue.toLowerCase() : null;
+  if (catalogOnly(venue)) return false;
   if (venue === "kalshi") {
     if (!activeByUnified) return false;
     return input.dflowNativeAcceptingOrders === true;
@@ -157,8 +171,10 @@ export function buildOrderableEventFreshnessSql(args: {
 
 export function buildNativeTradableMarketSql(alias: string): string {
   return `(
-    ${alias}.venue <> 'kalshi'
-    or lower(coalesce(${alias}.metadata->>'dflowNativeAcceptingOrders', 'false')) = 'true'
+    ${listedVenueSql(alias)} and (
+      ${alias}.venue <> 'kalshi'
+      or lower(coalesce(${alias}.metadata->>'dflowNativeAcceptingOrders', 'false')) = 'true'
+    )
   )`;
 }
 
@@ -365,6 +381,7 @@ export function buildOrderableMarketSql(args: {
       or (
         ${m}.venue <> 'polymarket'
         and ${m}.venue <> 'kalshi'
+        and ${listedVenueSql(m)}
         and ${activeEventSql}
         and ${eventTimeSql}
         and ${marketTimeSql}

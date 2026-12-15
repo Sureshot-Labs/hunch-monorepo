@@ -1,6 +1,7 @@
 import pino from "pino";
 
 export { chunkArray } from "./array.js";
+export { catalogTokenVenue } from "./catalog-token.js";
 export { sleep } from "./async.js";
 export * from "./polymarket-protocol.js";
 export {
@@ -43,11 +44,14 @@ export {
   getVenueLifecycleCapabilities,
   getVenuesWithLifecycleCapability,
   HUNCH_VENUES,
+  CATALOG_ONLY_VENUES,
+  TRADE_ADAPTER_VENUES,
   normalizeHunchVenue,
   parseVenueLifecyclePolicy,
   venueHasIndexerMode,
   venueHasLifecycleCapability,
   venueLifecyclePolicySchema,
+  venueLifecycleSnapshot,
 } from "./venue-lifecycle.js";
 export type {
   HunchVenue,

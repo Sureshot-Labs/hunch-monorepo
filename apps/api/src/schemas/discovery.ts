@@ -30,7 +30,7 @@ const baseQuery = {
   venues: z
     .string()
     .regex(
-      /^(polymarket|limitless|kalshi)(,(polymarket|limitless|kalshi)){0,2}$/,
+      /^(polymarket|limitless|kalshi|world)(,(polymarket|limitless|kalshi|world)){0,3}$/,
     )
     .optional(),
   withResearch: z.enum(["true", "false"]).default("false"),

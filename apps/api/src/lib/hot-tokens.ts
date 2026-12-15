@@ -1,9 +1,16 @@
+import { inferPriceRefreshVenue } from "@hunch/infra";
 import { env } from "../env.js";
 import { getRedis } from "../redis.js";
 
-export type HotVenue = "polymarket" | "kalshi" | "dflow" | "limitless";
+export type HotVenue =
+  | "polymarket"
+  | "kalshi"
+  | "dflow"
+  | "limitless"
+  | "world";
 
 const HOT_KEYS: Record<HotVenue, string> = {
+  world: "hot:tokens:world",
   polymarket: "hot:tokens:polymarket",
   kalshi: "hot:tokens:kalshi",
   dflow: "hot:tokens:dflow",
@@ -11,6 +18,7 @@ const HOT_KEYS: Record<HotVenue, string> = {
 };
 
 const HOT_STREAM_KEYS: Record<HotVenue, string> = {
+  world: "hot:tokens:stream:world",
   polymarket: "hot:tokens:stream:polymarket",
   kalshi: "hot:tokens:stream:kalshi",
   dflow: "hot:tokens:stream:dflow",
@@ -23,11 +31,9 @@ function normalizeTokenId(value: string): string | null {
 }
 
 function inferVenue(tokenId: string): HotVenue | null {
-  if (tokenId.startsWith("sol:")) return "dflow";
+  if (tokenId.startsWith("world:")) return "world";
   if (tokenId.startsWith("kalshi:")) return "kalshi";
-  if (tokenId.startsWith("limitless:")) return "limitless";
-  if (/^\d+$/.test(tokenId)) return "polymarket";
-  return null;
+  return inferPriceRefreshVenue(tokenId);
 }
 
 type MarkHotInputs = {

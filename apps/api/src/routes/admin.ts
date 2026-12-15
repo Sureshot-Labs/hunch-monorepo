@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import {
+  venueLifecyclePolicySchema,
+  venueLifecycleSnapshot,
+} from "@hunch/shared";
+import { worldCatalogHealth } from "../world/health.js";
 import { embeddingIndex, readActiveGeneration } from "@hunch/embeddings";
 import type { FastifyPluginAsync } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
@@ -1345,9 +1350,13 @@ async function readIndexerHeartbeat(
 async function buildAdminIndexerSystemStats() {
   const generatedAt = new Date().toISOString();
   const nowMs = Date.now();
-  const { redis, status, error } = await getRedisStatus({ force: true });
+  const [{ redis, status, error }, worldCatalog] = await Promise.all([
+    getRedisStatus({ force: true }),
+    worldCatalogHealth(pool).catch(() => null),
+  ]);
   const base = {
     generatedAt,
+    ...(worldCatalog ? { worldCatalog } : {}),
     redis: {
       available: Boolean(redis),
       status,
@@ -6289,7 +6298,12 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
         const row = await insertRuntimePolicy(pool, {
           policyKey: key,
           effectiveAt,
-          payload: parsed.data,
+          payload:
+            key === "venue_lifecycle"
+              ? venueLifecycleSnapshot(
+                  venueLifecyclePolicySchema.parse(parsed.data),
+                )
+              : parsed.data,
           ...creatorIds,
         });
         if (key === "venue_lifecycle") {

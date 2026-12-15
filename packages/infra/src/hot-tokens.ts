@@ -17,7 +17,7 @@ export type SelectRecentHotTokenIdsInputs = {
   hotTokensTtlSec: number;
   limit?: number;
   nowMs?: number;
-  venue: PriceRefreshVenue;
+  venue: PriceRefreshVenue | "world";
 };
 
 export function clampHotTokenProbeLimit(limit: number): number {

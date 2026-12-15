@@ -1,3 +1,5 @@
+import { catalogOnly } from "../lib/market-availability.js";
+
 export type NormalizedRedemptionStatusValue =
   | "market_open"
   | "closed"
@@ -118,6 +120,19 @@ export function normalizeRedemptionStatus(
   const hasResolvedOutcome =
     normalizeOutcome(input.resolvedOutcome) != null ||
     parseNumber(input.resolvedOutcomePct) != null;
+  if (catalogOnly(input.venue)) {
+    return buildStatus(
+      input,
+      hasResolvedOutcome
+        ? "resolved_not_redeemable"
+        : marketStatus === "ACTIVE"
+          ? "market_open"
+          : "pending_resolution",
+      "catalog_only",
+      "World is available for market data only.",
+      null,
+    );
+  }
   const payoutForOutcome = resolvedPayoutForOutcome(input);
   const hasPositionSize =
     input.positionSize != null && Number.isFinite(input.positionSize);

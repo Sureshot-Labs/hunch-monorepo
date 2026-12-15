@@ -50,6 +50,7 @@ import {
   fetchFeedMarketsByIds,
   fetchFeedMarketsDirect,
   fetchObservedCanonicalProbabilityMarketIds,
+  fetchWorldDiscovery,
   type FeedMarketRow,
 } from "../repos/unified-read.js";
 import { filterVenuesForLifecycleCapability } from "../services/venue-lifecycle.js";
@@ -312,7 +313,8 @@ function buildFeedMarket(rRow: FeedMarketRow): FeedEvent["markets"][number] {
 
   return {
     venue: String(rRow.venue),
-    marketId: String(rRow.venue_market_id),
+    marketId:
+      rRow.venue === "world" ? rRow.market_uuid : String(rRow.venue_market_id),
     marketTitle: rRow.market_title ?? "",
     marketSlug: rRow.market_slug ?? null,
     marketType: rRow.market_type ?? null,
@@ -493,6 +495,20 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
         "discovery",
       );
       const { venues } = lifecycle;
+      const worldCatalog = venues.length === 1 && venues[0] === "world";
+      if (worldCatalog && q.q && q.q.length > 256)
+        return reply
+          .code(400)
+          .send({ error: "World search is limited to 256 characters." });
+      if (!venues.length) {
+        return reply.send({
+          count: 0,
+          limit,
+          offset,
+          minVolume24h: minVol,
+          data: [],
+        });
+      }
       const category = q.category;
       const categories = q.categories;
       const filter = q.filter;
@@ -500,6 +516,11 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
       // URL also carries `sort`, the explicit filter wins instead of forcing
       // an unrelated (and potentially expensive) secondary ordering path.
       const sort = filter ? undefined : q.sort;
+      if (worldCatalog && (sort === "liquidity" || sort === "change24h")) {
+        return reply.code(400).send({
+          error: "World supports volume, open interest and time rankings only.",
+        });
+      }
       const sortDir: "asc" | "desc" =
         q.sort_dir === "asc" ? "asc" : sort === "time" ? "asc" : "desc";
       const minProb = q.min_prob;
@@ -522,9 +543,11 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
       // every pagination request rebuild the same ranking.
       const cacheEnabled = env.feedTtlSec > 0;
       const cacheTtl = cacheEnabled
-        ? sort === "change24h"
-          ? Math.max(env.feedTtlSec, 120)
-          : env.feedTtlSec
+        ? worldCatalog
+          ? Math.min(env.feedTtlSec, 10)
+          : sort === "change24h"
+            ? Math.max(env.feedTtlSec, 120)
+            : env.feedTtlSec
         : 0;
 
       // Create cache key with all parameters normalized
@@ -640,7 +663,8 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             sevenDaysAgo,
             sevenDaysFromNow,
           };
-          const hasProbabilityFilter = minProb != null || maxProb != null;
+          const hasProbabilityFilter =
+            !worldCatalog && (minProb != null || maxProb != null);
 
           let data: FeedEvent[] = [];
           let feedQueryPhase: FeedQueryPhase = "candidate";
@@ -763,7 +787,11 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
                 }
               : inputs;
 
-            if (observedProbabilityMarketIds?.length === 0) {
+            if (worldCatalog) {
+              const rows = await fetchWorldDiscovery(pool, inputs);
+              const eventIds = [...new Set(rows.map((row) => row.event_id))];
+              data = buildFeedData({ rows, eventIds, view });
+            } else if (observedProbabilityMarketIds?.length === 0) {
               data = [];
             } else if (view === "markets") {
               setFeedQueryPhase(
@@ -878,6 +906,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
           }
 
           if (
+            !worldCatalog &&
             view === "events" &&
             r &&
             !search &&
@@ -1037,6 +1066,15 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
         q.venue,
         "discovery",
       );
+      if (!venues.length) {
+        return reply.send({
+          count: 0,
+          limit,
+          offset,
+          minVolume24h: minVol,
+          data: [],
+        });
+      }
       const category = q.category;
       const categories = q.categories;
       const filter = q.filter;

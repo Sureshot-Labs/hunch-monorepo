@@ -55,7 +55,16 @@ export async function filterVenuesForLifecycleCapability(
           venues,
           capability,
         );
-  return { revision: resolved.revision, venues: requested };
+  // Read-only catalogs have no executable rankings. Only their dedicated
+  // catalog scope can opt in; never widen the default trading feed.
+  return {
+    revision: resolved.revision,
+    venues: requested.filter(
+      (venue) =>
+        resolved.effective.venues[venue].lifecycle !== "read-only" ||
+        venues?.length === 1,
+    ),
+  };
 }
 
 export async function venueLifecycleAllows(

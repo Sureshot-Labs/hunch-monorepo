@@ -22,7 +22,8 @@ import type {
   VenueTradingCapabilities,
 } from "./trading-types.js";
 
-export type SupportedBotTradingVenue = "kalshi" | "limitless" | "polymarket";
+export type SupportedBotTradingVenue =
+  (typeof import("@hunch/shared").TRADE_ADAPTER_VENUES)[number];
 
 export type ApiTradingLogger = {
   warn?: (input: unknown, message?: string) => void;

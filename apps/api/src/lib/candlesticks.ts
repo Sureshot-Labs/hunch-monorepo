@@ -384,6 +384,7 @@ export function aggregateKalshiCandlesticks(
   periodIntervalMinutes: number,
   startTs: number,
   endTs: number,
+  timestamp: "start" | "end" = "start",
 ): CandleValues[] {
   if (candles.length === 0) return [];
   if (periodIntervalMinutes <= 0) return [];
@@ -397,7 +398,10 @@ export function aggregateKalshiCandlesticks(
 
   for (const candle of candles) {
     if (candle.t < startTs || candle.t > endTs) continue;
-    const bucketIndex = Math.floor((candle.t - anchor) / periodSeconds);
+    const bucketIndex =
+      timestamp === "end"
+        ? Math.max(0, Math.ceil((candle.t - anchor) / periodSeconds) - 1)
+        : Math.floor((candle.t - anchor) / periodSeconds);
     const bucketEnd = anchor + (bucketIndex + 1) * periodSeconds;
 
     if (!current || currentBucketEnd !== bucketEnd) {

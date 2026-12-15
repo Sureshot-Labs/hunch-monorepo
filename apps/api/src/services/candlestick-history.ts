@@ -130,7 +130,8 @@ export async function loadDbCandlestickSeries(
       join token_set ts on ts.token_id = h.token_id
       where h.venue = $3
         and h.bucket >= to_timestamp($4::double precision)
-        and h.bucket <= to_timestamp($5::double precision)
+        -- h.bucket is the start of the source interval, never its close.
+        and h.bucket < to_timestamp($5::double precision)
     ),
     grouped as (
       select

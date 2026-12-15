@@ -1,3 +1,5 @@
+import { catalogTokenVenue } from "@hunch/shared";
+
 export type PriceRefreshVenue = "polymarket" | "dflow" | "limitless";
 export type PriceRefreshQueueClaimSide = "oldest" | "newest";
 export type PriceRefreshPriority = "high" | "normal";
@@ -233,10 +235,9 @@ export function hasUsableTopOfBook(
 export function inferPriceRefreshVenue(
   tokenId: string,
 ): PriceRefreshVenue | null {
-  if (/^\d+$/.test(tokenId)) return "polymarket";
   if (tokenId.startsWith("sol:")) return "dflow";
-  if (tokenId.startsWith("limitless:")) return "limitless";
-  return null;
+  const venue = catalogTokenVenue(tokenId);
+  return venue === "polymarket" || venue === "limitless" ? venue : null;
 }
 
 export function getPriceRefreshQueueKey(venue: PriceRefreshVenue): string {

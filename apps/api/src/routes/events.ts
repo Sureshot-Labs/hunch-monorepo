@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync, FastifyRequest } from "fastify";
+import { worldCharts, WorldChartBusy } from "../world/charts.js";
 import {
   embeddingKey,
   embeddingIndex,
@@ -27,6 +28,7 @@ import {
   readDflowNativeAcceptingOrders,
 } from "../lib/market-availability.js";
 import { requestPriceRefreshForTokens } from "../lib/price-refresh.js";
+import { markHotTokens } from "../lib/hot-tokens.js";
 import { checkRateLimit } from "../lib/rate-limit.js";
 import { resolveSecurityClientIp } from "../lib/request-ip.js";
 import { isRecord } from "../lib/type-guards.js";
@@ -109,7 +111,11 @@ function enqueuePriceRefreshFromCachedEvent(cachedData: string): void {
     const tokenIds = parsed.markets.flatMap((market) =>
       isRecord(market) ? extractTokenIdsFromTokenPair(market.tokens) : [],
     );
-    if (tokenIds.length) void requestPriceRefreshForTokens({ tokenIds });
+    if (tokenIds.length) {
+      void requestPriceRefreshForTokens({ tokenIds });
+      if (tokenIds.some((t) => t.startsWith("world:")))
+        void markHotTokens({ tokenIds });
+    }
   } catch {
     // Ignore stale or non-JSON cache entries.
   }
@@ -641,6 +647,8 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
         }
         if (refreshTokenIds.length) {
           void requestPriceRefreshForTokens({ tokenIds: refreshTokenIds });
+          if (refreshTokenIds.some((t) => t.startsWith("world:")))
+            void markHotTokens({ tokenIds: refreshTokenIds });
         }
 
         const responseBody = JSON.stringify(event);
@@ -1676,7 +1684,8 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
         }
 
         const event = rows[0];
-        const isExtended = format === "extended";
+        const isExtended =
+          format === "extended" || event.event_venue === "world";
         if (isExtended) {
           const requestedMinutes = resolveRequestedIntervalMinutes({
             periodInterval,
@@ -1768,6 +1777,32 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
             })
             .slice(0, resolvedLimit);
 
+          if (event.event_venue === "world") {
+            const result = await worldCharts(pool, {
+              kind: "event",
+              ticker: event.venue_event_id ?? "",
+              id: eventId,
+              startTs: resolvedStartTs,
+              endTs: resolvedEndTs,
+              requestedMinutes,
+              side: requestedSides,
+              limit: resolvedLimit,
+              rows: ranked
+                .filter(({ row }) => row.market_venue === "world")
+                .map(({ row, probability }) => {
+                  const { yes, no } = resolveTokenPair(row);
+                  return {
+                    row: { ...row, token_yes: yes, token_no: no },
+                    probability,
+                  };
+                }),
+            });
+            if (r)
+              await r.set(cacheKey, JSON.stringify(result), {
+                EX: result.fallbackReason ? 5 : 60,
+              });
+            return reply.send(result);
+          }
           const markets = await Promise.all(
             ranked.map(async ({ row, probability }) => {
               const tokens = resolveTokenPair(row);
@@ -2430,6 +2465,11 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
           error: `Candlesticks not supported for venue ${event.event_venue ?? "unknown"}.`,
         });
       } catch (error) {
+        if (error instanceof WorldChartBusy)
+          return reply
+            .code(503)
+            .header("Retry-After", "1")
+            .send({ error: error.message });
         app.log.error({ error, eventId }, "Event candlestick fetch failed");
         reply.code(500);
         return reply.send({

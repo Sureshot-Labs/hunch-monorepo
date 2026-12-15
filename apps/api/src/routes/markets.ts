@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync, FastifyRequest } from "fastify";
+import { worldCharts, WorldChartBusy } from "../world/charts.js";
 import {
   embeddingKey,
   embeddingIndex,
@@ -100,6 +101,7 @@ import { fetchPolymarketMarketInfo } from "../repos/polymarket-markets.js";
 import { polymarketClient } from "../services/polymarket-client.js";
 import { normalizeRedemptionStatus } from "../services/redemption-status.js";
 import { filterVenuesForLifecycleCapability } from "../services/venue-lifecycle.js";
+import { marketTokenPair } from "../lib/market-token-pair.js";
 import {
   fetchFifa2026SportsFixtureForEvent,
   fillMissingSportsFixturesInBackground,
@@ -168,7 +170,11 @@ function enqueuePriceRefreshFromCachedMarket(cachedData: string): void {
     const parsed = JSON.parse(cachedData) as unknown;
     if (!isRecord(parsed)) return;
     const tokenIds = extractTokenIdsFromTokenPair(parsed.tokens);
-    if (tokenIds.length) void requestPriceRefreshForTokens({ tokenIds });
+    if (tokenIds.length) {
+      void requestPriceRefreshForTokens({ tokenIds });
+      if (tokenIds.some((t) => t.startsWith("world:")))
+        void markHotTokens({ tokenIds });
+    }
   } catch {
     // Ignore stale or non-JSON cache entries.
   }
@@ -402,24 +408,7 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
         const clobTokenIdsRaw =
           market.clob_token_ids ?? market.pm_clob_token_ids ?? null;
 
-        // Parse token IDs based on venue
-        let tokens = { yes: null as string | null, no: null as string | null };
-        if (market.venue === "polymarket" && clobTokenIdsRaw) {
-          try {
-            const tokenIds = JSON.parse(clobTokenIdsRaw);
-            tokens = {
-              yes: tokenIds[0] || null,
-              no: tokenIds[1] || null,
-            };
-          } catch {
-            // Invalid JSON, keep tokens as null
-          }
-        } else if (market.venue === "limitless" || market.venue === "kalshi") {
-          tokens = {
-            yes: market.token_yes,
-            no: market.token_no,
-          };
-        }
+        const tokens = marketTokenPair(market);
 
         // Parse outcomes if available
         let outcomes: unknown = null;
@@ -1185,7 +1174,7 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
         }
 
         const market = rows[0];
-        const isExtended = format === "extended";
+        const isExtended = format === "extended" || market.venue === "world";
         if (isExtended) {
           const requestedMinutes = resolveRequestedIntervalMinutes({
             periodInterval,
@@ -1213,6 +1202,23 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
             return reply.send({ error: "endTs must be greater than startTs." });
           }
 
+          if (market.venue === "world") {
+            const result = await worldCharts(pool, {
+              kind: "market",
+              ticker: market.venue_market_id ?? "",
+              id: marketId,
+              startTs: resolvedStartTs,
+              endTs: resolvedEndTs,
+              requestedMinutes,
+              side: requestedSides,
+              rows: [{ row: market }],
+            });
+            if (r)
+              await r.set(cacheKey, JSON.stringify(result), {
+                EX: result.fallbackReason ? 5 : 60,
+              });
+            return reply.send(result);
+          }
           if (market.venue === "kalshi") {
             if (requestedMinutes == null) {
               reply.code(400);
@@ -2013,6 +2019,11 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
           error: `Candlesticks not supported for venue ${market.venue ?? "unknown"}.`,
         });
       } catch (error) {
+        if (error instanceof WorldChartBusy)
+          return reply
+            .code(503)
+            .header("Retry-After", "1")
+            .send({ error: error.message });
         app.log.error({ error, marketId }, "Candlestick fetch failed");
         reply.code(500);
         return reply.send({

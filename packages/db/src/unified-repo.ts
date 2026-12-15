@@ -1,5 +1,9 @@
-import { chunkArray, normalizePriceValue } from "@hunch/shared";
-import { Pool } from "pg";
+import {
+  catalogTokenVenue,
+  chunkArray,
+  normalizePriceValue,
+} from "@hunch/shared";
+import { Pool, type PoolClient } from "pg";
 import {
   buildPolymarketAssetBindings,
   preservePolymarketAssetBindings,
@@ -640,7 +644,7 @@ export async function upsertUnifiedEvent(
 }
 
 export async function upsertUnifiedEvents(
-  pool: Pool,
+  pool: Queryable,
   eventRows: UnifiedEventRow[],
 ): Promise<UpsertUnifiedEventsResult> {
   if (eventRows.length === 0) {
@@ -971,7 +975,7 @@ export async function upsertUnifiedMarket(
 }
 
 export async function upsertUnifiedMarkets(
-  pool: Pool,
+  pool: Pool | PoolClient,
   marketRows: UnifiedMarketRow[],
   options: { batchSize?: number; filterUnchanged?: boolean } = {},
 ): Promise<UpsertUnifiedMarketsResult> {
@@ -1461,7 +1465,7 @@ type ChangedUnifiedMarketRows = {
 };
 
 async function filterChangedUnifiedMarketRows(
-  pool: Pool,
+  pool: Queryable,
   rows: UnifiedMarketRow[],
 ): Promise<ChangedUnifiedMarketRows> {
   if (rows.length === 0) {
@@ -1772,7 +1776,7 @@ function buildMarketTokenRows(
 }
 
 async function loadUnifiedMarketTokenSources(
-  pool: Pool,
+  pool: Queryable,
   marketIds: string[],
 ): Promise<Map<string, MarketTokenSource>> {
   const ids = Array.from(new Set(marketIds)).filter(Boolean);
@@ -1856,13 +1860,17 @@ function shouldSyncUnifiedMarketTokens(
 }
 
 async function syncChangedOrStaleMarketTokens(
-  pool: Pool,
+  pool: Pool | PoolClient,
   batch: MarketTokenSource[],
   changedMarketIds: string[],
 ): Promise<number> {
   const syncIds = new Set(changedMarketIds);
   const probeIds = batch
-    .filter((row) => row.venue === "polymarket" && !syncIds.has(row.id))
+    .filter(
+      (row) =>
+        (row.venue === "polymarket" || row.venue === "world") &&
+        !syncIds.has(row.id),
+    )
     .map((row) => row.id);
   if (probeIds.length > 0) {
     // Source writes and projection replacement are separate commits. A failed
@@ -1896,7 +1904,7 @@ async function syncChangedOrStaleMarketTokens(
           from unified_tokens token_row
           where token_row.market_id = market_row.id
         ) side_projection
-        where market_row.id = any($1::text[]) and market_row.venue = 'polymarket'
+        where market_row.id = any($1::text[]) and market_row.venue in ('polymarket', 'world')
       `,
       [probeIds],
     );
@@ -1922,7 +1930,7 @@ async function syncChangedOrStaleMarketTokens(
 }
 
 export async function syncUnifiedMarketTokens(
-  pool: Pool,
+  pool: Pool | PoolClient,
   marketIds: string[],
 ): Promise<void> {
   const ids = Array.from(new Set(marketIds)).filter(Boolean);
@@ -1932,7 +1940,10 @@ export async function syncUnifiedMarketTokens(
   for (const batch of batches) {
     // Pool.query does not pin a connection: splitting BEGIN/COMMIT across
     // backends can commit the deletion and leave the insertion uncommitted.
-    const client = await pool.connect();
+    // A caller holding a session-level lock supplies its own idle client.
+    // Keep every write on that session; only release connections we acquired.
+    const borrowed = "release" in pool;
+    const client = borrowed ? pool : await pool.connect();
     let discardClient = false;
     try {
       await client.query("begin");
@@ -1983,7 +1994,7 @@ export async function syncUnifiedMarketTokens(
         `
         delete from unified_tokens token_row
         using unified_markets market_row
-        where market_row.id = any($1::text[]) and market_row.venue = 'polymarket'
+        where market_row.id = any($1::text[]) and market_row.venue in ('polymarket', 'world')
           and token_row.market_id = market_row.id
           and not exists (
             select 1 from unified_market_tokens current_token
@@ -2001,7 +2012,7 @@ export async function syncUnifiedMarketTokens(
           current_token.market_id, current_token.outcome_side
         from unified_market_tokens current_token
         where current_token.market_id = any($1::text[])
-          and current_token.venue = 'polymarket'
+          and current_token.venue in ('polymarket', 'world')
           and current_token.outcome_side in ('YES', 'NO')
         order by current_token.market_id, current_token.outcome_side
         on conflict (market_id, side) do update
@@ -2020,16 +2031,13 @@ export async function syncUnifiedMarketTokens(
       }
       throw err;
     } finally {
-      client.release(discardClient);
+      if (!borrowed) client.release(discardClient);
     }
   }
 }
 
 function venueFromUnifiedTokenId(tokenId: string): string {
-  if (tokenId.startsWith("kalshi:")) return "kalshi";
-  if (tokenId.startsWith("sol:")) return "kalshi";
-  if (tokenId.startsWith("limitless:")) return "limitless";
-  return "polymarket";
+  return catalogTokenVenue(tokenId) ?? "polymarket";
 }
 
 export async function upsertUnifiedToken(
@@ -2481,6 +2489,11 @@ export async function writeUnifiedBookTops(
   }
 
   if (payload.length > 0) {
+    // World timestamps have second precision. Its single writer has already
+    // ordered slots and coalesced a batch to at most one row per token.
+    const replaceWorldSecond =
+      payload.length === latestByToken.size &&
+      payload.every((row) => row.venue === "world");
     await pool.query(
       `
       insert into unified_book_top(token_id, venue, ts, best_bid, best_ask, mid, spread)
@@ -2494,7 +2507,14 @@ export async function writeUnifiedBookTops(
         mid numeric,
         spread numeric
       )
-      on conflict do nothing
+      ${
+        replaceWorldSecond
+          ? `on conflict (token_id, ts) do update
+        set best_bid=excluded.best_bid, best_ask=excluded.best_ask,
+            mid=excluded.mid, spread=excluded.spread
+        where unified_book_top.venue='world'`
+          : "on conflict do nothing"
+      }
     `,
       [JSON.stringify(payload)],
     );
