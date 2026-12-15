@@ -96,10 +96,15 @@ const sibling = buildEventPublicationHistory({
   enabled: true,
   available: true,
   eventId: "event",
-  loaded: [eventRow],
+  loaded: [{ ...eventRow, quote_sent_at: "2026-11-18T12:01Z" }],
   committed: [{ ...eventRow, market_id: "polymarket:3", note_id: null }],
   selectedHolderIds: [],
 });
+const receipt = sibling.items.find(
+  (item) => item.marketId === eventRow.market_id,
+);
+assert.equal(receipt?.publishedAt, eventRow.published_at);
+assert.equal(receipt?.quoteSentAt, "2026-11-18T12:01Z");
 const identity = {
   version: 1,
   source: "canonical_market",

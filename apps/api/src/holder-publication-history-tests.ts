@@ -569,6 +569,16 @@ assert.match(
   ).markdown,
   /What changed: The team announced a new injury/,
 );
+for (const internal of [
+  "position:actor:YES:2026-10-12",
+  "Evidence_1 confirms the change",
+  "passed sideChangeRequiresEvidence",
+  "Trader 10101010-1010-1010-1010-101010101010",
+]) {
+  const view = buildSignalBotOpposingView("NO", undefined, internal);
+  assert.match(view.markdown, /Opposing view/);
+  assert.doesNotMatch(JSON.stringify(view), /What changed/);
+}
 for (const schema of [
   holderResearchAgentOutputV1Schema,
   holderResearchFinalOutputV2Schema,

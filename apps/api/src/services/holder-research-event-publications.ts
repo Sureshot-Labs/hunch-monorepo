@@ -1,4 +1,9 @@
 import type { DbQuery } from "../db.js";
+import {
+  HOLDER_DELIVERY_SQL,
+  firstHolderQuote,
+  type HolderPriceReceipt,
+} from "./holder-research-publication-history.js";
 import type { HolderResearchAgentOutputV1 } from "../schemas/holder-research.js";
 import { readFrozenPublicationEntry } from "./signal-publication-snapshot.js";
 import { parseTelegramMarketIdentityV1 } from "./signal-publication-contract.js";
@@ -15,6 +20,7 @@ export type EventPublication = {
   frozen_identity?: unknown;
   holder_ids: string[];
   price_snapshot?: unknown;
+  quote_sent_at?: string;
 };
 export type EventPublicationHistory = {
   role: "editorial_comparison_only";
@@ -27,6 +33,7 @@ export type EventPublicationHistory = {
     delivery: "telegram" | "committed_in_run";
     side: string;
     publishedAt: string;
+    quoteSentAt?: string;
     quotedAsk: number | null;
     title: string;
     summary: string;
@@ -44,7 +51,9 @@ export async function loadEventPublications(
 ): Promise<EventPublication[]> {
   if (!eventIds.length) return [];
   return (
-    await db.query<EventPublication>(
+    await db.query<
+      EventPublication & { price_receipts: HolderPriceReceipt[] | null }
+    >(
       `
     select publication_row.*, coalesce(holder_targets.holder_ids, array[]::text[]) as holder_ids
     from unnest($1::text[]) as requested_event(event_id)
@@ -57,19 +66,10 @@ export async function loadEventPublications(
           n.title, n.description as summary,
           nullif(n.metrics #>> '{sideCopy,winCondition}', '') as win_condition,
           n.metrics->'telegramMarketIdentityV1' as frozen_identity,
-          receipt.metrics->'publicationSnapshotV1' as price_snapshot
+          receipt.price_receipts
         from ai_note_targets event_target
         join ai_notes n on n.id = event_target.note_id
-        cross join lateral (
-          select sent.sent_at, sent.metrics from signal_bot_messages sent
-          where sent.note_id = n.id
-            and sent.message_kind in ('initial', 'research_update')
-            and sent.telegram_message_id is not null
-            and coalesce(sent.metrics->>'status', 'sent') = 'sent'
-            and coalesce(sent.metrics->>'contentProfile', '') <> 'x_editorial_draft_v1'
-            and sent.sent_at <= $2::timestamptz
-          order by sent.sent_at, sent.id limit 1
-        ) receipt
+        cross join lateral (${HOLDER_DELIVERY_SQL}) receipt
         where event_target.target_kind = 'event' and event_target.target_id = requested_event.event_id
           and event_target.created_at >= $2::timestamptz - interval '7 days'
           and n.created_at >= $2::timestamptz - interval '7 days' and n.created_at <= $2::timestamptz
@@ -87,7 +87,14 @@ export async function loadEventPublications(
   `,
       [[...new Set(eventIds)], asOf.toISOString()],
     )
-  ).rows;
+  ).rows.map(({ price_receipts, ...row }) => {
+    const quote = firstHolderQuote(row.market_id, row.side, price_receipts);
+    return {
+      ...row,
+      price_snapshot: quote?.snapshot ?? null,
+      quote_sent_at: quote?.sentAt,
+    };
+  });
 }
 
 // An outcome label is enough to compare the stories, not evidence that two
@@ -155,13 +162,14 @@ export function buildEventPublicationHistory(input: {
           delivery: row.note_id ? "telegram" : "committed_in_run",
           side: row.side,
           publishedAt: row.published_at,
+          quoteSentAt: row.quote_sent_at,
           quotedAsk: readFrozenPublicationEntry({
             snapshot: row.price_snapshot,
             legacyPrice: null,
             marketId: row.market_id,
             venue: row.market_id.split(":")[0] ?? null,
             side: row.side === "YES" || row.side === "NO" ? row.side : null,
-            sentAt: row.published_at,
+            sentAt: row.quote_sent_at ?? row.published_at,
           }).price,
           title: row.title,
           summary: row.summary,
