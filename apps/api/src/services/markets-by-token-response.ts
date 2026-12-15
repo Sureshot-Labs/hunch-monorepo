@@ -19,6 +19,7 @@ import {
 } from "../lib/limitless-metadata.js";
 import type { MarketByTokenRow } from "../repos/unified-read.js";
 import { normalizeRedemptionStatus } from "./redemption-status.js";
+import { marketTokenPair } from "../lib/market-token-pair.js";
 
 export function mapMarketsByTokenRows(
   rows: MarketByTokenRow[],
@@ -48,28 +49,7 @@ export function mapMarketsByTokenRows(
         : null;
     const isLimitlessNegRisk = isLimitlessNegRiskMetadata(limitlessMeta);
 
-    let tokens = {
-      yes: null as string | null,
-      no: null as string | null,
-    };
-    if (row.venue === "polymarket" && row.clob_token_ids) {
-      try {
-        const parsed = JSON.parse(String(row.clob_token_ids));
-        if (Array.isArray(parsed)) {
-          tokens = {
-            yes: parsed[0] != null ? String(parsed[0]) : null,
-            no: parsed[1] != null ? String(parsed[1]) : null,
-          };
-        }
-      } catch {
-        // keep tokens as null
-      }
-    } else if (row.venue === "limitless" || row.venue === "kalshi") {
-      tokens = {
-        yes: row.token_yes != null ? String(row.token_yes) : null,
-        no: row.token_no != null ? String(row.token_no) : null,
-      };
-    }
+    const tokens = marketTokenPair(row);
 
     let outcomes: unknown = null;
     if (row.outcomes) {

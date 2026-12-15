@@ -15,15 +15,28 @@ export type RedisReadyOptions = {
   logLabel?: string;
 };
 
-export function createRedisClient(options: { url: string }): RedisClientType {
+export function createRedisClient(options: {
+  url: string;
+  sessionTimeoutMs?: number;
+}): RedisClientType {
   return createClient({
     url: options.url,
-    socket: {
-      reconnectStrategy: (retries) => {
-        const delayMs = Math.min(100 * 2 ** retries, 10_000);
-        return delayMs;
-      },
-    },
+    // A session-bound producer must reacquire its lease and subscriptions
+    // instead of replaying queued commands after an offline interval.
+    disableOfflineQueue: options.sessionTimeoutMs != null,
+    socket:
+      options.sessionTimeoutMs != null
+        ? {
+            reconnectStrategy: false,
+            connectTimeout: options.sessionTimeoutMs,
+            socketTimeout: options.sessionTimeoutMs,
+          }
+        : {
+            reconnectStrategy: (retries) => {
+              const delayMs = Math.min(100 * 2 ** retries, 10_000);
+              return delayMs;
+            },
+          },
   });
 }
 

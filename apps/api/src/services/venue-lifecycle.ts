@@ -45,6 +45,7 @@ export async function filterVenuesForLifecycleCapability(
   db: DbQuery,
   venues: readonly unknown[] | null | undefined,
   capability: VenueLifecycleCapability,
+  options?: { includeCatalog?: boolean },
 ): Promise<{ revision: string; venues: HunchVenue[] }> {
   const resolved = await resolveVenueLifecyclePolicy(db);
   const requested =
@@ -55,7 +56,18 @@ export async function filterVenuesForLifecycleCapability(
           venues,
           capability,
         );
-  return { revision: resolved.revision, venues: requested };
+  // Only an explicitly scoped browse request may mix read-only results.
+  return {
+    revision: resolved.revision,
+    venues: requested.filter(
+      (venue) =>
+        resolved.effective.venues[venue].lifecycle !== "read-only" ||
+        venues?.length === 1 ||
+        (capability === "discovery" &&
+          !!venues &&
+          options?.includeCatalog === true),
+    ),
+  };
 }
 
 export async function venueLifecycleAllows(

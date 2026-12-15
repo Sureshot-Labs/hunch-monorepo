@@ -1,5 +1,8 @@
 import type { Pool } from "@hunch/infra";
-import { buildOrderableMarketSql } from "../lib/market-availability.js";
+import {
+  buildOrderableMarketSql,
+  listedVenueSql,
+} from "../lib/market-availability.js";
 import { canonicalMarketTokenIdSql } from "./canonical-market-token-sql.js";
 
 export type WatchlistRow = {
@@ -49,6 +52,8 @@ export type WatchlistRow = {
   last_update: unknown;
 };
 
+export const watchlistMarketSql = `SELECT id FROM unified_markets m WHERE m.id = $1 AND ${listedVenueSql("m")}`;
+
 export async function fetchWatchlistPage(
   pool: Pool,
   input: {
@@ -59,7 +64,7 @@ export async function fetchWatchlistPage(
   },
 ): Promise<{ rows: WatchlistRow[]; total: number }> {
   const statusFilter = input.includeInactive
-    ? ""
+    ? `AND ${listedVenueSql("m")}`
     : `AND ${buildOrderableMarketSql({
         marketAlias: "m",
         eventAlias: "e",

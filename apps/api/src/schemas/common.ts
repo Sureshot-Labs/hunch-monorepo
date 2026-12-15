@@ -1,6 +1,12 @@
 import { z } from "zod";
 
-export const zVenue = z.enum(["polymarket", "kalshi", "limitless"]);
+import { CATALOG_ONLY_VENUES, TRADE_ADAPTER_VENUES } from "@hunch/shared";
+export const zVenue = z.enum(TRADE_ADAPTER_VENUES);
+// Read contracts only. Do not silently authorize legacy trading schemas.
+export const zCatalogVenue = z.enum([
+  ...TRADE_ADAPTER_VENUES,
+  ...CATALOG_ONLY_VENUES,
+]);
 
 export const zEthAddress = z
   .string()

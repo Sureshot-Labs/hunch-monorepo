@@ -135,11 +135,19 @@ export const metaRoutes: FastifyPluginAsync = async (app) => {
     const discoverableVenues = HUNCH_VENUES.filter((venue) =>
       venueHasLifecycleCapability(lifecycle.effective, venue, "discovery"),
     );
+    const catalogs = discoverableVenues.filter(
+      (venue) => lifecycle.effective.venues[venue].lifecycle === "read-only",
+    );
     const result = await loadDefaultCategoriesBody({
       lifecycleRevision: lifecycle.revision,
-      venues: discoverableVenues,
+      venues: discoverableVenues.filter((venue) => !catalogs.includes(venue)),
     });
     applyDefaultCategoryHeaders(reply, result.cacheStatus);
+    if (catalogs.length)
+      return reply.send({
+        ...JSON.parse(result.body),
+        catalogVenues: catalogs,
+      });
     return reply.send(result.body);
   });
 
@@ -171,8 +179,14 @@ export const metaRoutes: FastifyPluginAsync = async (app) => {
         // Workaround: fuck scanning 20+ GB of market/token tables for category
         // facets. That shit is far too slow, so users intentionally get the
         // default cached facets while the actual feed keeps every requested filter.
-        const discoverableVenues = HUNCH_VENUES.filter((venue) =>
-          venueHasLifecycleCapability(lifecycle.effective, venue, "discovery"),
+        const discoverableVenues = HUNCH_VENUES.filter(
+          (venue) =>
+            lifecycle.effective.venues[venue].lifecycle !== "read-only" &&
+            venueHasLifecycleCapability(
+              lifecycle.effective,
+              venue,
+              "discovery",
+            ),
         );
         const result = await loadDefaultCategoriesBody({
           lifecycleRevision: lifecycle.revision,

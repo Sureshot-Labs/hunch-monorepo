@@ -45,6 +45,7 @@ type BundleName =
   | "ai"
   | "indexer-dflow"
   | "indexer-limitless"
+  | "indexer-world"
   | "content"
   | "ops"
   | "signal-bot"
@@ -128,6 +129,7 @@ export const SECRET_BUNDLE_KEYS: Record<BundleName, readonly string[]> = {
   ],
   "indexer-dflow": ["DFLOW_API_KEY"],
   "indexer-limitless": ["LIMITLESS_WS_SESSION"],
+  "indexer-world": ["WORLD_API_KEY"],
   content: ["CONTENT_PREVIEW_SECRET", "CONTENT_REVALIDATE_SECRET"],
   ops: [
     "AGG_APP_ID",
@@ -635,6 +637,7 @@ export function buildSecretBundles(
     ai: {},
     "indexer-dflow": {},
     "indexer-limitless": {},
+    "indexer-world": {},
     content: {},
     ops: {},
     "signal-bot": {},
@@ -662,7 +665,9 @@ export function buildSecretBundles(
   ) as Array<[BundleName, Record<string, string>]>;
   const outDir = path.resolve(options.outDir);
   const sanitizedEnvPath = path.join(outDir, "env-with-secret-refs");
+  // World is opt-in for the API and its worker, never a global dependency.
   const bundleRefs = activeBundles
+    .filter(([name]) => name !== "indexer-world")
     .map(([name]) => `aws-sm:${prefix}/${name}`)
     .join(",");
   const bundledSecretKeys = new Set(
@@ -818,6 +823,7 @@ function writeSecretFile(
 
 export function defaultBundleRefs(profile = "prod"): string {
   return (Object.keys(SECRET_BUNDLE_KEYS) as BundleName[])
+    .filter((name) => name !== "indexer-world")
     .map(
       (name) =>
         `aws-sm:${DEFAULT_SECRET_PREFIX.replace("/prod", `/${profile}`)}/${name}`,

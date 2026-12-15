@@ -1,4 +1,5 @@
 import type { DbQuery } from "../db.js";
+import { listedVenueSql } from "../lib/market-availability.js";
 
 export type Contract = {
   id: string;
@@ -56,17 +57,17 @@ const vector = (alias: "e" | "m") =>
   `(setweight(to_tsvector('english', coalesce(${alias}.title,'')),'A')||setweight(to_tsvector('english',coalesce(${alias}.category,'')),'B'))`;
 // Use the existing active GIN indexes. Never ILIKE the entire historical catalog.
 export const lookupSql = `with active_hits as materialized (
- (select m.id from unified_markets m where m.status='ACTIVE' and ${vector("m")} @@ websearch_to_tsquery('english',$1) order by m.volume_total desc nulls last limit 350)
+ (select m.id from unified_markets m where m.status='ACTIVE' and ${listedVenueSql("m")} and ${vector("m")} @@ websearch_to_tsquery('english',$1) order by m.volume_total desc nulls last limit 350)
  union all
- (select m.id from (select e.id from unified_events e where e.status='ACTIVE' and ${vector("e")} @@ websearch_to_tsquery('english',$1) order by e.volume_total desc nulls last limit 70) ev
+ (select m.id from (select e.id from unified_events e where e.status='ACTIVE' and ${listedVenueSql("e")} and ${vector("e")} @@ websearch_to_tsquery('english',$1) order by e.volume_total desc nulls last limit 70) ev
  cross join lateral (select child.id from unified_markets child where child.event_id=ev.id and child.status='ACTIVE' limit 100) m limit 650)
  ),recent_events as materialized (
  select e.id,e.title from unified_events e where e.end_date between $2::timestamptz-interval '2 days' and $2::timestamptz+interval '1 day'
- and e.status<>'ACTIVE' order by e.end_date desc limit 2500
+ and e.status<>'ACTIVE' and ${listedVenueSql("e")} order by e.end_date desc limit 2500
  ),hits as (
  select id from active_hits
  union select m.id from unified_markets m where m.venue='polymarket' and m.slug=any($3::text[])
- union select m.id from unified_markets m where m.id=$4
+ union select m.id from unified_markets m where m.id=$4 and ${listedVenueSql("m")}
  union select m.id from recent_events rec cross join lateral (select child.id from unified_markets child where child.event_id=rec.id limit 60) m
  where lower(rec.title) like any($6::text[]) and to_tsvector('english',rec.title) @@ websearch_to_tsquery('english',$1)
  )

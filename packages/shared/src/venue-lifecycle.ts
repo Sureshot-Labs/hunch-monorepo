@@ -1,14 +1,26 @@
 import { z } from "zod";
 
+export const TRADE_ADAPTER_VENUES = [
+  "polymarket",
+  "kalshi",
+  "limitless",
+] as const;
+
+export const CATALOG_ONLY_VENUES = ["world"] as const;
 export const HUNCH_VENUES = [
   "polymarket",
   "limitless",
   "kalshi",
   "hyperliquid",
+  ...CATALOG_ONLY_VENUES,
 ] as const;
 
 export type HunchVenue = (typeof HUNCH_VENUES)[number];
-export type VenueLifecycleMode = "active" | "exit-only" | "unreleased";
+export type VenueLifecycleMode =
+  | "active"
+  | "exit-only"
+  | "unreleased"
+  | "read-only";
 export type VenueIndexerMode = "full" | "maintenance" | "off";
 
 export type VenueLifecycleCapability =
@@ -56,6 +68,10 @@ export const venueLifecyclePolicySchema = z
         limitless: venueLifecycleEntrySchema,
         kalshi: venueLifecycleEntrySchema,
         hyperliquid: venueLifecycleEntrySchema,
+        // Catalog only. Existing policy payloads predate the World indexer.
+        world: venueLifecycleEntrySchema
+          .extend({ lifecycle: z.enum(["unreleased", "read-only"]) })
+          .default({ lifecycle: "unreleased", indexerMode: "off" }),
       })
       .strict(),
   })
@@ -68,6 +84,7 @@ export const DEFAULT_VENUE_LIFECYCLE_POLICY: VenueLifecyclePolicy = {
     limitless: { lifecycle: "active", indexerMode: "full" },
     kalshi: { lifecycle: "exit-only", indexerMode: "off" },
     hyperliquid: { lifecycle: "unreleased", indexerMode: "off" },
+    world: { lifecycle: "unreleased", indexerMode: "off" },
   },
 };
 
@@ -99,6 +116,18 @@ const CAPABILITIES_BY_LIFECYCLE: Record<
     signalDelivery: false,
     signalSource: false,
   },
+  "read-only": {
+    accountRead: false,
+    automation: false,
+    cancel: false,
+    discovery: true,
+    increaseExposure: false,
+    reconciliation: false,
+    redeem: false,
+    reduceExposure: false,
+    signalDelivery: false,
+    signalSource: false,
+  },
   unreleased: {
     accountRead: false,
     automation: false,
@@ -122,6 +151,15 @@ export function normalizeHunchVenue(value: unknown): HunchVenue | null {
     : null;
 }
 
+// Old strict V1 readers reject unknown keys. Saving an unrelated venue edit
+// (or switching World fully off before rollback) must stay readable by them.
+export function venueLifecycleSnapshot(policy: VenueLifecyclePolicy) {
+  const { world, ...venues } = policy.venues;
+  return world.lifecycle === "unreleased" && world.indexerMode === "off"
+    ? { version: policy.version, venues }
+    : policy;
+}
+
 export function parseVenueLifecyclePolicy(
   payload: unknown,
 ): VenueLifecyclePolicy | null {
@@ -135,7 +173,10 @@ export function getVenueLifecycleCapabilities(
 ): VenueLifecycleCapabilities | null {
   const normalized = normalizeHunchVenue(venue);
   if (!normalized) return null;
-  return CAPABILITIES_BY_LIFECYCLE[policy.venues[normalized].lifecycle];
+  const { lifecycle, indexerMode } = policy.venues[normalized];
+  if (lifecycle === "read-only" && indexerMode !== "full")
+    return CAPABILITIES_BY_LIFECYCLE.unreleased;
+  return CAPABILITIES_BY_LIFECYCLE[lifecycle];
 }
 
 export function venueHasLifecycleCapability(

@@ -13,7 +13,10 @@ import {
   watchlistListQuerySchema,
   watchlistRemoveParamsSchema,
 } from "../schemas/watchlist.js";
-import { fetchWatchlistPage } from "../repos/watchlist-repo.js";
+import {
+  fetchWatchlistPage,
+  watchlistMarketSql,
+} from "../repos/watchlist-repo.js";
 import type { PgParams, TokenPair, WatchlistEvent } from "../server-types.js";
 
 export const watchlistRoutes: FastifyPluginAsync = async (app) => {
@@ -42,7 +45,7 @@ export const watchlistRoutes: FastifyPluginAsync = async (app) => {
         const client = await pool.connect();
         try {
           const marketCheck = await client.query<{ id: string }>(
-            "SELECT id FROM unified_markets WHERE id = $1",
+            watchlistMarketSql,
             [body.marketId],
           );
 

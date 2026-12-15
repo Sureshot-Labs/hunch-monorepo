@@ -1,4 +1,6 @@
 import { tx, type Pool, type PoolClient } from "@hunch/infra";
+import { visibleTopSql } from "../world/book-sql.js";
+import { worldDiscoveryQuery } from "../world/discovery.js";
 import { boundedPages } from "../lib/pg-bounded-pages.js";
 import {
   buildObservedCanonicalMarketTop,
@@ -16,6 +18,7 @@ import {
   buildPolymarketGraceCandidateSql,
   buildPolymarketGraceMarketSql,
   buildNativeTradableMarketSql,
+  listedVenueSql,
   POLYMARKET_ACCEPTING_ORDERS_GRACE_INTERVAL_SQL,
   buildStrictIndexedMarketSql,
 } from "../lib/market-availability.js";
@@ -2902,6 +2905,22 @@ function isSafeStatementTimeoutMs(value: number): boolean {
 
 function feedSearchWorkMem(): string {
   return `${env.feedSearchWorkMemMb}MB`;
+}
+
+export async function fetchWorldDiscovery(
+  pool: Pool,
+  inputs: FeedInputs,
+  budgetMs?: number,
+) {
+  const { sql, values } = worldDiscoveryQuery(inputs);
+  const timeoutMs = inputs.q
+    ? feedSearchStatementTimeoutMs()
+    : feedFilterStatementTimeoutMs();
+  return queryRowsWithLocalSettings<FeedMarketRow>(pool, sql, values, {
+    statementTimeoutMs:
+      budgetMs == null ? timeoutMs : Math.min(timeoutMs || budgetMs, budgetMs),
+    jitOff: true,
+  });
 }
 
 function feedSearchStatementTimeoutMs(): number {
@@ -7315,6 +7334,7 @@ export async function fetchMarketDetails(
       select ts, best_bid, best_ask
       from unified_token_top_latest
       where token_id = mt.token_yes
+        and ${visibleTopSql}
         and m.status = 'ACTIVE'
       limit 1
     ) yes_top on true
@@ -7322,6 +7342,7 @@ export async function fetchMarketDetails(
       select ts, best_bid, best_ask
       from unified_token_top_latest
       where token_id = mt.token_no
+        and ${visibleTopSql}
         and m.status = 'ACTIVE'
       limit 1
     ) no_top on true
@@ -7329,7 +7350,7 @@ export async function fetchMarketDetails(
       ON m.venue = 'polymarket' AND pm.id = m.venue_market_id
     LEFT JOIN polymarket_markets pm_parent
       ON pm_parent.question_id = coalesce(pm.neg_risk_market_id, pm.raw->>'negRiskMarketID')
-    WHERE m.id = $1 OR m.venue_market_id = $1
+    WHERE m.id = $1 OR (m.venue_market_id = $1 AND ${listedVenueSql("m")})
   `;
 
   const { rows } = await pool.query<MarketDetailsRow>(marketSql, [marketId]);
@@ -7524,19 +7545,21 @@ export async function fetchEventDetails(
       select ts, best_bid, best_ask
       from unified_token_top_latest
       where token_id = mt.token_yes
+        and ${visibleTopSql}
       limit 1
     ) yes_top on true
     LEFT JOIN LATERAL (
       select ts, best_bid, best_ask
       from unified_token_top_latest
       where token_id = mt.token_no
+        and ${visibleTopSql}
       limit 1
     ) no_top on true
     LEFT JOIN polymarket_markets pm
       ON m.venue = 'polymarket' AND pm.id = m.venue_market_id
     LEFT JOIN polymarket_markets pm_parent
       ON pm_parent.question_id = coalesce(pm.neg_risk_market_id, pm.raw->>'negRiskMarketID')
-    WHERE e.id = $1 OR e.venue_event_id = $1
+    WHERE e.id = $1 OR (e.venue_event_id = $1 AND ${listedVenueSql("e")})
     ORDER BY m.volume_24h DESC NULLS LAST, m.liquidity DESC NULLS LAST, m.venue_market_id
   `;
 
@@ -7589,12 +7612,14 @@ export async function fetchMarketSignalPricingByIds(
       select ts, best_bid, best_ask
       from unified_token_top_latest
       where token_id = mt.token_yes
+        and ${visibleTopSql}
       limit 1
     ) yes_top on true
     LEFT JOIN LATERAL (
       select ts, best_bid, best_ask
       from unified_token_top_latest
       where token_id = mt.token_no
+        and ${visibleTopSql}
       limit 1
     ) no_top on true
     LEFT JOIN polymarket_markets pm
@@ -7763,12 +7788,14 @@ export async function fetchMarketsByTokenIds(
       select ts, best_bid, best_ask
       from unified_token_top_latest
       where token_id = token_yes.token_id
+        and ${visibleTopSql}
       limit 1
     ) yes_top on true
     left join lateral (
       select ts, best_bid, best_ask
       from unified_token_top_latest
       where token_id = token_no.token_id
+        and ${visibleTopSql}
       limit 1
     ) no_top on true`
     : "";

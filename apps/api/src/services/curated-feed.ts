@@ -1,7 +1,10 @@
 import { parseMarketOutcomes } from "./wallet-intel-helpers.js";
 import { tx, type Pool } from "@hunch/infra";
 import type { DbQuery } from "../db.js";
-import { readDflowNativeAcceptingOrders } from "../lib/market-availability.js";
+import {
+  listedVenueSql,
+  readDflowNativeAcceptingOrders,
+} from "../lib/market-availability.js";
 import { EDITORIAL_CONTENT_ASSET_SQL } from "./content-assets.js";
 import type {
   CuratedMarket,
@@ -139,7 +142,7 @@ export async function addQuotes<T extends CuratedMarket>(
 export async function editorMarkets(db: DbQuery, ids: string[]) {
   if (!ids.length) return [];
   const { rows } = await db.query<{ market: LiveMarket }>(
-    `select ${marketProjection} as market from unified_markets market_row ${marketJoins} where market_row.id=any($1::text[]) order by array_position($1::text[],market_row.id)`,
+    `select ${marketProjection} as market from unified_markets market_row ${marketJoins} where market_row.id=any($1::text[]) and ${listedVenueSql("market_row")} order by array_position($1::text[],market_row.id)`,
     [ids],
   );
   return addQuotes(
@@ -149,7 +152,7 @@ export async function editorMarkets(db: DbQuery, ids: string[]) {
 }
 export async function readCuratedMarket(db: DbQuery, id: string) {
   const { rows } = await db.query<{ market: LiveMarket }>(
-    `select ${marketProjection} as market from unified_markets market_row ${marketJoins} where market_row.id=$1`,
+    `select ${marketProjection} as market from unified_markets market_row ${marketJoins} where market_row.id=$1 and ${listedVenueSql("market_row")}`,
     [id],
   );
   if (!rows[0]) throw new SocialError("curated_market_not_found", 404);

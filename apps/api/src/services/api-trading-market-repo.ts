@@ -1,5 +1,5 @@
 import type { Pool } from "@hunch/infra";
-import { buildCanonicalMarketTop } from "@hunch/shared";
+import { buildCanonicalMarketTop, TRADE_ADAPTER_VENUES } from "@hunch/shared";
 
 import type { User } from "../auth.js";
 import type { DbQuery } from "../db.js";
@@ -45,6 +45,11 @@ export type ApiTradeMarket = {
   venue_market_id: string;
 };
 
+// Static adapter list only. A new catalog venue must never win a raw ticker,
+// slug or outcome collision by virtue of having been indexed more recently.
+const adapterVenuesSql = TRADE_ADAPTER_VENUES.map((v) => "'" + v + "'").join(
+  ",",
+);
 const TRADE_MARKET_SELECT_SQL = `SELECT
        m.id,
        m.venue::text AS venue,
@@ -88,6 +93,7 @@ export async function findTradeMarketById(
   const { rows } = await db.query<ApiTradeMarket>(
     `${TRADE_MARKET_SELECT_SQL}
      WHERE m.id = $1
+       AND m.venue IN (${adapterVenuesSql})
      LIMIT 1`,
     [marketId],
   );
@@ -105,7 +111,9 @@ async function findCanonicalMarketRefMatch(
   venue?: SupportedBotTradingVenue,
 ): Promise<CanonicalMarketRefMatch | null> {
   const venueValues = venue ? [marketRef, venue] : [marketRef];
-  const venuePredicate = venue ? " AND venue = $2" : "";
+  const venuePredicate = venue
+    ? " AND venue = $2"
+    : ` AND venue IN (${adapterVenuesSql})`;
 
   const byVenueMarketId = await db.query<{ id: string }>(
     `SELECT id
@@ -131,14 +139,13 @@ async function findCanonicalMarketRefMatch(
     return { marketId: bySlug.rows[0].id, side: null };
   }
 
-  const tokenVenuePredicate = venue ? " AND venue = $2" : "";
   const byToken = await db.query<{
     market_id: string;
     outcome_side: string | null;
   }>(
     `SELECT market_id, outcome_side
        FROM unified_market_tokens
-      WHERE token_id = $1${tokenVenuePredicate}
+      WHERE token_id = $1${venuePredicate}
       LIMIT 1`,
     venueValues,
   );

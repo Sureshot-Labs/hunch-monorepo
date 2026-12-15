@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { env } from "../env.js";
-import { zVenue } from "./common.js";
+import { zCatalogVenue } from "./common.js";
 
 const zVenueQuery = z
   .preprocess((v) => {
@@ -23,12 +23,12 @@ const zVenueQuery = z
 
     const parts = toParts(v);
     return parts.length ? parts : undefined;
-  }, z.array(zVenue).optional())
+  }, z.array(zCatalogVenue).optional())
   .transform((venues) => {
     if (!venues?.length) return undefined;
     const unique = Array.from(new Set(venues)).sort();
-    // Treat selecting all venues the same as omitting the filter.
-    return unique.length === zVenue.options.length ? undefined : unique;
+    // Explicit World is an opt-in. Old clients that omit venue stay trade-only.
+    return unique;
   });
 
 const zCategoriesQuery = z
