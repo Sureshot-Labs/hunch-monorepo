@@ -149,6 +149,8 @@ import {
   planHolderResearchBallot,
   seatHolderResearchBallot,
   rejectedHolderJevSides,
+  spareHolderLead,
+  deferUnchangedJevMiss,
   type HolderJevMiss,
   chooseHolderResearchJevCandidates,
   HOLDER_RESEARCH_JEV_MODEL,
@@ -623,6 +625,7 @@ type HolderResearchRunReport = {
     skippedReason: string | null;
     votes: HolderResearchJevVote[];
     rejectedSides: HolderJevMiss[];
+    deferredSides: HolderJevMiss[];
   };
   backgroundContext: {
     enabled: boolean;
@@ -2867,13 +2870,13 @@ export function prioritizeHolderBooks(
     ? Math.floor(+now / 3600000) % recovery.length
     : 0;
   const probe = [...recovery.slice(start), ...recovery.slice(0, start)];
-  const first = ready.filter((c) => baseline.has(c.key) || fresh(c));
+  const first = ready.filter(
+    (c) => !spareHolderLead(c) && (baseline.has(c.key) || fresh(c)),
+  );
   const order = [
     ...first,
     ...recovery.filter(fresh),
-    ...ready.filter(
-      (c) => !first.includes(c) && c.researchOnly !== "sports_lead",
-    ),
+    ...ready.filter((c) => !first.includes(c) && !spareHolderLead(c)),
     ...probe.slice(0, Math.max(1, Math.floor(capacity / 4))),
     ...delayed.filter((c) => baseline.has(c.key)),
     ...ready,
@@ -2908,15 +2911,17 @@ export function orderHolderBackgroundChecks(
 ) {
   const editorial: HolderResearchCandidate[] = [];
   const previous: HolderResearchCandidate[] = [];
+  const unreviewed: HolderResearchCandidate[] = [];
   for (const c of reserves) {
     const record = parseHolderResearchCachedDecision(
       cached.get(c.thesisKey) ?? null,
     );
     if (record) (record.editorialDuplicate ? editorial : previous).push(c);
+    else unreviewed.push(c);
   }
   // Give editorial cases first access to the bounded semantic review. Cover
   // the remainder with exact news retrieval even when no more votes fit.
-  return [...ordinary, ...editorial, ...previous];
+  return [...ordinary, ...editorial, ...previous, ...unreviewed];
 }
 
 /** A refreshed book covers both sides, but never transfers a nomination,
@@ -3204,6 +3209,7 @@ export async function runHolderResearch(
       skippedReason: null,
       votes: [],
       rejectedSides: [],
+      deferredSides: [],
     };
     if (
       !policy.jevPreTriageEnabled ||
@@ -3457,8 +3463,8 @@ export async function runHolderResearch(
     let backgroundByKey = new Map<string, HolderBackground>();
     let reviewedBackground = new Map<string, HolderBackground>();
     const rechecks = new Map<string, HolderResearchDecisionCacheEvaluation>();
-    // Read each thesis once. Prior decisions can reopen on a new fact;
-    // don't pay to rank news for unvoted reserves with no prior decision.
+    // Review news before Jev so an unchanged ballot can yield its slot.
+    // Uncached reserves come last and share the existing call budget.
     await readTheses(
       screened.filter(
         (c) =>
@@ -3655,9 +3661,27 @@ export async function runHolderResearch(
       )
         protectedKeys.add(c.key);
     }
+    const jevReview = { policy, now: observedAt, reviewed: reviewedBackground };
+    const priorMisses = new Map(
+      options.previousJevMisses?.map((m) => [m.key, m]),
+    );
+    const activeReserves = cacheEligibleCandidates.filter((c) => {
+      if (ordinaryKeys.has(c.key)) return false;
+      const miss = priorMisses.get(c.key);
+      if (
+        !miss ||
+        backgroundContext.skippedReason ||
+        decisionCache.errors ||
+        !deferUnchangedJevMiss(c, miss, jevReview)
+      )
+        return true;
+      // Carry the original timestamp, never renew on skip.
+      jevPreTriage.deferredSides.push(miss);
+      return false;
+    });
     const ballot = planHolderResearchBallot(
       cacheEligibleCandidates.filter((c) => ordinaryKeys.has(c.key)),
-      cacheEligibleCandidates.filter((c) => !ordinaryKeys.has(c.key)),
+      activeReserves,
       policy,
       options.previousJevMisses?.filter((miss) =>
         mayRotateHolderJevSide(
@@ -3684,6 +3708,7 @@ export async function runHolderResearch(
           );
           jevPreTriage.considered = withActivity.length;
           const decision = await chooseHolderResearchJevCandidates({
+            backgroundByKey,
             candidates: withActivity,
             maxSelections: jevSlots,
             maxCalls: options.jevMaxCalls,
@@ -3694,6 +3719,7 @@ export async function runHolderResearch(
           jevPreTriage.rejectedSides = rejectedHolderJevSides(
             withActivity,
             decision.votes,
+            jevReview,
           );
           const reviewed = new Set(decision.votes.flatMap((v) => v.keys));
           jevPreTriage.reviewed = reviewed.size;
@@ -4216,11 +4242,7 @@ export async function runHolderResearch(
           return Number(delayed(a)) - Number(delayed(b));
         }),
       )
-      .sort(
-        (a, b) =>
-          Number(a.researchOnly === "sports_lead") -
-          Number(b.researchOnly === "sports_lead"),
-      );
+      .sort((a, b) => Number(spareHolderLead(a)) - Number(spareHolderLead(b)));
 
     const shouldPersist =
       !policy.dryRun && policy.persistNotes && args.callModel;

@@ -304,7 +304,7 @@ export type HolderResearchCandidate = {
   unchangedPublicationQuantities?: boolean;
   hasMaterialActivitySincePublication?: boolean;
   /** Jev research only unless a small mover independently passes live review. */
-  researchOnly?: "fresh_small_side" | "sports_lead";
+  researchOnly?: "fresh_small_side" | "sports_lead" | "crypto_lead";
   priorCheck?: Pick<
     HolderResearchCachedDecision,
     | "checkedAt"
@@ -449,6 +449,7 @@ export type HolderResearchActionabilityBlocker =
   | "publish_horizon_too_long"
   | "research_only_side_exposure"
   | "research_only_sports_lead"
+  | "research_only_crypto_lead"
   | "publish_horizon_unknown"
   | "sports_outright_context_only";
 
@@ -2235,6 +2236,14 @@ function relativeMover(
   return null;
 }
 
+function researchOnlyReason(candidate: HolderResearchCandidate) {
+  if (candidate.researchOnly === "crypto_lead")
+    return "research_only_crypto_lead";
+  return candidate.researchOnly === "sports_lead"
+    ? "research_only_sports_lead"
+    : "research_only_side_exposure";
+}
+
 export function evaluateHolderResearchPublishRiskGates(input: {
   candidate: HolderResearchCandidate;
   policy: HolderResearchPolicy;
@@ -2246,11 +2255,7 @@ export function evaluateHolderResearchPublishRiskGates(input: {
     input.candidate.researchOnly &&
     !relativeHolderEntry(input.candidate, input.policy, input.evidenceIds)
   )
-    blockers.push(
-      input.candidate.researchOnly === "sports_lead"
-        ? "research_only_sports_lead"
-        : "research_only_side_exposure",
-    );
+    blockers.push(researchOnlyReason(input.candidate));
   const quality = buildHolderResearchQualityAssessment(
     input.candidate,
     input.policy,
@@ -2719,6 +2724,17 @@ function buildHolderResearchSideDecisionFacts(
   };
 }
 
+function isJevHorizonReview(
+  candidate: HolderResearchCandidate,
+  quality: HolderResearchQualityAssessment | null,
+) {
+  return (
+    candidate.jevPreTriage != null &&
+    quality?.hoursToClose != null &&
+    quality.hoursToClose > quality.publicationHorizon.maxHours
+  );
+}
+
 export function buildHolderResearchDecisionFeaturesV2(
   candidate: HolderResearchCandidate,
   policy: HolderResearchPolicy,
@@ -2828,7 +2844,7 @@ export function buildHolderResearchDecisionFeaturesV2(
     },
     gates: {
       publishEligible: actionability.isPrimaryResearchCandidate,
-      jevHorizonReviewSelected: candidate.jevPreTriage != null,
+      jevHorizonReviewSelected: isJevHorizonReview(candidate, quality),
       supportOnly: actionability.supportOnly,
       blockers: actionability.likelyFinalGateBlockers,
       strengths: actionability.selectionStrengths,
@@ -5743,7 +5759,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       -- reduction or neutral observation cancels an earlier increase.
       sharp_activity as materialized (
         select distinct on (sc.market_id, sc.side, sc.wallet_id)
-          sc.market_id, sc.side, sc.wallet_id, seen.observed_at as last_seen,
+          sc.market_id, sc.side, sc.wallet_id, sc.venue, seen.observed_at as last_seen,
           sc.position_usd, sc.position_shares, sc.snapshot_at, sc.opposite_shares,
           sc.best_sample_count, sc.best_resolved_stake_usd,
           movement.occurred_at as move_at, movement.created_at as move_available_at,
@@ -5798,16 +5814,39 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       flow_movers as (
         select sa.market_id,sa.side,sa.wallet_id,
           (sa.best_resolved_stake_usd > 0 and sa.best_sample_count > 0
-            and sa.position_usd * sa.best_sample_count >= 2 * sa.best_resolved_stake_usd)
+            and least(sa.position_usd,origin_row.entry_mark) * sa.best_sample_count >= 2 * sa.best_resolved_stake_usd)
           or (count(*) over side_flow >= 2 and sum(sa.move_usd) over side_flow >= $14::numeric)
           as flow_lead
         from sharp_activity sa
+        left join lateral (
+          select abs(original_leg.size_usd) as entry_mark
+          from wallet_position_snapshots original_leg
+          where sa.move_at<sa.snapshot_at and original_leg.wallet_id=sa.wallet_id
+            and original_leg.venue=sa.venue and original_leg.market_id=sa.market_id
+            and original_leg.outcome_side=sa.side and original_leg.snapshot_at=sa.move_at
+            and original_leg.shares=sa.position_shares
+          limit 1
+        ) origin_row on true
         where $15::boolean and sa.move_action='BUY' and sa.move_shares>0
           and sa.move_shares<=sa.position_shares and sa.move_usd>0
           and sa.move_usd>=sa.position_usd*$16::numeric
-          and sa.move_at=sa.snapshot_at and coalesce(sa.opposite_shares,0)=0
+          and coalesce(sa.opposite_shares,0)=0
+          -- If a refreshed mark arrives before the ballot, the most recent
+          -- delta can still be new. Require the exact original quantity and
+          -- no offset at BOTH clocks; never revive a sold or resized leg.
+          and sa.snapshot_at<=now() and (sa.move_at=sa.snapshot_at or (
+            sa.move_at<sa.snapshot_at
+            and sa.move_at>=now()-least($8::numeric, $17::numeric)*interval '1 hour'
+            and origin_row.entry_mark >= $2::numeric
+            and sa.move_usd>=origin_row.entry_mark*$16::numeric
+            and not exists (select 1 from wallet_position_snapshots opposite_leg
+              where opposite_leg.wallet_id=sa.wallet_id and opposite_leg.venue=sa.venue
+                and opposite_leg.market_id=sa.market_id
+                and opposite_leg.outcome_side=case sa.side when 'YES' then 'NO' else 'YES' end
+                and opposite_leg.snapshot_at=sa.move_at and opposite_leg.shares>0)
+          ))
           and (sa.last_seen is null or greatest(sa.move_at,sa.move_available_at)>sa.last_seen)
-        window side_flow as (partition by sa.market_id,sa.side,sa.snapshot_at)
+        window side_flow as (partition by sa.market_id,sa.side,sa.move_at)
       ),
       ranked_holders as (
         select
@@ -5993,6 +6032,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       policy.minMeaningfulHolderUsdDelta,
       policy.jevPreTriageEnabled && policy.triageEnabled,
       policy.minMeaningfulHolderPctDelta,
+      Math.max(1, policy.contextCooldownHours),
     ],
   );
 
@@ -7233,7 +7273,7 @@ export function buildHolderResearchCandidatePromptJson(
         : buildHolderEntryContext(candidate),
     actor,
     quality,
-    horizonReview: candidate.jevPreTriage
+    horizonReview: isJevHorizonReview(candidate, quality)
       ? {
           selectedForReview: true,
           latestExactSideHolderActivityAt:
@@ -7851,7 +7891,7 @@ export function buildHolderResearchTriageCandidatePromptJson(
     }).map((holder) => compactPromptHolder(holder, "holder")),
     triageGate: {
       canLikelyPublish: actionability.isPrimaryResearchCandidate,
-      jevHorizonReviewSelected: candidate.jevPreTriage != null,
+      jevHorizonReviewSelected: isJevHorizonReview(candidate, quality),
       latestExactSideHolderActivityAt:
         candidate.market.latestSharpSideActivityAt ?? null,
       supportOnly: actionability.supportOnly,
@@ -7968,7 +8008,7 @@ export function buildHolderResearchExternalSearchInputV2(
     currentDate: now.toISOString(),
     freshEvidenceWindowHours: policy.externalSearchWindowHours,
     researchNeed,
-    instruction: candidate.jevPreTriage
+    instruction: features.gates.jevHorizonReviewSelected
       ? "Establish the current situation and check for a concrete event within the fresh window. For this distant-horizon review, assess a cited event against the exact contract entity, condition and deadline or stage; preserve adverse facts as well as favorable ones and set supportsSelectedSide truthfully. Retain useful structural context even if freshFact is null. Separate event time, publication time and tracker updates. Provide the sourced context and verification limits for the final analyst; do not decide the outcome or infer a new holder purchase."
       : "Use the research question as a lead to understand the current situation for this exact contract. Collect relevant developments, background and conflicting accounts, with source attribution and concrete verification gaps. Prioritize recent events while retaining useful older context. Separate event, publication and page-update times. Leave outcome forecasts and trading conclusions to the final analyst; do not infer holder timing or motives from a position snapshot.",
   };
@@ -8384,6 +8424,8 @@ export function applyHolderResearchPublishQualityGate(input: {
         "A fresh increase merits investigation, but the side exposure is below the publication floor.",
       research_only_sports_lead:
         "A newly observed sports position merits investigation, not publication without independent confirmation.",
+      research_only_crypto_lead:
+        "A single crypto position merits investigation but lacks directional confirmation.",
       live_price_missing_side:
         "A side-specific executable entry price was unavailable, so this is context-only.",
       entry_price_below_publish_floor:
@@ -8571,9 +8613,7 @@ export async function persistHolderResearchNotes(
     ) {
       recordHolderResearchPublicationRejection(
         stats,
-        candidate.researchOnly === "sports_lead"
-          ? "research_only_sports_lead"
-          : "research_only_side_exposure",
+        researchOnlyReason(candidate),
         candidate,
       );
       continue;
