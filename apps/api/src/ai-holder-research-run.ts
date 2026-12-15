@@ -2760,6 +2760,31 @@ export function holderQuotePool(
   );
 }
 
+// A repeat of the delivered contract and an event-level duplicate are
+// independent verdicts. A plain SKIP needs the same proof as CONTEXT.
+export function exactRepeatBaseline(
+  candidate: HolderResearchCandidate,
+  output: Pick<HolderResearchAgentOutputV1, "status" | "publicationComparison">,
+  editorialDuplicate: boolean,
+  researchOk: boolean,
+) {
+  const compared = output.publicationComparison;
+  const latest = candidate.publicationHistory?.items[0];
+  return (editorialDuplicate ||
+    ((output.status === "CONTEXT" || output.status === "SKIP") &&
+      researchOk &&
+      candidate.liveQuantitiesComplete)) &&
+    latest &&
+    candidate.publicationHistory?.status === "ok" &&
+    latest.side === candidate.side &&
+    latest.marketId === candidate.market.marketId &&
+    compared?.kind === "repeat" &&
+    compared.materialChange === false &&
+    compared.baselineNoteId === latest.noteId
+    ? latest.noteId
+    : undefined;
+}
+
 export function recentlyReviewedTheses(
   cacheReads: ReadonlyMap<string, string | null>,
   observedAt: Date,
@@ -4621,25 +4646,16 @@ export async function runHolderResearch(
         }
       }
       const saved = publicationProgress.stats?.outcomesByKey[candidate.key];
-      const compared = rawDecision.output.publicationComparison;
-      const latest = candidate.publicationHistory?.items[0];
       await maybeWriteDecisionCache({
         researchQuestion: triageDecision?.research_question,
         researchSummary:
           externalResearch?.status === "ok" ? externalResearch.summary : null,
-        confirmedExactDuplicateOfNoteId:
-          (editorialDuplicate ||
-            (rawDecision.output.status === "CONTEXT" &&
-              externalResearch?.status === "ok" &&
-              candidate.liveQuantitiesComplete)) &&
-          latest &&
-          candidate.publicationHistory?.status === "ok" &&
-          latest.side === candidate.side &&
-          compared?.kind === "repeat" &&
-          compared.materialChange === false &&
-          compared.baselineNoteId === latest.noteId
-            ? latest.noteId
-            : undefined,
+        confirmedExactDuplicateOfNoteId: exactRepeatBaseline(
+          candidate,
+          rawDecision.output,
+          editorialDuplicate,
+          externalResearch?.status === "ok",
+        ),
         redis: options.decisionCacheRedis,
         policy,
         callModel: args.callModel,

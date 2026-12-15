@@ -65,6 +65,7 @@ import {
   maybeWriteDecisionCache,
   orderHolderResearchTriageLookahead,
   prioritizeHolderBooks,
+  exactRepeatBaseline,
   recentlyReviewedTheses,
   holderQuotePool,
   parseHolderResearchRunArgs,
@@ -1674,6 +1675,81 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           later.now,
         );
       assert.equal(deferReturn(returned), true);
+      // Sol can label the exact contract a repeat without marking the
+      // (economically different) sibling story an editorial duplicate.
+      const repeated = {
+        status: "SKIP" as const,
+        publicationComparison: {
+          kind: "repeat" as const,
+          baselineNoteId: "delivered",
+          reason: "No new holder information.",
+          materialChange: false,
+          evidenceIds: [],
+        },
+      };
+      const cachedId = exactRepeatBaseline(returned, repeated, false, true);
+      assert.equal(cachedId, "delivered");
+      assert.equal(
+        exactRepeatBaseline(returned, repeated, false, false),
+        undefined,
+      );
+      assert.equal(
+        exactRepeatBaseline(
+          { ...returned, liveQuantitiesComplete: false },
+          repeated,
+          false,
+          true,
+        ),
+        undefined,
+      );
+      assert.equal(
+        exactRepeatBaseline(
+          returned,
+          {
+            ...repeated,
+            publicationComparison: {
+              ...repeated.publicationComparison,
+              materialChange: true,
+            },
+          },
+          false,
+          true,
+        ),
+        undefined,
+      );
+      const skipped = {
+        ...exact,
+        editorialDuplicate: false,
+        confirmedExactDuplicateOfNoteId: cachedId,
+      };
+      assert.equal(deferReturn(roundTrip(0.64), skipped), true);
+      // Recheck plain SKIP on its usual schedule before comparing quantities.
+      assert.equal(
+        recentlyReviewedTheses(
+          new Map([[skipped.candidateKey, JSON.stringify(skipped)]]),
+          later.now,
+        ).size,
+        0,
+      );
+      assert.equal(
+        deferReturn(roundTrip(0.64), {
+          ...skipped,
+          confirmedExactDuplicateOfNoteId: undefined,
+        }),
+        false,
+      );
+      assert.equal(
+        deferReturn(
+          {
+            ...returned,
+            comparisonPositions: [
+              { ...current.comparisonPositions[0], positionShares: 40001 },
+            ],
+          },
+          skipped,
+        ),
+        false,
+      );
       // Even a large price move is not a new thesis. No verified receipt,
       // no suppression; unknown or changed shares below also force review.
       assert.equal(deferReturn(roundTrip(0.64)), true);

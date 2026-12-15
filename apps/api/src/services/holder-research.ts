@@ -3782,8 +3782,9 @@ export function evaluateHolderResearchDecisionCache(input: {
       cached.snapshot.publicBaselineNoteId &&
     snapshot.publicBaselineNoteId === cached.snapshot.publicBaselineNoteId &&
     input.candidate.publicationHistory?.items[0]?.side === input.candidate.side;
-  const contextRepeat =
-    cached.status === "CONTEXT" &&
+  const verifiedRepeat =
+    (cached.status === "CONTEXT" ||
+      (cached.status === "SKIP" && !cached.editorialDuplicate)) &&
     cached.confirmedExactDuplicateOfNoteId != null;
   const tracked = new Set<string>();
   if (sameDelivery) {
@@ -3799,13 +3800,13 @@ export function evaluateHolderResearchDecisionCache(input: {
   const relevant = (p: HolderPublicPosition) =>
     !sameDelivery || tracked.has(p.walletId);
   const comparison =
-    cached.editorialDuplicate || contextRepeat
+    cached.editorialDuplicate || verifiedRepeat
       ? compareObservedQuantities(
           cached.snapshot,
           snapshot,
           input.policy,
           relevant,
-          contextRepeat,
+          verifiedRepeat,
         )
       : null;
   const unchangedQuantities = comparison === "same";
@@ -3918,7 +3919,7 @@ export function evaluateHolderResearchDecisionCache(input: {
   }
   if (
     ((cached.editorialDuplicate && cached.status === "SKIP") ||
-      (contextRepeat &&
+      (verifiedRepeat &&
         checkedAtMs != null &&
         now.getTime() >= checkedAtMs &&
         now.getTime() < (parseDateMs(cached.nextEligibleAt) ?? 0) &&
@@ -3949,7 +3950,7 @@ export function evaluateHolderResearchDecisionCache(input: {
     forceAtMs != null &&
     now.getTime() >=
       checkedAtMs +
-        (contextRepeat || input.afterLiveCheck ? 0 : 6 * 3_600_000) &&
+        (verifiedRepeat || input.afterLiveCheck ? 0 : 6 * 3_600_000) &&
     now.getTime() < forceAtMs &&
     snapshot.publicComparisonPositions
       ?.filter(relevant)
@@ -3975,7 +3976,7 @@ export function evaluateHolderResearchDecisionCache(input: {
       cachedDecision: cached,
       cachedStatus: cached.status,
       lastCheckedAt: cached.checkedAt,
-      nextEligibleAt: contextRepeat
+      nextEligibleAt: verifiedRepeat
         ? cached.nextEligibleAt
         : new Date(forceAtMs).toISOString(),
       meaningfulDeltaReasons,
@@ -4242,7 +4243,9 @@ export function reviewedThesisUnchanged(
   const prior = previous.cachedDecision;
   if (
     !prior ||
-    (prior.status !== "CONTEXT" && !prior.editorialDuplicate) ||
+    (prior.status !== "CONTEXT" &&
+      !prior.editorialDuplicate &&
+      !(prior.status === "SKIP" && prior.confirmedExactDuplicateOfNoteId)) ||
     !["cooldown_expired", "meaningful_delta"].includes(previous.reason) ||
     prior.candidateKey !== c.thesisKey ||
     !prior.reviewedAsk ||
