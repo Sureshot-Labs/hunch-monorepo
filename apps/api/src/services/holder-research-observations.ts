@@ -18,6 +18,7 @@ import {
 type Queryable = Pick<PoolClient, "query">;
 
 export type HolderResearchObservationStageUpdate = {
+  review?: Record<string, unknown>;
   thesisKey: string;
   triageAction?: "investigate" | "skip" | "watch" | null;
   researchVerdict?:
@@ -355,6 +356,7 @@ export async function persistHolderResearchCandidateObservations(
     runId: string;
     observedAt: Date;
     observations: HolderResearchObservationCandidate[];
+    replay?: ReadonlyMap<string, Record<string, unknown>>;
     policy: HolderResearchPolicy;
   },
 ): Promise<{ written: number }> {
@@ -410,6 +412,7 @@ export async function persistHolderResearchCandidateObservations(
           entry.features,
         ),
         selection: entry.selectionTelemetry ?? null,
+        replay: input.replay?.get(entry.candidate.thesisKey),
       },
     },
     candidate_rank: entry.candidateRank,
@@ -488,6 +491,7 @@ export async function updateHolderResearchObservationStages(
   if (input.updates.length === 0) return { updated: 0 };
   const payload = input.updates.map((entry) => ({
     thesis_key: entry.thesisKey,
+    replay_review: entry.review ?? null,
     triage_action: entry.triageAction === undefined ? null : entry.triageAction,
     has_triage_action: entry.triageAction !== undefined,
     research_verdict:
@@ -503,6 +507,8 @@ export async function updateHolderResearchObservationStages(
     `
       update holder_research_candidate_observations observation
       set
+        decision_features = case when stage.replay_review is null then observation.decision_features
+          else jsonb_set(observation.decision_features,'{telemetryOnly,review}',stage.replay_review) end,
         triage_action = case
           when stage.has_triage_action then stage.triage_action
           else observation.triage_action
@@ -522,6 +528,7 @@ export async function updateHolderResearchObservationStages(
         updated_at = now()
       from jsonb_to_recordset($2::jsonb) as stage(
         thesis_key text,
+        replay_review jsonb,
         triage_action text,
         has_triage_action boolean,
         research_verdict text,

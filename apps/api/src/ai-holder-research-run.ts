@@ -101,6 +101,7 @@ import {
   buildHolderResearchCandidateActionability,
   buildHolderResearchPublicContext,
   holderResearchCurrentAsk,
+  holderResearchPublicPositions,
   latestHolderResearchDeliveredAsk,
   buildDeterministicHolderResearchDecision,
   buildHolderResearchCandidatePromptJson,
@@ -116,6 +117,7 @@ import {
   buildHolderResearchObservationPool,
   buildHolderResearchMarketSideCopy,
   buildHolderResearchWalletTargets,
+  classifyHolderResearchMarketType,
   holderEvidenceFreshness,
   isSharpHolder,
   isUnchangedHolderResearchPublication,
@@ -147,6 +149,8 @@ import {
 } from "./services/holder-research.js";
 import {
   planHolderResearchBallot,
+  holderInvestigationReserve,
+  jevFactBrief,
   seatHolderResearchBallot,
   rejectedHolderJevSides,
   spareHolderLead,
@@ -169,6 +173,17 @@ import {
   updateHolderResearchObservationStages,
   type HolderResearchObservationStageUpdate,
 } from "./services/holder-research-observations.js";
+import {
+  reassessHolderThesis,
+  holderReplayPool,
+  reviewUnscreenedSignals,
+  replayDepths,
+  replayHash,
+  replayModelAnswer,
+  replaySnapshot,
+  replaySource,
+} from "./services/holder-research-replay.js";
+import { buildHolderResearchExternalFactReason } from "./services/signal-publication-contract.js";
 import {
   auditHolderResearchSignalPerformance,
   type HolderResearchPerformanceAuditResult,
@@ -222,6 +237,8 @@ type HolderResearchModelDecision = {
   modelMeta: Record<string, unknown>;
   cost: ResolvedCost;
   rawStatus?: HolderResearchAgentOutputV1["status"];
+  rawReason?: string;
+  rawCodes?: string[];
   qualityGateReason?: string | null;
 };
 
@@ -622,6 +639,7 @@ type HolderResearchRunReport = {
     considered: number;
     added: number;
     liveCapacityDropped: number;
+    reserveKey: string | null;
     skippedReason: string | null;
     votes: HolderResearchJevVote[];
     rejectedSides: HolderJevMiss[];
@@ -2016,7 +2034,10 @@ export function selectHolderResearchTriageFallbackCandidates(
 ): HolderResearchCandidate[] {
   if (remaining <= 0) return [];
   const clearSide = candidates.filter(
-    (candidate) => isClearSideCandidate(candidate) && !candidate.jevPreTriage,
+    (candidate) =>
+      isClearSideCandidate(candidate) &&
+      !candidate.jevPreTriage &&
+      !candidate.investigationReserve,
   );
   const preferred = clearSide.filter((candidate) =>
     triageFallbackBucketRank.has(candidate.bucket),
@@ -2083,7 +2104,13 @@ async function callHolderResearchTriageModel(params: {
     return withHolderResearchBackground(
       withEventPublicationHistory(
         withHolderPublicComparison(
-          original,
+          candidate.market.secondaryPositions
+            ? {
+                ...original,
+                belowHolderFloorContextOnlyNotVotes:
+                  candidate.market.secondaryPositions,
+              }
+            : original,
           candidate,
           params.policy,
           params.useV2,
@@ -2249,6 +2276,7 @@ async function callHolderResearchTriageModel(params: {
         model: params.policy.triageModel,
         reasoningEffort: params.policy.triageReasoningEffort ?? null,
         mode: params.useV2 ? "openrouter_triage_v2" : "openrouter_triage_v1",
+        instructionsHash: replayHash(systemPrompt),
         prompt_tokens: promptTokens,
         completion_tokens: completionTokens,
         total_tokens: payload.usage?.total_tokens ?? null,
@@ -2510,6 +2538,9 @@ async function callHolderResearchModel(params: {
       candidate: params.candidate,
       output,
       cost,
+      rawReason: parsedOutput.rationale,
+      rawCodes:
+        "reason_codes" in parsedOutput ? parsedOutput.reason_codes : undefined,
       rawStatus:
         params.useV2 && "verdict" in parsedOutput
           ? parsedOutput.verdict === "publish"
@@ -2530,6 +2561,7 @@ async function callHolderResearchModel(params: {
         reasoningEffort: params.policy.reasoningEffort ?? null,
         external_research: params.externalResearch,
         mode: params.useV2 ? "openrouter_v2" : "openrouter_v1",
+        instructionsHash: replayHash(systemPrompt),
         final_v2:
           params.useV2 && "verdict" in parsedOutput
             ? {
@@ -3206,6 +3238,7 @@ export async function runHolderResearch(
       notReviewedKeys: [],
       added: 0,
       liveCapacityDropped: 0,
+      reserveKey: null,
       skippedReason: null,
       votes: [],
       rejectedSides: [],
@@ -3348,6 +3381,14 @@ export async function runHolderResearch(
       policy.livePriceCheckMaxCandidatesPerRun,
     );
     const checkedMarkets = new Set(checked.map((c) => c.market.marketId));
+    const depthReader =
+      observeV2 && !policy.dryRun ? options.backgroundRedis : null;
+    const screeningDepths = await replayDepths(checked, depthReader);
+    const finalDepths: typeof screeningDepths = new Map();
+    const finalChecks = new Map<string, HolderResearchCandidate>();
+    const finalRefresh = new Map<string, string>();
+    const triageHashes = new Map<string, unknown>();
+    const stops = new Map<string, string>();
     const withPrices = applyHolderResearchScreeningQuotes(candidates, checked);
     const isUsable = (candidate: HolderResearchCandidate) => {
       if (!policy.livePriceCheckEnabled) return true;
@@ -3409,6 +3450,7 @@ export async function runHolderResearch(
     const externalResearchByKey = new Map<string, ExternalResearchResult>();
     const triageDecisions: HolderResearchRunReport["triageDecisions"] = [];
     const triageByKey = new Map<string, HolderResearchTriageDecision>();
+    const rawTriageByKey = new Map<string, HolderResearchTriageDecision>();
     const triage = {
       enabled: policy.triageEnabled,
       status: "skipped" as "ok" | "skipped" | "error",
@@ -3693,6 +3735,7 @@ export async function runHolderResearch(
     );
     const { slots: jevSlots, shortlist } = ballot;
     let extraCandidates: HolderResearchCandidate[] = [];
+    let reservePoolChecked: HolderResearchCandidate[] = [];
     if (!jevPreTriage.skippedReason && env.openRouterKey) {
       if (jevSlots === 0) {
         jevPreTriage.skippedReason = "triage_input_full";
@@ -3746,6 +3789,7 @@ export async function runHolderResearch(
               },
             }));
           jevPreTriage.added = extraCandidates.length;
+          reservePoolChecked = withActivity;
         } catch (error) {
           jevPreTriage.skippedReason = "pretriage_error";
           console.warn("[holder-research] Jev pretriage skipped", {
@@ -3754,11 +3798,38 @@ export async function runHolderResearch(
         }
       }
     }
+    const seated = seatHolderResearchBallot(
+      ballot,
+      extraCandidates,
+      protectedKeys,
+    );
+    const reserve =
+      decisionCache.errors || ballot.offer
+        ? undefined
+        : holderInvestigationReserve(
+            reservePoolChecked,
+            seated,
+            jevPreTriage.votes,
+            policy,
+            new Date(),
+          );
+    if (reserve) {
+      jevPreTriage.reserveKey = reserve.key;
+      jevPreTriage.rejectedSides = jevPreTriage.rejectedSides.filter(
+        (m) => m.key !== reserve.key,
+      );
+    }
     const triageInputCandidates = await enrichHolderResearchMarketTypeMetrics(
       client,
-      seatHolderResearchBallot(ballot, extraCandidates, protectedKeys),
+      reserve
+        ? [...seated, { ...reserve, investigationReserve: true }]
+        : seated,
     );
-    const selectedWithFreshPrices = [...ordinary, ...extraCandidates];
+    const selectedWithFreshPrices = [
+      ...ordinary,
+      ...extraCandidates,
+      ...(reserve ? [reserve] : []),
+    ];
     for (const candidate of triageInputCandidates)
       byThesis.set(candidate.thesisKey, candidate);
     observationPool = observationPool.map((entry) => ({
@@ -3767,11 +3838,87 @@ export async function runHolderResearch(
     }));
     if (observeV2 && !policy.dryRun) {
       try {
+        // A single quoted market can admit either side. Keep the actual
+        // ballot even when its opposite represented this book in the pool.
+        const screenedByKey = new Map(screened.map((c) => [c.key, c]));
+        const required = [
+          ...observationPool.map(
+            (e) => screenedByKey.get(e.candidate.key) ?? e.candidate,
+          ),
+          ...reservePoolChecked.filter((c) =>
+            jevPreTriage.votes.some((v) => v.keys.includes(c.key)),
+          ),
+          ...triageInputCandidates,
+        ];
+        const observations = holderReplayPool(candidates, required, policy);
+        const replay = new Map<string, Record<string, unknown>>();
+        // Include prior signals even for screened-out books, without adding
+        // them to model inputs or spending a research slot.
+        const reviewOnly = observations
+          .map((e) => e.candidate)
+          .filter((c) => !c.publicationHistory);
+        if (reviewOnly.length)
+          try {
+            await enrichHolderPublicComparison(client, reviewOnly, policy);
+          } catch {
+            toolCalls.push({
+              name: "observation_history",
+              status: "error",
+              count: 0,
+            });
+          }
+        for (const entry of observations) {
+          const c = entry.candidate;
+          const attempts = jevPreTriage.votes.flatMap((v) =>
+            v.candidates
+              .filter((e) => e.key === c.key)
+              .map((e) => ({
+                round: v.round,
+                verdict: e.verdict,
+                reason: e.reason,
+                source: e.reasonSource,
+                code: v.diagnostic?.code,
+              })),
+          );
+          replay.set(c.thesisKey, {
+            version: 1,
+            screening: replaySnapshot(c, policy, screeningDepths),
+            researchOnly: c.researchOnly ?? null,
+            route: c.investigationReserve
+              ? "reserve"
+              : c.jevPreTriage
+                ? "jev"
+                : triageInputCandidates.some((t) => t.key === c.key)
+                  ? "direct"
+                  : null,
+            jev: {
+              model: HOLDER_RESEARCH_JEV_MODEL,
+              version: 2,
+              leads: attempts.length
+                ? jevFactBrief(backgroundByKey.get(c.key))?.map((l) => ({
+                    ...l,
+                    source: replaySource(l.source),
+                  }))
+                : undefined,
+              attempts,
+              deferred: jevPreTriage.deferredSides.some((m) => m.key === c.key),
+              notReviewed: jevPreTriage.notReviewedKeys.includes(c.key),
+              skipped: jevPreTriage.skippedReason,
+            },
+            cooldown:
+              decisionCacheSkipped.find((d) => d.key === c.key)?.reason ?? null,
+            selection:
+              selection.skipped.find((d) => d.candidate.key === c.key)
+                ?.reason ?? null,
+          });
+        }
+        observationPool = observations;
         const observationWrite =
           await persistHolderResearchCandidateObservations(client, {
             runId,
             observedAt,
             observations: observationPool,
+            replay,
             policy,
           });
         const supplyHealth = await loadHolderResearchSupplyHealth(
@@ -4089,6 +4236,8 @@ export async function runHolderResearch(
         }
         triage.calls += 1;
         triageCost = addResolvedCosts(triageCost, result.cost);
+        for (const c of batch)
+          triageHashes.set(c.key, result.modelMeta.instructionsHash);
 
         const decisionsByKey = new Map(
           result.decisions.map((decision) => [decision.key, decision]),
@@ -4100,6 +4249,7 @@ export async function runHolderResearch(
         for (const candidate of batch) {
           const modelDecision = decisionsByKey.get(candidate.key);
           if (!modelDecision) continue;
+          rawTriageByKey.set(candidate.key, modelDecision);
           const editorialRepeat = decideEarlyEditorialRepeat({
             candidate,
             decision: modelDecision,
@@ -4232,7 +4382,11 @@ export async function runHolderResearch(
       .flatMap((action) =>
         diverseFirst(
           rankedFinal
-            .filter((entry) => entry.decision.action === action)
+            .filter(
+              (entry) =>
+                !entry.candidate.investigationReserve &&
+                entry.decision.action === action,
+            )
             .map((entry) => entry.candidate),
           policy.selectionEventDiversityEnabled,
         ).sort((a, b) => {
@@ -4243,6 +4397,10 @@ export async function runHolderResearch(
         }),
       )
       .sort((a, b) => Number(spareHolderLead(a)) - Number(spareHolderLead(b)));
+    // Exclude the reserve from event ordering itself, not just its result.
+    for (const { candidate, decision } of rankedFinal)
+      if (candidate.investigationReserve && decision.action === "investigate")
+        finalCandidates.push(candidate);
 
     const shouldPersist =
       !policy.dryRun && policy.persistNotes && args.callModel;
@@ -4328,6 +4486,10 @@ export async function runHolderResearch(
         detail: finalPriceCheck.detail,
       });
       let candidate = finalPriceCheck.candidates[0] ?? selectedCandidate;
+      finalRefresh.set(candidate.key, finalPriceCheck.status);
+      finalChecks.set(candidate.key, candidate);
+      for (const [top, depth] of await replayDepths([candidate], depthReader))
+        finalDepths.set(top, depth);
       const finalPriceIssue = policy.livePriceCheckEnabled
         ? classifyHolderResearchPriceIssue(candidate, finalPriceCheck.status)
         : null;
@@ -4371,9 +4533,11 @@ export async function runHolderResearch(
       }
 
       if (holderDirectionalEvidence(candidate, policy).unsupported) {
+        finalChecks.set(candidate.key, candidate);
         pairedBelowFloor.add(candidate.key);
         continue;
       }
+      finalChecks.set(candidate.key, candidate);
       const triageDecision = triageByKey.get(candidate.key);
       if (
         stillConfirmedAfterLiveCheck({
@@ -4386,6 +4550,7 @@ export async function runHolderResearch(
         })
       ) {
         editorialDeferredBeforeSearch++;
+        stops.set(candidate.key, "editorial_repeat_after_live_check");
         toolCalls.push({
           name: "editorial_repeat_after_live_check",
           count: 1,
@@ -4465,6 +4630,7 @@ export async function runHolderResearch(
             decisionCache,
           });
           publicContextPersistence.writerSkipped += 1;
+          stops.set(candidate.key, "unchanged_known_facts");
           toolCalls.push({
             name: "context_writer",
             count: 0,
@@ -4791,6 +4957,175 @@ export async function runHolderResearch(
                   : "skip",
           });
         }
+        const reassessments = new Map<string, string>();
+        for (const { candidate: screen } of observationPool) {
+          const key = screen.key;
+          const c = finalChecks.get(key) ?? screen;
+          const prior = c.publicationHistory?.items[0];
+          const decision = decisions.find((d) => d.candidate.key === key);
+          const saved = publicationProgress.stats?.outcomesByKey[key];
+          const comparison = decision?.modelMeta.public_thesis_comparison as
+            | ReturnType<typeof assessHolderCandidateSideChange>
+            | undefined;
+          const opposing = prior && c.side && prior.side !== c.side;
+          const checkedResearch = externalResearchByKey.get(key);
+          const research = canonicalExternalResearchV2(checkedResearch ?? null);
+          const now = new Date();
+          const fact =
+            prior &&
+            c.side &&
+            research.status === "ok" &&
+            (opposing
+              ? research.verdict === "supports_holder_side" &&
+                research.freshFact?.supportsSelectedSide === true
+              : research.verdict === "supports_opposite_side" &&
+                research.freshFact?.supportsSelectedSide === false)
+              ? buildHolderResearchExternalFactReason({
+                  baselineAsOf: prior.publishedAt,
+                  changedAt: now.toISOString(),
+                  selectedSide: c.side,
+                  previousExternalResearch: prior.externalResearch,
+                  externalResearch: research,
+                  externalFactEvidence: decision?.output.updateEvidence,
+                })
+              : null;
+          const reassessment =
+            prior && c.publicationHistory?.status === "ok"
+              ? reassessHolderThesis({
+                  baseline: prior,
+                  singleGame:
+                    classifyHolderResearchMarketType(c.market) ===
+                    "single_game_sports",
+                  policy,
+                  now,
+                  current: c.comparisonPositionsUnavailable
+                    ? []
+                    : holderResearchPublicPositions(c, policy),
+                  verifiedAdverseFact: !!fact,
+                  persistedOppositeEvidence:
+                    !!opposing &&
+                    saved?.status === "persisted" &&
+                    decision?.output.status === "PUBLISH" &&
+                    comparison?.baselineNoteId === prior.noteId &&
+                    comparison.reason === "verified_material_change" &&
+                    comparison.allowed
+                      ? comparison.evidence
+                      : undefined,
+                })
+              : null;
+          if (reassessment) reassessments.set(key, reassessment.status);
+          const triageResult = triageByKey.get(key);
+          const triageRaw = rawTriageByKey.get(key);
+          const technical = technicalSkips.find((t) => t.key === key)?.reason;
+          const review = {
+            at: now.toISOString(),
+            reassessment,
+            stop:
+              technical ??
+              stops.get(key) ??
+              (pairedBelowFloor.has(key)
+                ? "paired_below_floor"
+                : decision
+                  ? null
+                  : triageResult?.action === "skip"
+                    ? "triage_skip"
+                    : triageResult
+                      ? "final_capacity"
+                      : triageAttemptedKeys.includes(key)
+                        ? "triage_unavailable"
+                        : "not_in_triage"),
+            triage: triageResult
+              ? {
+                  model: policy.triageModel,
+                  instructionsHash: triageHashes.get(key) ?? null,
+                  action: triageResult.action,
+                  raw: triageRaw
+                    ? {
+                        action: triageRaw.action,
+                        codes: triageRaw.reason_codes,
+                        why: triageRaw.reason.slice(0, 240),
+                        repeatOf: triageRaw.repeat_of_note_id ?? null,
+                      }
+                    : null,
+                  codes: triageResult.reason_codes,
+                  why: triageResult.reason.slice(0, 240),
+                  question: triageResult.research_question?.slice(0, 320),
+                }
+              : null,
+            refreshStatus: finalRefresh.get(key),
+            background:
+              triageAttemptedKeys.includes(key) || decision
+                ? backgroundByKey
+                    .get(key)
+                    ?.items.slice(0, decision || checkedResearch ? 4 : 2)
+                    .map((i) => ({
+                      role: i.role,
+                      title: i.title.slice(0, 160),
+                      summary: i.summary.slice(0, 300),
+                      publishedAt: i.publishedAt,
+                      source: replaySource(i.sourceUrl),
+                    }))
+                : undefined,
+            finalCheck:
+              finalRefresh.get(key) === "ok"
+                ? replaySnapshot(c, policy, finalDepths)
+                : null,
+            search: checkedResearch
+              ? {
+                  status: checkedResearch.status,
+                  model: xaiSearchModel(policy.externalSearchModel),
+                  instructionsHash: replayHash(
+                    buildHolderResearchExternalSearchSystemPromptV2() +
+                      (backgroundByKey.get(key)?.items.length
+                        ? HOLDER_BACKGROUND_RESEARCH_RULE
+                        : ""),
+                  ),
+                  summary: research.summary.slice(0, 420),
+                  fact: research.freshFact
+                    ? {
+                        ...research.freshFact,
+                        sourceUrl: replaySource(research.freshFact.sourceUrl),
+                      }
+                    : null,
+                  sources: research.citations.slice(0, 4).map((s) => ({
+                    ...replaySource(s.url),
+                    publishedAt: s.publishedAt,
+                  })),
+                }
+              : null,
+            final: decision
+              ? {
+                  model: policy.model,
+                  instructionsHash: decision.modelMeta.instructionsHash ?? null,
+                  ...replayModelAnswer(
+                    decision.modelMeta.mode,
+                    decision.rawStatus,
+                    decision.output.evidence_ids,
+                  ),
+                  codes: decision.rawCodes,
+                  status: decision.output.status,
+                  gate: decision.qualityGateReason?.slice(0, 240),
+                  reason: (
+                    decision.rawReason ?? decision.output.rationale
+                  ).slice(0, 260),
+                  comparison: comparison?.reason,
+                  saved: saved?.status,
+                  blocked: saved?.reason,
+                }
+              : null,
+          };
+          updateByThesis.set(c.thesisKey, {
+            ...updateByThesis.get(c.thesisKey),
+            thesisKey: c.thesisKey,
+            review,
+          });
+        }
+        toolCalls.push({
+          name: "thesis_reassessment",
+          count: reassessments.size,
+          status: "ok",
+          detail: JSON.stringify(Object.fromEntries(reassessments)),
+        });
         const stageUpdate = await updateHolderResearchObservationStages(
           client,
           {
@@ -4813,6 +5148,33 @@ export async function runHolderResearch(
       }
     }
 
+    if (observeV2 && !policy.dryRun) {
+      try {
+        const reviews = await reviewUnscreenedSignals(
+          client,
+          policy,
+          observationPool.flatMap(({ candidate: c }) =>
+            c.publicationHistory?.status === "ok" &&
+            !c.comparisonPositionsUnavailable
+              ? [c.market.marketId]
+              : [],
+          ),
+          new Date(),
+        );
+        toolCalls.push({
+          name: "off_ballot_reassessment",
+          count: reviews.length,
+          status: "ok",
+          detail: JSON.stringify(reviews),
+        });
+      } catch {
+        toolCalls.push({
+          name: "off_ballot_reassessment",
+          count: 0,
+          status: "error",
+        });
+      }
+    }
     const persistence = publicationProgress.stats;
     if (shouldPersist) {
       if (observeV2) {

@@ -48,6 +48,8 @@ try {
     insert into wallets select '00000000-0000-0000-0000-000000000002','0x2222222222222222222222222222222222222222','polygon','second','{}';
     insert into wallet_intel_selector_snapshot select id,60000,0,0,0,90000,12500,100,.7,.25,3,100,90000,now() from wallets where label='second';
     insert into wallet_position_snapshots select id,'polymarket','mixed','YES',30000,now(),60000 from wallets where label='second';
+    insert into wallet_position_snapshots select id,'polymarket','ordinary','NO',2500,now(),5000 from wallets where label='second';
+    insert into wallet_position_snapshots select id,'polymarket','fresh','YES',2499,now(),4998 from wallets where label='second';
     insert into wallet_position_exposure
       select s.wallet_id,1,now(),jsonb_agg(jsonb_build_object('venue',s.venue,'marketId',s.market_id,
         'outcomeSide',s.outcome_side,'sizeUsd',s.size_usd,'shares',s.shares,'snapshotAt',s.snapshot_at))
@@ -69,6 +71,16 @@ try {
       "ordinary",
     ]);
     const mixed = found.find((m) => m.marketId === "mixed");
+    const ordinary = found.find((m) => m.marketId === "ordinary")!;
+    assert.equal(ordinary.secondaryPositions?.NO?.usd, 2500);
+    assert.equal(ordinary.secondaryPositions?.NO?.shares, 5000);
+    assert.equal(ordinary.sides.NO.sharpHolders, 0);
+    assert.equal(ordinary.sides.NO.usd, 0);
+    assert.equal(ordinary.holders.length, 1);
+    assert.deepEqual(
+      found.filter((m) => m.secondaryPositions).map((m) => m.marketId),
+      ["ordinary"],
+    );
     assert.equal(mixed?.sides.YES.sharpHolders, 1);
     assert.equal(mixed?.sides.YES.sharpUsd, 30000);
     assert.equal(mixed?.holders.length, 1);
