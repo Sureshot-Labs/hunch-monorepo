@@ -349,14 +349,21 @@ function reviewedJevState(c: HolderResearchCandidate, review: JevReview) {
       h.discoveryActivity?.deltaShares,
     ])
     .sort();
-  const facts = news.items
-    .filter(
-      (item) =>
-        item.role === "external_source_summary" &&
-        item.materialUpdate !== false,
-    )
-    .map((item) => [item.sourceUrl, item.publishedAt, item.title, item.summary])
-    .sort();
+  const facts =
+    news.reviewedSourcesDigest ??
+    news.items
+      .filter(
+        (item) =>
+          item.role === "external_source_summary" &&
+          item.materialUpdate !== false,
+      )
+      .map((item) => [
+        item.sourceUrl,
+        item.publishedAt,
+        item.title,
+        item.summary,
+      ])
+      .sort();
   return createHash("sha256")
     .update(
       JSON.stringify([
