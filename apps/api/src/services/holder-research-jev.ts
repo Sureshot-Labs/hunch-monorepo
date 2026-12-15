@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { HolderBackground } from "./holder-research-background.js";
 import {
   DEFAULT_JEV_MODEL,
   jevRequestModel,
@@ -5,6 +7,7 @@ import {
 import {
   buildHolderResearchCandidateActionability,
   buildHolderResearchDecisionFeaturesV2,
+  buildHolderResearchDecisionSnapshot,
   isUnchangedHolderResearchPublication,
   holderDiscoveryPriority,
   holderChangeBrief,
@@ -190,24 +193,42 @@ export function selectHolderResearchJevShortlist(input: {
       input.policy,
     );
     const blockers = action.likelyFinalGateBlockers;
+    const freshMove =
+      candidate.discovery?.freshSupport || candidate.discovery?.freshFlow;
     const sportsLead =
       input.policy.preTriageActionabilityEnabled &&
-      !candidate.researchOnly &&
+      (!candidate.researchOnly ||
+        (candidate.researchOnly === "fresh_small_side" && freshMove)) &&
       action.hoursToClose != null &&
       action.hoursToClose > 0 &&
       candidate.bucket === "sharp_side" &&
       !!candidate.discovery &&
-      (candidate.discovery.freshSupport || candidate.discovery.unseen24h) &&
+      (freshMove || candidate.discovery.unseen24h) &&
       candidate.market.sides[candidate.side].sharpHolders > 0 &&
       blockers.includes("single_game_sports_cluster_required") &&
       blockers.every(
         (b) =>
           b === "single_game_sports_cluster_required" ||
+          b === "research_only_side_exposure" ||
           b === "single_game_sports_weak_single",
       );
+    const cryptoLead =
+      input.policy.preTriageActionabilityEnabled &&
+      freshMove &&
+      candidate.bucket === "sharp_side" &&
+      action.hoursToClose != null &&
+      action.hoursToClose > 0 &&
+      blockers.includes("unsupported_crypto_single") &&
+      blockers.every(
+        (b) =>
+          b === "unsupported_crypto_single" ||
+          b === "research_only_side_exposure",
+      );
+    if (cryptoLead) candidate = { ...candidate, researchOnly: "crypto_lead" };
     if (sportsLead) candidate = { ...candidate, researchOnly: "sports_lead" };
     if (
       !sportsLead &&
+      !cryptoLead &&
       (!blockers.length ||
         blockers.some(
           (b) =>
@@ -242,6 +263,7 @@ export function selectHolderResearchJevShortlist(input: {
 }
 
 export type HolderJevMiss = {
+  noFact?: { at: number; digest: string };
   key: string;
   priorCheckedAt: string | null;
   ask: number;
@@ -249,10 +271,156 @@ export type HolderJevMiss = {
   sharpHolders: number;
 };
 
+type JevReview = {
+  policy: HolderResearchPolicy;
+  now: Date;
+  reviewed: ReadonlyMap<string, HolderBackground>;
+};
+
+function jevFactBrief(background?: HolderBackground) {
+  return background?.items
+    .filter(
+      (item) =>
+        item.role === "external_source_summary" &&
+        item.materialUpdate !== false &&
+        item.sourceUrl &&
+        item.publishedAt,
+    )
+    .slice(0, 2)
+    .map((item) => ({
+      at: item.publishedAt,
+      source: item.sourceUrl,
+      title: item.title.slice(0, 160),
+      summary: item.summary.slice(0, 300),
+    }));
+}
+
+// Only an explicit no_new_fact may defer a paid ballot. Missing coverage
+// reopens it. Fingerprint quantities, not their dollar marks or fetch times.
+function reviewedJevState(c: HolderResearchCandidate, review: JevReview) {
+  const news = review.reviewed.get(c.key);
+  if (
+    !news ||
+    !c.side ||
+    c.publicationHistory?.status !== "ok" ||
+    c.comparisonPositionsUnavailable ||
+    !c.market.livePriceCheck?.fresh
+  )
+    return null;
+  const snapshot = buildHolderResearchDecisionSnapshot(c, review.policy);
+  // Match the ballot: both legs of every qualified participant, not
+  // unrelated churn among non-qualified top holders on the same book.
+  const all = snapshot.publicComparisonPositions ?? [];
+  const tracked = new Set(
+    all.filter((row) => row.strong).map((row) => row.walletId),
+  );
+  const positions = all.filter((row) => tracked.has(row.walletId));
+  if (
+    !positions.length ||
+    positions.some(
+      (p) =>
+        p.positionShares == null ||
+        !p.observedAt ||
+        !(
+          Date.parse(p.observedAt) <= +review.now &&
+          +review.now - Date.parse(p.observedAt) <=
+            review.policy.candidateLookbackHours * 3600000
+        ),
+    )
+  )
+    return null;
+  for (const leg of ["YES", "NO"] as const) {
+    if (
+      positions.filter(
+        (p) => p.strong && p.side === leg && (p.positionShares ?? 0) > 0,
+      ).length !== c.market.sides[leg].sharpHolders
+    )
+      return null;
+  }
+  const holdings = positions
+    .map((p) => [p.walletId, p.side, p.positionShares, p.strong])
+    .sort();
+  const movers = c.market.holders
+    .filter((h) => tracked.has(h.walletId) && h.discoveryActivity?.at)
+    .map((h) => [
+      h.walletId,
+      h.side,
+      h.discoveryActivity?.at,
+      h.discoveryActivity?.deltaShares,
+    ])
+    .sort();
+  const facts =
+    news.reviewedSourcesDigest ??
+    news.items
+      .filter(
+        (item) =>
+          item.role === "external_source_summary" &&
+          item.materialUpdate !== false,
+      )
+      .map((item) => [
+        item.sourceUrl,
+        item.publishedAt,
+        item.title,
+        item.summary,
+      ])
+      .sort();
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        c.thesisKey,
+        c.researchOnly,
+        snapshot.contractKey,
+        snapshot.publicBaselineNoteId,
+        holdings,
+        movers,
+        facts,
+      ]),
+    )
+    .digest("hex");
+}
+
+export function deferUnchangedJevMiss(
+  c: HolderResearchCandidate,
+  miss: HolderJevMiss,
+  review: JevReview,
+) {
+  const stamp = miss.noFact;
+  const ask = c.side && c.market.livePriceCheck?.sideBuyPrices[c.side];
+  if (
+    !stamp ||
+    c.key !== miss.key ||
+    !c.side ||
+    ask == null ||
+    !Number.isFinite(ask) ||
+    !Number.isFinite(miss.ask) ||
+    miss.priorCheckedAt !== (c.priorCheck?.checkedAt ?? null) ||
+    !(
+      stamp.at <= +review.now &&
+      +review.now - stamp.at < review.policy.contextCooldownHours * 3600000
+    ) ||
+    Math.abs(ask - miss.ask) >= review.policy.minMeaningfulOddsDelta - 1e-9
+  )
+    return false;
+  return stamp.digest === reviewedJevState(c, review);
+}
+
 export function rejectedHolderJevSides(
   candidates: HolderResearchCandidate[],
   votes: HolderResearchJevVote[],
+  review?: JevReview,
 ) {
+  const noFact = new Set(
+    votes.flatMap((v) =>
+      v.candidates
+        .filter(
+          (c) =>
+            c.verdict === "not_selected" &&
+            c.reasonSource === "jev" &&
+            c.reason === "no_new_fact",
+        )
+        .map((c) => c.key),
+    ),
+  );
   const keys = new Set(
     votes.flatMap((v) =>
       v.candidates
@@ -261,18 +429,19 @@ export function rejectedHolderJevSides(
     ),
   );
   return candidates.flatMap((c): HolderJevMiss[] => {
-    if (
-      !keys.has(c.key) ||
-      !c.side ||
-      c.researchOnly ||
-      !c.market.livePriceCheck?.fresh
-    )
+    if (!keys.has(c.key) || !c.side || !c.market.livePriceCheck?.fresh)
       return [];
     const ask = c.market.livePriceCheck.sideBuyPrices[c.side];
     if (ask == null) return [];
     const { sharpUsd, sharpHolders } = c.market.sides[c.side];
+    const digest =
+      review && noFact.has(c.key) ? reviewedJevState(c, review) : null;
+    if (c.researchOnly && !digest) return [];
     return [
       {
+        ...(review && digest
+          ? { noFact: { at: review.now.getTime(), digest } }
+          : {}),
         key: c.key,
         priorCheckedAt: c.priorCheck?.checkedAt ?? null,
         ask,
@@ -349,13 +518,15 @@ function preferUnreviewedSides(
   return ordered;
 }
 
+export function spareHolderLead(c: HolderResearchCandidate) {
+  return c.researchOnly === "sports_lead" || c.researchOnly === "crypto_lead";
+}
+
 // A known non-publishable sports lead can use spare research capacity,
 // but cannot displace an ordinary question or a sports specialist.
 function sportsLast(candidates: HolderResearchCandidate[]) {
   return [...candidates].sort(
-    (a, b) =>
-      Number(a.researchOnly === "sports_lead") -
-      Number(b.researchOnly === "sports_lead"),
+    (a, b) => Number(spareHolderLead(a)) - Number(spareHolderLead(b)),
   );
 }
 
@@ -622,6 +793,7 @@ export function canRecheckHolderLead(
 }
 
 export async function chooseHolderResearchJevCandidates(input: {
+  backgroundByKey?: ReadonlyMap<string, HolderBackground>;
   candidates: readonly HolderResearchCandidate[];
   maxSelections?: number;
   maxCalls?: number;
@@ -686,6 +858,9 @@ export async function chooseHolderResearchJevCandidates(input: {
                       features.selectedSide?.sharpHolderCount ?? 0,
                     sharpSideUsd: features.selectedSide?.sharpUsd ?? 0,
                     investigationOnly: candidate.researchOnly ?? null,
+                    unverifiedLeads: jevFactBrief(
+                      input.backgroundByKey?.get(candidate.key),
+                    ),
                     observedPositionVsMeanStake: relativeHolderLead(
                       candidate,
                       input.policy,
@@ -793,7 +968,7 @@ export async function chooseHolderResearchJevCandidates(input: {
     }
   };
   await run(
-    input.candidates.filter((c) => c.researchOnly !== "sports_lead"),
+    input.candidates.filter((c) => !spareHolderLead(c)),
     "primary",
   );
   // At most one smaller ballot, only with a real proposal and remaining
@@ -815,10 +990,7 @@ export async function chooseHolderResearchJevCandidates(input: {
     });
     if (retry.length) await run(retry.slice(0, 1), "recheck");
   }
-  await run(
-    input.candidates.filter((c) => c.researchOnly === "sports_lead"),
-    "sports",
-  );
+  await run(input.candidates.filter(spareHolderLead), "sports");
   const selectedKeys = votes
     .flatMap((vote) => (vote.selectedKey ? [vote.selectedKey] : []))
     .slice(0, maxSelections);

@@ -49,8 +49,33 @@ guard, and use the standard secret bootstrap for the worker process. Set
 (catalog worker + API chart reader). The continuous price worker uses `REDIS_URL`.
 Never pass credentials in CLI arguments. Run a single cycle using
 `pnpm -F api run indexer:world --once`, or omit `--once` for the worker loop.
-No system service or job was installed. An admin setting alone does not start
-a worker. Use an isolated database for development.
+Use an isolated database for development.
+
+### Production (disabled by default)
+
+- Normal and prebuilt Compose, restart and recreate include `indexer-world`
+  (Node, same backend image, standard secret bootstrap). No cron job. The
+  idle service polls the lifecycle policy with shared DB configuration;
+  `unreleased / off` requires no World secret and makes no World requests.
+- Before enabling, provision the **separate** AWS Secrets Manager JSON
+  bundle `/hunch/prod/indexer-world` containing only `WORLD_API_KEY`.
+  Verify the workload role can read it before configuring the reference.
+  Do not set a global required key or put it in shared, client or build env.
+  Do not use DFlow credentials. Configure the non-secret Compose setting
+  `HUNCH_SECRET_BUNDLES_WORLD_SUFFIX=,aws-sm:/hunch/prod/indexer-world`
+  (leading comma required), then recreate **api** (charts) and **indexer-world**
+  (catalog and socket). A configured but inaccessible bundle can break
+  startup; to recover remove the suffix and recreate both. A secret rotation
+  also needs both processes restarted.
+- Keep World hidden, select `unreleased / full`, check last successful
+  cycle, market rows and fresh two-sided or one-sided data as available.
+  A `world_key_missing` error means the key was not loaded. Check the web
+  build allows `world` if NEXT_PUBLIC_HUNCH_PRODUCTION_VENUES is explicitly
+  set, and that NEXT_PUBLIC_HUNCH_DISABLED_VENUES does not exclude it.
+  Then select `read-only / full`; verify the feed, Discovery, a market link,
+  chart, and absence of trade actions. To hide while ingesting, use
+  `unreleased / full`; return to `unreleased / off` before rolling back
+  code. Neither setting deletes existing data.
 
 - **off:** no provider traffic. Missing/invalid policy does not enable World.
 - **full:** on first run and roughly hourly, walk active (including inactive),
@@ -81,7 +106,7 @@ a worker. Use an isolated database for development.
   delta or repair. A missing parent gets a marked placeholder; missing provider
   metadata cannot be guaranteed to self-repair for archived events.
 
-## Prices, charts and Discovery (local stage 3)
+## Prices, charts and Discovery
 
 1. Warm metadata with indexer mode `full` and lifecycle `unreleased`. Only the
    continuous worker (not `--once`) opens the [prices socket](https://docs.world.xyz/api/websockets/prices.md).
@@ -104,7 +129,9 @@ a worker. Use an isolated database for development.
    Smart Money, Moonshots and Copy do not imply any World trading coverage.
 3. Use existing `/markets/:id/candlesticks` and `/events/:id/candlesticks`
    with `format=extended&sides=BOTH`. Unix seconds, probability OHLC, minute
-   intervals 1/5/15/60/1440, one upstream call per event. NO history derived
+   intervals 1/5/15/60/1440, one upstream call per event. On an explicit
+   event-size rejection (>25 markets), only the ranked page (max 10) is
+   read per market, coalescing requests with detail reads. NO history derived
    from YES is marked derived, unlike real independent live bids and asks.
    Failures use the shared Timescale fallback or an explicitly empty series.
    Missing key or disabled mode never falls through to another venue.

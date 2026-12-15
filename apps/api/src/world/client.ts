@@ -25,6 +25,8 @@ const marketsPage = z.object({
 });
 const origin = "https://api.world.xyz/api/v1/";
 
+export class WorldEventTooLarge extends Error {}
+
 export function worldRequest(apiKey: string, request: typeof fetch = fetch) {
   if (!apiKey.trim()) throw new Error("Missing WORLD_API_KEY");
   return async function read<T>(
@@ -43,7 +45,27 @@ export function worldRequest(apiKey: string, request: typeof fetch = fetch) {
       body,
     });
     if (!response.ok) {
-      await response.body?.cancel();
+      // Only this explicit provider limit permits a per-market chart fallback.
+      if (
+        response.status === 400 &&
+        path.startsWith("event/") &&
+        path.includes("/candlesticks?")
+      ) {
+        const body: unknown = await response.json().catch(() => null);
+        if (
+          typeof body === "object" &&
+          body !== null &&
+          "msg" in body &&
+          typeof body.msg === "string" &&
+          /^event has \d+ markets \(cap is \d+\); fetch per-market instead$/i.test(
+            body.msg,
+          )
+        ) {
+          throw new WorldEventTooLarge();
+        }
+      } else {
+        await response.body?.cancel();
+      }
       throw new Error("World metadata HTTP " + response.status);
     }
     const result = schema.safeParse(await response.json());

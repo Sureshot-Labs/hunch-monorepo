@@ -59,6 +59,7 @@ application_services=(
   indexer-polymarket
   indexer-limitless
   indexer-dflow
+  indexer-world
   ai-worker
   market-matcher
   finance-worker

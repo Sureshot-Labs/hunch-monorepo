@@ -14,10 +14,12 @@ import {
   resolveCandlestickHistorySource,
   type CandlestickSeriesEntry,
 } from "../services/candlestick-history.js";
-import { worldRequest } from "./client.js";
+import { WorldEventTooLarge, worldRequest } from "./client.js";
 
 const probability = z.number().min(0).max(1);
 const seriesSchema = z.object({
+  ticker: z.string().optional(),
+  marketTicker: z.string().optional(),
   candlesticks: z
     .array(
       z
@@ -74,6 +76,7 @@ type Input = {
 async function readCandles(
   { ticker, kind, startTs, endTs }: Input,
   base: number,
+  read: ReturnType<typeof worldRequest>,
 ) {
   if (!ticker || ticker === "." || ticker === "..")
     throw new Error("Invalid ticker");
@@ -89,13 +92,26 @@ async function readCandles(
     });
   const pending = requests.get(path);
   if (pending) return pending;
+  if (requests.size >= 12)
+    throw new WorldChartBusy("World upstream capacity exceeded");
   const task = (async (): Promise<History> => {
-    const read = worldRequest(process.env.WORLD_API_KEY ?? "");
-    if (kind === "market")
-      return new Map([[ticker, (await read(path, seriesSchema)).candlesticks]]);
+    if (kind === "market") {
+      const result = await read(path, seriesSchema);
+      if (
+        (result.ticker != null && result.ticker !== ticker) ||
+        (result.marketTicker != null && result.marketTicker !== ticker)
+      ) {
+        throw new Error("Unexpected World market");
+      }
+      return new Map([[ticker, result.candlesticks]]);
+    }
     const event = await read(path, eventSchema);
     if (event.eventTicker !== ticker) throw new Error("Unexpected event");
-    return new Map(event.markets.map((m) => [m.ticker, m.candlesticks]));
+    return new Map(
+      event.markets
+        .filter((m) => !m.marketTicker || m.marketTicker === m.ticker)
+        .map((m) => [m.ticker, m.candlesticks]),
+    );
   })();
   requests.set(path, task);
   try {
@@ -109,7 +125,46 @@ async function loadVisibleHistory(db: DbQuery, input: Input, base: number) {
   const { venueLifecycleAllows } =
     await import("../services/venue-lifecycle.js");
   if (!(await venueLifecycleAllows(db, "world", "discovery"))) return null;
-  return readCandles(input, base);
+  return readWorldHistory(
+    input,
+    base,
+    worldRequest(process.env.WORLD_API_KEY ?? ""),
+  );
+}
+
+// Large events (e.g. 32 teams) are refused by the event endpoint. Fetch only
+// the already ranked page, sharing in-flight requests with market detail.
+export async function readWorldHistory(
+  input: Input,
+  base: number,
+  read: ReturnType<typeof worldRequest>,
+): Promise<History> {
+  try {
+    return await readCandles(input, base, read);
+  } catch (error) {
+    if (input.kind !== "event" || !(error instanceof WorldEventTooLarge))
+      throw error;
+  }
+  const tickers = new Set(
+    input.rows
+      .slice(0, 10)
+      .map(({ row }) => row.venue_market_id)
+      .filter((t): t is string => !!t),
+  );
+  const results = await Promise.allSettled(
+    Array.from(tickers, (ticker) =>
+      readCandles({ ...input, kind: "market", ticker }, base, read),
+    ),
+  );
+  const history: History = new Map();
+  for (const result of results) {
+    if (result.status === "fulfilled") {
+      for (const [ticker, candles] of result.value)
+        history.set(ticker, candles);
+    }
+  }
+  if (!history.size) throw new Error("No World market histories available");
+  return history;
 }
 
 const pendingCharts = new Map<string, ReturnType<typeof buildWorldCharts>>();
@@ -174,6 +229,7 @@ async function buildWorldCharts(
   const includeYes = side !== "NO",
     includeNo = side !== "YES";
   const markets = [];
+  let upstreamFailed = !source;
   // A single event must not occupy the entire API pool on an upstream outage.
   for (const { row, probability } of input.rows) {
     const ticker = row.venue_market_id ?? "";
@@ -197,7 +253,9 @@ async function buildWorldCharts(
         })
       : {};
     const series: Partial<Record<"YES" | "NO", CandlestickSeriesEntry>> = {};
-    const common = { ...range, upstreamOk: source !== null };
+    const upstreamOk = source?.has(ticker) ?? false;
+    if (!upstreamOk) upstreamFailed = true;
+    const common = { ...range, upstreamOk };
     if (includeYes)
       series.YES = selectCandlestickSeries({
         ...common,
@@ -230,7 +288,7 @@ async function buildWorldCharts(
     venue: "world",
     ticker: input.ticker,
     interval,
-    ...(!source ? { fallbackReason: "upstream_error" } : {}),
+    ...(upstreamFailed ? { fallbackReason: "upstream_error" } : {}),
   };
   const data = formatCandles(
     (markets[0]?.series.YES ?? markets[0]?.series.NO)?.candles ?? [],

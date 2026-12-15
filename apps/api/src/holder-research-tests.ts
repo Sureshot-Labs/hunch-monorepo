@@ -150,6 +150,7 @@ import {
   planHolderResearchBallot,
   seatHolderResearchBallot,
   rejectedHolderJevSides,
+  deferUnchangedJevMiss,
 } from "./services/holder-research-jev.js";
 import {
   releaseHolderResearchRunLock,
@@ -1126,6 +1127,99 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         ],
       );
       assert.equal(prior.length, 1);
+      const now = new Date();
+      const term = {
+        ...a,
+        publicationHistory: { status: "ok" as const, items: [] },
+        market: {
+          ...a.market,
+          holders: [
+            {
+              ...a.market.holders[0],
+              positionShares: 45000,
+              positionSnapshotAt: now.toISOString(),
+            },
+          ],
+          sides: {
+            ...a.market.sides,
+            YES: { ...a.market.sides.YES, sharpHolders: 0 },
+            NO: { ...a.market.sides.NO, sharpHolders: 1 },
+          },
+        },
+      };
+      const review = {
+        now,
+        policy: { ...p, contextCooldownHours: 6 },
+        reviewed: new Map([
+          [
+            a.key,
+            {
+              role: "optional_context_not_holder_evidence" as const,
+              items: [],
+            },
+          ],
+        ]),
+      };
+      const miss = rejectedHolderJevSides(
+        [term],
+        [
+          {
+            reason: "none",
+            chargedCostUsd: 0,
+            providerCostUsd: 0,
+            selectedKey: null,
+            keys: [a.key],
+            candidates: [
+              {
+                key: a.key,
+                verdict: "not_selected",
+                reason: "no_new_fact",
+                reasonSource: "jev",
+              },
+            ],
+          },
+        ],
+        review,
+      )[0];
+      assert.ok(miss.noFact);
+      const next = { ...review, now: new Date(+now + 3600000) };
+      assert.ok(deferUnchangedJevMiss(term, miss, next));
+      assert.ok(!deferUnchangedJevMiss(term, prior[0], next));
+      assert.ok(
+        !deferUnchangedJevMiss(term, miss, { ...next, reviewed: new Map() }),
+      );
+      assert.ok(
+        !deferUnchangedJevMiss(term, miss, {
+          ...next,
+          now: new Date(+now + 6 * 3600000),
+        }),
+      );
+      assert.ok(!deferUnchangedJevMiss(term, { ...miss, ask: 0.65 }, next));
+      assert.ok(
+        !deferUnchangedJevMiss(term, miss, {
+          ...next,
+          reviewed: new Map([
+            [
+              a.key,
+              {
+                role: "optional_context_not_holder_evidence",
+                items: [
+                  {
+                    role: "external_source_summary",
+                    title: "New filing",
+                    summary: "New evidence",
+                    sourceUrl: "https://example.org",
+                    relation: "exact",
+                    publishedAt: next.now.toISOString(),
+                  },
+                ],
+              },
+            ],
+          ]),
+        }),
+      );
+      term.market.holders[0].positionShares++;
+      assert.ok(!deferUnchangedJevMiss(term, miss, next));
       assert.equal(mayRotateHolderJevSide("meaningful_delta", false), false);
       assert.equal(mayRotateHolderJevSide("cooldown_expired", true), false);
       assert.equal(mayRotateHolderJevSide("cooldown_expired", false), true);
@@ -1215,6 +1309,48 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         c,
         b,
       ]);
+      assert.deepEqual(orderHolderBackgroundChecks([], [a, b, c], cache), [
+        c,
+        b,
+        a,
+      ]);
+      const spare = {
+        ...a,
+        researchOnly: "crypto_lead" as const,
+        discovery: {
+          freshSupport: true,
+          unseen24h: true,
+          increased: 1,
+          reduced: 0,
+          estimatedIncreaseUsd: 12000,
+          latestIncreaseAt: new Date().toISOString(),
+        },
+      };
+      const narrow = { ...p, livePriceCheckMaxCandidatesPerRun: 1 };
+      assert.deepEqual(
+        prioritizeHolderBooks(
+          [],
+          [],
+          [spare, b],
+          narrow,
+          new Date(),
+          new Set(),
+          true,
+        ),
+        [b],
+      );
+      assert.deepEqual(
+        prioritizeHolderBooks(
+          [],
+          [],
+          [spare],
+          narrow,
+          new Date(),
+          new Set(),
+          true,
+        ),
+        [spare],
+      );
     },
   },
   {
@@ -2391,6 +2527,32 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       const lead = fixtureValue(raw[0]);
       assert.equal(lead.researchOnly, "sports_lead");
+      const nominated = {
+        ...lead,
+        jevPreTriage: { model: "jev", selectedAt: new Date().toISOString() },
+      };
+      assert.equal(
+        buildHolderResearchDecisionFeaturesV2(nominated, p).gates
+          .jevHorizonReviewSelected,
+        false,
+      );
+      assert.match(
+        JSON.stringify(
+          buildHolderResearchTriageCandidatePromptJson(nominated, p),
+        ),
+        /"jevHorizonReviewSelected":false/,
+      );
+      assert.equal(
+        buildHolderResearchCandidatePromptJson(nominated, p).horizonReview,
+        null,
+      );
+      assert.doesNotMatch(
+        String(
+          buildHolderResearchExternalSearchInputV2(nominated, p, "news_timing")
+            .instruction,
+        ),
+        /distant-horizon/,
+      );
       assert.equal(
         applyHolderResearchPublishQualityGate({
           candidate: lead,
@@ -7824,6 +7986,31 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         ),
         true,
       );
+      const shortlist = () =>
+        selectHolderResearchJevShortlist({
+          candidates: [candidate],
+          baseline: [],
+          policy: p,
+        });
+      assert.equal(shortlist().length, 0);
+      candidate.discovery = {
+        freshSupport: true,
+        unseen24h: false,
+        increased: 1,
+        reduced: 0,
+        latestIncreaseAt: new Date().toISOString(),
+        estimatedIncreaseUsd: 7000,
+      };
+      const lead = fixtureValue(shortlist()[0]);
+      assert.equal(lead.researchOnly, "crypto_lead");
+      assert.equal(
+        applyHolderResearchPublishQualityGate({
+          candidate: lead,
+          policy: p,
+          output: publishOutput(lead),
+        }).status,
+        "CONTEXT",
+      );
     },
   },
   {
@@ -9379,6 +9566,30 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         notes: [],
       });
       assert.equal(duplicateHeavy.length, 2);
+      const sourceKey = (
+        items: typeof duplicateHeavy,
+        scores: Record<string, number>,
+      ) => reviewedHolderBackground(items, scores, true)?.reviewedSourcesDigest;
+      const initial = sourceKey(duplicateHeavy, { d0: 0.99, d1: 0.01 });
+      assert.ok(initial);
+      assert.equal(
+        sourceKey([...duplicateHeavy].reverse(), { d0: 0.99, d1: 0.99 }),
+        initial,
+      );
+      assert.notEqual(
+        sourceKey(
+          duplicateHeavy.map((row) => ({
+            ...row,
+            summary: "Corrected result",
+          })),
+          { d0: 0.99, d1: 0.01 },
+        ),
+        initial,
+      );
+      assert.notEqual(
+        sourceKey(duplicateHeavy.slice(0, 1), { d0: 0.99 }),
+        initial,
+      );
       assert.equal(reviewedHolderBackground(ranked, null, true), null);
       assert.equal(reviewedHolderBackground([], null, false), null);
       assert.deepEqual(reviewedHolderBackground([], null, true)?.items, []);

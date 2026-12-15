@@ -70,7 +70,10 @@ async function run() {
           JSON.stringify({
             venue: "world",
             mode,
-            error: "catalog_sync_failed",
+            error:
+              message === "Missing WORLD_API_KEY"
+                ? "world_key_missing"
+                : "catalog_sync_failed",
             http: status,
             stage: message.startsWith("Invalid World page:")
               ? "decode"

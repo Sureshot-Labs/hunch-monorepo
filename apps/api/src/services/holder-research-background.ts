@@ -2,7 +2,7 @@ import {
   DEFAULT_JEV_MODEL,
   jevRequestModel,
 } from "../lib/jev-model-identity.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   acquireEmbeddingGenerationPin,
   embeddingCachePrefix,
@@ -40,6 +40,8 @@ export type HolderBackgroundItem = {
 };
 
 export type HolderBackground = {
+  /** Private cache input only. Never included in the LLM or public brief. */
+  reviewedSourcesDigest?: string;
   role: "optional_context_not_holder_evidence";
   items: HolderBackgroundItem[];
 };
@@ -223,7 +225,27 @@ export function reviewedHolderBackground(
       ))
   )
     return null;
-  return selectHolderBackgroundFromVote(items, probabilities, items.length);
+  // The same old article can oscillate around the relevance threshold.
+  // Compare the bounded source set before voting, never the vote or rank.
+  const sources = items
+    .filter((item) => item.role === "external_source_summary")
+    .map((item) =>
+      JSON.stringify([
+        item.sourceUrl,
+        item.publishedAt,
+        item.title,
+        item.summary,
+        item.confirmation,
+        item.sourceTier,
+      ]),
+    )
+    .sort();
+  return {
+    ...selectHolderBackgroundFromVote(items, probabilities, items.length),
+    reviewedSourcesDigest: createHash("sha256")
+      .update(JSON.stringify(sources))
+      .digest("hex"),
+  };
 }
 
 export function parseHolderBackgroundJevProbabilities(

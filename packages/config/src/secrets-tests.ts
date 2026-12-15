@@ -5,6 +5,7 @@ import path from "node:path";
 
 import {
   buildSecretBundles,
+  defaultBundleRefs,
   getAwsSecretJson,
   loadRuntimeSecrets,
   parseSecretBundleRefs,
@@ -402,6 +403,7 @@ test("bundle builder writes only allowlisted secret keys", () => {
       "JWT_SECRET=secret",
       "#JWT_SECRET=commented-secret",
       "LIMITLESS_WS_SESSION=limitless-ws-secret",
+      "WORLD_API_KEY=world-fixture",
       "# POLYMARKET_BUILDER_API_SECRET=commented-builder-secret",
       "POLYMARKET_BUILDER_CODE=public-code",
       "POLYMARKET_RELAYER_PRIVATE_KEY=0xsecret",
@@ -432,6 +434,12 @@ test("bundle builder writes only allowlisted secret keys", () => {
   );
   assert.equal(result.bundles.api.includes("HUNCH_TELEGRAM_BOT_TOKEN"), true);
   assert.equal(result.bundles.ops.includes("AGG_APP_ID"), true);
+  assert.deepEqual(
+    Object.keys(result.bundles).filter((name) =>
+      result.bundles[name].includes("WORLD_API_KEY"),
+    ),
+    ["indexer-world"],
+  );
   assert.equal(result.bundles["indexer-dflow"].includes("DFLOW_API_KEY"), true);
   assert.deepEqual(result.bundles["indexer-limitless"], [
     "LIMITLESS_WS_SESSION",
@@ -456,6 +464,9 @@ test("bundle builder writes only allowlisted secret keys", () => {
   );
   assert.equal(sanitized.includes("HUNCH_SIGNAL_BOT_TOKEN="), false);
   assert.equal(sanitized.includes("HUNCH_TELEGRAM_BOT_TOKEN="), false);
+  assert.equal(sanitized.includes("WORLD_API_KEY="), false);
+  assert.equal(sanitized.includes("/indexer-world"), false);
+  assert.equal(defaultBundleRefs().includes("/indexer-world"), false);
   assert.equal(sanitized.includes("JWT_SECRET="), false);
   assert.equal(sanitized.includes("#JWT_SECRET="), false);
   assert.equal(sanitized.includes("AGG_APP_ID="), false);

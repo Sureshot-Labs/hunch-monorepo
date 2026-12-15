@@ -8,7 +8,8 @@ import {
 import { CASH, worldId } from "./catalog.js";
 import { fixtureMarket } from "./fixtures.js";
 import { WorldBooks } from "./prices.js";
-import { worldCharts } from "./charts.js";
+import { worldCharts, readWorldHistory } from "./charts.js";
+import { worldRequest } from "./client.js";
 import { trendingWindow, catalogHighlights } from "./discovery.js";
 import { discoveryQuerySchema } from "../schemas/discovery.js";
 
@@ -188,4 +189,78 @@ test("closed interval, inclusive endpoint, duplicate timestamps, NO extrema, req
   assert.equal(a.series.YES?.candles[1].h, 0.9);
   assert.equal(a.series.NO?.derived, true);
   assert.equal(a.interval.baseMinutes, 15);
+});
+
+test("World event cap only: fetch ranked market histories once, keep successful siblings", async () => {
+  const calls: string[] = [];
+  const input = {
+    ...chart,
+    kind: "event" as const,
+    ticker: "E",
+    rows: ["A", "B", "A", "C"].map((ticker) => ({
+      row: {
+        market_id: "world:" + ticker,
+        venue_market_id: ticker,
+        token_yes: null,
+        token_no: null,
+      },
+    })),
+  };
+  const request = worldRequest("fixture", async (url) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    if (path.includes("/event/"))
+      return Response.json(
+        { msg: "event has 32 markets (cap is 25); fetch per-market instead" },
+        { status: 400 },
+      );
+    if (path.includes("/B/")) return new Response(null, { status: 429 });
+    return Response.json({
+      ...(path.includes("/C/") ? { ticker: "A" } : {}),
+      candlesticks: [{ ts: 1900, open: 0.35, close: 0.4, high: 0.4, low: 0.3 }],
+    });
+  });
+  const result = await readWorldHistory(input, 15, request);
+  assert.deepEqual(calls, [
+    "/api/v1/event/E/candlesticks",
+    "/api/v1/market/A/candlesticks",
+    "/api/v1/market/B/candlesticks",
+    "/api/v1/market/C/candlesticks",
+  ]);
+  assert.deepEqual([...result.keys()], ["A"]);
+  assert.equal(result.get("A")?.[0]?.c, 0.4);
+  const response = await worldCharts(
+    {
+      query: () => {
+        throw new Error("unexpected DB request");
+      },
+    },
+    { ...input, requestedMinutes: 15 },
+    async () => result,
+  );
+  assert.ok("markets" in response);
+  assert.equal(response.fallbackReason, "upstream_error");
+  assert.equal(response.markets[0]?.series.YES?.source, "venue");
+  for (const index of [1, 3]) {
+    assert.equal(
+      response.markets[index]?.series.YES?.fallbackReason,
+      "upstream_error",
+    );
+    assert.equal(response.markets[index]?.series.YES?.candles.length, 0);
+  }
+  for (const status of [400, 401, 429, 503]) {
+    let count = 0;
+    await assert.rejects(
+      readWorldHistory(
+        input,
+        15,
+        worldRequest("fixture", async () => {
+          count++;
+          return Response.json({ msg: "Other failure" }, { status });
+        }),
+      ),
+      /World metadata HTTP/,
+    );
+    assert.equal(count, 1);
+  }
 });

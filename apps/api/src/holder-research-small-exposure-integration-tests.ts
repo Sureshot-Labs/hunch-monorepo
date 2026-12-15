@@ -145,6 +145,46 @@ try {
       0,
     );
   }
+  // The same exact quantity is still present one hour later. A missed scan
+  // may recover it, but never invent the original position or offset.
+  const delayed = async () =>
+    (await loadHolderResearchCandidateMarkets(db, flowPolicy)).find(
+      (m) => m.marketId === "stale",
+    );
+  await db.query(
+    `insert into wallet_position_snapshots select id,'polymarket','stale','YES',9150,now()-interval '1 hour',20000 from wallets where label='fixture'`,
+  );
+  assert.equal(
+    (await delayed())?.holders[0]?.discoveryActivity?.flowLead,
+    true,
+  );
+  // An old delta must clear both proportional and relative size checks
+  // on the source snapshot, not only after a price change.
+  for (const original of [13000, 7000]) {
+    await db.query(
+      "update wallet_position_snapshots set size_usd=$1 where market_id='stale' and snapshot_at<now()",
+      [original],
+    );
+    assert.equal(await delayed(), undefined);
+  }
+  await db.query(
+    "update wallet_position_snapshots set size_usd=9150 where market_id='stale' and snapshot_at<now()",
+  );
+  await db.query(
+    `insert into wallet_position_snapshots select id,'polymarket','stale','NO',3000,now()-interval '1 hour',20000 from wallets where label='fixture'`,
+  );
+  assert.equal(await delayed(), undefined);
+  await db.query(
+    `update wallet_position_snapshots set shares=case outcome_side when 'YES' then 20001 else 0 end where market_id='stale' and snapshot_at<now()`,
+  );
+  assert.equal(await delayed(), undefined);
+  await db.query(
+    `update wallet_position_snapshots set shares=20000 where market_id='stale' and outcome_side='YES'`,
+  );
+  await db.query(
+    `insert into wallet_activity_events select 3,'polymarket',id,'stale','YES',50,110,'SELL','delta',now(),now() from wallets where label='fixture'`,
+  );
+  assert.equal(await delayed(), undefined);
   // Production stores SELL quantities as absolute magnitudes. Both legs are
   // observed at the same instant; the opposite is below the holder USD floor.
   await db.query(`
