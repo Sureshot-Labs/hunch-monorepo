@@ -9,6 +9,7 @@ import { CASH, worldId } from "./catalog.js";
 import { fixtureMarket } from "./fixtures.js";
 import { WorldBooks } from "./prices.js";
 import { worldCharts } from "./charts.js";
+import { trendingWindow, catalogHighlights } from "./discovery.js";
 import { discoveryQuerySchema } from "../schemas/discovery.js";
 
 const market = fixtureMarket(5),
@@ -30,6 +31,30 @@ const frame = {
   no_bid: "0.57000000",
   no_ask: null,
 };
+
+test("mixed trending pages preserve both orders and fill sparse tails without duplicates", () => {
+  for (const n of [0, 1, 2, 5, 27, 105]) {
+    const regular = Array.from({ length: n }, (_, i) => "trade:" + i);
+    for (const count of [0, 1, 3, catalogHighlights]) {
+      const picks = Array.from({ length: count }, (_, i) => "world:" + i);
+      const expected = regular.slice();
+      picks.forEach((v, i) => expected.splice(2 + i * 5, 0, v));
+      for (const size of [1, 3, 5, 7, 10, 50]) {
+        const actual: string[] = [];
+        for (let cursor = 0; cursor < expected.length + size; cursor += size) {
+          const page = trendingWindow(cursor, size, catalogHighlights);
+          const result = page.merge(
+            regular.slice(page.offset, page.offset + page.limit),
+            picks,
+          );
+          assert.deepEqual(result, expected.slice(cursor, cursor + size));
+          actual.push(...result);
+        }
+        assert.deepEqual(actual, expected);
+      }
+    }
+  }
+});
 
 test("only explicit full read-only permits catalog discovery; no execution or signals", () => {
   for (const indexerMode of ["off", "maintenance", "full"]) {

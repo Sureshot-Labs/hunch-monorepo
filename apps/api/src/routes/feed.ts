@@ -54,6 +54,7 @@ import {
   type FeedMarketRow,
 } from "../repos/unified-read.js";
 import { filterVenuesForLifecycleCapability } from "../services/venue-lifecycle.js";
+import { catalogHighlights, trendingWindow } from "../world/discovery.js";
 import { selectDiscoveryIds } from "../services/discovery-selection.js";
 import {
   fetchUserMarketInteractions,
@@ -493,9 +494,16 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
         pool,
         q.venue,
         "discovery",
+        {
+          includeCatalog:
+            !q.filter &&
+            (!q.sort || q.sort === "trending" || q.sort === "trending_v2") &&
+            (q.q?.length ?? 0) <= 256,
+        },
       );
       const { venues } = lifecycle;
       const worldCatalog = venues.length === 1 && venues[0] === "world";
+      const mixed = !worldCatalog && venues.includes("world");
       if (worldCatalog && q.q && q.q.length > 256)
         return reply
           .code(400)
@@ -543,7 +551,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
       // every pagination request rebuild the same ranking.
       const cacheEnabled = env.feedTtlSec > 0;
       const cacheTtl = cacheEnabled
-        ? worldCatalog
+        ? worldCatalog || mixed
           ? Math.min(env.feedTtlSec, 10)
           : sort === "change24h"
             ? Math.max(env.feedTtlSec, 120)
@@ -552,7 +560,9 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
 
       // Create cache key with all parameters normalized
       const venueKey = venues?.length ? venues.join(",") : "";
-      const cacheKey = `feed:v36:${lifecycle.revision}:${view}:${eventScope ?? ""}:${limit}:${offset}:${minVol}:${minLiquidity}:${search ?? ""}:${venueKey}:${categoriesKey}:${minProb ?? ""}:${maxProb ?? ""}:${maxSpread ?? ""}:${durationKey}:${endWithinHours ?? ""}:${ageWithinHours ?? ""}:${filter ?? ""}:${sort ?? ""}:${sortDir ?? ""}`;
+      const catalogMinVol =
+        q.min_total_volume == null && minVol === 1e-9 ? 0 : minVol;
+      const cacheKey = `feed:v36:${mixed ? "mixed:" + catalogMinVol + ":" : ""}${lifecycle.revision}:${view}:${eventScope ?? ""}:${limit}:${offset}:${minVol}:${minLiquidity}:${search ?? ""}:${venueKey}:${categoriesKey}:${minProb ?? ""}:${maxProb ?? ""}:${maxSpread ?? ""}:${durationKey}:${endWithinHours ?? ""}:${ageWithinHours ?? ""}:${filter ?? ""}:${sort ?? ""}:${sortDir ?? ""}`;
       const redisContext = await getRedisStatus();
       const r = redisContext.redis;
       let redisStatus = redisContext.status;
@@ -639,7 +649,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
                 ).toISOString()
               : undefined;
 
-          const inputs = {
+          const baseInputs = {
             limit,
             offset,
             minVol,
@@ -647,7 +657,9 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             q: search,
             view,
             eventScope,
-            venues,
+            venues: mixed
+              ? venues.filter((venue) => venue !== "world")
+              : venues,
             category,
             categories,
             filter,
@@ -662,6 +674,44 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             nowParam,
             sevenDaysAgo,
             sevenDaysFromNow,
+          };
+          // Probe only the bounded catalog window concurrently. Missing picks
+          // shift legacy rows back into place, without a second ranking query.
+          const page = trendingWindow(
+            offset,
+            limit,
+            mixed ? catalogHighlights : 0,
+          );
+          const highlights = mixed
+            ? fetchWorldDiscovery(
+                pool,
+                {
+                  ...baseInputs,
+                  venues: ["world"],
+                  minVol: catalogMinVol,
+                  limit: catalogHighlights,
+                  offset: 0,
+                },
+                750,
+              )
+                .then((rows) =>
+                  buildFeedData({
+                    rows,
+                    view,
+                    eventIds: [...new Set(rows.map((row) => row.event_id))],
+                  }),
+                )
+                .catch(() => {
+                  req.log.warn(
+                    "World highlights unavailable; retaining ranked feed",
+                  );
+                  return null;
+                })
+            : [];
+          const inputs = {
+            ...baseInputs,
+            limit: page.limit,
+            offset: page.offset,
           };
           const hasProbabilityFilter =
             !worldCatalog && (minProb != null || maxProb != null);
@@ -694,7 +744,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
                 maxProb,
               );
               const probabilityPage = await fetchProbabilityFeedEventPage({
-                requestedLimit: limit,
+                requestedLimit: inputs.limit,
                 candidateWindowSize: eventProbabilityPolicy.candidateWindowSize,
                 probabilityBatchSize:
                   eventProbabilityPolicy.probabilityBatchSize,
@@ -743,8 +793,8 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
               observedProbabilityMarketIds = probabilityPage.marketIds;
             } else if (hasProbabilityFilter) {
               const probabilityPage = await fetchProbabilityFeedMarketPage({
-                requestedLimit: limit,
-                requestedOffset: offset,
+                requestedLimit: inputs.limit,
+                requestedOffset: inputs.offset,
                 candidateWindowSize: PROBABILITY_MARKET_PROBE_WINDOW,
                 probabilityBatchSize: PROBABILITY_MARKET_PROBE_BATCH,
                 maxCandidates: PROBABILITY_MARKET_PROBE_MAX_CANDIDATES,
@@ -892,6 +942,8 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             }
           }
 
+          const picks = await highlights;
+          if (mixed) data = page.merge(data, picks ?? []);
           if (!data.length) {
             const payload = {
               count: 0,
@@ -915,7 +967,10 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             const uniqueTokenIds: string[] = [];
             const seen = new Set<string>();
 
-            for (const event of data) {
+            const ranked = mixed
+              ? data.filter((event) => !event.eventId.startsWith("world:"))
+              : data;
+            for (const event of ranked) {
               for (const market of event.markets) {
                 const tokenId = market.tokens?.yes;
                 if (!tokenId) continue;
@@ -934,7 +989,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
               }
 
               if (hotTokenIds.size) {
-                for (const event of data) {
+                for (const event of ranked) {
                   if (event.markets.length < 2) continue;
 
                   const hotMarkets: FeedEvent["markets"] = [];
@@ -951,7 +1006,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
                   }
                 }
 
-                const eventMeta = data.map((event, index) => {
+                const eventMeta = ranked.map((event, index) => {
                   const hotCount =
                     event.markets.reduce((acc, market) => {
                       const tokenId = market.tokens?.yes;
@@ -967,7 +1022,12 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
                   if (byHot) return byHot;
                   return a.index - b.index;
                 });
-                data = eventMeta.map((meta) => meta.event);
+                let cursor = 0;
+                data = data.map((event) =>
+                  mixed && event.eventId.startsWith("world:")
+                    ? event
+                    : eventMeta[cursor++].event,
+                );
               }
             }
           }
@@ -986,7 +1046,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
           const body = JSON.stringify(payload);
           const etag = `W/"${crypto.createHash("sha1").update(body).digest("hex")}"`;
 
-          if (cacheEnabled && r) {
+          if (cacheEnabled && r && picks !== null) {
             // Use longer cache TTL for better performance
             await r.set(cacheKey, body, { EX: cacheTtl }).catch(() => {
               redisStatus = "error";
@@ -997,9 +1057,10 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             body,
             etag,
             cacheHit: false,
-            cacheControl: cacheEnabled
-              ? `private, max-age=${cacheTtl}, stale-while-revalidate=${cacheTtl * 2}`
-              : "no-store",
+            cacheControl:
+              cacheEnabled && picks !== null
+                ? `private, max-age=${cacheTtl}, stale-while-revalidate=${cacheTtl * 2}`
+                : "no-store",
           };
         });
         applyFeedCacheHeaders({

@@ -48,7 +48,7 @@ const r = {
     return cache.get(key) ?? null;
   },
   set: async (key: string, value: string, options: { EX: number }) => {
-    assert.equal(options.EX, 60);
+    assert.equal(options.EX, key.includes(":mixed:") ? 10 : 60);
     if (redisBroken) throw Error("Redis unavailable");
     cache.set(key, value);
   },
@@ -63,12 +63,32 @@ await mockModule("./redis.ts", {
   getRedis: async () => null,
 });
 const realRead = await import("./repos/unified-read.js");
+let catalogOffline = false;
 let candidates = 0,
   hydrations = 0,
   fail = false,
   empty = false;
 await mockModule("./repos/unified-read.ts", {
   ...realRead,
+  fetchWorldDiscovery: async (_pool: unknown, inputs: { minVol: number }) => {
+    if (catalogOffline)
+      throw Object.assign(Error("Catalog timed out"), { code: "57014" });
+    return inputs.minVol > 0
+      ? []
+      : [
+          {
+            event_id: "world:sample",
+            event_title: "Sample",
+            market_uuid: "world:fixture",
+            venue_market_id: "fixture",
+            venue: "world",
+            market_status: "ACTIVE",
+            market_title: "World sample",
+            market_close_time: "2099-01-01T00:00:00Z",
+            end_date: "2099-01-01T00:00:00Z",
+          },
+        ];
+  },
   fetchFeedEventIds: async (_pool: unknown, inputs: { offset: number }) => {
     candidates++;
     await new Promise<void>((done) => setImmediate(done));
@@ -102,9 +122,14 @@ const lifecycle = await import("./services/venue-lifecycle.js");
 let revision = "fixture-1";
 await mockModule("./services/venue-lifecycle.ts", {
   ...lifecycle,
-  filterVenuesForLifecycleCapability: async () => ({
+  filterVenuesForLifecycleCapability: async (
+    _pool: unknown,
+    venues?: string[],
+  ) => ({
     revision,
-    venues: ["polymarket"],
+    venues: venues?.includes("world")
+      ? ["polymarket", "world"]
+      : ["polymarket"],
   }),
 });
 const { feedRoutes } = await import("./routes/feed.js");
@@ -187,6 +212,30 @@ try {
     "Empty pages do not become a persistent absence cache",
   );
   empty = false;
+  const mixed = url + "&venue=polymarket,limitless,world";
+  catalogOffline = true;
+  const fallback = await app.inject({ method: "GET", url: mixed });
+  assert.equal(fallback.statusCode, 200);
+  assert.equal(fallback.json().data[0].eventId, "event-0");
+  assert.equal(fallback.headers["cache-control"], "no-store");
+  assert.equal(cache.size, 0);
+  catalogOffline = false;
+  const blended = (await app.inject({ method: "GET", url: mixed })).json();
+  assert.equal(blended.data[1]?.eventId, "world:sample");
+  assert.equal(blended.data[1]?.markets[0].acceptingOrders, false);
+  const filtered = await app.inject({
+    method: "GET",
+    url: mixed + "&min_total_volume=1e-9",
+  });
+  assert.equal(filtered.json().count, 1);
+  assert.equal(cache.size, 2);
+  catalogOffline = true;
+  const continuation = await app.inject({
+    method: "GET",
+    url: "/feed?limit=2&offset=1&venue=polymarket,limitless&sort=trending_v2",
+  });
+  assert.equal(continuation.json().data[0].eventId, "event-1");
+  cache.clear();
   env.feedTtlSec = 0;
   const noCache = await app.inject({ method: "GET", url });
   assert.equal(noCache.statusCode, 200);

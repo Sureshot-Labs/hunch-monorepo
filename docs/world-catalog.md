@@ -19,8 +19,15 @@ automation, infrastructure or credentials are provisioned by this change.
 - Events, markets and by-token lookups retain their existing response formats.
   Exact, fully qualified identifiers are readable once indexed. This is not
   a private data store. Unreleased disables listing and exposure, not raw
-  public metadata reads. Only a separate World scope can surface these markets;
-  mixed/default feeds retain their other eligible venues. No new public endpoint.
+  public metadata reads. The dedicated World catalog is paginated. An explicit
+  mixed scope including World can also surface up to ten read-only highlights
+  in Trending (third place, then every fifth row), including category/search.
+  An omitted venue, trading-only scope, other rankings, and personalized feeds
+  do not opt in. Web and iOS request mixed highlights on the first page only.
+  Continue with the regular venues at the number of regular rows already seen
+  (40 for a page of 50 containing 10 World rows). This also works when World
+  times out or is turned off mid-scroll. Reset on catalog visibility changes.
+  The dedicated catalog keeps its own offsets. No new endpoint.
 - World lifecycle is restricted to unreleased or read-only. Version
   1 policies missing World keep their old entries; World defaults to unreleased
   and off. Publish policies containing World only after **all** readers have

@@ -27,8 +27,8 @@ const zVenueQuery = z
   .transform((venues) => {
     if (!venues?.length) return undefined;
     const unique = Array.from(new Set(venues)).sort();
-    // Treat selecting all venues the same as omitting the filter.
-    return unique.length === zCatalogVenue.options.length ? undefined : unique;
+    // Explicit World is an opt-in. Old clients that omit venue stay trade-only.
+    return unique;
   });
 
 const zCategoriesQuery = z

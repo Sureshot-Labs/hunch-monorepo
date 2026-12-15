@@ -2,6 +2,29 @@ import type { PgParam, PgParams } from "../server-types.js";
 import type { FeedInputs } from "../repos/unified-read.js";
 import { activeBookSql } from "./book-sql.js";
 
+// Trending features up to ten catalog picks among the first fifty results.
+// The dedicated World tab remains unbounded. Never compare venue-specific
+// liquidity or volume units with executable venues' USD rankings.
+export const catalogHighlights = 10;
+
+export function trendingWindow(offset: number, limit: number, count: number) {
+  // One bounded look-behind handles either list ending even mid-page.
+  const start = Math.max(0, offset - count);
+  return {
+    offset: start,
+    limit: limit + offset - start,
+    merge<T>(ranked: T[], catalog: T[]) {
+      const page = ranked.slice();
+      catalog.forEach((card, index) => {
+        const position = 2 + 5 * index;
+        // Include picks before the window in its coordinate system.
+        page.splice(Math.max(0, position - start), 0, card);
+      });
+      return page.slice(offset - start, offset - start + limit);
+    },
+  };
+}
+
 const tops = `
  left join unified_token_top_latest y on y.token_id=m.token_yes and y.venue='world' and y.ts>=now()-interval '75 seconds'
  left join unified_token_top_latest n on n.token_id=m.token_no and n.venue='world' and n.ts>=now()-interval '75 seconds'`;

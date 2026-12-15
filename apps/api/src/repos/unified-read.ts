@@ -2907,12 +2907,18 @@ function feedSearchWorkMem(): string {
   return `${env.feedSearchWorkMemMb}MB`;
 }
 
-export async function fetchWorldDiscovery(pool: Pool, inputs: FeedInputs) {
+export async function fetchWorldDiscovery(
+  pool: Pool,
+  inputs: FeedInputs,
+  budgetMs?: number,
+) {
   const { sql, values } = worldDiscoveryQuery(inputs);
+  const timeoutMs = inputs.q
+    ? feedSearchStatementTimeoutMs()
+    : feedFilterStatementTimeoutMs();
   return queryRowsWithLocalSettings<FeedMarketRow>(pool, sql, values, {
-    statementTimeoutMs: inputs.q
-      ? feedSearchStatementTimeoutMs()
-      : feedFilterStatementTimeoutMs(),
+    statementTimeoutMs:
+      budgetMs == null ? timeoutMs : Math.min(timeoutMs || budgetMs, budgetMs),
     jitOff: true,
   });
 }

@@ -45,6 +45,7 @@ export async function filterVenuesForLifecycleCapability(
   db: DbQuery,
   venues: readonly unknown[] | null | undefined,
   capability: VenueLifecycleCapability,
+  options?: { includeCatalog?: boolean },
 ): Promise<{ revision: string; venues: HunchVenue[] }> {
   const resolved = await resolveVenueLifecyclePolicy(db);
   const requested =
@@ -55,14 +56,16 @@ export async function filterVenuesForLifecycleCapability(
           venues,
           capability,
         );
-  // Read-only catalogs have no executable rankings. Only their dedicated
-  // catalog scope can opt in; never widen the default trading feed.
+  // Only an explicitly scoped browse request may mix read-only results.
   return {
     revision: resolved.revision,
     venues: requested.filter(
       (venue) =>
         resolved.effective.venues[venue].lifecycle !== "read-only" ||
-        venues?.length === 1,
+        venues?.length === 1 ||
+        (capability === "discovery" &&
+          !!venues &&
+          options?.includeCatalog === true),
     ),
   };
 }
