@@ -121,7 +121,10 @@ function applyDefaultCategoryHeaders(
 ): void {
   if (cacheStatus !== "disabled") reply.header("x-cache", cacheStatus);
   reply.header("Content-Type", "application/json; charset=utf-8");
-  reply.header("Cache-Control", "public, max-age=30, must-revalidate");
+  reply.header(
+    "Cache-Control",
+    "public, max-age=600, stale-while-revalidate=1200",
+  );
 }
 
 export const metaRoutes: FastifyPluginAsync = async (app) => {
