@@ -143,6 +143,7 @@ import {
   budgetedHolderResearchJevCalls,
   chooseHolderResearchJevCandidates,
   canRecheckHolderLead,
+  holderInvestigationReserve,
   parseHolderJevChoice,
   HOLDER_RESEARCH_JEV_MODEL,
   selectHolderResearchJevShortlist,
@@ -201,6 +202,14 @@ import {
 } from "./services/wallet-market-type-metrics.js";
 import { parseWalletPositionRollupBackfillArgs } from "./wallet-position-rollup-backfill.js";
 import { refreshWalletPositionExposure } from "./wallet-intel-refresh.js";
+import {
+  reassessHolderThesis,
+  holderReplayPool,
+  readReplayDepth,
+  replayDepths,
+  replayModelAnswer,
+  replaySnapshot,
+} from "./services/holder-research-replay.js";
 
 function fixtureValue<T>(value: T | null | undefined): T {
   assert.ok(value != null, "expected fixture value");
@@ -464,6 +473,230 @@ function longHorizonCandidate(p: HolderResearchPolicy) {
 
 const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
   {
+    name: "Replay distinguishes a failed synthesis from a real SKIP",
+    run() {
+      assert.deepEqual(
+        replayModelAnswer("openrouter_error", "SKIP", ["fallback"]),
+        { raw: null, cited: [], error: "openrouter_error" },
+      );
+      assert.deepEqual(
+        replayModelAnswer("openrouter_v2", "SKIP", ["market:1"]),
+        { raw: "SKIP", cited: ["market:1"] },
+      );
+    },
+  },
+  {
+    name: "Replay depth is from the exact observed side only, unavailable is not zero",
+    async run() {
+      const now = Date.now();
+      const p = policy();
+      const c = longHorizonCandidate(p);
+      const top = {
+        tokenId: "token",
+        ask: 0.51,
+        bid: 0.49,
+        asOf: new Date(now).toISOString(),
+      };
+      const raw = JSON.stringify({
+        asset_id: "token",
+        bids: [{ price: "0.49", size: "100" }],
+        asks: [{ price: "0.51", size: "100" }],
+      });
+      assert.equal(Number(readReplayDepth(top, raw, now)?.entryDepthUsd), 51);
+      assert.equal(Number(readReplayDepth(top, raw, now)?.exitDepthUsd), 49);
+      assert.equal(readReplayDepth(top, raw, now + 5001), null);
+      assert.equal(readReplayDepth({ ...top, ask: 0.52 }, raw, now), null);
+      assert.equal(
+        readReplayDepth({ ...top, tokenId: "other" }, raw, now),
+        null,
+      );
+      assert.equal(readReplayDepth(top, "invalid", now), null);
+      c.market.venue = "polymarket";
+      c.market.livePriceCheck = {
+        fresh: true,
+        checkedAt: top.asOf,
+        yesProbability: 0.5,
+        tokenIds: ["token"],
+        blockersBySide: { YES: [], NO: [] },
+        tops: { YES: null, NO: top },
+        sideBuyPrices: { NO: 0.51, YES: null },
+      };
+      const used = await replayDepths([c], {
+        mGet: async (keys) => {
+          assert.deepEqual(keys, ["book:token"]);
+          return [raw];
+        },
+      });
+      assert.equal(
+        Number(replaySnapshot(c, p, used).NO?.depth?.entryDepthUsd),
+        51,
+      );
+      const empty = await replayDepths([c], {
+        mGet: async () => {
+          throw new Error("offline");
+        },
+      });
+      assert.equal(replaySnapshot(c, p, empty).NO?.depth, null);
+      const closed = replaySnapshot(
+        {
+          ...c,
+          market: { ...c.market, holders: [] },
+          comparisonPositions: [
+            {
+              walletId: "closed",
+              side: "NO",
+              positionShares: 0,
+              currentPrice: 0.5,
+              observedAt: top.asOf,
+              strong: false,
+            },
+          ],
+        },
+        p,
+        empty,
+      );
+      assert.equal(closed.legs[0].positionShares, 0);
+    },
+  },
+  {
+    name: "Private thesis review separates loss of support, reversal and missing evidence",
+    run() {
+      const now = new Date();
+      const ago = (ms: number) => new Date(+now - ms).toISOString();
+      const previous = {
+        walletId: "actor",
+        side: "YES" as const,
+        positionShares: 40000,
+        observedAt: ago(90000),
+        strong: true,
+        currentPrice: 0.5,
+      };
+      const same = { ...previous, currentPrice: 0.1, observedAt: ago(1000) };
+      const baseline = {
+        marketId: "market",
+        side: previous.side,
+        noteId: "old",
+        publishedAt: ago(60000),
+        decisionSnapshot: { publicComparisonPositions: [previous] },
+        title: "",
+        summary: "",
+        sideLabel: null,
+        priceSnapshot: null,
+        externalResearch: null,
+      };
+      const review = (current: (typeof same)[]) =>
+        reassessHolderThesis({ baseline, current, now, policy: policy() });
+      assert.equal(review([same]).status, "MAINTAIN");
+      assert.equal(review([]).status, "INSUFFICIENT_DATA");
+      assert.equal(review([previous]).status, "INSUFFICIENT_DATA");
+      const flip = {
+        baseline: {
+          ...baseline,
+          decisionSnapshot: {
+            publicComparisonPositions: [
+              previous,
+              {
+                ...previous,
+                side: "NO" as const,
+                positionShares: 0,
+                strong: false,
+              },
+            ],
+          },
+        },
+        current: [
+          { ...same, side: "NO" as const },
+          { ...same, positionShares: 0, strong: false },
+        ],
+        now,
+        policy: policy(),
+        persistedOppositeEvidence: [
+          {
+            id: "position:actor:NO:" + same.observedAt,
+            walletId: previous.walletId,
+            side: "NO" as const,
+            kind: "position_change" as const,
+            description: "added",
+            observedAt: same.observedAt,
+            beforeShares: 0,
+            afterShares: same.positionShares,
+          },
+        ],
+      };
+      assert.equal(
+        reassessHolderThesis({ ...flip, singleGame: true }).status,
+        "REVERSE",
+      );
+      assert.equal(reassessHolderThesis(flip).status, "WEAKENED");
+      assert.equal(
+        reassessHolderThesis({
+          ...flip,
+          singleGame: true,
+          persistedOppositeEvidence: [],
+        }).status,
+        "WEAKENED",
+      );
+      assert.equal(
+        reassessHolderThesis({
+          baseline,
+          current: [{ ...same, positionShares: 0, strong: false }],
+          now,
+          policy: policy(),
+          persistedOppositeEvidence: [
+            {
+              id: "position:actor:YES:" + same.observedAt,
+              walletId: previous.walletId,
+              side: "YES",
+              kind: "position_change",
+              description: "exited",
+              observedAt: same.observedAt,
+              beforeShares: 40000,
+              afterShares: 0,
+            },
+          ],
+        }).status,
+        "WEAKENED",
+      );
+      assert.equal(
+        review([{ ...same, positionShares: 0, strong: false }]).status,
+        "WEAKENED",
+      );
+      assert.equal(
+        review([{ ...same, positionShares: 39999 }]).status,
+        "INSUFFICIENT_DATA",
+      );
+      assert.equal(
+        reassessHolderThesis({
+          baseline,
+          current: [],
+          now,
+          policy: policy(),
+          verifiedAdverseFact: true,
+        }).status,
+        "WEAKENED",
+      );
+      assert.equal(
+        reassessHolderThesis({
+          baseline,
+          current: [],
+          now,
+          policy: policy(),
+          verifiedAdverseFact: true,
+          persistedOppositeEvidence: [
+            {
+              id: "external:1",
+              side: "NO",
+              kind: "external_fact",
+              description: "new evidence",
+              observedAt: ago(1000),
+            },
+          ],
+        }).status,
+        "REVERSE",
+      );
+    },
+  },
+  {
     name: "Jev relative entry: real S991 scale, no relief for stale, hedged or unverified increases",
     run() {
       const p = policy(),
@@ -561,6 +794,111 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(relativeHolderEntry(observed, p), null);
       assert.equal(relativeHolderLead(observed, p)?.multiple, 2.11);
       assert.equal(canRecheckHolderLead(observed, p), true);
+      const ballotVote = {
+        reason: "none",
+        diagnostic: { code: "accepted" },
+        keys: [observed.key],
+        candidates: [
+          {
+            key: observed.key,
+            verdict: "not_selected",
+            reason: "weaker_alternative",
+            reasonSource: "jev",
+          },
+        ],
+        selectedKey: null,
+        chargedCostUsd: 0,
+        providerCostUsd: null,
+      } satisfies import("./services/holder-research-jev.js").HolderResearchJevVote;
+      const reserve = holderInvestigationReserve(
+        [observed],
+        [],
+        [ballotVote],
+        p,
+        now,
+      );
+      assert.equal(reserve?.key, observed.key);
+      assert.equal(reserve?.jevPreTriage, undefined);
+      assert.equal(
+        holderInvestigationReserve(
+          [
+            {
+              ...observed,
+              comparisonPositions: [
+                ...observed.comparisonPositions,
+                {
+                  ...observed.comparisonPositions[0],
+                  side: "YES",
+                  observedAt: new Date(Date.parse(at) - 60000).toISOString(),
+                },
+              ],
+            },
+          ],
+          [],
+          [ballotVote],
+          p,
+          now,
+        ),
+        undefined,
+      );
+      assert.equal(
+        relativeHolderEntry({ ...observed, investigationReserve: true }, p),
+        null,
+      );
+      assert.deepEqual(
+        selectHolderResearchTriageFallbackCandidates(
+          [{ ...observed, investigationReserve: true }],
+          1,
+        ),
+        [],
+      );
+      assert.equal(
+        holderInvestigationReserve([observed], [c], [ballotVote], p, now),
+        undefined,
+      );
+      assert.equal(
+        holderInvestigationReserve([observed], [], [], p, now),
+        undefined,
+      );
+      assert.equal(
+        holderInvestigationReserve(
+          [observed],
+          [],
+          [{ ...ballotVote, diagnostic: { code: "invalid_response" } }],
+          p,
+          now,
+        ),
+        undefined,
+      );
+      assert.equal(
+        holderInvestigationReserve(
+          [observed],
+          [],
+          [ballotVote],
+          { ...p, maxCandidatesPerRun: 0 },
+          now,
+        ),
+        undefined,
+      );
+      assert.equal(
+        holderInvestigationReserve(
+          [
+            {
+              ...observed,
+              priorCheck: {
+                checkedAt: at,
+                status: "SKIP",
+                snapshot: buildHolderResearchDecisionSnapshot(observed, p),
+              },
+            },
+          ],
+          [],
+          [ballotVote],
+          p,
+          now,
+        ),
+        undefined,
+      );
       assert.equal(
         canRecheckHolderLead({ ...observed, comparisonPositions: [] }, p),
         false,
@@ -3621,6 +3959,20 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       });
 
       assert.equal(pool.length, 3);
+      const opposite = {
+        ...highestRanked,
+        key: "other-side",
+        thesisKey: "other-side",
+        side: "YES" as const,
+        score: 0.01,
+      };
+      const replay = holderReplayPool(
+        [...candidates, opposite],
+        [...pool.map((e) => e.candidate), opposite, opposite],
+        p,
+      );
+      assert.equal(replay.length, 4);
+      assert.equal(replay.at(-1)?.candidate.key, opposite.key);
       assert.deepEqual(
         pool.map((entry) => entry.candidateRank),
         [1, 2, 5],

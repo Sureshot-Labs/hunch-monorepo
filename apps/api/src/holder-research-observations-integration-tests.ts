@@ -40,7 +40,7 @@ try {
        shadow_rank
      ) values
        ($1, $4::timestamptz, $2, 'integration-fresh', 'YES', 'sharp_side', 'fresh', 2,
-        '{"version":2,"market":{"priceCheckedAt":"2026-01-01T00:00:00.000Z"},"gates":{"publishEligible":true}}'::jsonb,
+        '{"version":2,"telemetryOnly":{"replay":{"version":1}},"market":{"priceCheckedAt":"2026-01-01T00:00:00.000Z"},"gates":{"publishEligible":true}}'::jsonb,
         1, 0.8, 1),
        ($1, now() - interval '100 years', $3, 'integration-stale', 'NO',
         'sharp_minority', 'stale', 2,
@@ -67,6 +67,7 @@ try {
         triageAction: "investigate",
         researchVerdict: "supports_holder_side",
         finalVerdict: "publish",
+        review: { stop: null, reassessment: { status: "WEAKENED" } },
       },
     ],
   });
@@ -77,12 +78,16 @@ try {
     research_verdict: string | null;
     triage_action: string | null;
   }>(
-    `select triage_action, research_verdict, final_verdict
+    `select triage_action, research_verdict, final_verdict,decision_features->'telemetryOnly' as telemetry
      from holder_research_candidate_observations
      where run_id = $1 and thesis_key = $2`,
     [runId, freshThesis],
   );
   assert.deepEqual(stageRows[0], {
+    telemetry: {
+      replay: { version: 1 },
+      review: { stop: null, reassessment: { status: "WEAKENED" } },
+    },
     triage_action: "investigate",
     research_verdict: "supports_holder_side",
     final_verdict: "publish",

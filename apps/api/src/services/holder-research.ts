@@ -248,6 +248,18 @@ export type HolderResearchSide = {
 };
 
 export type HolderResearchMarketInput = {
+  /** Smaller positions are research context only. Never count them as qualified votes. */
+  secondaryPositions?: Partial<
+    Record<
+      HolderResearchSideKey,
+      {
+        wallets: number;
+        usd: number;
+        shares: number;
+        oldestAt: string;
+      }
+    >
+  >;
   smallExposureDiscoveryOnly?: boolean;
   marketId: string;
   eventId: string | null;
@@ -344,6 +356,7 @@ export type HolderResearchCandidate = {
     selectedAt: string;
     model: string;
   };
+  investigationReserve?: true;
 };
 
 export type HolderResearchActorMode =
@@ -759,6 +772,7 @@ type HolderResearchMarketRow = {
   recent_activity_at: Date | string | null;
   cross_market_wallet_count: string | number | null;
   top_holders: unknown;
+  secondary_positions?: HolderResearchMarketInput["secondaryPositions"] | null;
 };
 
 type HolderResearchRelatedPositionRow = {
@@ -1651,7 +1665,7 @@ function computeHoursToClose(market: HolderResearchMarketInput): number | null {
   });
 }
 
-function classifyHolderResearchMarketType(
+export function classifyHolderResearchMarketType(
   market: HolderResearchMarketInput,
 ): HolderResearchMarketType {
   return classifyMarketType({
@@ -5351,6 +5365,9 @@ function rowToMarket(row: HolderResearchMarketRow): HolderResearchMarketInput {
     marketId: row.market_id,
     eventId: row.event_id,
     venue: row.venue,
+    ...(row.secondary_positions
+      ? { secondaryPositions: row.secondary_positions }
+      : {}),
     ...(row.small_exposure_discovery_only === true
       ? { smallExposureDiscoveryOnly: true }
       : {}),
@@ -5622,7 +5639,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
             else legs.position_usd end as directional_usd
         from wallet_legs legs
       ),
-      open_positions as materialized (
+      screened_positions as materialized (
         select
           position.wallet_id,
           position.venue,
@@ -5660,7 +5677,33 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
         left join unified_events ue on ue.id = um.event_id
         where ${trackableSql}
           and position.side in ('YES', 'NO')
-          and position.directional_usd > 0 and position.directional_usd >= $2::numeric
+          and position.directional_usd > 0 and position.directional_usd >= least(2500, $2::numeric)
+      ),
+      -- Keep the original floor for every discovery, ranking and publication path.
+      open_positions as materialized (
+        select * from screened_positions where position_usd >= $2::numeric
+      ),
+      secondary_sides as (
+        select market_id, side, count(distinct wallet_id) as wallet_count,
+          sum(position_usd) as directional_value, sum(position_shares) as share_count,
+          min(snapshot_at) as oldest_at
+        from screened_positions
+        where position_usd < $2::numeric and position_shares > 0
+          and coalesce(opposite_shares,0) = 0
+          and snapshot_at between now() - ($1::numeric * interval '1 hour') and now()
+          and not coalesce(mm_suspected,false)
+          and metrics_resolved_win_rate_edge_30d >= $3::numeric
+          and metrics_resolved_edge_z_score_30d >= $4::numeric
+          and metrics_resolved_edge_sample_count_30d >= $5::integer
+          and coalesce(metrics_resolved_stake_usd_30d,0) >= $6::numeric
+          and metrics_trades_30d >= $7::integer
+        group by market_id, side
+      ),
+      secondary_totals as (
+        select market_id, jsonb_object_agg(side, jsonb_build_object(
+          'wallets',wallet_count,'usd',directional_value,'shares',share_count,'oldestAt',oldest_at
+        )) as secondary_positions
+        from secondary_sides group by market_id
       ),
       candidate_markets as materialized (
         select distinct market_id, venue
@@ -5975,10 +6018,12 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
         coalesce(ra.recent_activity_usd, 0) as recent_activity_usd,
         ra.recent_activity_at,
         coalesce(eb.cross_market_wallet_count, 0) as cross_market_wallet_count,
+        st.secondary_positions,
         coalesce(th.top_holders, '[]'::jsonb) as top_holders
       from unified_markets um
       left join unified_events ue on ue.id = um.event_id
       join top_holders th on th.market_id = um.id
+      left join secondary_totals st on st.market_id = um.id
       left join side_agg yes on yes.market_id = um.id and yes.side = 'YES'
       left join side_agg no on no.market_id = um.id and no.side = 'NO'
       left join side_credentials yes_credential

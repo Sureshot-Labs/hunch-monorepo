@@ -14,6 +14,8 @@ import {
 } from "./services/holder-research-publication-history.js";
 import { HOLDER_RESEARCH_PUBLICATION_DECISION_V1_METRICS_JSON } from "./services/signal-publication-contract.js";
 import { loadHolderSideChronologyReport } from "./services/holder-side-chronology-report.js";
+import { getIntelPolicyDefaults } from "./services/runtime-policies.js";
+import { reviewUnscreenedSignals } from "./services/holder-research-replay.js";
 
 const pool = await createIntegrationTestPool({
   max: 1,
@@ -306,6 +308,66 @@ try {
   assert.equal(redirectedRow?.deliveryMarketId, "sibling");
   assert.equal(redirectedRow?.side, "YES");
   assert.equal(redirectedRow?.roi, null);
+  await client.query(`alter table unified_markets add column status text default 'ACTIVE';
+    update unified_markets set resolved_outcome=null`);
+  const watchAt = new Date("2026-10-10T12:00Z");
+  const policy = getIntelPolicyDefaults("holder_research");
+  const marketId = "polymarket:colts";
+  const latest = (await loadHolderPublicHistory(db, [marketId], watchAt)).get(
+    marketId,
+  )!.items[0];
+  await client.query("update ai_notes set lineage=$1 where id=$2", [
+    JSON.stringify({
+      decision_snapshot: {
+        publicComparisonPositions: [
+          {
+            walletId: id(901),
+            side: latest.side,
+            positionShares: 40000,
+            observedAt: "2026-10-01T10:00:00Z",
+            currentPrice: 0.5,
+            strong: true,
+          },
+        ],
+      },
+    }),
+    latest.noteId,
+  ]);
+  const watch = (excluded: string[] = []) =>
+    reviewUnscreenedSignals(db, policy, excluded, watchAt);
+  assert.equal((await watch())[0].status, "INSUFFICIENT_DATA");
+  await client.query(
+    `insert into wallet_position_snapshots values($1,'polymarket',$2,$3,0,.4,'2026-10-10T11:00Z')`,
+    [id(901), marketId, latest.side],
+  );
+  const weakened = (await watch())[0];
+  assert.equal(weakened.status, "WEAKENED");
+  assert.equal(weakened.changes[0].from, 40000);
+  assert.equal(weakened.changes[0].to, 0);
+  assert.deepEqual(await watch([marketId]), []);
+  await client.query(
+    `insert into unified_markets(id,venue) values('polymarket:other','polymarket')`,
+  );
+  await client.query(
+    "update ai_notes set source_id='polymarket:other' where id=$1",
+    [id(4)],
+  );
+  await client.query(
+    "update ai_note_targets set target_id='polymarket:other' where note_id=$1",
+    [id(4)],
+  );
+  const batch = (at: Date) =>
+    reviewUnscreenedSignals(
+      db,
+      { ...policy, livePriceCheckMaxCandidatesPerRun: 1 },
+      [],
+      at,
+    );
+  const first = await batch(watchAt);
+  const second = await batch(new Date(+watchAt + 3600000));
+  assert.equal(first.length, 1);
+  assert.equal(second.length, 1);
+  assert.notEqual(first[0].marketId, second[0].marketId);
   console.log(
     "[holder-publication-history-integration-tests] PostgreSQL 16 passed",
   );

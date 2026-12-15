@@ -12,6 +12,9 @@ import {
   holderDiscoveryPriority,
   holderChangeBrief,
   holderDirectionalEvidence,
+  holderResearchPublicPositions,
+  isSharpHolder,
+  holderResearchCurrentAsk,
   relativeHolderLead,
   type HolderResearchCandidate,
 } from "./holder-research.js";
@@ -277,7 +280,7 @@ type JevReview = {
   reviewed: ReadonlyMap<string, HolderBackground>;
 };
 
-function jevFactBrief(background?: HolderBackground) {
+export function jevFactBrief(background?: HolderBackground) {
   return background?.items
     .filter(
       (item) =>
@@ -792,6 +795,98 @@ export function canRecheckHolderLead(
   });
 }
 
+// An unused seat is a second opinion by Luna, NOT a Jev nomination. In
+// particular this cannot unlock horizon or relative-size publication exceptions.
+export function holderInvestigationReserve(
+  candidates: HolderResearchCandidate[],
+  seated: HolderResearchCandidate[],
+  votes: HolderResearchJevVote[],
+  policy: HolderResearchPolicy,
+  now: Date,
+) {
+  if (
+    !policy.triageEnabled ||
+    !policy.jevPreTriageEnabled ||
+    !availableHolderResearchJevSlots(seated.length, policy)
+  )
+    return;
+  const eligible = capHolderResearchJevEvents(
+    candidates.filter((c) => {
+      if (
+        !c.side ||
+        c.jevPreTriage ||
+        isUnchangedHolderResearchPublication(c) ||
+        !holderResearchCurrentAsk(c, now) ||
+        c.score < policy.minScore ||
+        Date.parse(c.cooldownUntil ?? "") > +now ||
+        seated.some(
+          (s) =>
+            s.market.marketId === c.market.marketId ||
+            s.thesisKey === c.thesisKey,
+        )
+      )
+        return false;
+      const vote = votes.filter((v) => v.keys.includes(c.key)).at(-1);
+      if (
+        !vote?.diagnostic ||
+        !["accepted", "low_confidence", "close_vote"].includes(
+          vote.diagnostic.code,
+        ) ||
+        !vote.candidates.some(
+          (e) =>
+            e.key === c.key &&
+            (e.verdict === "not_selected" || e.verdict === "uncertain"),
+        )
+      )
+        return false;
+      const cutoff = Math.max(
+        0,
+        ...[
+          c.priorCheck?.checkedAt,
+          c.publicationHistory?.items[0]?.publishedAt,
+        ]
+          .filter((d): d is string => d != null)
+          .map(Date.parse),
+      );
+      if (!canRecheckHolderLead(c, policy, +now)) return false;
+      const positions = holderResearchPublicPositions(c, policy);
+      const supporters = c.market.holders.filter(
+        (h) => h.side === c.side && isSharpHolder(h, policy),
+      );
+      const evidence = holderDirectionalEvidence(c, policy, +now);
+      return (
+        !evidence.unsupported &&
+        evidence.rows.some(
+          (r, index) =>
+            r.freshBuy &&
+            !positions.some(
+              (p) =>
+                p.walletId === supporters[index]?.walletId &&
+                p.side !== c.side &&
+                (p.positionShares ?? 0) > 0,
+            ) &&
+            Date.parse(r.deltaAt ?? "") > cutoff &&
+            Date.parse(r.deltaAt ?? "") <= Date.parse(r.at ?? "") &&
+            (r.deltaUsdAbs ?? 0) >= policy.minMeaningfulHolderUsdDelta &&
+            (r.deltaShares ?? 0) > 0 &&
+            (r.shares ?? 0) >= (r.deltaShares ?? 0) &&
+            !r.oppositeShares,
+        )
+      );
+    }),
+    seated,
+    policy,
+    true,
+  );
+  return eligible.sort(
+    (a, b) =>
+      Number(!!a.researchOnly) - Number(!!b.researchOnly) ||
+      holderDiscoveryPriority(b) - holderDiscoveryPriority(a) ||
+      b.score - a.score ||
+      a.key.localeCompare(b.key),
+  )[0];
+}
+
 export async function chooseHolderResearchJevCandidates(input: {
   backgroundByKey?: ReadonlyMap<string, HolderBackground>;
   candidates: readonly HolderResearchCandidate[];
@@ -857,6 +952,8 @@ export async function chooseHolderResearchJevCandidates(input: {
                     sharpHolderCount:
                       features.selectedSide?.sharpHolderCount ?? 0,
                     sharpSideUsd: features.selectedSide?.sharpUsd ?? 0,
+                    belowHolderFloorContextOnlyNotVotes:
+                      candidate.market.secondaryPositions,
                     investigationOnly: candidate.researchOnly ?? null,
                     unverifiedLeads: jevFactBrief(
                       input.backgroundByKey?.get(candidate.key),
