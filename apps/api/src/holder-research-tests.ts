@@ -9566,6 +9566,30 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         notes: [],
       });
       assert.equal(duplicateHeavy.length, 2);
+      const sourceKey = (
+        items: typeof duplicateHeavy,
+        scores: Record<string, number>,
+      ) => reviewedHolderBackground(items, scores, true)?.reviewedSourcesDigest;
+      const initial = sourceKey(duplicateHeavy, { d0: 0.99, d1: 0.01 });
+      assert.ok(initial);
+      assert.equal(
+        sourceKey([...duplicateHeavy].reverse(), { d0: 0.99, d1: 0.99 }),
+        initial,
+      );
+      assert.notEqual(
+        sourceKey(
+          duplicateHeavy.map((row) => ({
+            ...row,
+            summary: "Corrected result",
+          })),
+          { d0: 0.99, d1: 0.01 },
+        ),
+        initial,
+      );
+      assert.notEqual(
+        sourceKey(duplicateHeavy.slice(0, 1), { d0: 0.99 }),
+        initial,
+      );
       assert.equal(reviewedHolderBackground(ranked, null, true), null);
       assert.equal(reviewedHolderBackground([], null, false), null);
       assert.deepEqual(reviewedHolderBackground([], null, true)?.items, []);
