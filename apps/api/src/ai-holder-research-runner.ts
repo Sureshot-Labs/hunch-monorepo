@@ -369,7 +369,10 @@ export async function runHolderResearchRunner(
         triageEstimatedCostUsd: report.totals.triageEstimatedCostUsd,
         triageChargedCostUsd: report.totals.triageChargedCostUsd,
         jevChargedCostUsd: report.totals.jevChargedCostUsd,
-        rejectedJevSides: report.jevPreTriage.rejectedSides,
+        rejectedJevSides: [
+          ...report.jevPreTriage.rejectedSides,
+          ...report.jevPreTriage.deferredSides,
+        ],
         result: report.dryRun ? "dry_run" : "ok",
       };
       await redis
