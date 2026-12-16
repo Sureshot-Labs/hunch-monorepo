@@ -25,9 +25,25 @@ export function trendingWindow(offset: number, limit: number, count: number) {
   };
 }
 
-const tops = `
- left join unified_token_top_latest y on y.token_id=m.token_yes and y.venue='world' and y.ts>=now()-interval '75 seconds'
- left join unified_token_top_latest n on n.token_id=m.token_no and n.venue='world' and n.ts>=now()-interval '75 seconds'`;
+// World keys are adjacent in the token_id B-tree. A closed, single-key range
+// avoids random hash-index reads for the many markets without a live book.
+// token_id is the primary key, so checking venue and freshness after LIMIT
+// cannot hide another qualifying row.
+function worldTop(side: "yes" | "no") {
+  const alias = side === "yes" ? "y" : "n";
+  const token = `m.token_${side}`;
+  return `
+    left join lateral (
+      select venue, ts, best_bid, best_ask
+      from unified_token_top_latest
+      where token_id between ${token} and ${token}
+      order by token_id
+      limit 1
+    ) ${alias} on ${alias}.venue='world' and ${alias}.ts>=now()-interval '75 seconds'`;
+}
+
+const yesTop = worldTop("yes");
+const tops = yesTop + worldTop("no");
 
 // Discovery is not an orderability filter. Keep its narrow active-only
 // candidate set separate from the trading ranker, but share the feed DTO,
@@ -68,9 +84,13 @@ export function worldDiscoveryQuery(i: FeedInputs) {
     );
   if (i.endWithin) filters.push("m.close_time<=" + param(i.endWithin));
   if (i.ageSince) filters.push("m.open_time>=" + param(i.ageSince));
-  const needsBook =
-    i.minProb != null || i.maxProb != null || i.maxSpread != null;
-  if (i.minProb != null || i.maxProb != null) {
+  const needsProbability = i.minProb != null || i.maxProb != null;
+  const candidateTops = needsProbability
+    ? tops
+    : i.maxSpread != null
+      ? yesTop
+      : "";
+  if (needsProbability) {
     const yes = "(y.best_bid+y.best_ask)/2";
     const no = "1-(n.best_bid+n.best_ask)/2";
     filters.push(
@@ -113,7 +133,7 @@ export function worldDiscoveryQuery(i: FeedInputs) {
       where parent.id = m.event_id
       offset 0
     ) e on true
-    ${needsBook ? tops : ""}
+    ${candidateTops}
     where ${filters.join(" and ")}
   ), world_page as materialized (
     select ${i.view === "markets" ? "market_key" : "event_id"} as page_key,
