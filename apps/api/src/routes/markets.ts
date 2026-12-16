@@ -1,4 +1,6 @@
 import type { FastifyPluginAsync, FastifyRequest } from "fastify";
+import { readWorldDepth } from "../world/depth.js";
+import { catalogValue, marketMetrics } from "../world/metrics.js";
 import { worldCharts, WorldChartBusy } from "../world/charts.js";
 import {
   embeddingKey,
@@ -277,6 +279,9 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
           );
         }
         const response = mapMarketsByTokenRows(rows, {
+          worldDepth: rows.some((row) => row.venue === "world")
+            ? await readWorldDepth(await getRedis())
+            : undefined,
           polymarketOrderabilityMode: "trust_accepting_orders",
         });
 
@@ -338,20 +343,19 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
       }
 
       // Create cache key
-      const cacheKey = `market:v6:${marketId}`;
+      const cacheKey = `market:v6:${marketId.startsWith("world:") ? "units1:" : ""}${marketId}`;
       const r = await getRedis();
 
-      // Check cache first (30-second cache for market data)
+      const detailsCacheControl = marketId.startsWith("world:")
+        ? "private, max-age=0, must-revalidate"
+        : "public, max-age=30, stale-while-revalidate=60";
       if (r) {
         const cachedData = await r.get(cacheKey);
         if (cachedData) {
           enqueuePriceRefreshFromCachedMarket(cachedData);
           reply.header("x-cache", "hit");
           reply.header("Content-Type", "application/json; charset=utf-8");
-          reply.header(
-            "Cache-Control",
-            "public, max-age=30, stale-while-revalidate=60",
-          );
+          reply.header("Cache-Control", detailsCacheControl);
           return reply.send(cachedData);
         }
       }
@@ -408,6 +412,8 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
         const clobTokenIdsRaw =
           market.clob_token_ids ?? market.pm_clob_token_ids ?? null;
 
+        const depth =
+          market.venue === "world" ? await readWorldDepth(r) : undefined;
         const tokens = marketTokenPair(market);
 
         // Parse outcomes if available
@@ -457,8 +463,12 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
           openTime: market.open_time,
           closeTime: market.close_time,
           expirationTime: market.expiration_time,
-          volume24h: market.volume_24h != null ? Number(market.volume_24h) : 0,
-          liquidity: market.liquidity != null ? Number(market.liquidity) : 0,
+          ...(market.venue === "world"
+            ? marketMetrics(market.venue, market.market_id, market, depth)
+            : {
+                volume24h: Number(market.volume_24h ?? 0),
+                liquidity: Number(market.liquidity ?? 0),
+              }),
           bestBid: observedTop.yesBid,
           bestAsk: observedTop.yesAsk,
           bestBidYes: observedTop.yesBid,
@@ -563,11 +573,10 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
             startTime: market.start_date,
             endTime: market.end_date,
             eventLiquidity:
-              market.event_liquidity != null
-                ? Number(market.event_liquidity)
-                : 0,
-            eventVolume:
-              market.event_volume != null ? Number(market.event_volume) : 0,
+              market.venue === "world"
+                ? (depth?.byEvent.get(market.event_id) ?? 0)
+                : Number(market.event_liquidity ?? 0),
+            eventVolume: catalogValue(market.venue, market.event_volume),
             eventImage: market.event_image || null,
             eventIcon: market.event_icon || null,
             sportsFixture: sportsFixtureResult.fixture,
@@ -592,17 +601,14 @@ export const marketRoutes: FastifyPluginAsync<MarketRoutesOptions> = async (
 
         const responseBody = JSON.stringify(response);
 
-        // Cache for 30 seconds
+        // Keep World snapshots within the depth freshness budget.
         if (r) {
-          await r.set(cacheKey, responseBody, { EX: 30 });
+          await r.set(cacheKey, responseBody, { EX: depth ? 10 : 30 });
           reply.header("x-cache", "miss");
         }
 
         reply.header("Content-Type", "application/json; charset=utf-8");
-        reply.header(
-          "Cache-Control",
-          "public, max-age=30, stale-while-revalidate=60",
-        );
+        reply.header("Cache-Control", detailsCacheControl);
         return reply.send(responseBody);
       } catch (error) {
         app.log.error({ error, marketId }, "Market details fetch failed");

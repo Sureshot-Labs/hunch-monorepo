@@ -1,6 +1,7 @@
 import type { PgParam, PgParams } from "../server-types.js";
 import type { FeedInputs } from "../repos/unified-read.js";
 import { activeBookSql } from "./book-sql.js";
+import { WORLD_SCALE } from "./metrics.js";
 
 // Trending features up to ten catalog picks among the first fifty results.
 // The dedicated World tab remains unbounded. Never compare venue-specific
@@ -52,8 +53,12 @@ export function worldDiscoveryQuery(i: FeedInputs) {
   const values: PgParams = [];
   const param = (v: PgParam) => "$" + values.push(v);
   const filters = [activeBookSql, "e.venue='world'"];
-  if (i.minVol > 0) filters.push("m.volume_total>=" + param(i.minVol));
-  if (i.minLiquidity > 0) filters.push("m.liquidity>=" + param(i.minLiquidity));
+  if (i.minVol > 0)
+    filters.push(
+      "m.volume_total>=" + param(i.minVol) + "::numeric * " + WORLD_SCALE,
+    );
+  if (i.minLiquidity > 0)
+    filters.push("m.id=any(" + param(i.marketIds ?? []) + "::text[])");
   const terms = [
     ...new Set(i.q?.trim().toLowerCase().split(/\s+/).filter(Boolean)),
   ];

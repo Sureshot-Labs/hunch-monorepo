@@ -54,6 +54,8 @@ import {
   type FeedMarketRow,
 } from "../repos/unified-read.js";
 import { filterVenuesForLifecycleCapability } from "../services/venue-lifecycle.js";
+import { readWorldDepth, type WorldDepth } from "../world/depth.js";
+import { catalogValue, eventMetrics, marketMetrics } from "../world/metrics.js";
 import { catalogHighlights, trendingWindow } from "../world/discovery.js";
 import { selectDiscoveryIds } from "../services/discovery-selection.js";
 import {
@@ -261,7 +263,11 @@ function vectorToBuffer(vec: Float32Array): Buffer {
   return Buffer.from(slice);
 }
 
-function buildFeedMarket(rRow: FeedMarketRow): FeedEvent["markets"][number] {
+function buildFeedMarket(
+  rRow: FeedMarketRow,
+  depth?: WorldDepth,
+): FeedEvent["markets"][number] {
+  const metrics = marketMetrics(rRow.venue, rRow.market_uuid, rRow, depth);
   const tokens: TokenPair = {
     yes: rRow.token_yes != null ? String(rRow.token_yes) : null,
     no: rRow.token_no != null ? String(rRow.token_no) : null,
@@ -321,14 +327,12 @@ function buildFeedMarket(rRow: FeedMarketRow): FeedEvent["markets"][number] {
     marketType: rRow.market_type ?? null,
     durationMinutes: rRow.market_duration_minutes ?? null,
     status: marketStatus,
-    volume24h: rRow.volume_24h != null ? Number(rRow.volume_24h) : 0,
-    volumeTotal: rRow.volume_total != null ? Number(rRow.volume_total) : 0,
-    volumeDisplay:
-      rRow.volume_display != null ? Number(rRow.volume_display) : 0,
-    openInterest: rRow.open_interest != null ? Number(rRow.open_interest) : 0,
-    liquidity: rRow.liquidity != null ? Number(rRow.liquidity) : 0,
+    ...metrics,
+    volumeDisplay: catalogValue(rRow.venue, rRow.volume_display),
     liquidityDisplay:
-      rRow.liquidity_display != null ? Number(rRow.liquidity_display) : 0,
+      rRow.venue === "world"
+        ? metrics.liquidity
+        : Number(rRow.liquidity_display ?? 0),
     acceptingOrders,
     tokens,
     outcomes,
@@ -356,11 +360,15 @@ function buildFeedMarket(rRow: FeedMarketRow): FeedEvent["markets"][number] {
     change24h: rRow.change_24h != null ? Number(rRow.change_24h) : null,
     createdAt: rRow.market_created_at ?? null,
     startAt: rRow.market_open_time ?? null,
+    ...(rRow.venue === "world"
+      ? { closeTime: rRow.market_close_time ?? null }
+      : {}),
     lastUpdate: rRow.last_update,
   };
 }
 
-function buildFeedEvent(rRow: FeedMarketRow): FeedEvent {
+function buildFeedEvent(rRow: FeedMarketRow, depth?: WorldDepth): FeedEvent {
+  const measured = depth?.byEvent.get(rRow.event_id) ?? 0;
   return {
     eventId: String(rRow.event_id),
     eventTitle: rRow.event_title ?? null,
@@ -368,19 +376,19 @@ function buildFeedEvent(rRow: FeedMarketRow): FeedEvent {
     category: rRow.category ?? null,
     startTime: rRow.start_date,
     endTime: rRow.end_date,
-    eventLiquidity:
-      rRow.event_liquidity != null ? Number(rRow.event_liquidity) : 0,
+    ...eventMetrics(
+      rRow.venue,
+      rRow.event_volume,
+      rRow.event_volume_24h,
+      rRow.event_open_interest,
+      rRow.event_liquidity,
+      measured,
+    ),
+    eventVolumeDisplay: catalogValue(rRow.venue, rRow.event_volume_display),
     eventLiquidityDisplay:
-      rRow.event_liquidity_display != null
-        ? Number(rRow.event_liquidity_display)
-        : 0,
-    eventVolume: rRow.event_volume != null ? Number(rRow.event_volume) : 0,
-    eventVolume24h:
-      rRow.event_volume_24h != null ? Number(rRow.event_volume_24h) : 0,
-    eventVolumeDisplay:
-      rRow.event_volume_display != null ? Number(rRow.event_volume_display) : 0,
-    eventOpenInterest:
-      rRow.event_open_interest != null ? Number(rRow.event_open_interest) : 0,
+      rRow.venue === "world"
+        ? measured
+        : Number(rRow.event_liquidity_display ?? 0),
     eventSlug: rRow.event_slug ?? null,
     image: rRow.event_image ?? null,
     icon: rRow.event_icon ?? null,
@@ -389,6 +397,7 @@ function buildFeedEvent(rRow: FeedMarketRow): FeedEvent {
 }
 
 function buildFeedData(input: {
+  depth?: WorldDepth;
   eventIds: string[];
   rows: FeedMarketRow[];
   view: "events" | "markets";
@@ -396,8 +405,8 @@ function buildFeedData(input: {
 }): FeedEvent[] {
   if (input.view === "markets") {
     return input.rows.map((row) => ({
-      ...buildFeedEvent(row),
-      markets: [buildFeedMarket(row)],
+      ...buildFeedEvent(row, input.depth),
+      markets: [buildFeedMarket(row, input.depth)],
     }));
   }
 
@@ -405,8 +414,9 @@ function buildFeedData(input: {
   const volumeByMarket = new WeakMap<FeedEvent["markets"][number], number>();
   for (const row of input.rows) {
     const eventId = String(row.event_id);
-    if (!eventMap[eventId]) eventMap[eventId] = buildFeedEvent(row);
-    const market = buildFeedMarket(row);
+    if (!eventMap[eventId])
+      eventMap[eventId] = buildFeedEvent(row, input.depth);
+    const market = buildFeedMarket(row, input.depth);
     eventMap[eventId].markets.push(market);
     if (input.includeRepresentative) {
       const volume = Number(row.representative_volume_24h);
@@ -560,9 +570,13 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
 
       // Create cache key with all parameters normalized
       const venueKey = venues?.length ? venues.join(",") : "";
+      const feedCacheControl =
+        worldCatalog || mixed
+          ? "private, max-age=0, must-revalidate"
+          : `private, max-age=${cacheTtl}, stale-while-revalidate=${cacheTtl * 2}`;
       const catalogMinVol =
         q.min_total_volume == null && minVol === 1e-9 ? 0 : minVol;
-      const cacheKey = `feed:v36:${mixed ? "mixed:" + catalogMinVol + ":" : ""}${lifecycle.revision}:${view}:${eventScope ?? ""}:${limit}:${offset}:${minVol}:${minLiquidity}:${search ?? ""}:${venueKey}:${categoriesKey}:${minProb ?? ""}:${maxProb ?? ""}:${maxSpread ?? ""}:${durationKey}:${endWithinHours ?? ""}:${ageWithinHours ?? ""}:${filter ?? ""}:${sort ?? ""}:${sortDir ?? ""}`;
+      const cacheKey = `feed:v36:${worldCatalog || mixed ? "units1:" : ""}${mixed ? "mixed:" + catalogMinVol + ":" : ""}${lifecycle.revision}:${view}:${eventScope ?? ""}:${limit}:${offset}:${minVol}:${minLiquidity}:${search ?? ""}:${venueKey}:${categoriesKey}:${minProb ?? ""}:${maxProb ?? ""}:${maxSpread ?? ""}:${durationKey}:${endWithinHours ?? ""}:${ageWithinHours ?? ""}:${filter ?? ""}:${sort ?? ""}:${sortDir ?? ""}`;
       const redisContext = await getRedisStatus();
       const r = redisContext.redis;
       let redisStatus = redisContext.status;
@@ -605,10 +619,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             cacheStatus: redisStatus,
           });
           reply.header("ETag", etag);
-          reply.header(
-            "Cache-Control",
-            `private, max-age=${cacheTtl}, stale-while-revalidate=${cacheTtl * 2}`,
-          );
+          reply.header("Cache-Control", feedCacheControl);
           reply.header("Content-Type", "application/json; charset=utf-8");
           return reply.send(cachedBody);
         }
@@ -623,7 +634,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             return {
               body: cached,
               etag: `W/"${crypto.createHash("sha1").update(cached).digest("hex")}"`,
-              cacheControl: `private, max-age=${cacheTtl}, stale-while-revalidate=${cacheTtl * 2}`,
+              cacheControl: feedCacheControl,
               cacheHit: true,
             };
           // Pre-calculate now() as a parameter to allow index usage
@@ -682,11 +693,22 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             limit,
             mixed ? catalogHighlights : 0,
           );
+          const depth =
+            worldCatalog || mixed ? await readWorldDepth(r) : undefined;
+          const depthFilter =
+            minLiquidity > 0 && depth
+              ? {
+                  marketIds: [...depth.values()]
+                    .filter((r) => r.amount >= minLiquidity)
+                    .map((r) => r.id),
+                }
+              : {};
           const highlights = mixed
             ? fetchWorldDiscovery(
                 pool,
                 {
                   ...baseInputs,
+                  ...depthFilter,
                   venues: ["world"],
                   minVol: catalogMinVol,
                   limit: catalogHighlights,
@@ -696,6 +718,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
               )
                 .then((rows) =>
                   buildFeedData({
+                    depth,
                     rows,
                     view,
                     eventIds: [...new Set(rows.map((row) => row.event_id))],
@@ -838,9 +861,12 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
               : inputs;
 
             if (worldCatalog) {
-              const rows = await fetchWorldDiscovery(pool, inputs);
+              const rows = await fetchWorldDiscovery(pool, {
+                ...inputs,
+                ...depthFilter,
+              });
               const eventIds = [...new Set(rows.map((row) => row.event_id))];
-              data = buildFeedData({ rows, eventIds, view });
+              data = buildFeedData({ rows, eventIds, view, depth });
             } else if (observedProbabilityMarketIds?.length === 0) {
               data = [];
             } else if (view === "markets") {
@@ -1058,9 +1084,7 @@ export const feedRoutes: FastifyPluginAsync = async (app) => {
             etag,
             cacheHit: false,
             cacheControl:
-              cacheEnabled && picks !== null
-                ? `private, max-age=${cacheTtl}, stale-while-revalidate=${cacheTtl * 2}`
-                : "no-store",
+              cacheEnabled && picks !== null ? feedCacheControl : "no-store",
           };
         });
         applyFeedCacheHeaders({

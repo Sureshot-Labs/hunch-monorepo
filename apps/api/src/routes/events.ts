@@ -1,4 +1,6 @@
 import type { FastifyPluginAsync, FastifyRequest } from "fastify";
+import { readWorldDepth } from "../world/depth.js";
+import { eventMetrics, marketMetrics } from "../world/metrics.js";
 import { worldCharts, WorldChartBusy } from "../world/charts.js";
 import {
   embeddingKey,
@@ -376,20 +378,19 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
       }
 
       // Create cache key
-      const cacheKey = `event:v9:${eventId}:${selectedMarketId ?? "default"}`;
+      const cacheKey = `event:v9:${eventId.startsWith("world:") ? "units1:" : ""}${eventId}:${selectedMarketId ?? "default"}`;
       const r = await getRedis();
 
-      // Check cache first (30-second cache for event data)
+      const detailsCacheControl = eventId.startsWith("world:")
+        ? "private, max-age=0, must-revalidate"
+        : "public, max-age=30, stale-while-revalidate=60";
       if (r) {
         const cachedData = await r.get(cacheKey);
         if (cachedData) {
           enqueuePriceRefreshFromCachedEvent(cachedData);
           reply.header("x-cache", "hit");
           reply.header("Content-Type", "application/json; charset=utf-8");
-          reply.header(
-            "Cache-Control",
-            "public, max-age=30, stale-while-revalidate=60",
-          );
+          reply.header("Cache-Control", detailsCacheControl);
           return reply.send(cachedData);
         }
       }
@@ -442,6 +443,10 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
           });
         }
 
+        const depth =
+          firstRow.event_venue === "world"
+            ? await readWorldDepth(r)
+            : undefined;
         // Build event object
         const event = {
           eventId: firstRow.event_id,
@@ -458,22 +463,13 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
           startTime: firstRow.start_date,
           endTime: firstRow.end_date,
           status: firstRow.event_status,
-          eventLiquidity:
-            firstRow.event_liquidity != null
-              ? Number(firstRow.event_liquidity)
-              : 0,
-          eventVolume:
-            firstRow.event_volume_total != null
-              ? Number(firstRow.event_volume_total)
-              : 0,
-          eventVolume24h:
-            firstRow.event_volume_24h != null
-              ? Number(firstRow.event_volume_24h)
-              : 0,
-          eventOpenInterest:
-            firstRow.event_open_interest != null
-              ? Number(firstRow.event_open_interest)
-              : 0,
+          ...eventMetrics(
+            firstRow.event_venue,
+            firstRow.event_volume_total,
+            firstRow.event_volume_24h,
+            firstRow.event_open_interest,
+            firstRow.event_liquidity,
+          ),
           eventSlug: firstRow.event_slug || null,
           image: firstRow.event_image || null,
           icon: firstRow.event_icon || null,
@@ -565,6 +561,14 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
             },
           });
 
+          const metrics = marketMetrics(
+            row.market_venue,
+            row.market_id ?? "",
+            row,
+            depth,
+          );
+          if (row.market_venue === "world")
+            event.eventLiquidity += metrics.liquidity;
           event.markets.push({
             marketId: row.market_id,
             venue: row.market_venue,
@@ -579,12 +583,7 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
             durationMinutes: row.market_duration_minutes ?? null,
             tradeType,
             status: row.market_status,
-            volume24h: row.volume_24h != null ? Number(row.volume_24h) : 0,
-            volumeTotal:
-              row.volume_total != null ? Number(row.volume_total) : 0,
-            openInterest:
-              row.open_interest != null ? Number(row.open_interest) : 0,
-            liquidity: row.liquidity != null ? Number(row.liquidity) : 0,
+            ...metrics,
             bestBid: observedTop.yesBid,
             bestAsk: observedTop.yesAsk,
             lastPrice: row.last_price != null ? Number(row.last_price) : null,
@@ -653,17 +652,14 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
 
         const responseBody = JSON.stringify(event);
 
-        // Cache for 30 seconds
+        // Keep World snapshots within the depth freshness budget.
         if (r) {
-          await r.set(cacheKey, responseBody, { EX: 30 });
+          await r.set(cacheKey, responseBody, { EX: depth ? 10 : 30 });
           reply.header("x-cache", "miss");
         }
 
         reply.header("Content-Type", "application/json; charset=utf-8");
-        reply.header(
-          "Cache-Control",
-          "public, max-age=30, stale-while-revalidate=60",
-        );
+        reply.header("Cache-Control", detailsCacheControl);
         return reply.send(responseBody);
       } catch (error) {
         app.log.error({ error, eventId }, "Event details fetch failed");

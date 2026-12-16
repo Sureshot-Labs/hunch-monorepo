@@ -8,6 +8,13 @@ import {
 import { CASH, worldId } from "./catalog.js";
 import { fixtureMarket } from "./fixtures.js";
 import { WorldBooks } from "./prices.js";
+import {
+  bookSchema,
+  measureDepth,
+  readWorldDepth,
+  WorldDepthSampler,
+} from "./depth.js";
+import { marketMetrics, eventMetrics } from "./metrics.js";
 import { worldCharts, readWorldHistory } from "./charts.js";
 import { worldRequest } from "./client.js";
 import { trendingWindow, catalogHighlights } from "./discovery.js";
@@ -21,6 +28,107 @@ const binding = {
   no: worldId(noMint),
 };
 const now = 1800000000000;
+test("World totals use micro-CASH and micro-shares, not the book quantity scale", async () => {
+  const raw = {
+    volume_total: "4679281651",
+    volume_24h: 1989051302,
+    open_interest: 4058421977,
+    liquidity: 15,
+    token_yes: binding.yes,
+    token_no: binding.no,
+    market_status: "ACTIVE",
+  };
+  const id = worldId(binding.ticker);
+  const book = bookSchema.parse({
+    status: "active",
+    yesMint,
+    noMint,
+    yes: {
+      ts: now / 1000,
+      bid: 0.76871702,
+      ask: 0.78372101,
+      askQty: 12.762941,
+    },
+    no: { ts: now / 1000, bid: 0.21626998, ask: 0.23128302, askQty: 43.248246 },
+  });
+  const measured = measureDepth(binding, book, now);
+  assert.ok(measured);
+  assert.ok(Math.abs(measured.amount - 20) < 0.02);
+  const redis = { get: async () => JSON.stringify([measured]) };
+  const depth = await readWorldDepth(redis, now);
+  const metrics = marketMetrics("world", id, raw, depth);
+  assert.deepEqual(metrics, {
+    volumeTotal: 4679.281651,
+    volume24h: 1989.051302,
+    openInterest: 4058.421977,
+    liquidity: measured.amount,
+    liquidityAsOf: now,
+  });
+  assert.equal(
+    eventMetrics("world", 5345479408, 0, 9135804694, 0).eventVolume,
+    5345.479408,
+  );
+  assert.equal(
+    marketMetrics("world", id, { ...raw, token_yes: "different" }, depth)
+      .liquidity,
+    0,
+  );
+  assert.equal(
+    marketMetrics("world", id, { ...raw, market_status: "CLOSED" }, depth)
+      .liquidity,
+    0,
+  );
+  assert.equal((await readWorldDepth(redis, now + 76000)).size, 0);
+  assert.equal(measureDepth(binding, book, now - 1), null);
+  assert.equal(measureDepth(binding, { ...book, yesMint: noMint }, now), null);
+  assert.equal(
+    measureDepth(binding, { ...book, yes: null, no: null }, now),
+    null,
+  );
+  assert.equal(
+    measureDepth(binding, { ...book, no: null }, now)?.amount,
+    Number((0.78372101 * 12.762941).toFixed(12)),
+  );
+  for (const venue of ["limitless", "polymarket"]) {
+    assert.equal(marketMetrics(venue, id, raw, depth).liquidity, 15);
+    assert.equal(marketMetrics(venue, id, raw, depth).volumeTotal, 4679281651);
+  }
+});
+test("World samples books in bounded non-overlapping batches and recovers after a failed read", async () => {
+  const reads: string[] = [];
+  const sampler = new WorldDepthSampler(async (ticker) => {
+    reads.push(ticker);
+    if (ticker === "1") throw Error("unavailable");
+    return {
+      yesMint,
+      noMint,
+      status: "active",
+      yes: {
+        ts: Math.floor(Date.now() / 1000),
+        bid: null,
+        ask: 0.25,
+        askQty: 4,
+      },
+      no: null,
+    };
+  });
+  const rows = ["1", "2", "3"].map((ticker) => ({ ...binding, ticker }));
+  const signal = new AbortController().signal;
+  let raw = "";
+  const run = () =>
+    sampler.refresh(
+      rows,
+      async (_key, value) => {
+        raw = value;
+      },
+      signal,
+    );
+  await Promise.all([run(), run()]);
+  assert.deepEqual(reads, ["1", "2"]);
+  await run();
+  assert.deepEqual(reads, ["1", "2", "3"]);
+  assert.equal((await readWorldDepth({ get: async () => raw })).size, 2);
+});
 const frame = {
   market_ticker: market.ticker,
   type: "ticker",
