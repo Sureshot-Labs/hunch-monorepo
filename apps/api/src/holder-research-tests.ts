@@ -204,6 +204,10 @@ import {
 import { parseWalletPositionRollupBackfillArgs } from "./wallet-position-rollup-backfill.js";
 import { refreshWalletPositionExposure } from "./wallet-intel-refresh.js";
 import {
+  awaitDepthReceipts,
+  depthReceiptDeadline,
+} from "./services/market-depth-demand.js";
+import {
   reassessHolderThesis,
   holderReplayPool,
   readReplayDepth,
@@ -473,6 +477,77 @@ function longHorizonCandidate(p: HolderResearchPolicy) {
 }
 
 const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
+  {
+    name: "Depth demand waits only for its own pending receipts within one budget",
+    async run() {
+      const submitted = 1_000_000;
+      assert.equal(
+        depthReceiptDeadline(submitted, submitted + 2500, 10000, 0),
+        submitted + 10000,
+      );
+      assert.equal(
+        depthReceiptDeadline(submitted, submitted + 2500, 10000, 9980),
+        submitted + 2520,
+      );
+      assert.equal(
+        depthReceiptDeadline(submitted, submitted + 2500, 10000, 10000),
+        submitted + 2500,
+      );
+      let elapsed = 2734;
+      const calls: string[][] = [];
+      const timeouts: number[] = [];
+      const pending = async (keys: string[], timeout: number) => {
+        timeouts.push(timeout);
+        calls.push(keys);
+        return keys.map((k) =>
+          k.endsWith(":2")
+            ? JSON.stringify({ token: "2", at: submitted + 1 })
+            : elapsed >= 4585
+              ? JSON.stringify({ token: "1", at: submitted + 4585 })
+              : JSON.stringify({ token: "1", at: submitted - 1 }),
+        );
+      };
+      const wait = (deadline: number) =>
+        awaitDepthReceipts(
+          { mGet: pending },
+          ["1", "2"],
+          submitted,
+          submitted + deadline,
+          500,
+          () => submitted + elapsed,
+          async (ms) => {
+            elapsed += ms;
+          },
+        );
+      assert.equal(await wait(10000), 0);
+      assert.equal(elapsed, 4734);
+      assert.deepEqual(calls[1], ["discovery:moon-depth:v1:1"]);
+      assert.equal(await wait(10000), 0);
+      assert.equal(elapsed, 4734);
+      elapsed = 2734;
+      assert.equal(await wait(3000), 1);
+      assert.equal(timeouts.at(-1), 266);
+      elapsed = 2980;
+      assert.equal(await wait(3000), 1);
+      assert.equal(timeouts.at(-1), 20);
+      assert.equal(elapsed, 3000);
+      assert.equal(
+        await awaitDepthReceipts(
+          {
+            mGet: async () => {
+              throw Error("connection lost");
+            },
+          },
+          ["1"],
+          submitted,
+          submitted + 3000,
+          500,
+          () => submitted,
+        ),
+        1,
+      );
+    },
+  },
   {
     name: "Replay distinguishes a failed synthesis from a real SKIP",
     run() {
