@@ -224,6 +224,22 @@ try {
   const neutral = await delta();
   assert.equal(neutral?.unmatchedDelta, 0);
   assert.equal(neutral?.usd, null);
+  // Saturate the minimum 1,000-wallet budget with larger but inactive
+  // qualified portfolios. Actual fresh actors must still be inspected.
+  await db.query(`
+    insert into wallet_intel_selector_snapshot
+    select md5('inactive-'||n)::uuid,900000,0,0,0,90000,12500,100,.7,.25,3,100,90000,now()-interval '48 hours'
+    from generate_series(1,1001) as sample_wallet(n);
+    insert into wallets select wallet_id,'inactive','polygon','inactive','{}' from wallet_intel_selector_snapshot where exposure_usd=900000;
+  `);
+  for (const holderResearchPositionSource of ["rollup", "legacy"] as const) {
+    const active = await loadHolderResearchCandidateMarkets(db, {
+      ...flowPolicy,
+      holderResearchPositionSource,
+      maxCandidatePool: 32,
+    });
+    assert.ok(active.some((m) => m.marketId === "mixed"));
+  }
   console.log(
     "PG16: old publication pool preserved; exact fresh sub-floor side found by legacy and rollup with no ordinary selection",
   );

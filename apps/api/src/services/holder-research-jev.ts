@@ -412,33 +412,26 @@ export function rejectedHolderJevSides(
   votes: HolderResearchJevVote[],
   review?: JevReview,
 ) {
-  const noFact = new Set(
-    votes.flatMap((v) =>
-      v.candidates
-        .filter(
-          (c) =>
-            c.verdict === "not_selected" &&
-            c.reasonSource === "jev" &&
-            c.reason === "no_new_fact",
-        )
-        .map((c) => c.key),
-    ),
-  );
-  const keys = new Set(
-    votes.flatMap((v) =>
-      v.candidates
-        .filter((c) => c.verdict === "not_selected")
-        .map((c) => c.key),
-    ),
+  const last = new Map(
+    votes.flatMap((v) => v.candidates.map((item) => [item.key, item] as const)),
   );
   return candidates.flatMap((c): HolderJevMiss[] => {
-    if (!keys.has(c.key) || !c.side || !c.market.livePriceCheck?.fresh)
+    const verdict = last.get(c.key);
+    if (
+      verdict?.verdict !== "not_selected" ||
+      !c.side ||
+      !c.market.livePriceCheck?.fresh
+    )
       return [];
     const ask = c.market.livePriceCheck.sideBuyPrices[c.side];
     if (ask == null) return [];
     const { sharpUsd, sharpHolders } = c.market.sides[c.side];
     const digest =
-      review && noFact.has(c.key) ? reviewedJevState(c, review) : null;
+      review &&
+      verdict.reasonSource === "jev" &&
+      verdict.reason === "no_new_fact"
+        ? reviewedJevState(c, review)
+        : null;
     if (c.researchOnly && !digest) return [];
     return [
       {
@@ -795,6 +788,17 @@ export function canRecheckHolderLead(
   });
 }
 
+// Only explicitly credible alternatives (not negative findings) can claim
+// a spare comparison. A missing reason is not a positive review.
+function meritsComparison(vote: HolderResearchJevVote, key: string) {
+  const item = vote.candidates.find((x) => x.key === key);
+  return (
+    item?.reasonSource === "jev" &&
+    (item.reason === "specific_lead" || item.reason === "weaker_alternative") &&
+    (item.verdict === "uncertain" || item.verdict === "not_selected")
+  );
+}
+
 // An unused seat is a second opinion by Luna, NOT a Jev nomination. In
 // particular this cannot unlock horizon or relative-size publication exceptions.
 export function holderInvestigationReserve(
@@ -832,11 +836,7 @@ export function holderInvestigationReserve(
         !["accepted", "low_confidence", "close_vote"].includes(
           vote.diagnostic.code,
         ) ||
-        !vote.candidates.some(
-          (e) =>
-            e.key === c.key &&
-            (e.verdict === "not_selected" || e.verdict === "uncertain"),
-        )
+        !meritsComparison(vote, c.key)
       )
         return false;
       const cutoff = Math.max(
@@ -1081,11 +1081,32 @@ export async function chooseHolderResearchJevCandidates(input: {
         return [];
       const proposedKey = v.keys["ABCD".indexOf(d.proposed)];
       const c = input.candidates.find((c) => c.key === proposedKey);
-      return c && canRecheckHolderLead(c, input.policy, input.now?.getTime())
+      const diagnostic = v.candidates.find((item) => item.key === proposedKey);
+      return c &&
+        (diagnostic?.reasonSource !== "jev" || meritsComparison(v, c.key)) &&
+        canRecheckHolderLead(c, input.policy, input.now?.getTime())
         ? [c]
         : [];
     });
-    if (retry.length) await run(retry.slice(0, 1), "recheck");
+    // A concrete lead can also lose to another good contract. Only a
+    // genuine second Jev selection can unlock nomination-dependent rules.
+    const challenger =
+      retry[0] ??
+      holderInvestigationReserve(
+        input.candidates.filter((c) =>
+          votes.some(
+            (v) =>
+              v.keys.length > 1 && v.selectedKey && meritsComparison(v, c.key),
+          ),
+        ),
+        input.candidates.filter((c) =>
+          votes.some((v) => v.selectedKey === c.key),
+        ),
+        votes,
+        input.policy,
+        input.now ?? new Date(),
+      );
+    if (challenger) await run([challenger], "recheck");
   }
   await run(input.candidates.filter(spareHolderLead), "sports");
   const selectedKeys = votes
