@@ -148,6 +148,12 @@ export const moonUrgentDemandKey = (token: string) =>
 export const MOON_URGENT_DEPTH_HINTS_KEY = "discovery:moon-depth:hints:v1";
 export const MOON_URGENT_DEPTH_SEC = 60;
 export const MOON_URGENT_DEPTH_SLOTS = 4;
+
+// One best-effort hint per hourly screening wave, independent of the urgent
+// trading queue. The original normal requests remain the retry path.
+export const HOLDER_DEPTH_HINT = "discovery:holder-depth:screen:v1";
+export const HOLDER_DEPTH_CAP = 32; // two sides of 16 screened books
+export const HOLDER_DEPTH_WINDOW_MS = 10_000;
 export const moonTopDemandKey = (token: string) =>
   "discovery:moon-top:want:v1:" + token;
 export const ACK_MOON_TOP = `local wanted=tonumber(redis.call('GET',KEYS[1]) or '0')

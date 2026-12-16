@@ -11,6 +11,8 @@ import {
   MOON_URGENT_DEPTH_HINTS_KEY,
   MOON_URGENT_DEPTH_SEC,
   MOON_URGENT_DEPTH_SLOTS,
+  HOLDER_DEPTH_CAP,
+  HOLDER_DEPTH_WINDOW_MS,
   readPolymarketIndexedAssets,
   type GammaVersion,
 } from "@hunch/shared";
@@ -773,6 +775,8 @@ export async function snapshotBooks(
     topDemand?: ReadonlySet<string>;
     fetchTimeoutMs?: number;
     priority?: PriceRefreshPriority;
+    // Screening hints can write only clock-guarded depth, never live ticks.
+    depthOnlyUntil?: number;
   } = {},
 ): Promise<{
   requested: number;
@@ -783,7 +787,8 @@ export async function snapshotBooks(
     return { requested: 0, failedTokenIds: [], timings: {} };
   }
   await ensureRedis();
-  await pool.query("select 1");
+  const depthOnly = options.depthOnlyUntil !== undefined;
+  if (!depthOnly) await pool.query("select 1");
 
   const snapIds = tokenIds.slice(0, env.topBookSnapshot);
   const failedTokenIds = new Set<string>();
@@ -798,6 +803,13 @@ export async function snapshotBooks(
         async () => {
           try {
             const readAt = Date.now();
+            if (
+              options.depthOnlyUntil !== undefined &&
+              readAt >= options.depthOnlyUntil
+            ) {
+              for (const id of group) failedTokenIds.add(id);
+              return;
+            }
             const books = await timedPhase(
               timings,
               "snapshotBooks.fetchBooks",
@@ -824,18 +836,19 @@ export async function snapshotBooks(
                   return { book: b, bestBid: bb, bestAsk: ba, ts };
                 });
 
-                await writeUnifiedBookTops(
-                  pool,
-                  bookTops.map((entry) => ({
-                    tokenId: entry.book.asset_id,
-                    bestBid: entry.bestBid,
-                    bestAsk: entry.bestAsk,
-                    ts: entry.ts,
-                    touchLatestWhenUnchanged: true,
-                  })),
-                );
+                if (!depthOnly)
+                  await writeUnifiedBookTops(
+                    pool,
+                    bookTops.map((entry) => ({
+                      tokenId: entry.book.asset_id,
+                      bestBid: entry.bestBid,
+                      bestAsk: entry.bestAsk,
+                      ts: entry.ts,
+                      touchLatestWhenUnchanged: true,
+                    })),
+                  );
 
-                if (options.persistLatestBeforeReturn) {
+                if (!depthOnly && options.persistLatestBeforeReturn) {
                   await flushUnifiedBookTopLatestTouches(
                     pool,
                     bookTops.map((entry) => entry.book.asset_id),
@@ -846,6 +859,7 @@ export async function snapshotBooks(
                   bookTops.map(async (entry) => {
                     const token = entry.book.asset_id;
                     if (
+                      !depthOnly &&
                       options.topDemand?.has(token) &&
                       group.includes(token) &&
                       books.filter((b) => b.asset_id === token).length === 1
@@ -881,6 +895,7 @@ export async function snapshotBooks(
                           failedTokenIds.add(token);
                         });
                     }
+                    if (depthOnly) return;
                     const tickJson = JSON.stringify({
                       token_id: entry.book.asset_id,
                       best_bid: entry.bestBid,
@@ -1572,6 +1587,47 @@ export async function fetchTradableTokenIdsForSnapshot(
         (requestedOrder.get(a) ?? Number.MAX_SAFE_INTEGER) -
         (requestedOrder.get(b) ?? Number.MAX_SAFE_INTEGER),
     );
+}
+
+// No metadata writes or queue claims here: the normal wave may be blocked
+// behind a bulk upsert. Share the standard /books limiter at normal priority.
+export async function refreshScreeningDepth(
+  raw: string,
+  deps = {
+    pending: (keys: string[]) => redis.mGet(keys),
+    tradable: (ids: string[]) => fetchTradableTokenIdsForSnapshot(ids, true),
+    snapshot: snapshotBooks,
+  },
+  now = Date.now(),
+) {
+  const hint = JSON.parse(raw);
+  if (
+    !Number.isSafeInteger(hint?.at) ||
+    hint.at > now ||
+    now - hint.at >= HOLDER_DEPTH_WINDOW_MS ||
+    !Array.isArray(hint.tokens)
+  )
+    return;
+  const tokens = [
+    ...new Set<string>(
+      hint.tokens
+        .slice(0, HOLDER_DEPTH_CAP)
+        .filter(
+          (id: unknown) => typeof id === "string" && /^\d{1,78}$/.test(id),
+        ),
+    ),
+  ];
+  if (!tokens.length) return;
+  const markers = await deps.pending(tokens.map(moonDemandKey));
+  const pending = tokens.filter((_, i) => markers[i] === String(hint.at));
+  if (!pending.length) return;
+  const active = await deps.tradable(pending);
+  if (!active.length) return;
+  return deps.snapshot(active, {
+    depthOnlyUntil: hint.at + HOLDER_DEPTH_WINDOW_MS,
+    depthDemand: new Set(active),
+    fetchTimeoutMs: HOLDER_DEPTH_WINDOW_MS,
+  });
 }
 
 export function planDepthRefresh(

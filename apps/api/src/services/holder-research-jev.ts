@@ -61,7 +61,7 @@ export function budgetedHolderResearchJevCalls(input: {
 }
 
 export type HolderResearchJevVote = {
-  round?: "primary" | "recheck" | "sports";
+  round?: "primary" | "recheck" | "sports" | "watch";
   keys: string[];
   candidates: Array<{
     key: string;
@@ -196,6 +196,25 @@ export function selectHolderResearchJevShortlist(input: {
       input.policy,
     );
     const blockers = action.likelyFinalGateBlockers;
+    if (candidate.researchOnly === "watch_move") {
+      if (
+        action.hoursToClose != null &&
+        action.hoursToClose > 0 &&
+        candidate.market.secondaryPositions?.[candidate.side]?.watch &&
+        blockers.every(
+          (b) =>
+            b === "research_only_side_exposure" ||
+            b === "single_game_sports_cluster_required" ||
+            b === "single_game_sports_weak_single" ||
+            b === "unsupported_crypto_single" ||
+            b === "publish_horizon_too_long",
+        )
+      ) {
+        shortlist.push(candidate);
+        usedSides.add(sideKey(candidate));
+      }
+      continue;
+    }
     const freshMove =
       candidate.discovery?.freshSupport || candidate.discovery?.freshFlow;
     const sportsLead =
@@ -515,14 +534,21 @@ function preferUnreviewedSides(
 }
 
 export function spareHolderLead(c: HolderResearchCandidate) {
-  return c.researchOnly === "sports_lead" || c.researchOnly === "crypto_lead";
+  return (
+    c.researchOnly === "sports_lead" ||
+    c.researchOnly === "crypto_lead" ||
+    c.researchOnly === "watch_move"
+  );
 }
 
 // A known non-publishable sports lead can use spare research capacity,
 // but cannot displace an ordinary question or a sports specialist.
 function sportsLast(candidates: HolderResearchCandidate[]) {
   return [...candidates].sort(
-    (a, b) => Number(spareHolderLead(a)) - Number(spareHolderLead(b)),
+    (a, b) =>
+      Number(a.researchOnly === "watch_move") -
+        Number(b.researchOnly === "watch_move") ||
+      Number(spareHolderLead(a)) - Number(spareHolderLead(b)),
   );
 }
 
@@ -958,6 +984,11 @@ export async function chooseHolderResearchJevCandidates(input: {
                     unverifiedLeads: jevFactBrief(
                       input.backgroundByKey?.get(candidate.key),
                     ),
+                    watchOnlyBelowFloor:
+                      candidate.researchOnly === "watch_move" && candidate.side
+                        ? candidate.market.secondaryPositions?.[candidate.side]
+                            ?.watch
+                        : undefined,
                     observedPositionVsMeanStake: relativeHolderLead(
                       candidate,
                       input.policy,
@@ -1108,11 +1139,23 @@ export async function chooseHolderResearchJevCandidates(input: {
       );
     if (challenger) await run([challenger], "recheck");
   }
-  await run(input.candidates.filter(spareHolderLead), "sports");
+  await run(
+    input.candidates.filter(
+      (c) => spareHolderLead(c) && c.researchOnly !== "watch_move",
+    ),
+    "sports",
+  );
+  // Watch votes are diagnostic. Never displace a real nomination or
+  // forward a below-floor position to Luna, paid search or Sol.
+  await run(
+    input.candidates.filter((c) => c.researchOnly === "watch_move"),
+    "watch",
+  );
   const selectedKeys = votes
+    .filter((v) => v.round !== "watch")
     .flatMap((vote) => (vote.selectedKey ? [vote.selectedKey] : []))
     .slice(0, maxSelections);
-  for (const vote of votes)
+  for (const vote of votes.filter((v) => v.round !== "watch"))
     for (const entry of vote.candidates)
       if (entry.verdict === "selected" && !selectedKeys.includes(entry.key))
         Object.assign(entry, {
