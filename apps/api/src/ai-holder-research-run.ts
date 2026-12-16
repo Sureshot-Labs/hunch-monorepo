@@ -41,7 +41,11 @@ import {
 
 import { pool } from "./db.js";
 import { priceRefreshAllowed } from "./lib/kalshi-indexing.js";
-import { requestMarketDepth } from "./services/market-depth-demand.js";
+import {
+  awaitDepthReceipts,
+  depthReceiptDeadline,
+  requestMarketDepth,
+} from "./services/market-depth-demand.js";
 import { getDedicatedRedis, discardDedicatedRedis } from "./redis.js";
 import { env } from "./env.js";
 import {
@@ -3422,12 +3426,23 @@ export async function runHolderResearch(
             () => null,
           )
         : null;
-    const depthStats = { requested: 0, enqueued: 0, errors: 0 };
+    const depthStats = {
+      requested: 0,
+      enqueued: 0,
+      errors: 0,
+      waitMs: 0,
+      unconfirmedAtDeadline: 0,
+      unchecked: 0,
+    };
+    let depthWave: { tokens: string[]; at: number } | undefined;
+    // At most two default 5s queue cycles across all observations together.
+    // Existing news/triage time counts towards the wave's deadline.
+    const depthBudget = Math.min(policy.livePriceCheckTimeoutMs, 10000);
     if (depthRedis)
       releaseDepth = () => discardDedicatedRedis(depthLane, depthRedis);
-    const depthOp = async <T>(fn: () => Promise<T>) => {
+    const depthOp = async <T>(fn: () => Promise<T>, timeoutMs = 2000) => {
       try {
-        return await withTimeout(fn(), 2000, "holder_depth");
+        return await withTimeout(fn(), timeoutMs, "holder_depth");
       } catch (error) {
         depthStats.errors++;
         releaseDepth?.();
@@ -3435,7 +3450,10 @@ export async function runHolderResearch(
       }
     };
     const depthReader = depthRedis
-      ? { mGet: (keys: string[]) => depthOp(() => depthRedis.mGet(keys)) }
+      ? {
+          mGet: (keys: string[], timeoutMs?: number) =>
+            depthOp(() => depthRedis.mGet(keys), timeoutMs),
+        }
       : null;
     const requestDepth =
       (priority: "normal" | "high") => async (missing: string[]) => {
@@ -3446,16 +3464,46 @@ export async function runHolderResearch(
           !(await priceRefreshAllowed(pool, "polymarket"))
         )
           return;
-        depthStats.requested += missing.length;
+        const tokens = missing
+          .filter((id) => /^\d+$/.test(id))
+          .slice(0, env.priceRefreshEnqueueMaxPerRequest);
+        const at = Date.now();
+        depthStats.requested += tokens.length;
         depthStats.enqueued += await requestMarketDepth(
           depthRedis,
           depthOp,
-          missing,
+          tokens,
           env.priceRefreshEnqueueMaxPerRequest,
           env.priceRefreshQueueMax,
           priority,
+          at,
         );
+        depthWave = { tokens, at };
       };
+    const finishDepthWave = async () => {
+      const wave = depthWave;
+      depthWave = undefined;
+      if (!wave || !depthReader || depthStats.errors) return;
+      const start = Date.now();
+      const deadline = depthReceiptDeadline(
+        wave.at,
+        start,
+        depthBudget,
+        depthStats.waitMs,
+      );
+      if (deadline <= start) {
+        depthStats.unchecked += wave.tokens.length;
+        return;
+      }
+      depthStats.unconfirmedAtDeadline += await awaitDepthReceipts(
+        depthReader,
+        wave.tokens,
+        wave.at,
+        deadline,
+        policy.livePriceCheckPollMs,
+      );
+      depthStats.waitMs += Date.now() - start;
+    };
     const screeningDepths = await replayDepths(
       checked,
       depthReader,
@@ -3944,6 +3992,7 @@ export async function runHolderResearch(
               count: 0,
             });
           }
+        await finishDepthWave();
         await replayDepths(checked, depthReader, undefined, screeningDepths);
         for (const entry of observations) {
           const c = entry.candidate;
@@ -4684,8 +4733,10 @@ export async function runHolderResearch(
         externalResearchByKey.set(candidate.key, externalResearch);
       }
 
-      if (finalPriceCheck.status === "ok")
+      if (finalPriceCheck.status === "ok") {
+        await finishDepthWave();
         await replayDepths([candidate], depthReader, undefined, finalDepths);
+      }
       const eventPublicationHistory = buildEventPublicationHistory({
         enabled: policy.eventPublicationHistoryEnabled,
         available: eventHistoryAvailable,
