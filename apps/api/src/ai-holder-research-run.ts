@@ -162,6 +162,7 @@ import {
   seatHolderResearchBallot,
   rejectedHolderJevSides,
   spareHolderLead,
+  lowPriceHolderLead,
   deferUnchangedJevMiss,
   type HolderJevMiss,
   chooseHolderResearchJevCandidates,
@@ -612,6 +613,7 @@ type HolderResearchRunReport = {
     screening: {
       pairedBelowFloor: string[];
       watchOnlyVotes?: number;
+      lowPriceBallot?: string[];
       watchOnlySelected?: string[];
       sportsScreening?: Array<{
         key: string;
@@ -2997,7 +2999,20 @@ export function orderHolderBackgroundChecks(
   }
   // Give editorial cases first access to the bounded semantic review. Cover
   // the remainder with exact news retrieval even when no more votes fit.
-  return [...ordinary, ...editorial, ...previous, ...unreviewed];
+  return earlyPriceLast([
+    ...ordinary,
+    ...editorial,
+    ...previous,
+    ...unreviewed,
+  ]);
+}
+
+// Keep the pre-existing ordering (including the reserve) intact. A cheap
+// review can only use spare background, triage and live-check capacity.
+export function earlyPriceLast(candidates: HolderResearchCandidate[]) {
+  return candidates.sort(
+    (a, b) => Number(!!a.lowPriceReview) - Number(!!b.lowPriceReview),
+  );
 }
 
 /** A refreshed book covers both sides, but never transfers a nomination,
@@ -3143,6 +3158,7 @@ function decisionCacheReportEntry(
 }
 
 export async function maybeWriteDecisionCache(params: {
+  stage?: "triage" | "final";
   researchQuestion?: string | null;
   researchSummary?: string | null;
   confirmedExactDuplicateOfNoteId?: string;
@@ -3156,6 +3172,8 @@ export async function maybeWriteDecisionCache(params: {
   technicalFailure?: boolean;
   decisionCache: HolderResearchDecisionCacheStats;
 }): Promise<void> {
+  // A cheap preview is not a decision on the first publishable price.
+  if (params.stage === "triage" && params.candidate.lowPriceReview) return;
   const externalResearch = params.modelMeta?.external_research;
   const externalResearchFailed =
     externalResearch != null &&
@@ -3322,14 +3340,18 @@ export async function runHolderResearch(
     );
 
     const initialSelection = holderQuotePool(candidates, policy, observedAt);
-    const reservesFor = (poolCandidates: HolderResearchCandidate[]) =>
+    const reservesFor = (
+      poolCandidates: HolderResearchCandidate[],
+      beforeComparison = false,
+    ) =>
       jevPreTriage.skippedReason
         ? []
         : selectHolderResearchJevShortlist({
             candidates: poolCandidates,
             baseline: [],
             policy,
-            now: observedAt,
+            now: beforeComparison ? new Date() : observedAt,
+            beforeComparison,
             lookahead: true,
             reserveSides: true,
           });
@@ -3577,7 +3599,8 @@ export async function runHolderResearch(
       });
     }
     const primary = selection.selected.filter(isUsable);
-    const reservePool = reservesFor(refreshedCandidates).filter(isUsable);
+    // An indexer quote can be newer than the start of this run.
+    const reservePool = reservesFor(refreshedCandidates, true).filter(isUsable);
     const byThesis = new Map(checked.map((c) => [c.thesisKey, c]));
     // The decision snapshot includes related positions. Comparing a cached
     // snapshot against an unenriched one would manufacture a change.
@@ -3665,7 +3688,10 @@ export async function runHolderResearch(
     const backgroundCandidates = orderHolderBackgroundChecks(
       ordinary.filter((c) => !pairedBelowFloor.has(c.key)),
       reserves.filter(
-        (c) => c.researchOnly !== "watch_move" && !pairedBelowFloor.has(c.key),
+        (c) =>
+          c.researchOnly !== "watch_move" &&
+          !pairedBelowFloor.has(c.key) &&
+          (!c.lowPriceReview || lowPriceHolderLead(c, policy, new Date())),
       ),
       cacheReads,
     ).filter(
@@ -3859,6 +3885,8 @@ export async function runHolderResearch(
       // The exact BUY is already in the below-floor brief; no historical
       // thesis, nomination or new search can elevate it in this run.
       if (c.researchOnly === "watch_move") return true;
+      if (c.lowPriceReview && !lowPriceHolderLead(c, policy, new Date()))
+        return false;
       const miss = priorMisses.get(c.key);
       if (
         !miss ||
@@ -3901,6 +3929,8 @@ export async function runHolderResearch(
           );
           jevPreTriage.considered = withActivity.length;
           const decision = await chooseHolderResearchJevCandidates({
+            reserveBaseline:
+              decisionCache.errors || ballot.offer ? null : ballot.baseline,
             backgroundByKey,
             candidates: withActivity,
             maxSelections: jevSlots,
@@ -3975,9 +4005,11 @@ export async function runHolderResearch(
     }
     const triageInputCandidates = await enrichHolderResearchMarketTypeMetrics(
       client,
-      reserve
-        ? [...seated, { ...reserve, investigationReserve: true }]
-        : seated,
+      earlyPriceLast(
+        reserve
+          ? [...seated, { ...reserve, investigationReserve: true }]
+          : [...seated],
+      ),
     );
     const selectedWithFreshPrices = [
       ...ordinary,
@@ -4461,6 +4493,7 @@ export async function runHolderResearch(
               callModel: args.callModel,
               candidate,
               output: triageCacheOutput(triageDecision),
+              stage: "triage",
               decisionCache,
             });
           } else {
@@ -4557,6 +4590,7 @@ export async function runHolderResearch(
     for (const { candidate, decision } of rankedFinal)
       if (candidate.investigationReserve && decision.action === "investigate")
         finalCandidates.push(candidate);
+    earlyPriceLast(finalCandidates);
 
     const shouldPersist =
       !policy.dryRun && policy.persistNotes && args.callModel;
@@ -5610,6 +5644,9 @@ export async function runHolderResearch(
       candidateFunnel: {
         screening: {
           pairedBelowFloor: [...pairedBelowFloor],
+          lowPriceBallot: shortlist
+            .filter((c) => c.lowPriceReview)
+            .map((c) => c.key),
           watchOnlyVotes: jevPreTriage.votes
             .filter((v) => v.round === "watch")
             .reduce((n, v) => n + v.keys.length, 0),

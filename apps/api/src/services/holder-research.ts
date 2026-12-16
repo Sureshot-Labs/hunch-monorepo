@@ -270,6 +270,9 @@ export type HolderResearchMarketInput = {
           meanStake: number;
           edge: number;
           samples: number;
+          zScore: number;
+          pnl30dUsd: number;
+          positionShares: number;
         } | null;
       }
     >
@@ -328,6 +331,8 @@ export type HolderResearchCandidate = {
   lostDirectionalSupport?: boolean;
   /** Confirmed same share quantities versus this exact publication, not just unchanged dollar marks. */
   unchangedPublicationQuantities?: boolean;
+  /** Spare triage slot only. The publication and paid-research gates still use the live ask. */
+  lowPriceReview?: true;
   hasMaterialActivitySincePublication?: boolean;
   /** Jev research only unless a small mover independently passes live review. */
   researchOnly?:
@@ -3208,6 +3213,12 @@ export function withHolderPublicComparison(
     ...json,
     observedChanges: changes,
     publicationPolicy: {
+      ...(stage === "triage" && candidate.lowPriceReview
+        ? {
+            researchBelowPriceFloor: true,
+            minPublishEntryPrice: policy.minPublishEntryPrice,
+          }
+        : {}),
       ...(relativeEntry
         ? { relativeEntry }
         : candidate.researchOnly
@@ -5976,7 +5987,9 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           jsonb_build_object('at',leg.occurred_at,'usd',abs(leg.size_usd),
             'shares',leg.delta_shares,'positionUsd',sq.position_usd,
             'meanStake',sq.metrics_resolved_stake_usd_30d/nullif(sq.metrics_resolved_edge_sample_count_30d,0),
-            'edge',sq.metrics_resolved_win_rate_edge_30d,'samples',sq.metrics_resolved_edge_sample_count_30d) as watch_move
+            'edge',sq.metrics_resolved_win_rate_edge_30d,'samples',sq.metrics_resolved_edge_sample_count_30d,
+            'zScore',sq.metrics_resolved_edge_z_score_30d,'pnl30dUsd',sq.metrics_pnl_30d,
+            'positionShares',sq.position_shares) as watch_move
         from secondary_qualified sq
         join wallet_activity_events leg on leg.wallet_id=sq.wallet_id and leg.venue=sq.venue
           and leg.market_id=sq.market_id and leg.outcome_side=sq.side

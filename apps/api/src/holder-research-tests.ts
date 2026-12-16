@@ -55,6 +55,7 @@ import {
   classifyHolderResearchPreTriagePriceIssue,
   applyHolderResearchScreeningQuotes,
   orderHolderBackgroundChecks,
+  earlyPriceLast,
   mayRotateHolderJevSide,
   extractCitations,
   extractMarkdownCitations,
@@ -12008,6 +12009,239 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       h.mmSuspected = false;
       h.discoveryActivity.at = "2001-01-01T00:00:00Z";
       assert.equal(find(), undefined);
+    },
+  },
+  {
+    name: "A fresh exact buy at 5–10 cents can use spare triage, never a publication waiver",
+    run: async () => {
+      const p = policy({
+        minPublishEntryPrice: 0.1,
+        jevPreTriageEnabled: true,
+        triageEnabled: true,
+        preTriageActionabilityEnabled: true,
+      });
+      const now = new Date(),
+        at = now.toISOString();
+      const mover = holder("NO", {
+        positionUsd: 32000,
+        positionShares: 400000,
+        positionSnapshotAt: at,
+        currentPrice: 0.08,
+        discoveryActivity: {
+          at,
+          availableAt: at,
+          action: "BUY",
+          deltaShares: 90000,
+          usd: 7200,
+          lastSeen: null,
+        },
+      });
+      const sample = (ask: number) => {
+        const c = buildHolderResearchCandidatesFromMarket(
+          market({
+            holders: [mover],
+            yesProbability: 1 - ask,
+            livePriceCheck: {
+              checkedAt: at,
+              blockersBySide: { YES: [], NO: [] },
+              fresh: true,
+              sideBuyPrices: { YES: 1 - ask, NO: ask },
+              tokenIds: ["yes", "no"],
+              yesProbability: 1 - ask,
+              tops: {
+                YES: null,
+                NO: { ask, bid: ask - 0.001, asOf: at, tokenId: "no" },
+              },
+            },
+          }),
+          p,
+          now,
+        ).find((x) => x.bucket === "sharp_side" && x.side === "NO")!;
+        assert.ok(c);
+        c.discovery = holderDiscovery(c, p, undefined, +now);
+        c.publicationHistory = { status: "ok", items: [] };
+        return c;
+      };
+      const short = (c: ReturnType<typeof sample>) =>
+        selectHolderResearchJevShortlist({
+          baseline: [],
+          candidates: [c],
+          policy: p,
+          now,
+        })[0];
+      assert.equal(short(sample(0.049)), undefined);
+      assert.equal(short(sample(0.05))?.lowPriceReview, true);
+      assert.equal(short(sample(0.1)), undefined);
+      // Real SQL gives the change first, quantities only after comparison.
+      const bare = sample(0.099);
+      bare.market.holders = [
+        {
+          ...mover,
+          positionShares: null,
+          positionSnapshotAt: null,
+          currentPrice: null,
+        },
+      ];
+      assert.equal(short(bare), undefined);
+      const preview = selectHolderResearchJevShortlist({
+        baseline: [],
+        candidates: [bare],
+        policy: p,
+        now,
+        beforeComparison: true,
+      })[0]!;
+      assert.ok(preview.lowPriceReview);
+      preview.comparisonPositions = [
+        {
+          walletId: mover.walletId,
+          side: "NO",
+          observedAt: at,
+          positionShares: 400000,
+          currentPrice: 0.08,
+          strong: true,
+        },
+      ];
+      assert.ok(short(preview)?.lowPriceReview);
+      preview.comparisonPositions.push({
+        ...preview.comparisonPositions[0]!,
+        side: "YES",
+        positionShares: 2000,
+      });
+      assert.equal(short(preview), undefined);
+      preview.comparisonPositions.pop();
+      const cache = {
+        enabled: true,
+        status: "ok" as const,
+        checked: 0,
+        skipped: 0,
+        rechecked: 0,
+        written: 0,
+        errors: 0,
+        dryRun: false,
+      };
+      const writes: string[] = [];
+      const input = {
+        candidate: preview,
+        policy: { ...p, decisionCacheEnabled: true, dryRun: false },
+        callModel: true,
+        output: { status: "SKIP" as const, rationale: "Not now." },
+        decisionCache: cache,
+        redis: {
+          get: async () => null,
+          set: async (k: string) => {
+            writes.push(k);
+            return "OK";
+          },
+        },
+      };
+      await maybeWriteDecisionCache({ ...input, stage: "triage" });
+      assert.equal(writes.length, 0);
+      const crossed = sample(0.101);
+      assert.equal(crossed.thesisKey, preview.thesisKey);
+      assert.ok(
+        buildHolderResearchCandidateActionability(crossed, p)
+          .isPrimaryResearchCandidate,
+      );
+      await maybeWriteDecisionCache({
+        ...input,
+        candidate: crossed,
+        stage: "final",
+      });
+      assert.equal(writes.length, 1);
+      const c = sample(0.078);
+      const lead = short(c)!;
+      assert.ok(lead.lowPriceReview);
+      assert.equal(holderPaidResearchBlocked(lead, p, now), true);
+      assert.notEqual(
+        applyHolderResearchPublishQualityGate({
+          candidate: lead,
+          policy: p,
+          output: publishOutput(lead),
+        }).status,
+        "PUBLISH",
+      );
+      const ballot = await chooseHolderResearchJevCandidates({
+        candidates: [lead],
+        policy: p,
+        apiKey: "test",
+        now,
+        fetchImpl: async () =>
+          Response.json({
+            model: HOLDER_RESEARCH_JEV_MODEL,
+            usage: { cost: 0 },
+            answers: {
+              preselect: {
+                type: "choice",
+                choice: "A",
+                confidence: 0.42,
+                probabilities: { A: 0.6, none: 0.4 },
+              },
+              why_A: { type: "choice", choice: "specific_lead" },
+            },
+          }),
+      });
+      assert.deepEqual(ballot.selectedKeys, []);
+      const vote = ballot.votes[0]!;
+      assert.equal(vote.round, "price");
+      const standard = sample(0.55);
+      assert.equal(earlyPriceLast([lead, standard])[0], standard);
+      assert.equal(
+        orderHolderBackgroundChecks([], [lead, standard], new Map())[0],
+        standard,
+      );
+      let groups = 0;
+      const refill = await chooseHolderResearchJevCandidates({
+        candidates: Array.from({ length: 5 }, (_, i) => ({
+          ...lead,
+          key: "cheap" + i,
+        })),
+        maxSelections: 1,
+        maxCalls: 2,
+        policy: p,
+        apiKey: "test",
+        now,
+        fetchImpl: async () => {
+          const first = ++groups === 1;
+          return Response.json({
+            model: HOLDER_RESEARCH_JEV_MODEL,
+            usage: { cost: 0 },
+            answers: {
+              preselect: {
+                type: "choice",
+                choice: first ? "none" : "A",
+                confidence: 0.8,
+                probabilities: first
+                  ? { A: 0.05, B: 0.05, C: 0.05, D: 0.05, none: 0.8 }
+                  : { A: 0.8, none: 0.2 },
+              },
+            },
+          });
+        },
+      });
+      assert.deepEqual(refill.selectedKeys, ["cheap4"]);
+      assert.equal(groups, 2);
+      assert.equal(
+        holderInvestigationReserve([lead], [], [vote], p, now)?.key,
+        lead.key,
+      );
+      assert.equal(
+        holderInvestigationReserve(
+          [lead],
+          [],
+          [{ ...vote, reason: "none" }],
+          p,
+          now,
+        ),
+        undefined,
+      );
+      c.market.livePriceCheck!.fresh = false;
+      assert.equal(short(c), undefined);
+      c.market.livePriceCheck!.fresh = true;
+      mover.discoveryActivity!.lastSeen = at;
+      assert.equal(short(c), undefined);
+      mover.discoveryActivity!.lastSeen = null;
+      mover.discoveryActivity!.deltaShares = 0;
+      assert.equal(short(c), undefined);
     },
   },
   {

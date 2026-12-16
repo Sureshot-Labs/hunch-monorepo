@@ -142,6 +142,11 @@ try {
     ["watch"],
   );
   assert.equal(watchMarkets[0]?.sides.YES.sharpHolders, 0);
+  const mover = watchMarkets[0]?.secondaryPositions?.YES?.watch;
+  assert.equal(mover?.zScore, 3);
+  assert.equal(mover?.pnl30dUsd, 12500);
+  assert.equal(mover?.positionShares, 10000);
+  assert.equal(mover?.meanStake, 900);
   const probe = buildHolderResearchCandidatesFromMarket(
     watchMarkets[0]!,
     watchPolicy,
@@ -149,6 +154,29 @@ try {
   assert.deepEqual(
     probe.map((c) => c.researchOnly),
     ["watch_move"],
+  );
+  const cheapWatch = {
+    ...probe[0]!,
+    market: { ...probe[0]!.market, yesProbability: 0.078 },
+  };
+  const look = {
+    candidates: [cheapWatch],
+    baseline: [],
+    policy: { ...watchPolicy, livePriceCheckEnabled: true },
+    lookahead: true,
+  };
+  assert.equal(selectHolderResearchJevShortlist(look).length, 1);
+  assert.equal(
+    selectHolderResearchJevShortlist({ ...look, beforeComparison: true })
+      .length,
+    0,
+  );
+  assert.equal(
+    selectHolderResearchJevShortlist({
+      ...look,
+      policy: { ...look.policy, livePriceCheckEnabled: false },
+    }).length,
+    0,
   );
   assert.equal(
     selectHolderResearchCandidates(probe, watchPolicy).selected.length,
