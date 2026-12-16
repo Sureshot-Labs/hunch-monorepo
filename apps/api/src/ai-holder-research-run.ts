@@ -130,6 +130,7 @@ import {
   reviewedThesisUnchanged,
   holderDirectionalEvidence,
   holderPaidResearchBlocked,
+  sportsReviewBlockedAfterRefresh,
   buildHolderResearchTriageCandidatePromptJson,
   buildHolderResearchTriageCandidatePromptJsonV2,
   enrichHolderResearchHolderContext,
@@ -2121,6 +2122,7 @@ async function callHolderResearchTriageModel(params: {
           candidate,
           params.policy,
           params.useV2,
+          "triage",
         ),
         buildEventPublicationHistory({
           enabled: params.policy.eventPublicationHistoryEnabled,
@@ -4682,6 +4684,10 @@ export async function runHolderResearch(
           status: "ok",
           detail: candidate.key,
         });
+        continue;
+      }
+      if (sportsReviewBlockedAfterRefresh(candidate, policy)) {
+        stops.set(candidate.key, "sports_proof_missing_after_refresh");
         continue;
       }
       // Re-evaluate the exact side after live checks. A reserve is not a

@@ -8,6 +8,8 @@ import {
   holderDiscovery,
 } from "./services/holder-research-discovery.js";
 import {
+  sportsPositionProof,
+  sportsReviewBlockedAfterRefresh,
   sportsSpecialistProof,
   holderChangeBrief,
   holderDirectionalEvidence,
@@ -8165,6 +8167,292 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           policy: p,
         }).status,
         "PUBLISH",
+      );
+    },
+  },
+  {
+    name: "relative sports positions need the exact unopposed mover and live shares at publication",
+    run: async () => {
+      const p = policy({
+        singleGameSportsClusterOnly: true,
+        singleGameSportsStrictMode: true,
+        preTriageActionabilityEnabled: true,
+      });
+      const now = new Date(),
+        at = now.toISOString(),
+        prior = new Date(+now - 3600000).toISOString();
+      const mover = holder("NO", {
+        positionUsd: 10000,
+        positionShares: 20000,
+        positionSnapshotAt: at,
+        livePositionConfirmedAt: at,
+        confirmedSportsBuyAt: prior,
+        resolvedStakeUsd30d: 240000,
+        discoveryActivity: {
+          action: "BUY",
+          at: prior,
+          lastSeen: null,
+          deltaShares: 20000,
+          usd: 10000,
+        },
+      });
+      const m = market({
+        category: "Sports",
+        seriesKey: "nba",
+        eventTitle: "Wolves vs. Celtics",
+        marketTitle: "Celtics",
+        holders: [mover],
+        livePriceCheck: {
+          fresh: true,
+          checkedAt: at,
+          yesProbability: 0.5,
+          blockersBySide: { YES: [], NO: [] },
+          sideBuyPrices: { YES: 0.51, NO: 0.5 },
+          tokenIds: ["yes", "no"],
+          tops: {
+            YES: { ask: 0.51, bid: 0.5, asOf: at, tokenId: "yes" },
+            NO: { ask: 0.5, bid: 0.49, asOf: at, tokenId: "no" },
+          },
+        },
+      });
+      const c = buildHolderResearchCandidatesFromMarket(m, p, now).find(
+        (r) => r.bucket === "sharp_side" && r.side === "NO",
+      );
+      assert.ok(c);
+      const citation = `holder:${mover.walletId}:NO`;
+      const ids = [citation];
+      const result = (
+        candidate: Parameters<typeof publishOutput>[0],
+        evidence_ids = ids,
+      ) =>
+        applyHolderResearchPublishQualityGate({
+          candidate,
+          policy: p,
+          output: publishOutput(candidate, { evidence_ids }),
+        }).status;
+      const change = (v: Partial<HolderResearchHolder>) => ({
+        ...c,
+        market: { ...c.market, holders: [{ ...mover, ...v }] },
+      });
+      const { selected } = selectHolderResearchCandidates([c], p, now);
+      assert.equal(selected.length, 1);
+      assert.equal(result(c), "PUBLISH");
+      const proof = sportsPositionProof(c, p, ids, now);
+      assert.ok(proof);
+      assert.equal(sportsSpecialistProof(c, p, ids), null);
+      assert.equal(result(c, []), "CONTEXT");
+      assert.equal(result(c, ["holder:wrong:NO"]), "CONTEXT");
+      const old = new Date(+now - 25 * 3600000).toISOString();
+      const move = mover.discoveryActivity!;
+      for (const v of [
+        { pnl30dUsd: 0 },
+        { mmSuspected: true },
+        { resolvedStakeUsd30d: 240001 },
+        { resolvedStakeUsd30d: null },
+        { resolvedEdgeZScore30d: 0 },
+        { confirmedSportsBuyAt: null },
+        { confirmedSportsBuyAt: at },
+        { livePositionConfirmedAt: null },
+        { positionShares: 0 },
+        { positionShares: null },
+        { positionSnapshotAt: prior },
+        { discoveryActivity: { ...move, at: old } },
+        { discoveryActivity: { ...move, action: "SELL" as const } },
+        { discoveryActivity: { ...move, deltaShares: 0 } },
+        { discoveryActivity: undefined },
+      ])
+        assert.equal(result(change(v)), "CONTEXT", JSON.stringify(v));
+      // BUY 10k -> 30k. A SELL back to 20k may arrive before or after
+      // comparison. A newer mark with unchanged shares is still valid.
+      for (const comparisonUpdated of [false, true]) {
+        for (const shares of [20000, 30000]) {
+          const before = change({
+            positionUsd: 15000,
+            positionShares: null,
+            positionSnapshotAt: null,
+            livePositionConfirmedAt: null,
+            confirmedSportsBuyAt: null,
+            discoveryActivity: { ...move, deltaShares: 10000 },
+          });
+          const key = {
+            wallet_id: mover.walletId,
+            venue: m.venue,
+            market_id: m.marketId,
+            outcome_side: mover.side,
+          };
+          const db = {
+            query: async (sql: string, params: unknown[]) => {
+              if (sql.includes("requested_position.*")) {
+                return {
+                  rows:
+                    params[1] === prior
+                      ? [
+                          {
+                            ...key,
+                            shares: "30000",
+                            price: "0.5",
+                            snapshot_at: prior,
+                          },
+                        ]
+                      : [],
+                };
+              }
+              return {
+                rows: sql.includes("from wallet_position_snapshots ws")
+                  ? [
+                      {
+                        ...key,
+                        shares: String(shares),
+                        size_usd: String(shares * 0.51),
+                        price: "0.51",
+                        snapshot_at: now,
+                        metadata: null,
+                        best_bid: "0.50",
+                        best_ask: "0.51",
+                        last_price: "0.51",
+                        resolved_outcome: null,
+                        resolved_outcome_pct: null,
+                      },
+                    ]
+                  : [],
+              };
+            },
+          } as unknown as import("pg").PoolClient;
+          const [updated] = await enrichHolderResearchLivePositions(
+            db,
+            [
+              {
+                ...before,
+                comparisonPositions: [
+                  {
+                    walletId: mover.walletId,
+                    side: mover.side,
+                    positionShares: comparisonUpdated ? shares : 30000,
+                    observedAt: comparisonUpdated ? at : prior,
+                    currentPrice: 0.5,
+                    strong: true,
+                  },
+                ],
+              },
+            ],
+            p,
+          );
+          assert.ok(updated);
+          assert.equal(
+            sportsReviewBlockedAfterRefresh(updated, p),
+            shares !== 30000,
+          );
+          assert.equal(
+            result(updated),
+            shares === 30000 ? "PUBLISH" : "CONTEXT",
+          );
+        }
+      }
+      for (const candidate of [
+        { ...c, researchOnly: "sports_lead" as const },
+        { ...c, comparisonPositionsUnavailable: true },
+        { ...c, market: { ...m, livePriceCheck: null } },
+        {
+          ...c,
+          market: {
+            ...m,
+            sides: { ...m.sides, YES: side("YES", { sharpHolders: 1 }) },
+          },
+        },
+        {
+          ...c,
+          market: {
+            ...m,
+            holders: [mover, { ...mover, side: "YES" as const }],
+          },
+        },
+      ])
+        assert.equal(result(candidate), "CONTEXT");
+      for (const v2 of [true, false]) {
+        const pack = withHolderPublicComparison({}, c, p, v2) as {
+          publicationPolicy: Record<string, unknown>;
+        };
+        assert.equal(pack.publicationPolicy.sportsPositionException, true);
+        assert.equal(pack.publicationPolicy.sportsSpecialistException, false);
+        const unconfirmed = change({ livePositionConfirmedAt: null });
+        assert.equal(sportsReviewBlockedAfterRefresh(c, p), false);
+        assert.equal(sportsReviewBlockedAfterRefresh(unconfirmed, p), true);
+        const initial = withHolderPublicComparison(
+          {},
+          unconfirmed,
+          p,
+          v2,
+          "triage",
+        ) as typeof pack;
+        const final = withHolderPublicComparison(
+          {},
+          unconfirmed,
+          p,
+          v2,
+          "final",
+        ) as typeof pack;
+        assert.equal(initial.publicationPolicy.sportsPositionException, true);
+        assert.equal(
+          final.publicationPolicy.sportsPositionException,
+          undefined,
+        );
+      }
+      const pending = {
+        policy: parseHolderPublicationPolicy(p),
+        side: "NO" as const,
+        history: { status: "ok" as const, items: [] },
+        note: {
+          marketSegment: proof.segment,
+          holderActorMode: "single_holder",
+          marketId: m.marketId,
+          holderWalletId: mover.walletId,
+          holderSide: "NO",
+          createdAt: at,
+          modelMeta: {},
+          metrics: { sportsPositionV1: proof },
+        } as unknown as Parameters<
+          typeof validatePendingHolderPublication
+        >[0]["note"],
+      };
+      assert.equal(validatePendingHolderPublication(pending).allowed, true);
+      assert.equal(
+        validatePendingHolderPublication({
+          ...pending,
+          policy: parseHolderPublicationPolicy({
+            ...p,
+            singleGameSportsMinEdge: 0.25,
+          }),
+        }).allowed,
+        true,
+      );
+      for (const bad of [
+        { side: "YES" },
+        { kind: "specialist" },
+        { walletId: "other" },
+        { marketId: "other" },
+        { segment: "sports_esports_game" },
+        { activityAt: "invalid" },
+      ]) {
+        assert.equal(
+          validatePendingHolderPublication({
+            ...pending,
+            note: {
+              ...pending.note,
+              metrics: { sportsPositionV1: { ...proof, ...bad } },
+            },
+          }).allowed,
+          false,
+        );
+      }
+      assert.equal(
+        validatePendingHolderPublication({
+          ...pending,
+          policy: parseHolderPublicationPolicy({
+            ...p,
+            minHolderPositionUsd: 12000,
+          }),
+        }).allowed,
+        false,
       );
     },
   },

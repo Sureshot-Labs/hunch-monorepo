@@ -6,6 +6,8 @@ import {
 } from "./holder-research-discovery.js";
 import {
   specialistQualification,
+  sportsPositionQualification,
+  type SportsPositionProof,
   type SportsSpecialistProof,
 } from "./holder-publication-policy.js";
 import {
@@ -203,6 +205,8 @@ export type HolderResearchHolder = {
   firstObservedActivityAt?: string | null;
   latestSupportingActivityAt?: string | null;
   livePositionConfirmedAt?: string | null;
+  // Live quantity still matches the snapshot of this specific BUY.
+  confirmedSportsBuyAt?: string | null;
   discoveryActivity?: {
     // A verified, unusually large relative increase or concurrent cohort.
     // Research ranking only; never a substitute for live confirmation.
@@ -2262,6 +2266,7 @@ export function evaluateHolderResearchPublishRiskGates(input: {
   candidate: HolderResearchCandidate;
   policy: HolderResearchPolicy;
   evidenceIds?: string[];
+  now?: Date;
 }): HolderResearchActionabilityBlocker[] {
   const blockers: HolderResearchActionabilityBlocker[] = [];
   const price = estimatedHolderResearchActionPrice(input.candidate);
@@ -2283,7 +2288,15 @@ export function evaluateHolderResearchPublishRiskGates(input: {
       input.candidate,
       input.policy,
       input.evidenceIds,
-    )
+    ) &&
+    !(input.evidenceIds === undefined
+      ? sportsPositionLead(input.candidate, input.policy)
+      : sportsPositionProof(
+          input.candidate,
+          input.policy,
+          input.evidenceIds,
+          input.now,
+        ))
   ) {
     blockers.push("single_game_sports_cluster_required");
   }
@@ -2366,6 +2379,130 @@ export function sportsSpecialistProof(
         walletId: holder.walletId,
       }
     : null;
+}
+
+// This only proposes an investigation. Publication needs fresh quantities,
+// a live ask and an explicit citation of this exact holder below.
+function sportsPositionLead(
+  candidate: HolderResearchCandidate,
+  policy: HolderResearchPolicy,
+  now = Date.now(),
+) {
+  const { side, market } = candidate;
+  if (
+    !policy.singleGameSportsClusterOnly ||
+    !side ||
+    candidate.bucket !== "sharp_side" ||
+    candidate.researchOnly ||
+    market.venue !== "polymarket" ||
+    (computeHoursToClose(market) ?? 0) <= 0 ||
+    market.sides[side].sharpHolders !== 1 ||
+    !(market.sides[side].usd >= policy.minSidePositionUsd) ||
+    market.sides[oppositeSideKey(side)].sharpHolders !== 0 ||
+    candidate.comparisonPositionsUnavailable ||
+    candidate.lostDirectionalSupport ||
+    classifyHolderResearchMarketType(market) !== "single_game_sports"
+  )
+    return null;
+  const h = market.holders.find(
+    (h) => h.side === side && isSharpHolder(h, policy),
+  );
+  const move = h?.discoveryActivity;
+  if (
+    !h ||
+    !(h.pnl30dUsd && h.pnl30dUsd > 0) ||
+    !(h.resolvedStakeUsd30d && h.resolvedStakeUsd30d > 0) ||
+    !(h.resolvedEdgeSampleCount30d && h.resolvedEdgeSampleCount30d > 0) ||
+    h.positionUsd * h.resolvedEdgeSampleCount30d < h.resolvedStakeUsd30d ||
+    move?.action !== "BUY" ||
+    !move.at ||
+    !(move.deltaShares && move.deltaShares > 0) ||
+    !isRecentHolderResearchTimestamp(
+      move.at,
+      policy.activityLookbackHours,
+      now,
+    ) ||
+    !newDiscoveryMove(move, null, now) ||
+    !candidate.evidence.some((e) => e.id === buildHolderEvidenceId(h))
+  )
+    return null;
+  return { holder: h, activityAt: move.at, deltaShares: move.deltaShares };
+}
+
+export function sportsPositionProof(
+  candidate: HolderResearchCandidate,
+  policy: HolderResearchPolicy,
+  evidenceIds: string[],
+  now = new Date(),
+): SportsPositionProof | null {
+  const lead = sportsPositionLead(candidate, policy, +now);
+  const side = candidate.side;
+  if (
+    !lead ||
+    !side ||
+    !candidate.market.livePriceCheck?.fresh ||
+    !holderResearchCurrentAsk(candidate, now) ||
+    candidate.market.livePriceCheck.sideBuyPrices[side] == null ||
+    candidate.market.livePriceCheck.blockersBySide[side].length
+  )
+    return null;
+  const { holder: h, activityAt, deltaShares } = lead;
+  const actor = buildHolderResearchActorSummary({
+    candidate,
+    evidenceIds,
+    policy,
+  });
+  if (
+    actor.mode !== "single_holder" ||
+    actor.primaryHolder?.walletId !== h.walletId ||
+    !evidenceIds.includes(buildHolderEvidenceId(h)) ||
+    !isConfirmedSharpSideHolder(h, side, policy, +now) ||
+    h.confirmedSportsBuyAt !== activityAt ||
+    !h.positionSnapshotAt ||
+    h.positionSnapshotAt !== h.livePositionConfirmedAt ||
+    !(h.positionShares && h.positionShares >= deltaShares) ||
+    Date.parse(h.positionSnapshotAt) < Date.parse(activityAt)
+  )
+    return null;
+  const positions = holderResearchPublicPositions(candidate, policy).filter(
+    (p) => p.walletId === h.walletId,
+  );
+  const mainLeg = positions.find((p) => p.side === side);
+  const hedge = positions.find((p) => p.side !== side);
+  if (
+    mainLeg?.positionShares !== h.positionShares ||
+    mainLeg?.observedAt !== h.positionSnapshotAt ||
+    (hedge && hedge.positionShares !== 0)
+  )
+    return null;
+  return {
+    version: 1,
+    kind: "relative_position",
+    qualification: sportsPositionQualification(policy),
+    walletId: h.walletId,
+    marketId: candidate.market.marketId,
+    segment: classifyHolderResearchMarketSegment(candidate.market),
+    side,
+    activityAt,
+    observedAt: h.positionSnapshotAt,
+  };
+}
+
+/** A shortlist is provisional. No paid search can fix a lost sports proof. */
+export function sportsReviewBlockedAfterRefresh(
+  c: HolderResearchCandidate,
+  policy: HolderResearchPolicy,
+) {
+  return (
+    policy.singleGameSportsClusterOnly &&
+    c.bucket === "sharp_side" &&
+    classifyHolderResearchMarketType(c.market) === "single_game_sports" &&
+    evaluateHolderResearchPublishRiskGates({
+      candidate: c,
+      policy,
+      evidenceIds: c.evidence.map((e) => e.id),
+    }).includes("single_game_sports_cluster_required")
+  );
 }
 
 export async function enrichHolderResearchSportsSpecialists(
@@ -2518,7 +2655,8 @@ export function buildHolderResearchCandidateActionability(
     policy.singleGameSportsStrictMode &&
     quality.marketType === "single_game_sports" &&
     quality.actorStrength !== "cluster" &&
-    quality.actorStrength !== "exceptional_single"
+    quality.actorStrength !== "exceptional_single" &&
+    !sportsPositionLead(candidate, policy)
   ) {
     pushUnique(blockers, "single_game_sports_weak_single");
   }
@@ -3030,6 +3168,7 @@ export function withHolderPublicComparison(
   candidate: HolderResearchCandidate,
   policy: HolderResearchPolicy,
   useV2 = true,
+  stage: "triage" | "final" = "final",
 ): Record<string, unknown> {
   const history = candidate.publicationHistory ?? {
     status: "unavailable" as const,
@@ -3064,6 +3203,17 @@ export function withHolderPublicComparison(
       sportsSpecialistException:
         policy.singleGameSportsClusterOnly &&
         hasHolderResearchSportsSpecialist(candidate, policy),
+      ...((
+        stage === "triage"
+          ? sportsPositionLead(candidate, policy)
+          : sportsPositionProof(
+              candidate,
+              policy,
+              candidate.evidence.map((e) => e.id),
+            )
+      )
+        ? { sportsPositionException: true }
+        : {}),
       sideChangeRequiresEvidence: policy.sideChangeRequiresEvidence,
     },
     publicThesisHistory: buildHolderResearchPublicContext(candidate, policy),
@@ -6663,6 +6813,41 @@ export async function enrichHolderResearchLivePositions(
   ).slice(0, policy.maxLiveChecksPerRun);
 
   const liveByKey = await loadLatestWalletPositionNowMap(client, holderInputs);
+  // The comparison may already include a sale that landed after discovery.
+  // Compare the finalist to the original BUY, not just to that moving baseline.
+  const confirmedBuys = new Map<HolderResearchHolder, string>();
+  for (const candidate of candidates) {
+    const lead = sportsPositionLead(candidate, policy);
+    if (!lead) continue;
+    const { holder, activityAt } = lead;
+    const { marketId, venue } = candidate.market;
+    const { walletId, side } = holder;
+    const live = liveByKey.get(
+      makeWalletPositionLedgerKey(walletId, marketId, side),
+    );
+    const liveAt = toIso(live?.snapshotAt);
+    if (
+      !liveAt ||
+      live?.positionShares == null ||
+      Date.parse(liveAt) < Date.parse(activityAt)
+    )
+      continue;
+    if (Date.parse(liveAt) > Date.parse(activityAt)) {
+      const original = await loadHolderComparisonPositions(
+        client,
+        [{ walletId, marketId, venue, side }],
+        new Date(activityAt),
+      );
+      const row = original.get([walletId, venue, marketId, side].join(":"));
+      if (
+        !row?.observedAt ||
+        Date.parse(row.observedAt) !== Date.parse(activityAt) ||
+        row.positionShares !== live.positionShares
+      )
+        continue;
+    }
+    confirmedBuys.set(holder, activityAt);
+  }
   // A new scan may have landed during triage. Refresh just the cheap legs
   // whose counterpart changed snapshot, without another portfolio/PNL read.
   const newerOpposites = await loadHolderComparisonPositions(
@@ -6798,6 +6983,7 @@ export async function enrichHolderResearchLivePositions(
       return {
         ...holder,
         discoveryActivity,
+        confirmedSportsBuyAt: confirmedBuys.get(holder) ?? null,
         openPnlUsd: paired ? null : (live?.openPnlUsd ?? holder.openPnlUsd),
         realizedPnlUsd: live?.realizedPnlUsd ?? holder.realizedPnlUsd,
         totalPnlUsd: live?.totalPnlUsd ?? holder.totalPnlUsd,
@@ -8643,8 +8829,9 @@ export function applyHolderResearchPublishQualityGate(input: {
     }
     if (
       actor.mode === "single_holder" &&
-      quality.actorStrength === "exceptional_single" &&
-      quality.credentialStrength === "strong"
+      ((quality.actorStrength === "exceptional_single" &&
+        quality.credentialStrength === "strong") ||
+        sportsPositionProof(candidate, input.policy, output.evidence_ids))
     ) {
       return output;
     }
@@ -8803,6 +8990,7 @@ export async function persistHolderResearchNotes(
           candidate,
           policy: params.policy,
           evidenceIds: decision.output.evidence_ids,
+          now: publicationNow,
         }).includes("single_game_sports_cluster_required")
       ) {
         recordHolderResearchPublicationRejection(
@@ -9074,6 +9262,12 @@ export async function persistHolderResearchNotes(
               candidate,
               params.policy,
               decision.output.evidence_ids,
+            ),
+            sportsPositionV1: sportsPositionProof(
+              candidate,
+              params.policy,
+              decision.output.evidence_ids,
+              publicationNow,
             ),
             signalPriceSnapshotV1: signalPriceSnapshot,
             socialInstrumentV1: buildSocialInstrument({
