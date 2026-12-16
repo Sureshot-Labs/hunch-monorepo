@@ -19,6 +19,34 @@ export type SportsSpecialistProof = {
   walletId: string;
 };
 
+// Separate from the specialist proof: no segment track record is implied.
+export type SportsPositionProof = SportsSpecialistProof & {
+  kind: "relative_position";
+  observedAt: string;
+  activityAt: string;
+};
+
+function sharpQualification(row: Record<string, unknown>) {
+  return [
+    row.minHolderPositionUsd ?? 5_000,
+    row.minResolvedWinRateEdge30d ?? 0.1,
+    row.minResolvedEdgeZScore30d ?? 1.5,
+    row.minResolvedEdgeSampleCount30d ?? 10,
+    row.minResolvedStakeUsd30d ?? 0,
+    row.minTrades30d ?? 10,
+  ];
+}
+
+export function sportsPositionQualification(value: unknown) {
+  const row = (value ?? {}) as Record<string, unknown>;
+  return JSON.stringify([
+    ...sharpQualification(row),
+    row.minSidePositionUsd ?? 25_000,
+    row.activityLookbackHours ?? 24,
+    row.candidateLookbackHours ?? 72,
+  ]);
+}
+
 // Compare only criteria used by isSharpHolder, holderHasStrongCredential and
 // the segment check. A model or budget edit cannot invalidate a valid proof.
 export function specialistQualification(value: unknown) {
@@ -28,24 +56,19 @@ export function specialistQualification(value: unknown) {
     row.singleGameSportsMinEdge ?? 0.15,
     row.singleGameSportsMinSamples ?? 20,
     row.singleGameSportsRequirePositivePnl ?? true,
-    row.minHolderPositionUsd ?? 5_000,
-    row.minResolvedWinRateEdge30d ?? 0.1,
-    row.minResolvedEdgeZScore30d ?? 1.5,
-    row.minResolvedEdgeSampleCount30d ?? 10,
-    row.minResolvedStakeUsd30d ?? 0,
-    row.minTrades30d ?? 10,
+    ...sharpQualification(row),
   ]);
 }
 
-function matchesSportsSpecialist(
+function matchesSportsProof(
   note: SignalBotNote,
   side: "YES" | "NO",
-  qualification: string,
+  policy: ReturnType<typeof parseHolderPublicationPolicy>,
 ) {
-  const proof = note.metrics?.sportsSpecialistV1 as
-    | Partial<SportsSpecialistProof>
-    | undefined;
-  return (
+  const matches = (
+    proof: Partial<SportsSpecialistProof> | undefined,
+    qualification: string,
+  ) =>
     proof?.version === 1 &&
     proof.qualification === qualification &&
     note.holderActorMode === "single_holder" &&
@@ -53,10 +76,27 @@ function matchesSportsSpecialist(
     proof.marketId === note.marketId &&
     !!note.holderWalletId &&
     proof.walletId === note.holderWalletId &&
-    note.marketSegment !== "sports_other_game" &&
     proof.segment === note.marketSegment &&
     proof.side === side &&
-    note.holderSide === side
+    note.holderSide === side;
+  if (
+    note.marketSegment !== "sports_other_game" &&
+    matches(
+      note.metrics?.sportsSpecialistV1 as
+        | Partial<SportsSpecialistProof>
+        | undefined,
+      policy.specialistQualification,
+    )
+  )
+    return true;
+  const proof = note.metrics?.sportsPositionV1 as
+    | Partial<SportsPositionProof>
+    | undefined;
+  return (
+    proof?.kind === "relative_position" &&
+    matches(proof, policy.sportsPositionQualification) &&
+    Date.parse(proof.activityAt ?? "") <= Date.parse(proof.observedAt ?? "") &&
+    Date.parse(proof.observedAt ?? "") <= Date.parse(note.createdAt)
   );
 }
 
@@ -71,6 +111,7 @@ export function parseHolderPublicationPolicy(value: unknown) {
       : fallback;
   return {
     specialistQualification: specialistQualification(row),
+    sportsPositionQualification: sportsPositionQualification(row),
     singleGameSportsClusterOnly: row.singleGameSportsClusterOnly !== false,
     sideChangeRequiresEvidence: row.sideChangeRequiresEvidence !== false,
     minSidePositionUsd: finite("minSidePositionUsd", 25_000),
@@ -96,7 +137,7 @@ export function validatePendingHolderPublication(input: {
     (note.holderActorMode !== "sharp_cluster" ||
       (note.holderClusterSharpHolders ?? 0) < 2 ||
       (note.holderClusterSharpUsd ?? 0) < policy.minSidePositionUsd) &&
-    !matchesSportsSpecialist(note, input.side, policy.specialistQualification)
+    !matchesSportsProof(note, input.side, policy)
   ) {
     return { allowed: false, reason: "single_game_sports_cluster_required" };
   }
