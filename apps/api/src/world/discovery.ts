@@ -104,7 +104,15 @@ export function worldDiscoveryQuery(i: FeedInputs) {
   with world_candidates as materialized (
     select m.id as market_key,m.event_id,${metric} as ranking_value,
       count(*) over (partition by m.event_id) as sibling_count
-    from unified_markets m join unified_events e on e.id=m.event_id
+    from unified_markets m
+    -- Keep the parent lookup keyed by id. Before ANALYZE sees a new venue,
+    -- flattening this join can rescan every World event for each market.
+    join lateral (
+      select parent.venue, parent.title, parent.category
+      from unified_events parent
+      where parent.id = m.event_id
+      offset 0
+    ) e on true
     ${needsBook ? tops : ""}
     where ${filters.join(" and ")}
   ), world_page as materialized (

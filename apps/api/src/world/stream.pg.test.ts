@@ -71,6 +71,28 @@ test(
     const ids = new Set(first.map((r) => r.event_id));
     assert.equal(ids.size, 10);
     assert.ok(second.length >= 10 && second.every((r) => !ids.has(r.event_id)));
+    // The parent title contains "December"; the two sibling markets do not.
+    const grouped = {
+      ...i,
+      q: "December 482",
+      categories: ["SPORTS"],
+      eventScope: "grouped" as const,
+      limit: 1,
+    };
+    const siblings = await fetchWorldDiscovery(db, grouped);
+    assert.deepEqual(siblings.map((r) => r.market_uuid).sort(), [
+      fixture + "1087",
+      fixture + "482",
+    ]);
+    assert.ok(siblings.every((r) => r.event_id === "world:MATCH-20261214-482"));
+    assert.deepEqual(
+      await fetchWorldDiscovery(db, { ...grouped, offset: 1 }),
+      [],
+    );
+    assert.deepEqual(
+      await fetchWorldDiscovery(db, { ...grouped, categories: ["politics"] }),
+      [],
+    );
     const matches = await fetchWorldDiscovery(db, {
       ...i,
       q: "team 1087 score",
