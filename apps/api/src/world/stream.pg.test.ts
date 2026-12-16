@@ -209,6 +209,14 @@ test(
       eventScope: "single",
     });
     assert.equal(filtered[0]?.market_uuid, m.market_uuid);
+    // Filtering the spread needs only YES, but the result must keep both sides.
+    const spreadOnly = await fetchWorldDiscovery(db, { ...i, maxSpread: 0.04 });
+    assert.deepEqual(
+      spreadOnly.map((r) => r.market_uuid),
+      [m.market_uuid],
+    );
+    assert.equal(Number(spreadOnly[0].best_bid_no), 0.61);
+    assert.deepEqual(await fetchWorldDiscovery(db, { ...i, maxSpread: 0 }), []);
     const detail = async () =>
       (await repo.fetchMarketDetails(db, m.market_uuid))[0];
     const byToken = async () =>
@@ -269,10 +277,27 @@ test(
       assert.ok("series" in empty);
       assert.notEqual(empty.series.NO?.source, "venue");
     }
-    await db.query(
-      "update unified_token_top_latest set ts=now()-interval '90 seconds' where venue='world' and token_id=any($1::text[])",
-      [[yes, no]],
+    const expire = (token: string) =>
+      db.query(
+        "update unified_token_top_latest set ts=now()-interval '90 seconds' where venue='world' and token_id=$1",
+        [token],
+      );
+    await expire(yes);
+    // A fresh NO midpoint can supply probability, never the YES spread.
+    const probability = { ...i, minProb: 0.35, maxProb: 0.35 };
+    const noOnly = await fetchWorldDiscovery(db, probability);
+    assert.deepEqual(
+      noOnly.map((r) => r.market_uuid),
+      [m.market_uuid],
     );
+    assert.equal(noOnly[0].best_ask_yes, null);
+    assert.equal(Number(noOnly[0].best_ask_no), 0.69);
+    assert.deepEqual(
+      await fetchWorldDiscovery(db, { ...probability, maxSpread: 1 }),
+      [],
+    );
+    await expire(no);
+    assert.deepEqual(await fetchWorldDiscovery(db, probability), []);
     assert.equal((await detail()).best_bid_yes, null);
     assert.equal((await event())?.best_bid_no, null);
     assert.equal((await byToken()).best_ask_yes, null);
