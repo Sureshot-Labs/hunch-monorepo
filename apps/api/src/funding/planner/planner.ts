@@ -870,7 +870,15 @@ export class FundingPlanner {
             destinationSelection.selected?.destinationOptionId,
         ) ?? null)
       : null;
-    const amount = requestAmount(input.request, marketContext);
+    // For client-confirmed World swaps the source is exact input; the order
+    // shortfall (not the nominal source quantity) is the USDC floor.
+    const amount =
+      selected?.option.venueId === "world" &&
+      input.request.purpose === "convert_asset" &&
+      input.request.confirmedSourceAmount &&
+      input.request.requestedDestinationAmount
+        ? input.request.requestedDestinationAmount
+        : requestAmount(input.request, marketContext);
     const expiresAt = new Date(now.getTime() + input.policy.ttl.quoteMs);
     const publicDestinations = allCandidates.map(
       (candidate) => candidate.option,

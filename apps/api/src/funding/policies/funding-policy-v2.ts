@@ -26,6 +26,7 @@ import { RELAY_EVM_FUNDING_PROFILE_SPECS } from "../execution/relay-evm-profile-
 export const FUNDING_VENUE_IDS = deepFreeze([
   "polymarket",
   "limitless",
+  "world",
 ] as const);
 export const FUNDING_RECEIVE_ASSET_IDS = deepFreeze([
   "polygon:pusd",
@@ -213,6 +214,13 @@ const FUNDING_VENUE_CATALOG: Readonly<Record<FundingVenueId, CatalogVenue>> =
       cardReceiveAssets: ["polygon:usdc"],
       privyMethodId: "privy-polymarket-pusd-v1",
     },
+    world: {
+      settlementAsset: "solana:usdc",
+      settlementLocationPatternId: "world-venue-cash-v1",
+      directReceiveAssets: ["solana:usdc"],
+      cardReceiveAssets: [],
+      privyMethodId: "world-unavailable",
+    },
     limitless: {
       settlementAsset: "base:usdc",
       settlementLocationPatternId: "limitless-venue-cash-v1",
@@ -335,7 +343,7 @@ function walletPreparation(
     venueId,
     purpose: "fund" as const,
     readinessClass,
-    signerPath,
+    signerPath: venueId === "world" ? "web_client" : signerPath,
     selectable: true,
     enabled: true,
   }));
@@ -418,6 +426,7 @@ export function compileFundingIntentPolicy(
       const relayProfileIds = Object.values(
         RELAY_EVM_FUNDING_PROFILE_SPECS,
       ).flatMap((profile) =>
+        venueId !== "world" &&
         profile.venueIds.includes(venueId) &&
         routes.some(
           (route) =>
@@ -428,6 +437,7 @@ export function compileFundingIntentPolicy(
           : [],
       );
       const delegatedRelayEvm =
+        venueId !== "world" &&
         !policy.paused &&
         relayProfileIds.length > 0 &&
         policy.receive.delegatedRelayEvmDailyCapUsd !== undefined;

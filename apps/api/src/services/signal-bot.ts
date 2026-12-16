@@ -691,6 +691,8 @@ export function buildSignalBotTradeUrl(input: {
   marketId: string;
   side: "NO" | "YES";
 }): string {
+  if (input.marketId.startsWith("world:") || input.eventId.startsWith("world:"))
+    return buildSignalBotOpenMarketUrl(input);
   const url = new URL(
     `/events/${encodeURIComponent(input.eventId)}`,
     input.appBaseUrl,

@@ -5,7 +5,7 @@ import type { PolymarketAssetContext } from "@hunch/shared";
 export interface Order {
   id: string;
   userId: string;
-  venue: "polymarket" | "kalshi" | "limitless";
+  venue: "polymarket" | "kalshi" | "limitless" | "world";
   venueOrderId?: string;
 
   tokenId: string;
@@ -48,7 +48,7 @@ export interface Position {
   id: string;
   userId: string;
   walletAddress: string | null;
-  venue: "polymarket" | "kalshi" | "limitless";
+  venue: "polymarket" | "kalshi" | "limitless" | "world";
   tokenId: string;
   positionContract?: string;
   assetContext?: PolymarketAssetContext;
@@ -150,7 +150,7 @@ export interface GetPositionsResponse {
 
 // Venue Order Manager Interface
 export interface VenueOrderManager {
-  venue: "polymarket" | "kalshi" | "limitless";
+  venue: "polymarket" | "kalshi" | "limitless" | "world";
 
   // Order operations
   placeOrder(

@@ -88,7 +88,7 @@ type AccountAssetCatalogEntry = Readonly<{
   asset: AssetRef;
   category: "cash" | "token";
   symbol: string;
-  venueId: "polymarket" | "limitless" | "kalshi" | null;
+  venueId: "polymarket" | "limitless" | "kalshi" | "world" | null;
   pricePolicyId: string;
   verified: boolean;
 }>;
@@ -398,7 +398,7 @@ function summarizeVenues(inputs: {
       entry.venueId,
     ]),
   );
-  const venues = ["polymarket", "limitless", "kalshi"];
+  const venues = ["polymarket", "limitless", "kalshi", "world"];
   return Object.fromEntries(
     venues.map((venueId) => {
       const cashEstimatedUsd = addUnsignedDecimals(
@@ -705,6 +705,9 @@ export async function buildAccountValueReadModel(inputs: {
     [
       ["polymarket", "polymarket-position-value"] as const,
       ["limitless", "limitless-position-value"] as const,
+      ...(linkedWallets.some((w) => w.walletType === "solana")
+        ? [["world", "world-position-value"] as const]
+        : []),
     ].map(async ([venue, collectorId]) => {
       try {
         return await collectVenuePositionValues({

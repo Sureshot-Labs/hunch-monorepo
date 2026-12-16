@@ -217,6 +217,8 @@ function assertHardBudgets(options: CliOptions): void {
     "polygon-usdce-to-base-usdc": 1_000_000n,
     "polygon-pol-to-solana-sol": 3_000_000_000_000_000_000n,
     "polygon-pusd-to-solana-usdc": 1_000_000n,
+    "base-usdc-to-solana-usdc": 0n,
+    "polygon-usdc-to-solana-usdc": 0n,
   };
   if (
     options.amountRaw <= 0n ||

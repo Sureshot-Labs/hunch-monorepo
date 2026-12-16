@@ -671,6 +671,12 @@ export function deriveProductionRelayEligibleSourceFacts(input: {
   const facts: RelayEligibleSourceFact[] = [];
   for (const component of input.account.projection.components) {
     if (
+      input.purpose === "convert_asset" &&
+      input.confirmedSourceAmount &&
+      !sameAsset(input.confirmedSourceAmount.asset, component.amount.asset)
+    )
+      continue;
+    if (
       input.purpose === "withdrawal" &&
       input.withdrawalSourceComponentId != null &&
       component.componentId !== input.withdrawalSourceComponentId
@@ -1799,6 +1805,12 @@ export class ProductionFundingSourcePlanner {
       }
     }
     if (input.signal.aborted) return null;
+    if (
+      input.destination.venueId === "world" &&
+      quote.routeShape !== "relay-depository-v2-erc20"
+    ) {
+      return { kind: "rejected", reasonCode: "provider_quote_invalid" };
+    }
     return buildRelayPlanningQuote({
       codec,
       destination: input.destination,

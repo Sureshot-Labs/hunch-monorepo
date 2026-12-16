@@ -10,8 +10,8 @@ export type KnownAccountAsset = Readonly<{
   asset: AssetRef;
   category: "cash" | "token";
   exactStable: boolean;
-  symbol: "pUSD" | "SOL" | "USDC" | "USDC.e";
-  venueId: "kalshi" | "limitless" | "polymarket" | null;
+  symbol: "pUSD" | "SOL" | "USDC" | "USDC.e" | "CASH";
+  venueId: "kalshi" | "limitless" | "polymarket" | "world" | null;
 }>;
 
 const KNOWN_ACCOUNT_ASSETS: readonly KnownAccountAsset[] = [
@@ -69,6 +69,17 @@ const KNOWN_ACCOUNT_ASSETS: readonly KnownAccountAsset[] = [
     exactStable: true,
     symbol: "USDC",
     venueId: "kalshi",
+  },
+  {
+    asset: {
+      networkId: "solana:mainnet",
+      assetId: "CASHx9KJUStyftLFWGvEVf59SGeG9sh5FfcnZMVPCASH",
+      decimals: 6,
+    },
+    category: "cash",
+    exactStable: false,
+    symbol: "CASH",
+    venueId: "world",
   },
   {
     asset: SOLANA_NATIVE_ASSET,

@@ -483,6 +483,28 @@ export async function fetchSolanaAddressSignatures(inputs: {
   });
 }
 
+/** Keep the signed message and net token balances in the same finalized RPC read. */
+export function fetchSolanaExecutionReceipt(inputs: {
+  rpcUrls: string[];
+  timeoutMs: number;
+  signature: string;
+}): Promise<unknown> {
+  return solanaRpcRequest<unknown>({
+    rpcUrls: inputs.rpcUrls,
+    timeoutMs: inputs.timeoutMs,
+    totalTimeoutMs: inputs.timeoutMs,
+    method: "getTransaction",
+    params: [
+      inputs.signature,
+      {
+        encoding: "base64",
+        commitment: "finalized",
+        maxSupportedTransactionVersion: 0,
+      },
+    ],
+  });
+}
+
 export async function fetchSolanaParsedTransaction(inputs: {
   rpcUrls: string[];
   timeoutMs: number;
@@ -540,7 +562,7 @@ export async function fetchSolanaFinalizedSerializedTransaction(inputs: {
 }
 
 /** Exact finalized SPL-token loss from one owner in a persisted transaction. */
-export function parseFinalizedSolanaOwnedTokenDebit(
+export function parseFinalizedSolanaOwnedTokenChange(
   transaction: unknown,
   input: Readonly<{ owner: string; mint: string; decimals: number }>,
 ): Readonly<{ raw: string; slot: string }> | null {
@@ -623,8 +645,15 @@ export function parseFinalizedSolanaOwnedTokenDebit(
     found = true;
     debit += account.pre - account.post;
   }
-  return found && debit > 0n
-    ? { raw: debit.toString(), slot: String(slot) }
+  return found ? { raw: (-debit).toString(), slot: String(slot) } : null;
+}
+export function parseFinalizedSolanaOwnedTokenDebit(
+  transaction: unknown,
+  input: Readonly<{ owner: string; mint: string; decimals: number }>,
+) {
+  const delta = parseFinalizedSolanaOwnedTokenChange(transaction, input);
+  return delta && BigInt(delta.raw) < 0n
+    ? { raw: (-BigInt(delta.raw)).toString(), slot: delta.slot }
     : null;
 }
 
@@ -886,6 +915,76 @@ export type SolanaTokenBalance = {
   decimals: number;
   uiAmountString: string;
 };
+
+// Simulation of the unsigned message only. Lander is the sole broadcast path.
+async function simulatePayerAtSlot(input: {
+  rpcUrls: string[];
+  timeoutMs: number;
+  transaction: string;
+  owner: string;
+}) {
+  const [balance, result] = await Promise.all([
+    solanaRpcRequest<{ context?: { slot?: number }; value?: number }>({
+      rpcUrls: input.rpcUrls,
+      timeoutMs: input.timeoutMs,
+      totalTimeoutMs: input.timeoutMs,
+      method: "getBalance",
+      params: [input.owner, { commitment: "confirmed" }],
+    }),
+    solanaRpcRequest<unknown>({
+      rpcUrls: input.rpcUrls,
+      timeoutMs: input.timeoutMs,
+      totalTimeoutMs: input.timeoutMs,
+      method: "simulateTransaction",
+      params: [
+        input.transaction,
+        {
+          encoding: "base64",
+          sigVerify: false,
+          commitment: "confirmed",
+          accounts: { encoding: "base64", addresses: [input.owner] },
+        },
+      ],
+    }),
+  ]);
+  if (
+    !isRecord(result) ||
+    !isRecord(result.context) ||
+    !isRecord(result.value) ||
+    result.value.err !== null ||
+    !Array.isArray(result.value.accounts) ||
+    typeof balance.value !== "number" ||
+    !Number.isSafeInteger(balance.value)
+  )
+    return null;
+  if (
+    !Number.isSafeInteger(result.context.slot) ||
+    result.context.slot !== balance.context?.slot
+  )
+    return "slot_changed" as const;
+  const payer = result.value.accounts[0];
+  if (
+    !isRecord(payer) ||
+    typeof payer.lamports !== "number" ||
+    !Number.isSafeInteger(payer.lamports) ||
+    payer.lamports < 0 ||
+    payer.lamports >= balance.value
+  )
+    return null;
+  return {
+    before: BigInt(balance.value),
+    cost: BigInt(balance.value) - BigInt(payer.lamports),
+  };
+}
+export async function simulateSolanaPayer(
+  input: Parameters<typeof simulatePayerAtSlot>[0],
+) {
+  for (let i = 0; i < 2; i++) {
+    const result = await simulatePayerAtSlot(input);
+    if (result !== "slot_changed") return result;
+  }
+  return null;
+}
 
 export async function fetchSolanaBalanceLamports(inputs: {
   rpcUrls: string[];

@@ -295,6 +295,13 @@ export function protectedRefsSql(
     from ${candidatePoolTable} c
     join executions ex on ex.unified_market_id = c.market_id
     union
+    select distinct c.market_id, 'world_trade_attempts' as reason
+    from ${candidatePoolTable} c
+    join world_trade_attempts world_attempt on world_attempt.market_id = c.market_id
+    union
+    select distinct ct.market_id, 'world_wallet_events' as reason
+    from ${candidateRefTokensTable} ct join world_wallet_events we on we.outcome_id=ct.token_id
+    union
     select distinct c.market_id, 'user_theses_market' as reason
     from ${candidatePoolTable} c join user_theses social_thesis on social_thesis.market_id=c.market_id
     union

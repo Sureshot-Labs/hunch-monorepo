@@ -57,6 +57,7 @@ export type RelayRouteSpec = Readonly<{
   sourceVm: RelayVm;
   destinationVm: RelayVm;
   quoteMode: "exact_input" | "expected_output";
+  worldFundingOnly?: true;
   rehearsalScenario: RelayRehearsalScenario | null;
   solanaDirectDestination?: RelaySolanaDirectDestinationConfig;
 }>;
@@ -216,6 +217,14 @@ export const RELAY_ROUTE_SPECS: Readonly<Record<string, RelayRouteSpec>> = {
     "expected_output",
   ),
   "polygon-pol-to-solana-sol": route("polygon-pol-to-solana-sol", 18, 9),
+  "base-usdc-to-solana-usdc": {
+    ...route("base-usdc-to-solana-usdc", 6, 6, "expected_output"),
+    worldFundingOnly: true,
+  },
+  "polygon-usdc-to-solana-usdc": {
+    ...route("polygon-usdc-to-solana-usdc", 6, 6, "expected_output"),
+    worldFundingOnly: true,
+  },
   "polygon-pusd-to-solana-usdc": route("polygon-pusd-to-solana-usdc", 6, 6),
   "solana-usdc-to-polygon-pusd": {
     routeId: "solana-usdc-to-polygon-pusd",

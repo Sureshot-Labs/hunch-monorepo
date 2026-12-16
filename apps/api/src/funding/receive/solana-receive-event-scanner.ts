@@ -114,7 +114,11 @@ function solanaNetwork(): SolanaReceiveNetwork {
   };
 }
 
-function tokenAccount(variant: DirectIngressObservationVariant): string {
+type TransferDestination = Pick<
+  DirectIngressObservationVariant,
+  "asset" | "destinationAddress"
+>;
+function tokenAccount(variant: TransferDestination): string {
   return getAssociatedTokenAddressSync(
     new PublicKey(variant.asset.assetId),
     new PublicKey(variant.destinationAddress),
@@ -123,7 +127,7 @@ function tokenAccount(variant: DirectIngressObservationVariant): string {
   ).toBase58();
 }
 
-function isNativeSolVariant(variant: DirectIngressObservationVariant): boolean {
+function isNativeSolVariant(variant: TransferDestination): boolean {
   return (
     variant.asset.assetId === SystemProgram.programId.toBase58() &&
     variant.asset.decimals === 9
@@ -273,7 +277,7 @@ function parseVariantTransferInstruction(
   instruction: unknown,
   eventIndex: string,
   input: Readonly<{
-    variant: DirectIngressObservationVariant;
+    variant: TransferDestination;
     tokenInput: Readonly<{
       tokenAccount: string;
       mint: string;
@@ -290,10 +294,10 @@ function parseVariantTransferInstruction(
       );
 }
 
-function parseTransactionTransfers(
+export function parseTransactionTransfers(
   transaction: unknown,
   input: Readonly<{
-    variant: DirectIngressObservationVariant;
+    variant: TransferDestination;
   }>,
 ): readonly ParsedTransfer[] | null {
   if (!isRecord(transaction)) return null;

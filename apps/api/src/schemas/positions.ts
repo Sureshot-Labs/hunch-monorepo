@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { zCsvString, zVenue } from "./common.js";
+import { zCsvString, zVenue, zCatalogVenue } from "./common.js";
 
 const zVenueOptional = z.preprocess(
   (v) => (typeof v === "string" ? v.toLowerCase() : v),
-  zVenue.optional(),
+  zCatalogVenue.optional(),
 );
 
 const zVenueListOptional = z
@@ -27,7 +27,7 @@ const zVenueListOptional = z
 
     const parts = toParts(v);
     return parts.length ? parts : undefined;
-  }, z.array(zVenue).optional())
+  }, z.array(zCatalogVenue).optional())
   .transform((venues) => {
     if (!venues?.length) return undefined;
     return Array.from(new Set(venues)).sort();

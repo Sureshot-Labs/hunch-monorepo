@@ -100,6 +100,7 @@ export function withWithdrawalPlanningContract(
   >();
   for (const spec of Object.values(RELAY_ROUTE_SPECS)) {
     if (
+      spec.worldFundingOnly ||
       !sameAsset(spec.destination, destinationAsset) ||
       !isSupportedWithdrawalSource(spec.source)
     ) {
