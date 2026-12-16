@@ -37,7 +37,11 @@ import { ethers } from "ethers";
 import { recomputePositionMetricsForWallet } from "./positions-metrics.js";
 import { notifyResolvedPositions } from "./positions-notifications.js";
 import { AuthService } from "../auth.js";
-import { fetchPolymarketTrades } from "./polymarket-clob-l2.js";
+import {
+  fetchPolymarketTrades,
+  matchesPolymarketTaker,
+  type PolymarketTakerIdentity,
+} from "./polymarket-clob-l2.js";
 import {
   buildOrderNotification,
   createNotificationSafe,
@@ -2076,9 +2080,16 @@ type PolymarketTradeSyncOptions = {
   positionScope?: PositionScope;
   prefetchedBalances?: PrefetchedPolymarketOwnerBalances | null;
   afterSecOverride?: number | null;
+  /** Targeted backfill of an already receipt-proven FOK, independent of the signer cursor. */
+  takerScope?: PolymarketTakerIdentity & {
+    venueOrderId: string;
+    transactionHashes: readonly string[];
+    sharesRaw: string;
+  };
 };
 
 type PolymarketTradeSyncResult = {
+  scopedHistoryVerified?: boolean;
   insertedFillCount: number;
   persistedFillCount: number;
   positionsRecomputed: boolean;
@@ -2436,6 +2447,7 @@ export async function syncPolymarketTradesForSigner(
       ? Math.max(0, Math.floor(lastFilledAt.getTime() / 1000) - 1)
       : null);
 
+  const scope = options.takerScope;
   const tradesResponse = await fetchPolymarketTrades({
     baseUrl: env.polymarketClobBase,
     timeoutMs: 10_000,
@@ -2445,7 +2457,7 @@ export async function syncPolymarketTradesForSigner(
       apiSecret: creds.apiSecret,
       apiPassphrase: creds.apiPassphrase,
     },
-    query: afterSec != null ? { after: afterSec } : undefined,
+    query: { after: afterSec ?? undefined, market: scope?.conditionId },
   });
 
   if (!tradesResponse.ok) {
@@ -2457,7 +2469,15 @@ export async function syncPolymarketTradesForSigner(
     };
   }
 
-  const trades = tradesResponse.trades;
+  const trades = scope
+    ? tradesResponse.trades.filter(
+        (trade) =>
+          matchesPolymarketTaker(trade, scope) &&
+          trade.status?.toUpperCase() !== "FAILED" &&
+          trade.transactionHash &&
+          scope.transactionHashes.includes(trade.transactionHash.toLowerCase()),
+      )
+    : tradesResponse.trades;
   if (!trades.length) {
     return {
       insertedFillCount: 0,
@@ -2468,7 +2488,9 @@ export async function syncPolymarketTradesForSigner(
 
   const orderIds = new Set<string>();
   for (const trade of trades) {
-    if (trade.takerOrderId) orderIds.add(trade.takerOrderId);
+    if (trade.takerOrderId)
+      orderIds.add(scope?.venueOrderId ?? trade.takerOrderId);
+    if (scope) continue;
     for (const maker of trade.makerOrders ?? []) {
       if (maker.orderId) orderIds.add(maker.orderId);
     }
@@ -2524,6 +2546,17 @@ export async function syncPolymarketTradesForSigner(
 
   const orderMap = new Map<string, LocalPolymarketOrderRow>();
   for (const row of orderRows) {
+    if (
+      scope &&
+      (orderRows.length !== 1 ||
+        row.order_hash?.toLowerCase() !== scope.orderHash.toLowerCase() ||
+        row.wallet_address?.toLowerCase() !== scope.owner.toLowerCase() ||
+        row.signer_address?.toLowerCase() !==
+          inputs.signerAddress.toLowerCase() ||
+        row.token_id !== scope.tokenId ||
+        row.side !== scope.side)
+    )
+      throw new Error("taker_history_order_conflict");
     if (row.venue_order_id) {
       orderMap.set(row.venue_order_id, row);
     }
@@ -2594,7 +2627,7 @@ export async function syncPolymarketTradesForSigner(
     if (!tradeId || matchTime == null) continue;
     const filledAt = new Date(matchTime * 1000);
 
-    const takerOrderId = trade.takerOrderId;
+    const takerOrderId = scope?.venueOrderId ?? trade.takerOrderId;
     if (takerOrderId && orderMap.has(takerOrderId)) {
       const side = normalizeFillSide(trade.side);
       const size = parseNumber(trade.size);
@@ -2781,6 +2814,17 @@ export async function syncPolymarketTradesForSigner(
       tradeEvidence,
     });
 
+    // Validate the persisted set before updating aggregates. This transaction
+    // must not replace a proven FOK with a partial page or unrelated old fills.
+    if (scope) {
+      const verified = await client.query<{ complete: boolean }>(
+        POLYMARKET_TAKER_HISTORY_SQL,
+        [fillOrderIds[0], scope.transactionHashes, scope.side, scope.sharesRaw],
+      );
+      if (verified.rows[0]?.complete !== true)
+        throw new Error("taker_history_incomplete");
+    }
+
     let persistedAggregateUpdateCount = 0;
     if (persistedCandidateFills.length) {
       const { rows: persistedAggregateUpdates } = await client.query<{
@@ -2957,9 +3001,21 @@ export async function syncPolymarketTradesForSigner(
   return {
     insertedFillCount: insertedFills.length,
     persistedFillCount: fillSync.persistedFillCount,
+    ...(scope ? { scopedHistoryVerified: true } : {}),
     positionsRecomputed,
   };
 }
+
+export const POLYMARKET_TAKER_HISTORY_SQL = `
+  select count(distinct lower(fill_row.provider_tx_hash)) = cardinality($2::text[])
+    and bool_and(coalesce(
+      lower(fill_row.provider_tx_hash) = any($2::text[])
+      and upper(fill_row.provider_status) <> 'FAILED'
+      and fill_row.fill_side = $3
+      and fill_row.fill_size > 0
+      and fill_row.venue_fill_id = fill_row.venue_trade_id || ':taker', false))
+    and sum(fill_row.fill_size) * 1000000 = $4::numeric as complete
+  from order_fills fill_row where fill_row.order_id = $1`;
 
 export const POLYMARKET_FILL_NOTIFICATION_ORDERS_SQL = `
   select id, venue_order_id, token_id, side, wallet_address, order_payload

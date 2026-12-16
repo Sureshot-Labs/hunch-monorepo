@@ -400,6 +400,28 @@ export type PolymarketTrade = {
   type: string | null;
 };
 
+export type PolymarketTakerIdentity = {
+  orderHash: string;
+  owner: string;
+  conditionId: string;
+  tokenId: string;
+  side: "BUY" | "SELL";
+};
+
+export function matchesPolymarketTaker(
+  trade: PolymarketTrade,
+  expected: PolymarketTakerIdentity,
+) {
+  return Boolean(
+    trade.id?.trim() &&
+    trade.takerOrderId?.toLowerCase() === expected.orderHash.toLowerCase() &&
+    trade.market?.toLowerCase() === expected.conditionId.toLowerCase() &&
+    trade.makerAddress?.toLowerCase() === expected.owner.toLowerCase() &&
+    trade.assetId === expected.tokenId &&
+    trade.side?.toUpperCase() === expected.side,
+  );
+}
+
 function readString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
