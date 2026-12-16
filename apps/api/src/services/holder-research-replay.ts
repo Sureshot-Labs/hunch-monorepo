@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DbQuery } from "../db.js";
-import { bookCheck } from "@hunch/shared";
+import { bookCheck, moonDepthKey, parseMoonEvidence } from "@hunch/shared";
 import {
   holderResearchPublicPositions,
   isSharpHolder,
@@ -44,6 +44,7 @@ export function reassessHolderThesis(input: {
   policy: HolderResearchPolicy;
   now: Date;
   verifiedAdverseFact?: boolean;
+  ratedWallets?: ReadonlySet<string>;
   singleGame?: boolean;
   persistedOppositeEvidence?: HolderPublicationChange[];
 }) {
@@ -94,28 +95,73 @@ export function reassessHolderThesis(input: {
   const increasedAgainst = changes.filter(
     (c) => c.side !== baseline.side && c.afterShares! > c.beforeShares!,
   ).length;
-  const intact =
-    oldSupport.length > 0 &&
-    oldSupport.every((old) => {
-      const next = recent.find(
-        (p) => p.walletId === old.walletId && p.side === old.side,
+  // A probe that only looked up quantities doesn't know the trader's rating.
+  // Never infer that a wallet exited or lost its edge from a missing ranking.
+  const support = oldSupport.map((old) => {
+    const paired = [...before, ...current].some(
+      (p) =>
+        p.walletId === old.walletId &&
+        p.side !== old.side &&
+        (p.positionShares ?? 0) > 0,
+    );
+    const next = recent.find(
+      (p) => p.walletId === old.walletId && p.side === old.side,
+    );
+    const rating = next?.strong
+      ? "qualified"
+      : next && input.ratedWallets?.has(old.walletId)
+        ? "not_qualified"
+        : "not_checked";
+    const net = (p: HolderPublicPosition, rows: HolderPublicPosition[]) => {
+      const hedge = rows.find(
+        (o) => o.walletId === p.walletId && o.side !== p.side,
       );
       if (
-        !next ||
-        !next.strong ||
-        !old.observedAt ||
-        !(Date.parse(old.observedAt) <= Date.parse(baseline.publishedAt)) ||
-        !comparable(old, before) ||
-        !comparable(next, current)
+        paired &&
+        (!hedge ||
+          Date.parse(hedge.observedAt ?? "") !== Date.parse(p.observedAt ?? ""))
       )
-        return false;
-      const net = (p: HolderPublicPosition, rows: HolderPublicPosition[]) =>
-        (p.positionShares ?? 0) -
-        (rows.find(
-          (other) => other.walletId === p.walletId && other.side !== p.side,
-        )?.positionShares ?? 0);
-      return net(old, before) > 0 && net(next, current) >= net(old, before);
-    });
+        return null;
+      if (hedge && (hedge.positionShares == null || hedge.positionShares < 0))
+        return null;
+      return Math.max(
+        0,
+        (p.positionShares ?? 0) - (hedge?.positionShares ?? 0),
+      );
+    };
+    const prior = net(old, before);
+    const latest = next && net(next, current);
+    const measured =
+      !!next &&
+      old.observedAt &&
+      Date.parse(old.observedAt) <= Date.parse(baseline.publishedAt) &&
+      comparable(old, before) &&
+      comparable(next, current) &&
+      prior != null &&
+      prior > 0 &&
+      latest != null;
+    const state = !measured
+      ? "unknown"
+      : latest === 0
+        ? "flat"
+        : latest < prior
+          ? "trimmed"
+          : latest === prior
+            ? "held"
+            : "added";
+    return {
+      actor: replayHash(old.walletId),
+      rating,
+      state,
+      at: next?.observedAt ?? null,
+    };
+  });
+  const intact =
+    support.length > 0 &&
+    support.every(
+      (s) =>
+        s.rating === "qualified" && (s.state === "held" || s.state === "added"),
+    );
   const positiveEvidence = input.persistedOppositeEvidence?.some((e) => {
     if (e.side === baseline.side) return false;
     if (e.kind === "external_fact") return input.verifiedAdverseFact;
@@ -152,6 +198,14 @@ export function reassessHolderThesis(input: {
     baselineNoteId: baseline.noteId,
     baselineSide: baseline.side,
     publishedAt: baseline.publishedAt,
+    support,
+    supportStatus: !support.length
+      ? "no_baseline"
+      : support.some((s) => s.state === "unknown")
+        ? "incomplete"
+        : support.some((s) => s.state === "flat" || s.state === "trimmed")
+          ? "decreased"
+          : "retained",
     reduced,
     increasedAgainst,
     changes: changes.slice(0, 16).map((change) => ({
@@ -256,6 +310,7 @@ type Top = NonNullable<
   NonNullable<HolderResearchLivePriceCheck["tops"]>["YES"]
 >;
 type Depth = {
+  source: "raw" | "indexer";
   entryDepthUsd: string;
   exitDepthUsd: string;
   readAt: string;
@@ -285,6 +340,7 @@ export function readReplayDepth(
     )
       return null;
     return {
+      source: "raw",
       entryDepthUsd: amounts.entryDepthUsd,
       exitDepthUsd: amounts.exitDepthUsd,
       readAt: new Date(now).toISOString(),
@@ -298,15 +354,16 @@ export function readReplayDepth(
 export async function replayDepths(
   candidates: HolderResearchCandidate[],
   redis?: { mGet(keys: string[]): Promise<(string | null)[]> } | null,
+  request?: (missing: string[]) => Promise<void>,
+  depths = new Map<Top, Depth>(),
 ) {
-  const depths = new Map<Top, Depth>();
   if (!redis) return depths;
   const tops = [
     ...new Set(
       candidates.flatMap((c) =>
         c.market.venue === "polymarket" && c.market.livePriceCheck?.fresh
           ? Object.values(c.market.livePriceCheck.tops ?? {}).filter(
-              (t): t is Top => !!t,
+              (t): t is Top => !!t && !depths.has(t) && !!t.bid && !!t.ask,
             )
           : [],
       ),
@@ -315,15 +372,49 @@ export async function replayDepths(
   for (let i = 0; i < tops.length; i += 16) {
     const batch = tops.slice(i, i + 16);
     try {
-      const rows = await redis.mGet(batch.map((t) => "book:" + t.tokenId));
+      const rows = await redis.mGet(batch.map((t) => moonDepthKey(t.tokenId)));
+      const now = Date.now();
       batch.forEach((t, k) => {
-        const depth = readReplayDepth(t, rows[k], Date.now());
-        if (depth) depths.set(t, depth);
+        const e = parseMoonEvidence(rows[k], t.tokenId, now, 60_000);
+        const amounts =
+          e && ("liquidity" in e.result ? e.result.liquidity : e.result.depth);
+        // A depth observation has its own clock. Never join it across a
+        // changed bid/ask or let a historical replay infer an executable fill.
+        if (
+          e &&
+          amounts &&
+          e.bid === t.bid &&
+          e.ask === t.ask &&
+          Date.parse(t.asOf) <= now
+        ) {
+          depths.set(t, {
+            source: "indexer",
+            entryDepthUsd: amounts.entryDepthUsd,
+            exitDepthUsd: amounts.exitDepthUsd,
+            readAt: new Date(e.at).toISOString(),
+            band: "midpoint_20pct",
+          });
+          return;
+        }
       });
+      const fallback = batch.filter(
+        (t) => !depths.has(t) && now - Date.parse(t.asOf) <= 5000,
+      );
+      if (fallback.length) {
+        const raw = await redis.mGet(fallback.map((t) => "book:" + t.tokenId));
+        fallback.forEach((t, k) => {
+          const depth = readReplayDepth(t, raw[k], Date.now());
+          if (depth) depths.set(t, depth);
+        });
+      }
     } catch {
-      break;
+      return depths;
     }
   }
+  const missing = [
+    ...new Set(tops.filter((t) => !depths.has(t)).map((t) => t.tokenId)),
+  ];
+  if (missing.length && request) await request(missing).catch(() => undefined);
   return depths;
 }
 

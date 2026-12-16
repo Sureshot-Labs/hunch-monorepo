@@ -41,6 +41,8 @@ import {
 
 import { pool } from "./db.js";
 import { priceRefreshAllowed } from "./lib/kalshi-indexing.js";
+import { requestMarketDepth } from "./services/market-depth-demand.js";
+import { getDedicatedRedis, discardDedicatedRedis } from "./redis.js";
 import { env } from "./env.js";
 import {
   extractProviderCostUsd,
@@ -123,6 +125,7 @@ import {
   isUnchangedHolderResearchPublication,
   reviewedThesisUnchanged,
   holderDirectionalEvidence,
+  holderPaidResearchBlocked,
   buildHolderResearchTriageCandidatePromptJson,
   buildHolderResearchTriageCandidatePromptJsonV2,
   enrichHolderResearchHolderContext,
@@ -2865,10 +2868,16 @@ export function prioritizeHolderBooks(
       ).likelyFinalGateBlockers;
       // Stale price estimates can hide a new mover from both ordinary
       // selection and Jev. Only spend a book slot; rerun every gate after it.
-      const priceGates =
-        jevAvailable && fresh(c) && c.researchOnly === "fresh_small_side"
-          ? blockers.filter((b) => b !== "research_only_side_exposure")
-          : blockers;
+      const priceGates = blockers.filter(
+        (b) =>
+          !(
+            jevAvailable &&
+            fresh(c) &&
+            ((b === "research_only_side_exposure" &&
+              c.researchOnly === "fresh_small_side") ||
+              (b === "publish_horizon_too_long" && !c.researchOnly))
+          ),
+      );
       return (
         priceGates.length > 0 &&
         priceGates.every(
@@ -2894,14 +2903,25 @@ export function prioritizeHolderBooks(
   const delayed = ranked.filter(repeats);
   // Preserve ordinary priority; alternate through otherwise unused quote
   // capacity instead of rechecking the highest gross exposures every hour.
+  const uniqueRecovery = new Map<string, HolderResearchCandidate>();
+  for (const c of priceRecovery) {
+    const prior = uniqueRecovery.get(c.market.marketId);
+    if (
+      !prior ||
+      (fresh(c) && !fresh(prior)) ||
+      (repeats(prior) && !repeats(c))
+    )
+      uniqueRecovery.set(c.market.marketId, c);
+  }
   const recovery = diverseFirst(
-    priceRecovery,
+    [...uniqueRecovery.values()],
     policy.selectionEventDiversityEnabled,
   );
   const start = recovery.length
     ? Math.floor(+now / 3600000) % recovery.length
     : 0;
-  const probe = [...recovery.slice(start), ...recovery.slice(0, start)];
+  const rotated = [...recovery.slice(start), ...recovery.slice(0, start)];
+  const probe = rotated.filter((c) => !repeats(c));
   const first = ready.filter(
     (c) => !spareHolderLead(c) && (baseline.has(c.key) || fresh(c)),
   );
@@ -2912,8 +2932,9 @@ export function prioritizeHolderBooks(
     ...probe.slice(0, Math.max(1, Math.floor(capacity / 4))),
     ...delayed.filter((c) => baseline.has(c.key)),
     ...ready,
-    ...delayed,
     ...probe,
+    ...delayed,
+    ...rotated.filter(repeats),
   ];
   return order
     .filter((c) => {
@@ -3229,6 +3250,8 @@ export async function runHolderResearch(
   const decisionCacheRechecked: HolderResearchRunReport["decisionCacheRechecked"] =
     [];
 
+  const depthLane = "holder-replay-" + randomUUID();
+  let releaseDepth: (() => void) | undefined;
   const client = await pool.connect();
   try {
     const jevPreTriage: HolderResearchRunReport["jevPreTriage"] = {
@@ -3314,8 +3337,20 @@ export async function runHolderResearch(
       }
     };
     const reserveBooks = reservesFor(candidates);
-    await readTheses([...initialSelection.selected, ...reserveBooks]);
+    await readTheses([
+      ...initialSelection.selected,
+      ...reserveBooks,
+      ...candidates.filter(
+        (c) => c.side && c.direction !== "mixed" && c.score >= policy.minScore,
+      ),
+    ]);
     const recent = recentlyReviewedTheses(cacheReads, observedAt);
+    // Ordering only; the normal post-quote check still reopens a changed
+    // position, a newly material news item or a scheduled retry.
+    for (const miss of options.previousJevMisses ?? []) {
+      const c = reserveBooks.find((c) => c.key === miss.key);
+      if (c) recent.add(c.thesisKey);
+    }
     const quotePriority = prioritizeHolderBooks(
       candidates,
       initialSelection.selected,
@@ -3381,9 +3416,51 @@ export async function runHolderResearch(
       policy.livePriceCheckMaxCandidatesPerRun,
     );
     const checkedMarkets = new Set(checked.map((c) => c.market.marketId));
-    const depthReader =
-      observeV2 && !policy.dryRun ? options.backgroundRedis : null;
-    const screeningDepths = await replayDepths(checked, depthReader);
+    const depthRedis =
+      observeV2 && args.callModel && !policy.dryRun && options.backgroundRedis
+        ? await getDedicatedRedis(depthLane, { connectDeadlineMs: 1200 }).catch(
+            () => null,
+          )
+        : null;
+    const depthStats = { requested: 0, enqueued: 0, errors: 0 };
+    if (depthRedis)
+      releaseDepth = () => discardDedicatedRedis(depthLane, depthRedis);
+    const depthOp = async <T>(fn: () => Promise<T>) => {
+      try {
+        return await withTimeout(fn(), 2000, "holder_depth");
+      } catch (error) {
+        depthStats.errors++;
+        releaseDepth?.();
+        throw error;
+      }
+    };
+    const depthReader = depthRedis
+      ? { mGet: (keys: string[]) => depthOp(() => depthRedis.mGet(keys)) }
+      : null;
+    const requestDepth =
+      (priority: "normal" | "high") => async (missing: string[]) => {
+        if (
+          !args.callModel ||
+          !depthRedis ||
+          !env.priceRefreshQueueEnabled ||
+          !(await priceRefreshAllowed(pool, "polymarket"))
+        )
+          return;
+        depthStats.requested += missing.length;
+        depthStats.enqueued += await requestMarketDepth(
+          depthRedis,
+          depthOp,
+          missing,
+          env.priceRefreshEnqueueMaxPerRequest,
+          env.priceRefreshQueueMax,
+          priority,
+        );
+      };
+    const screeningDepths = await replayDepths(
+      checked,
+      depthReader,
+      requestDepth("normal"),
+    );
     const finalDepths: typeof screeningDepths = new Map();
     const finalChecks = new Map<string, HolderResearchCandidate>();
     const finalRefresh = new Map<string, string>();
@@ -3867,6 +3944,7 @@ export async function runHolderResearch(
               count: 0,
             });
           }
+        await replayDepths(checked, depthReader, undefined, screeningDepths);
         for (const entry of observations) {
           const c = entry.candidate;
           const attempts = jevPreTriage.votes.flatMap((v) =>
@@ -4488,8 +4566,6 @@ export async function runHolderResearch(
       let candidate = finalPriceCheck.candidates[0] ?? selectedCandidate;
       finalRefresh.set(candidate.key, finalPriceCheck.status);
       finalChecks.set(candidate.key, candidate);
-      for (const [top, depth] of await replayDepths([candidate], depthReader))
-        finalDepths.set(top, depth);
       const finalPriceIssue = policy.livePriceCheckEnabled
         ? classifyHolderResearchPriceIssue(candidate, finalPriceCheck.status)
         : null;
@@ -4559,7 +4635,25 @@ export async function runHolderResearch(
         });
         continue;
       }
+      // Re-evaluate the exact side after live checks. A reserve is not a
+      // nomination, and a hard sports/crypto blocker cannot be cured by news.
+      if (
+        (candidate.jevPreTriage ||
+          candidate.investigationReserve ||
+          candidate.researchOnly) &&
+        holderPaidResearchBlocked(candidate, policy)
+      ) {
+        stops.set(candidate.key, "research_only_after_refresh");
+        continue;
+      }
       paidTheses.add(candidate.thesisKey);
+      if (finalPriceCheck.status === "ok")
+        await replayDepths(
+          [candidate],
+          depthReader,
+          requestDepth("high"),
+          finalDepths,
+        );
       const researchNeed = triageDecision?.research_need ?? "none";
       let externalResearch: ExternalResearchResult | null = null;
       if (
@@ -4590,6 +4684,8 @@ export async function runHolderResearch(
         externalResearchByKey.set(candidate.key, externalResearch);
       }
 
+      if (finalPriceCheck.status === "ok")
+        await replayDepths([candidate], depthReader, undefined, finalDepths);
       const eventPublicationHistory = buildEventPublicationHistory({
         enabled: policy.eventPublicationHistoryEnabled,
         available: eventHistoryAvailable,
@@ -4911,6 +5007,16 @@ export async function runHolderResearch(
     });
 
     if (observeV2 && !policy.dryRun) {
+      toolCalls.push({
+        name: "replay_depth",
+        count: screeningDepths.size + finalDepths.size,
+        status: depthStats.errors ? "error" : depthReader ? "ok" : "skipped",
+        detail: JSON.stringify({
+          ...depthStats,
+          screening: screeningDepths.size,
+          final: finalDepths.size,
+        }),
+      });
       try {
         const updateByThesis = new Map<
           string,
@@ -5002,6 +5108,11 @@ export async function runHolderResearch(
                     ? []
                     : holderResearchPublicPositions(c, policy),
                   verifiedAdverseFact: !!fact,
+                  ratedWallets: new Set(
+                    c.market.holders
+                      .filter((h) => h.side === prior.side)
+                      .map((h) => h.walletId),
+                  ),
                   persistedOppositeEvidence:
                     !!opposing &&
                     saved?.status === "persisted" &&
@@ -5638,6 +5749,7 @@ export async function runHolderResearch(
     }
     return report;
   } finally {
+    releaseDepth?.();
     client.release();
   }
 }

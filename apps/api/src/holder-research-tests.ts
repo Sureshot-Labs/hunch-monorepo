@@ -100,6 +100,7 @@ import {
   buildDeterministicHolderResearchDecision,
   buildHolderResearchDecisionCacheRecord,
   relativeHolderEntry,
+  holderPaidResearchBlocked,
   relativeHolderLead,
   withHolderPublicComparison,
   reviewedThesisUnchanged,
@@ -523,6 +524,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       };
       const used = await replayDepths([c], {
         mGet: async (keys) => {
+          if (keys[0] === "discovery:moon-depth:v1:token") return [null];
           assert.deepEqual(keys, ["book:token"]);
           return [raw];
         },
@@ -537,6 +539,42 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         },
       });
       assert.equal(replaySnapshot(c, p, empty).NO?.depth, null);
+      const askFor: string[][] = [];
+      top.asOf = new Date(now - 30000).toISOString();
+      const compact = (at: number, ask = 0.51) => ({
+        mGet: async () => [
+          JSON.stringify({
+            token: "token",
+            at,
+            bid: 0.49,
+            ask,
+            result: {
+              rejected: "price",
+              depth: { entryDepthUsd: "51", exitDepthUsd: "49" },
+            },
+          }),
+          null,
+        ],
+      });
+      assert.equal((await replayDepths([c], compact(now - 61000))).size, 0);
+      assert.equal((await replayDepths([c], compact(now + 60000))).size, 0);
+      await replayDepths(
+        [c, c],
+        compact(now - 1000, 0.52),
+        async (ids) => {
+          askFor.push(ids);
+        },
+        empty,
+      );
+      assert.deepEqual(askFor, [["token"]]);
+      assert.equal(empty.size, 0);
+      await replayDepths([c], compact(now - 1000), undefined, empty);
+      assert.equal(replaySnapshot(c, p, empty).NO?.depth?.source, "indexer");
+      assert.equal(replaySnapshot(c, p, empty).NO?.depth?.entryDepthUsd, "51");
+      assert.equal(
+        replaySnapshot(c, p, empty).NO?.depth?.readAt,
+        new Date(now - 1000).toISOString(),
+      );
       const closed = replaySnapshot(
         {
           ...c,
@@ -587,6 +625,51 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       const review = (current: (typeof same)[]) =>
         reassessHolderThesis({ baseline, current, now, policy: policy() });
       assert.equal(review([same]).status, "MAINTAIN");
+      const hedged = {
+        ...baseline,
+        decisionSnapshot: {
+          publicComparisonPositions: [
+            previous,
+            {
+              ...previous,
+              side: "NO" as const,
+              positionShares: 20000,
+              strong: false,
+            },
+          ],
+        },
+      };
+      const incomplete = reassessHolderThesis({
+        baseline: hedged,
+        current: [{ ...same, positionShares: 35000 }],
+        policy: policy(),
+        now,
+      });
+      assert.equal(incomplete.supportStatus, "incomplete");
+      assert.equal(incomplete.status, "INSUFFICIENT_DATA");
+      assert.equal(
+        review([{ ...same, strong: false }]).supportStatus,
+        "retained",
+      );
+      assert.equal(
+        review([{ ...same, strong: false }]).support[0].rating,
+        "not_checked",
+      );
+      assert.equal(
+        reassessHolderThesis({
+          baseline,
+          current: [{ ...same, strong: false }],
+          now,
+          policy: policy(),
+          ratedWallets: new Set(["actor"]),
+        }).support[0].rating,
+        "not_qualified",
+      );
+      assert.equal(
+        review([{ ...same, positionShares: 39999 }]).supportStatus,
+        "decreased",
+      );
+      assert.equal(review([]).supportStatus, "incomplete");
       assert.equal(review([]).status, "INSUFFICIENT_DATA");
       assert.equal(review([previous]).status, "INSUFFICIENT_DATA");
       const flip = {
@@ -792,6 +875,14 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         ],
       };
       assert.equal(relativeHolderEntry(observed, p), null);
+      assert.equal(
+        holderPaidResearchBlocked(
+          { ...observed, jevPreTriage: c.jevPreTriage },
+          p,
+          now,
+        ),
+        true,
+      );
       assert.equal(relativeHolderLead(observed, p)?.multiple, 2.11);
       assert.equal(canRecheckHolderLead(observed, p), true);
       const ballotVote = {
@@ -819,6 +910,49 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       assert.equal(reserve?.key, observed.key);
       assert.equal(reserve?.jevPreTriage, undefined);
+      const regular = { ...observed, researchOnly: undefined };
+      assert.equal(rejectedHolderJevSides([regular], [ballotVote]).length, 1);
+      assert.deepEqual(
+        rejectedHolderJevSides(
+          [regular],
+          [
+            ballotVote,
+            {
+              ...ballotVote,
+              round: "recheck",
+              selectedKey: observed.key,
+              reason: "selected",
+              candidates: [
+                { ...ballotVote.candidates[0], verdict: "selected" },
+              ],
+            },
+          ],
+        ),
+        [],
+      );
+      for (const reason of [
+        "opposing_evidence",
+        "weak_credentials",
+        "no_new_fact",
+        "insufficient_evidence",
+        "unclear_timing",
+      ]) {
+        assert.equal(
+          holderInvestigationReserve(
+            [observed],
+            [],
+            [
+              {
+                ...ballotVote,
+                candidates: [{ ...ballotVote.candidates[0], reason }],
+              },
+            ],
+            p,
+            now,
+          ),
+          undefined,
+        );
+      }
       assert.equal(
         holderInvestigationReserve(
           [
@@ -1253,6 +1387,41 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       h.positionSnapshotAt = now.toISOString();
       c.market.livePriceCheck = quote(now, 0.8);
       assert.equal(defer(), true);
+      const skip = {
+        ...cache,
+        status: "SKIP" as const,
+        researchSummary: "Prior research",
+        nextEligibleAt: new Date(+now + 3600000).toISOString(),
+      };
+      const aggregate = {
+        ...c,
+        market: {
+          ...c.market,
+          sides: {
+            ...c.market.sides,
+            NO: { ...c.market.sides.NO, usd: c.market.sides.NO.usd + 364002 },
+          },
+        },
+      };
+      const afterMark = () =>
+        reviewedThesisUnchanged(
+          aggregate,
+          evaluateHolderResearchDecisionCache({
+            policy: p,
+            candidate: aggregate,
+            cachedDecision: skip,
+            now,
+            checkedBackground: true,
+          }),
+          p,
+          now,
+        );
+      assert.equal(afterMark(), true);
+      h.positionShares = 36000;
+      assert.equal(afterMark(), false);
+      h.positionShares = 20000;
+      aggregate.market.livePriceCheck = quote(now, 0.87);
+      assert.equal(afterMark(), false);
       c.market.livePriceCheck = quote(now, 0.83);
       assert.equal(defer(), false);
       const duringCooldown = new Date(+before + 2 * 3600000);

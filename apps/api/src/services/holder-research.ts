@@ -2609,6 +2609,30 @@ function hasConfirmedSupportingActivity(
   );
 }
 
+/** Check after the live pass, before a search. Only the existing horizon
+ * exception can still be established by external evidence at this point. */
+export function holderPaidResearchBlocked(
+  c: HolderResearchCandidate,
+  policy: HolderResearchPolicy,
+  now = new Date(),
+) {
+  const blockers = buildHolderResearchCandidateActionability(
+    c,
+    policy,
+  ).likelyFinalGateBlockers;
+  if (!blockers.length) return false;
+  return !(
+    c.jevPreTriage &&
+    c.side &&
+    blockers.length === 1 &&
+    blockers[0] === "publish_horizon_too_long" &&
+    c.market.livePriceCheck?.fresh &&
+    c.market.holders.some((h) =>
+      isConfirmedSharpSideHolder(h, c.side!, policy, +now),
+    )
+  );
+}
+
 /** Jev only nominates a review; this is the shared V1/V2 publication exception. */
 export function assessHolderResearchHorizonException(input: {
   candidate: HolderResearchCandidate;
@@ -4271,9 +4295,23 @@ export function reviewedThesisUnchanged(
   now = new Date(),
 ) {
   const prior = previous.cachedDecision;
+  // A move in total side value can come from unrelated accounts. For a
+  // previous paid SKIP, defer only pure mark/aggregate noise after checking
+  // every relevant quantity, the contract, current ask and the news below.
+  const aggregateOnly =
+    prior?.status === "SKIP" &&
+    !!prior.researchSummary &&
+    previous.reason === "meaningful_delta" &&
+    previous.meaningfulDeltaReasons.length > 0 &&
+    previous.meaningfulDeltaReasons.every(
+      (reason) =>
+        reason.startsWith("side_exposure_move:") ||
+        reason.startsWith("holder_position_move:"),
+    );
   if (
     !prior ||
     (prior.status !== "CONTEXT" &&
+      !aggregateOnly &&
       !prior.editorialDuplicate &&
       !(prior.status === "SKIP" && prior.confirmedExactDuplicateOfNoteId)) ||
     !["cooldown_expired", "meaningful_delta"].includes(previous.reason) ||
@@ -4301,6 +4339,7 @@ export function reviewedThesisUnchanged(
   if (ask == null) return false;
   const threshold = p.minMeaningfulOddsDelta - DECISION_DELTA_EPSILON;
   if (Math.abs(ask - prior.reviewedAsk) >= threshold) {
+    if (aggregateOnly && !prior.confirmedExactDuplicateOfNoteId) return false;
     const sent = c.publicationHistory.items[0];
     const activity = holderDiscovery(c, p, prior.checkedAt, +now);
     if (
@@ -4317,6 +4356,19 @@ export function reviewedThesisUnchanged(
   } else if (previous.meaningfulDeltaReasons.includes("executable_ask_changed"))
     return false;
   const current = buildHolderResearchDecisionSnapshot(c, p);
+  if (
+    aggregateOnly &&
+    [prior.snapshot, current].some((snapshot) =>
+      SIDE_KEYS.some(
+        (side) =>
+          publicSnapshotPositions(snapshot).filter(
+            (leg) =>
+              leg.side === side && leg.strong && (leg.positionShares ?? 0) > 0,
+          ).length !== snapshot.sides[side].sharpHolders,
+      ),
+    )
+  )
+    return false;
   const ids = new Set(
     [...prior.snapshot.evidenceHolders, ...current.evidenceHolders].map(
       (h) => h.walletId,
@@ -5550,30 +5602,32 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
 
   const { rows } = await client.query<HolderResearchMarketRow>(
     `
-      with ranked_wallets as materialized (
-        select sel.*
+      with scored_wallets as not materialized (
+        select sel.*, (
+            coalesce(sel.metrics_resolved_win_rate_edge_30d, -1000) >= $3::numeric
+            and coalesce(sel.metrics_resolved_edge_z_score_30d, -1000) >= $4::numeric
+            and coalesce(sel.metrics_resolved_edge_sample_count_30d, -1) >= $5::integer
+            and coalesce(sel.metrics_resolved_stake_usd_30d, 0) >= $6::numeric
+            and coalesce(sel.metrics_trades_30d, -1) >= $7::integer
+          ) as qualified_holder
         from wallet_intel_selector_snapshot sel
+      ), ranked_wallets as materialized (
+        select sel.* from scored_wallets sel
         where
           coalesce(sel.exposure_usd, 0) >= $2::numeric
           or coalesce(sel.metrics_volume_30d, 0) >= $2::numeric
           or coalesce(sel.metrics_pnl_30d, 0) > 0
           or coalesce(sel.metrics_trades_30d, 0) >= $7::integer
           or sel.last_activity_at >= now() - ($1::numeric * interval '1 hour')
-          or (
-            coalesce(sel.metrics_resolved_win_rate_edge_30d, -1000) >= $3::numeric
-            and coalesce(sel.metrics_resolved_edge_z_score_30d, -1000) >= $4::numeric
-            and coalesce(sel.metrics_resolved_edge_sample_count_30d, -1) >= $5::integer
-            and coalesce(sel.metrics_resolved_stake_usd_30d, 0) >= $6::numeric
-            and coalesce(sel.metrics_trades_30d, -1) >= $7::integer
-          )
+          or sel.qualified_holder
         order by
-          (
-            coalesce(sel.metrics_resolved_win_rate_edge_30d, -1000) >= $3::numeric
-            and coalesce(sel.metrics_resolved_edge_z_score_30d, -1000) >= $4::numeric
-            and coalesce(sel.metrics_resolved_edge_sample_count_30d, -1) >= $5::integer
-            and coalesce(sel.metrics_resolved_stake_usd_30d, 0) >= $6::numeric
-            and coalesce(sel.metrics_trades_30d, -1) >= $7::integer
-          ) desc,
+          sel.qualified_holder desc,
+          -- All qualified wallets fit under the current cap. If they stop
+          -- fitting, prefer recent activity to gross size. Only a hint:
+          -- exact side, net BUY and its availability are verified below.
+          case when sel.qualified_holder and sel.last_activity_at between
+            now()-($8::numeric * interval '1 hour') and now()
+            then sel.last_activity_at end desc nulls last,
           coalesce(sel.exposure_usd, 0) desc,
           coalesce(sel.metrics_pnl_30d, 0) desc,
           coalesce(sel.metrics_volume_30d, 0) desc,
