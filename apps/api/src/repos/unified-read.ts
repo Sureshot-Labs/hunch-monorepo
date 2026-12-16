@@ -7214,6 +7214,8 @@ export type MarketDetailsRow = {
   close_time: unknown;
   expiration_time: unknown;
   volume_24h: unknown;
+  volume_total: unknown;
+  open_interest: unknown;
   liquidity: unknown;
   best_bid: unknown;
   best_ask: unknown;
@@ -7286,6 +7288,8 @@ export async function fetchMarketDetails(
       m.close_time,
       m.expiration_time,
       m.volume_24h,
+      m.volume_total,
+      m.open_interest,
       m.liquidity,
       m.best_bid,
       m.best_ask,

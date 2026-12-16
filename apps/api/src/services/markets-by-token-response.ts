@@ -17,6 +17,8 @@ import {
   extractLimitlessMetadata,
   isLimitlessNegRiskMetadata,
 } from "../lib/limitless-metadata.js";
+import type { WorldDepth } from "../world/depth.js";
+import { eventMetrics, marketMetrics } from "../world/metrics.js";
 import type { MarketByTokenRow } from "../repos/unified-read.js";
 import { normalizeRedemptionStatus } from "./redemption-status.js";
 import { marketTokenPair } from "../lib/market-token-pair.js";
@@ -25,6 +27,7 @@ export function mapMarketsByTokenRows(
   rows: MarketByTokenRow[],
   options: {
     now?: Date;
+    worldDepth?: WorldDepth;
     polymarketOrderabilityMode?: PolymarketOrderabilityMode;
   } = {},
 ) {
@@ -134,10 +137,7 @@ export function mapMarketsByTokenRows(
         openTime: row.open_time,
         closeTime: row.close_time,
         expirationTime: row.expiration_time,
-        volume24h: row.volume_24h != null ? Number(row.volume_24h) : 0,
-        volumeTotal: row.volume_total != null ? Number(row.volume_total) : 0,
-        openInterest: row.open_interest != null ? Number(row.open_interest) : 0,
-        liquidity: row.liquidity != null ? Number(row.liquidity) : 0,
+        ...marketMetrics(row.venue, row.market_id, row, options.worldDepth),
         bestBid: observedTop.yesBid,
         bestAsk: observedTop.yesAsk,
         bestBidYes: observedTop.yesBid,
@@ -215,16 +215,14 @@ export function mapMarketsByTokenRows(
           status: row.event_status,
           startTime: row.start_date,
           endTime: row.end_date,
-          eventLiquidity:
-            row.event_liquidity != null ? Number(row.event_liquidity) : 0,
-          eventVolume:
-            row.event_volume_total != null ? Number(row.event_volume_total) : 0,
-          eventVolume24h:
-            row.event_volume_24h != null ? Number(row.event_volume_24h) : 0,
-          eventOpenInterest:
-            row.event_open_interest != null
-              ? Number(row.event_open_interest)
-              : 0,
+          ...eventMetrics(
+            row.event_venue,
+            row.event_volume_total,
+            row.event_volume_24h,
+            row.event_open_interest,
+            row.event_liquidity,
+            row.event_id ? options.worldDepth?.byEvent.get(row.event_id) : 0,
+          ),
           eventSlug: row.event_slug || null,
           image: row.event_image || null,
           icon: row.event_icon || null,

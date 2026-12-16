@@ -6,13 +6,20 @@ import { CASH, worldId, worldPrice, type WorldMarket } from "./catalog.js";
 
 import { activeBookSql } from "./book-sql.js";
 
-export type Binding = { ticker: string; yes: string; no: string };
+export type Binding = {
+  ticker: string;
+  yes: string;
+  no: string;
+  eventId?: string;
+  closeMs?: number | null;
+};
 export const subscriptionsSql = `
  with requested_tokens as materialized (
    select jsonb_object_agg(token_ref,demand_position) as priority_map
    from unnest($1::text[]) with ordinality as demand_rows(token_ref,demand_position)
  )
- select m.venue_market_id as ticker, m.token_yes as "yes", m.token_no as "no"
+ select m.venue_market_id as ticker, m.token_yes as "yes", m.token_no as "no",
+ m.event_id as "eventId", floor(extract(epoch from m.close_time)*1000)::float8 as "closeMs"
  from unified_markets m
  cross join requested_tokens
  where ${activeBookSql}

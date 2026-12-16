@@ -7,6 +7,7 @@ import { catalogPool } from "./sync.js";
 import { streamSession } from "./stream.js";
 import { publishWorldBooks } from "./prices.js";
 import { worldCharts } from "./charts.js";
+import { WorldDepthSampler, publishDepth } from "./depth.js";
 
 // Requires the disposable local fixture left by catalog.pg.test and an empty disposable Redis.
 test(
@@ -301,6 +302,32 @@ test(
     assert.equal((await detail()).best_bid_yes, null);
     assert.equal((await event())?.best_bid_no, null);
     assert.equal((await byToken()).best_ask_yes, null);
+    const sampler = new WorldDepthSampler(async () => ({
+      status: "active",
+      yesMint: yes.slice(6),
+      noMint: no.slice(6),
+      yes: {
+        ts: Math.floor(Date.now() / 1000),
+        bid: 0.31,
+        ask: 0.4,
+        askQty: 25,
+      },
+      no: null,
+    }));
+    await sampler.refresh(
+      [{ ticker: m.market_uuid.slice(6), yes, no, eventId: m.event_id }],
+      (key, value, ttl, changes) =>
+        publishDepth(redis, key, value, ttl, changes),
+      new AbortController().signal,
+    );
+    for (const token of [yes, no]) {
+      const update = JSON.parse(
+        (await redis.get("market_update:" + token)) ?? "{}",
+      );
+      assert.equal(update.liquidity, 10);
+      assert.equal(update.market_id, m.market_uuid);
+      assert.equal(update.token_id, token);
+    }
     await assertApi(cache, url, m.market_uuid, m.event_id);
   },
 );
@@ -388,6 +415,27 @@ async function assertApi(
     const market = feed.data[0]?.markets[0];
     assert.equal(market?.marketId, marketId);
     assert.equal(market.acceptingOrders, false);
+    assert.equal(market.volumeTotal, 0.00045);
+    assert.equal(market.openInterest, 0.000111);
+    assert.equal(market.liquidityDisplay, 10);
+    assert.equal(feed.data[0].eventLiquidity, 10);
+    assert.ok(market.liquidityAsOf > 0);
+    assert.equal((await read(path + "&min_liquidity=9")).data.length, 1);
+    assert.equal((await read(path + "&min_liquidity=11")).data.length, 0);
+    assert.equal(
+      (await read(path.replace("min_total_volume=0", "min_total_volume=1")))
+        .data.length,
+      0,
+    );
+    const detail = (await read("/events/" + eventId)).markets.find(
+      (m: { marketId: string }) => m.marketId === marketId,
+    );
+    const single = await read("/markets/" + marketId);
+    for (const result of [detail, single]) {
+      assert.equal(result.volumeTotal, market.volumeTotal);
+      assert.equal(result.openInterest, market.openInterest);
+      assert.equal(result.liquidity, 10);
+    }
     assert.equal((await read("/markets/" + marketId)).acceptingOrders, false);
     const history = await read(
       "/markets/" + marketId + series.replace("1000", "1010"),

@@ -7,7 +7,8 @@ import {
   selectRecentHotTokenIds,
   type RedisClientType,
 } from "@hunch/infra";
-import { worldClient, type WorldReader } from "./client.js";
+import { worldClient, worldRequest, type WorldReader } from "./client.js";
+import { WorldDepthSampler, bookSchema, publishDepth } from "./depth.js";
 import {
   WorldBooks,
   subscriptionsSql,
@@ -49,8 +50,11 @@ export async function streamSession(
   signal: AbortSignal,
   reader: Pick<WorldReader, "repair">,
   connect: () => WebSocket,
+  sampler?: WorldDepthSampler,
 ) {
   const lease = await pool.connect();
+  const session = new AbortController();
+  let selected: Binding[] = [];
   const books = new WorldBooks();
   let ws: WebSocket | undefined;
   let shutdown: NodeJS.Timeout | undefined;
@@ -58,6 +62,7 @@ export async function streamSession(
     if (redis.isOpen) redis.destroy();
   };
   const abort = () => {
+    session.abort();
     ws?.terminate();
     // Give the final invalidations a bounded opportunity to reach SSE.
     shutdown = setTimeout(disconnect, 2000);
@@ -65,6 +70,7 @@ export async function streamSession(
   let lost = false;
   lease.on("error", () => {
     lost = true;
+    session.abort();
     ws?.terminate();
     disconnect();
   });
@@ -99,6 +105,7 @@ export async function streamSession(
           (await mode()) === "full" ? await selectBooks(pool, redis, cap) : [];
         if (lost || signal.aborted) return;
         const { removed, added, cleared } = books.select(rows);
+        selected = rows;
         await clearWorldTops(redis, cleared);
         if (!rows.length) return;
         if (!ws) {
@@ -159,6 +166,14 @@ export async function streamSession(
         ws.ping();
       }
       if (lost || signal.aborted) return;
+      void sampler
+        ?.refresh(
+          selected,
+          (key, body, ttl, changes) =>
+            publishDepth(redis, key, body, ttl, changes),
+          session.signal,
+        )
+        .catch(() => console.warn("World depth snapshot unavailable"));
       await publishWorldBooks(pool, redis, books.drain(), signal);
       // This dedicated worker is the pool's only top writer. Keep quiet
       // books fresh without writing unchanged ticks to the history table.
@@ -169,6 +184,7 @@ export async function streamSession(
       await sleep(1000, undefined, { signal });
     }
   } finally {
+    session.abort();
     ws?.terminate();
     try {
       if (!lost && redis.isReady)
@@ -194,6 +210,7 @@ export async function runWorldStream(
       if ((await mode()) === "full") {
         const key = process.env.WORLD_API_KEY ?? "";
         const reader = worldClient(key);
+        const read = worldRequest(key);
         if (!process.env.REDIS_URL) throw new Error("Missing Redis");
         redis = createRedisClient({
           url: process.env.REDIS_URL,
@@ -220,6 +237,12 @@ export async function runWorldStream(
               maxPayload: 65536,
               perMessageDeflate: false,
             }),
+          new WorldDepthSampler((ticker) =>
+            read(
+              "market/" + encodeURIComponent(ticker) + "/orderbook",
+              bookSchema,
+            ),
+          ),
         );
       }
       failures = 0;
