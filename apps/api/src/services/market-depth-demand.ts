@@ -9,6 +9,9 @@ import {
   moonUrgentDemandKey,
   MOON_URGENT_DEPTH_HINTS_KEY,
   MOON_URGENT_DEPTH_SEC,
+  HOLDER_DEPTH_HINT,
+  HOLDER_DEPTH_CAP,
+  HOLDER_DEPTH_WINDOW_MS,
 } from "@hunch/shared";
 
 // Both consumers ask the existing indexer for the same compact book observation.
@@ -21,6 +24,7 @@ export async function requestMarketDepth(
   maxQueueSize: number,
   priority: "normal" | "high" = "normal",
   now = Date.now(),
+  screening = false,
 ) {
   const tokens = [...new Set(ids)]
     .filter((id) => /^\d+$/.test(id))
@@ -54,6 +58,19 @@ export async function requestMarketDepth(
       maxTokens: cap,
     }),
   );
+  if (screening && priority === "normal" && tokens.length) {
+    // NX limits concurrent runs to one hint. Losing it never cancels demand.
+    await op(() =>
+      r.set(
+        HOLDER_DEPTH_HINT,
+        JSON.stringify({
+          at: now,
+          tokens: tokens.slice(0, HOLDER_DEPTH_CAP),
+        }),
+        { PX: HOLDER_DEPTH_WINDOW_MS, NX: true },
+      ),
+    ).catch(() => undefined);
+  }
   return result.enqueued;
 }
 

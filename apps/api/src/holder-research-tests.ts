@@ -6278,7 +6278,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       assert.match(
         querySql,
-        /th\.has_fresh_support desc[\s\S]*limit \$10::integer/,
+        /coalesce\(th\.has_fresh_support,false\) desc[\s\S]*limit \$10::integer/,
       );
     },
   },
@@ -12250,6 +12250,55 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       });
       assert.deepEqual(result.selectedKeys, [candidate.key]);
       assert.equal(result.votes[0]?.chargedCostUsd, 0.0003);
+      const watch = { ...candidate, researchOnly: "watch_move" as const };
+      const diagnostic = await chooseHolderResearchJevCandidates({
+        candidates: [watch],
+        policy: p,
+        apiKey: "test-key",
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              model: HOLDER_RESEARCH_JEV_MODEL,
+              usage: { cost: 0.0003 },
+              answers: {
+                preselect: {
+                  type: "choice",
+                  choice: "A",
+                  confidence: 0.82,
+                  probabilities: { A: 0.8, none: 0.2 },
+                },
+              },
+            }),
+          ),
+      });
+      assert.equal(diagnostic.votes[0]?.round, "watch");
+      assert.equal(diagnostic.votes[0]?.selectedKey, watch.key);
+      assert.deepEqual(diagnostic.selectedKeys, []);
+      const sportsSibling = {
+        ...watch,
+        key: "sport-sibling",
+        researchOnly: "sports_lead" as const,
+      };
+      const cap = {
+        ...p,
+        selectionEventDiversityEnabled: true,
+        selectionEventSoftCapPerEvent: 1,
+      };
+      assert.deepEqual(
+        capHolderResearchJevEvents([watch, sportsSibling], [], cap),
+        [sportsSibling],
+      );
+      assert.ok(holderPaidResearchBlocked(watch, p));
+      assert.equal(
+        holderInvestigationReserve(
+          [watch],
+          [],
+          diagnostic.votes,
+          p,
+          new Date(),
+        ),
+        undefined,
+      );
       assert.equal(result.votes[0]?.candidates[0]?.reasonSource, "batch");
       const challenge = await chooseHolderResearchJevCandidates({
         candidates: [candidate, { ...candidate, key: "other" }],

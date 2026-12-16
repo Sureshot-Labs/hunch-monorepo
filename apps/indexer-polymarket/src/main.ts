@@ -1,5 +1,6 @@
 import {
   processPriceRefreshQueue,
+  refreshScreeningDepth,
   selectHotTokenIds,
   selectWsTokenIds,
   snapshotBooks,
@@ -18,12 +19,14 @@ import {
 } from "@hunch/infra";
 import { env } from "./env.js";
 import { ensureRedis, redis } from "./redis.js";
+import { HOLDER_DEPTH_HINT } from "@hunch/shared";
 
 let running = false;
 let wsStarted = false;
 let wsRefreshRunning = false;
 let priceRefreshRunning = false;
 let urgentPriceRefreshRunning = false;
+let screeningRunning = false;
 
 type PriceRefreshResult = Awaited<ReturnType<typeof processPriceRefreshQueue>>;
 
@@ -313,6 +316,28 @@ async function periodicUrgentPriceRefresh() {
   }
 }
 
+async function periodicScreeningDepth() {
+  if (!env.priceRefreshQueueEnabled || screeningRunning || !redis.isReady)
+    return;
+  screeningRunning = true;
+  try {
+    const raw = await redis.getDel(HOLDER_DEPTH_HINT);
+    if (!raw) return;
+    const started = Date.now();
+    const result = await refreshScreeningDepth(raw);
+    if (result)
+      log.info("Polymarket screening depth", {
+        requested: result.requested,
+        failed: result.failedTokenIds.length,
+        durationMs: Date.now() - started,
+      });
+  } catch {
+    log.warn("Screening depth hint failed; normal refresh remains queued");
+  } finally {
+    screeningRunning = false;
+  }
+}
+
 async function main() {
   void periodicBootstrap();
   void periodicUrgentPriceRefresh();
@@ -338,6 +363,10 @@ async function main() {
     Math.min(env.priceRefreshQueueIntervalMs, 1_000),
   );
   setInterval(periodicPriceRefresh, env.priceRefreshQueueIntervalMs);
+  setInterval(
+    periodicScreeningDepth,
+    Math.min(env.priceRefreshQueueIntervalMs, 1000),
+  );
 }
 
 main().catch((e) => {

@@ -261,6 +261,16 @@ export type HolderResearchMarketInput = {
         usd: number;
         shares: number;
         oldestAt: string;
+        // A single, exact BUY below the holder floor. For Jev only.
+        watch?: {
+          at: string;
+          usd: number;
+          shares: number;
+          positionUsd: number;
+          meanStake: number;
+          edge: number;
+          samples: number;
+        } | null;
       }
     >
   >;
@@ -320,7 +330,11 @@ export type HolderResearchCandidate = {
   unchangedPublicationQuantities?: boolean;
   hasMaterialActivitySincePublication?: boolean;
   /** Jev research only unless a small mover independently passes live review. */
-  researchOnly?: "fresh_small_side" | "sports_lead" | "crypto_lead";
+  researchOnly?:
+    | "fresh_small_side"
+    | "sports_lead"
+    | "crypto_lead"
+    | "watch_move";
   priorCheck?: Pick<
     HolderResearchCachedDecision,
     | "checkedAt"
@@ -4654,7 +4668,48 @@ export function buildHolderResearchCandidatesFromMarket(
   const yes = market.sides.YES;
   const no = market.sides.NO;
   const totalUsd = yes.usd + no.usd;
-  if (totalUsd <= 0) return [];
+  const watchOnly: HolderResearchCandidate[] = [];
+  if (
+    policy.triageEnabled &&
+    policy.jevPreTriageEnabled &&
+    market.venue === "polymarket"
+  ) {
+    for (const side of SIDE_KEYS) {
+      const watch = market.secondaryPositions?.[side]?.watch;
+      if (
+        !watch ||
+        market.sides[side].sharpHolders ||
+        watch.positionUsd >= policy.minHolderPositionUsd ||
+        !(
+          watch.positionUsd >= watch.meanStake &&
+          watch.meanStake > 0 &&
+          watch.usd >= 2500 &&
+          watch.shares > 0
+        ) ||
+        !isRecentHolderResearchTimestamp(
+          watch.at,
+          policy.activityLookbackHours,
+          +now,
+        )
+      )
+        continue;
+      watchOnly.push(
+        buildCandidate({
+          bucket: "sharp_side",
+          researchOnly: "watch_move",
+          side,
+          direction: sideDirection(side),
+          market,
+          signalType: "update",
+          cooldownUntil: null,
+          reasons: ["below_floor_watch"],
+          score: sharpScore(market.sides[side], policy, 0),
+          evidence: buildBaseEvidence(market),
+        }),
+      );
+    }
+  }
+  if (totalUsd <= 0) return watchOnly.filter((c) => c.score >= policy.minScore);
 
   const largestHolderUsd = Math.max(
     0,
@@ -4669,7 +4724,7 @@ export function buildHolderResearchCandidatesFromMarket(
   const majority = market.sides[sidesByUsd[1]];
   const minorityShare = totalUsd > 0 ? minority.usd / totalUsd : 0;
   const baseEvidence = buildBaseEvidence(market);
-  const candidates: HolderResearchCandidate[] = [];
+  const candidates: HolderResearchCandidate[] = watchOnly;
 
   const sharpSides = SIDE_KEYS.filter((side) => {
     const sideData = market.sides[side];
@@ -5735,8 +5790,9 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
     marketAlias: "um",
     eventAlias: "ue",
   });
+  const maxWallets = 5_000;
   const candidateWalletLimit = Math.min(
-    5_000,
+    maxWallets,
     Math.max(1_000, policy.maxCandidatePool * 25),
   );
   const mmWhaleUsd = Math.max(
@@ -5753,7 +5809,10 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
   const { rows } = await client.query<HolderResearchMarketRow>(
     `
       with scored_wallets as not materialized (
-        select sel.*, (
+        select sel.wallet_id, sel.metrics_resolved_win_rate_edge_30d, sel.metrics_resolved_edge_z_score_30d,
+          sel.metrics_resolved_edge_sample_count_30d, sel.metrics_resolved_stake_usd_30d, sel.metrics_trades_30d,
+          sel.exposure_usd, sel.last_activity_at, sel.metrics_volume_30d, sel.metrics_pnl_30d, sel.metrics_win_rate_30d,
+          sel.hedged_notional_usd, sel.hedge_ratio, sel.two_sided_markets, (
             coalesce(sel.metrics_resolved_win_rate_edge_30d, -1000) >= $3::numeric
             and coalesce(sel.metrics_resolved_edge_z_score_30d, -1000) >= $4::numeric
             and coalesce(sel.metrics_resolved_edge_sample_count_30d, -1) >= $5::integer
@@ -5761,8 +5820,27 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
             and coalesce(sel.metrics_trades_30d, -1) >= $7::integer
           ) as qualified_holder
         from wallet_intel_selector_snapshot sel
+      ), move_hints as materialized (
+        -- Look up deltas only for qualified wallets, once before the cut.
+        -- This is a ranking hint: latest leg, hedge and position are checked below.
+        select sel.wallet_id, (
+          select recent.occurred_at from wallet_activity_events recent
+          where recent.wallet_id=sel.wallet_id and recent.activity_type='delta'
+            and recent.occurred_at between now()-($8::numeric * interval '1 hour') and now()
+            and recent.created_at<=now() and recent.action='BUY' and recent.delta_shares>0
+            and abs(recent.size_usd)>=least(2500,$2::numeric)
+            and not exists (select 1 from holder_research_candidate_observations prior_scan
+              where prior_scan.source_market_id=recent.market_id and prior_scan.side=recent.outcome_side
+                and prior_scan.observed_at>=greatest(recent.occurred_at,recent.created_at))
+          order by recent.occurred_at desc limit 1
+        ) as move_at
+        from scored_wallets sel where $15::boolean and sel.qualified_holder
       ), ranked_wallets as materialized (
+        -- Show the planner the real ceiling even for a generic prepared
+        -- plan. The outer limit keeps the configured, smaller wallet pool.
+        select * from (
         select sel.* from scored_wallets sel
+        left join move_hints mh on mh.wallet_id=sel.wallet_id
         where
           coalesce(sel.exposure_usd, 0) >= $2::numeric
           or coalesce(sel.metrics_volume_30d, 0) >= $2::numeric
@@ -5772,9 +5850,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           or sel.qualified_holder
         order by
           sel.qualified_holder desc,
-          -- All qualified wallets fit under the current cap. If they stop
-          -- fitting, prefer recent activity to gross size. Only a hint:
-          -- exact side, net BUY and its availability are verified below.
+          mh.move_at desc nulls last,
           case when sel.qualified_holder and sel.last_activity_at between
             now()-($8::numeric * interval '1 hour') and now()
             then sel.last_activity_at end desc nulls last,
@@ -5783,7 +5859,8 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           coalesce(sel.metrics_volume_30d, 0) desc,
           sel.last_activity_at desc nulls last,
           sel.wallet_id asc
-        limit $11::integer
+        limit ${maxWallets}
+        ) bounded_wallets limit $11::integer
       ),
       candidate_wallets as materialized (
         select
@@ -5815,15 +5892,9 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
               when w.chain = 'solana' then $13::numeric
               else $12::numeric
             end`,
-          })} as mm_suspected,
-          ons.wallet_kind,
-          ons.owner_address,
-          ons.wallet_usd_like_balance,
-          ons.owner_usd_like_balance
+          })} as mm_suspected
         from ranked_wallets sel
         join wallets w on w.id = sel.wallet_id
-        left join wallet_onchain_state ons
-          on ons.wallet_id = sel.wallet_id
       ),
       ${buildHolderResearchPositionSourceCtes(positionSource)},
       -- Net before the floor, credential ranking and top-eight cut. Only
@@ -5871,12 +5942,13 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           cw.hedge_ratio,
           cw.two_sided_markets,
           cw.mm_suspected,
-          cw.wallet_kind,
-          cw.owner_address,
-          cw.wallet_usd_like_balance,
-          cw.owner_usd_like_balance
+          ons.wallet_kind,
+          ons.owner_address,
+          ons.wallet_usd_like_balance,
+          ons.owner_usd_like_balance
         from directional_positions position
         join candidate_wallets cw on cw.wallet_id = position.wallet_id
+        left join wallet_onchain_state ons on ons.wallet_id=cw.wallet_id
         join unified_markets um on um.id = position.market_id
         left join unified_events ue on ue.id = um.event_id
         where ${trackableSql}
@@ -5887,11 +5959,8 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       open_positions as materialized (
         select * from screened_positions where position_usd >= $2::numeric
       ),
-      secondary_sides as (
-        select market_id, side, count(distinct wallet_id) as wallet_count,
-          sum(position_usd) as directional_value, sum(position_shares) as share_count,
-          min(snapshot_at) as oldest_at
-        from screened_positions
+      secondary_qualified as materialized (
+        select * from screened_positions
         where position_usd < $2::numeric and position_shares > 0
           and coalesce(opposite_shares,0) = 0
           and snapshot_at between now() - ($1::numeric * interval '1 hour') and now()
@@ -5901,13 +5970,41 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           and metrics_resolved_edge_sample_count_30d >= $5::integer
           and coalesce(metrics_resolved_stake_usd_30d,0) >= $6::numeric
           and metrics_trades_30d >= $7::integer
+      ),
+      watch_moves as (
+        select distinct on (sq.market_id,sq.side) sq.market_id,sq.side,
+          jsonb_build_object('at',leg.occurred_at,'usd',abs(leg.size_usd),
+            'shares',leg.delta_shares,'positionUsd',sq.position_usd,
+            'meanStake',sq.metrics_resolved_stake_usd_30d/nullif(sq.metrics_resolved_edge_sample_count_30d,0),
+            'edge',sq.metrics_resolved_win_rate_edge_30d,'samples',sq.metrics_resolved_edge_sample_count_30d) as watch_move
+        from secondary_qualified sq
+        join wallet_activity_events leg on leg.wallet_id=sq.wallet_id and leg.venue=sq.venue
+          and leg.market_id=sq.market_id and leg.outcome_side=sq.side
+          and leg.activity_type='delta' and leg.occurred_at=sq.snapshot_at
+        where $15::boolean and $18::boolean and sq.venue='polymarket' and leg.action='BUY'
+          and leg.occurred_at>=now()-($8::numeric * interval '1 hour') and leg.created_at<=now()
+          and leg.delta_shares>0 and leg.delta_shares<=sq.position_shares
+          and abs(leg.size_usd)>=greatest(2500,sq.position_usd*$16::numeric)
+          and sq.metrics_pnl_30d>0 and sq.metrics_resolved_stake_usd_30d>0
+          and sq.position_usd*sq.metrics_resolved_edge_sample_count_30d>=sq.metrics_resolved_stake_usd_30d
+          and not exists (select 1 from holder_research_candidate_observations seen
+            where seen.source_market_id=sq.market_id and seen.side=sq.side
+              and seen.observed_at>=greatest(leg.occurred_at,leg.created_at))
+        order by sq.market_id,sq.side,leg.occurred_at desc,abs(leg.size_usd) desc,sq.wallet_id
+      ),
+      secondary_sides as (
+        select market_id, side, count(distinct wallet_id) as wallet_count,
+          sum(position_usd) as directional_value, sum(position_shares) as share_count,
+          min(snapshot_at) as oldest_at
+        from secondary_qualified
         group by market_id, side
       ),
       secondary_totals as (
-        select market_id, jsonb_object_agg(side, jsonb_build_object(
-          'wallets',wallet_count,'usd',directional_value,'shares',share_count,'oldestAt',oldest_at
-        )) as secondary_positions
-        from secondary_sides group by market_id
+        select market_id, bool_or(watch_move is not null) as has_watch,
+          jsonb_object_agg(side, jsonb_strip_nulls(jsonb_build_object(
+          'wallets',wallet_count,'usd',directional_value,'shares',share_count,'oldestAt',oldest_at,'watch',watch_move
+        ))) as secondary_positions
+        from secondary_sides left join watch_moves using(market_id,side) group by market_id
       ),
       candidate_markets as materialized (
         select distinct market_id, venue
@@ -6058,7 +6155,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       -- Second discovery path, BEFORE the exposure cut. Reuse the indexed
       -- latest delta per qualified wallet; do not scan the activity table
       -- again or count both legs, old observations, or mark-only changes.
-      flow_movers as (
+      flow_movers as materialized (
         select sa.market_id,sa.side,sa.wallet_id,
           (sa.best_resolved_stake_usd > 0 and sa.best_sample_count > 0
             and least(sa.position_usd,origin_row.entry_mark) * sa.best_sample_count >= 2 * sa.best_resolved_stake_usd)
@@ -6226,8 +6323,8 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
         coalesce(th.top_holders, '[]'::jsonb) as top_holders
       from unified_markets um
       left join unified_events ue on ue.id = um.event_id
-      join top_holders th on th.market_id = um.id
-      left join secondary_totals st on st.market_id = um.id
+      join (top_holders th full join secondary_totals st on st.market_id=th.market_id)
+        on coalesce(th.market_id,st.market_id)=um.id
       left join side_agg yes on yes.market_id = um.id and yes.side = 'YES'
       left join side_agg no on no.market_id = um.id and no.side = 'NO'
       left join side_credentials yes_credential
@@ -6253,14 +6350,16 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       left join unified_market_activity_metrics_24h mam on mam.market_id = um.id
       where ${trackableSql}
         and ((${ordinaryExposureSql}) or ($15::boolean and (
-          th.has_flow_lead or
+          st.has_watch or th.has_flow_lead or
           th.fresh_yes_usd >= greatest($14::numeric, coalesce(yes.usd,0)*$16::numeric) or
           th.fresh_no_usd >= greatest($14::numeric, coalesce(no.usd,0)*$16::numeric)
         )))
       order by
-        th.has_fresh_support desc,
-        th.has_flow_lead desc nulls last,
+        coalesce(th.has_fresh_support,false) desc,
+        coalesce(th.has_flow_lead,false) desc,
+        greatest(th.fresh_yes_usd,th.fresh_no_usd) desc nulls last,
         (coalesce(yes.sharp_holders, 0) + coalesce(no.sharp_holders, 0)) desc,
+        coalesce(st.has_watch,false) desc,
         (coalesce(yes.usd, 0) + coalesce(no.usd, 0)) desc
       limit $10::integer
     `,
@@ -6282,6 +6381,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       policy.jevPreTriageEnabled && policy.triageEnabled,
       policy.minMeaningfulHolderPctDelta,
       Math.max(1, policy.contextCooldownHours),
+      policy.pipelineV2Mode !== "off" && !policy.dryRun,
     ],
   );
 

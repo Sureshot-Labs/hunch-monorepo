@@ -120,6 +120,87 @@ try {
     getIntelPolicyDefaults("holder_research"),
   );
   assert.deepEqual(rescan.map((m) => m.marketId).sort(), ["mixed", "ordinary"]);
+  await db.query("savepoint watch_fixture");
+  await db.query(`
+    insert into unified_markets(id,venue,title,status,category,close_time,best_bid,best_ask,last_price,volume_24h,liquidity)
+    select fixture_id,'polymarket','A vs. B','ACTIVE','sports',now()+interval '6 hours',.44,.45,.45,100000,50000 from unnest(array['watch','watch_exit','watch_hedged','watch_seen']) fixture(fixture_id);
+    insert into wallet_position_snapshots select w.id,'polymarket',m.id,'YES',4400,now(),10000 from wallets w cross join unified_markets m where w.label='fixture' and m.id like 'watch%';
+    insert into wallet_position_snapshots select id,'polymarket','watch_hedged','NO',100,now(),200 from wallets where label='fixture';
+    insert into wallet_activity_events select 2,s.venue,s.wallet_id,s.market_id,s.outcome_side,4400,10000,case when s.market_id='watch_exit' then 'SELL' else 'BUY' end,'delta',now(),now() from wallet_position_snapshots s where s.market_id like 'watch%';
+    insert into holder_research_candidate_observations values ('watch_seen','YES',now());
+  `);
+  const watchPolicy = {
+    ...getIntelPolicyDefaults("holder_research"),
+    dryRun: false,
+    holderResearchPositionSource: "legacy" as const,
+  };
+  const watchMarkets = (
+    await loadHolderResearchCandidateMarkets(db, watchPolicy)
+  ).filter((m) => m.marketId.startsWith("watch"));
+  assert.deepEqual(
+    watchMarkets.map((m) => m.marketId),
+    ["watch"],
+  );
+  assert.equal(watchMarkets[0]?.sides.YES.sharpHolders, 0);
+  const probe = buildHolderResearchCandidatesFromMarket(
+    watchMarkets[0]!,
+    watchPolicy,
+  );
+  assert.deepEqual(
+    probe.map((c) => c.researchOnly),
+    ["watch_move"],
+  );
+  assert.equal(
+    selectHolderResearchCandidates(probe, watchPolicy).selected.length,
+    0,
+  );
+  assert.equal(
+    selectHolderResearchJevShortlist({
+      baseline: [],
+      candidates: probe,
+      policy: watchPolicy,
+    }).length,
+    1,
+  );
+  assert.equal(
+    (
+      await loadHolderResearchCandidateMarkets(db, {
+        ...watchPolicy,
+        pipelineV2Mode: "off",
+      })
+    ).some((m) => m.marketId === "watch"),
+    false,
+  );
+  assert.equal(
+    (
+      await loadHolderResearchCandidateMarkets(db, {
+        ...watchPolicy,
+        maxCandidatePool: 1,
+      })
+    )[0]?.marketId,
+    "ordinary",
+  );
+  await db.query(`
+    update wallet_activity_events set action='SELL' where market_id not in ('ordinary','already_seen');
+    insert into wallets(id,address,chain,label,metadata)
+      select md5('seen_'||n)::uuid,'test'||n,'polygon','repeat','{}' from generate_series(1,1000) n;
+    insert into wallet_intel_selector_snapshot select id,100000,0,0,0,90000,12500,100,.7,.25,3,100,90000,now()
+      from wallets where label='repeat';
+    insert into wallet_activity_events select 3,'polymarket',id,'already_seen','YES',30000,60000,'BUY','delta',now()-interval '10 minutes',now()-interval '9 minutes'
+      from wallets where label='repeat';
+    update wallet_activity_events set occurred_at=now()-interval '10 minutes',created_at=now()-interval '1 minute'
+      where market_id='ordinary' and wallet_id=(select id from wallets where label='second');
+    update wallet_activity_events set created_at=now()-interval '1 minute'
+      where market_id='ordinary' and wallet_id=(select id from wallets where label='fixture');
+    insert into holder_research_candidate_observations values ('ordinary','YES',now()-interval '2 minutes');
+    insert into wallet_position_snapshots select id,'polymarket','already_seen','YES',30000,now(),60000 from wallets where label='repeat' limit 2;
+  `);
+  const crowded = await loadHolderResearchCandidateMarkets(db, {
+    ...watchPolicy,
+    maxCandidatePool: 1,
+  });
+  assert.equal(crowded[0]?.marketId, "ordinary");
+  await db.query("rollback to savepoint watch_fixture");
   // A relative increase and a two-wallet accumulation can reach research,
   // never ordinary publication, even below the single move cutoff.
   await db.query(`

@@ -611,6 +611,13 @@ type HolderResearchRunReport = {
     earlyExclusions?: Array<{ key: string; reasons: string[] }>;
     screening: {
       pairedBelowFloor: string[];
+      watchOnlyVotes?: number;
+      watchOnlySelected?: string[];
+      sportsScreening?: Array<{
+        key: string;
+        stage: string;
+        reasons: string[];
+      }>;
       sportsDeferred: number;
       uncertainProposals: number;
       uncertainRechecks: number;
@@ -2936,11 +2943,21 @@ export function prioritizeHolderBooks(
     ...recovery.filter(fresh),
     ...ready.filter((c) => !first.includes(c) && !spareHolderLead(c)),
     ...probe.slice(0, Math.max(1, Math.floor(capacity / 4))),
+    // A repeat may reopen on price or news. Keep it in lookahead, but
+    // first sample an independent, materially changed sports or crypto side.
+    ...diverseFirst(
+      ready.filter(
+        (c) =>
+          spareHolderLead(c) && fresh(c) && c.researchOnly !== "watch_move",
+      ),
+      policy.selectionEventDiversityEnabled,
+    ),
     ...delayed.filter((c) => baseline.has(c.key)),
-    ...ready,
+    ...ready.filter((c) => c.researchOnly !== "watch_move"),
     ...probe,
-    ...delayed,
+    ...delayed.filter((c) => c.researchOnly !== "watch_move"),
     ...rotated.filter(repeats),
+    ...ranked.filter((c) => c.researchOnly === "watch_move"),
   ];
   return order
     .filter((c) => {
@@ -3479,6 +3496,7 @@ export async function runHolderResearch(
           env.priceRefreshQueueMax,
           priority,
           at,
+          priority === "normal",
         );
         depthWave = { tokens, at };
       };
@@ -3646,7 +3664,9 @@ export async function runHolderResearch(
         : Math.min(8, policy.maxCandidatesPerRun);
     const backgroundCandidates = orderHolderBackgroundChecks(
       ordinary.filter((c) => !pairedBelowFloor.has(c.key)),
-      reserves.filter((c) => !pairedBelowFloor.has(c.key)),
+      reserves.filter(
+        (c) => c.researchOnly !== "watch_move" && !pairedBelowFloor.has(c.key),
+      ),
       cacheReads,
     ).filter(
       (candidate) =>
@@ -3836,6 +3856,9 @@ export async function runHolderResearch(
     );
     const activeReserves = cacheEligibleCandidates.filter((c) => {
       if (ordinaryKeys.has(c.key)) return false;
+      // The exact BUY is already in the below-floor brief; no historical
+      // thesis, nomination or new search can elevate it in this run.
+      if (c.researchOnly === "watch_move") return true;
       const miss = priorMisses.get(c.key);
       if (
         !miss ||
@@ -3907,7 +3930,11 @@ export async function runHolderResearch(
             decision.selectedKeys.slice(0, jevSlots),
           );
           extraCandidates = withActivity
-            .filter((candidate) => selectedKeys.has(candidate.key))
+            .filter(
+              (candidate) =>
+                candidate.researchOnly !== "watch_move" &&
+                selectedKeys.has(candidate.key),
+            )
             .map((candidate) => ({
               ...candidate,
               jevPreTriage: {
@@ -5583,6 +5610,36 @@ export async function runHolderResearch(
       candidateFunnel: {
         screening: {
           pairedBelowFloor: [...pairedBelowFloor],
+          watchOnlyVotes: jevPreTriage.votes
+            .filter((v) => v.round === "watch")
+            .reduce((n, v) => n + v.keys.length, 0),
+          watchOnlySelected: jevPreTriage.votes.flatMap((v) =>
+            v.round === "watch" && v.selectedKey ? [v.selectedKey] : [],
+          ),
+          sportsScreening: withPrices.flatMap((c) => {
+            if (c.bucket !== "sharp_side" || !c.side) return [];
+            const action = buildHolderResearchCandidateActionability(c, policy);
+            if (
+              classifyHolderResearchMarketType(c.market) !==
+              "single_game_sports"
+            )
+              return [];
+            return [
+              {
+                key: c.key,
+                stage:
+                  stops.get(c.key) ??
+                  (triageInputCandidates.some((t) => t.key === c.key)
+                    ? "triage"
+                    : jevPreTriage.votes.some((v) => v.keys.includes(c.key))
+                      ? "jev"
+                      : checkedMarkets.has(c.market.marketId)
+                        ? "screened"
+                        : "before_price"),
+                reasons: action.likelyFinalGateBlockers,
+              },
+            ];
+          }),
           sportsDeferred: shortlist.filter(
             (c) =>
               c.researchOnly === "sports_lead" &&
@@ -5600,8 +5657,7 @@ export async function runHolderResearch(
           recheckSelected: jevPreTriage.votes.filter(
             (v) => v.round === "recheck" && v.selectedKey,
           ).length,
-          jevNominations: jevPreTriage.votes.filter((v) => v.selectedKey)
-            .length,
+          jevNominations: jevPreTriage.added,
           triageAttemptedKeys,
           externalChecks: externalSearchCalls,
           persisted: persistence?.persisted ?? 0,

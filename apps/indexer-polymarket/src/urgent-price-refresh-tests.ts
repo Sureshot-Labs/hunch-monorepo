@@ -4,10 +4,48 @@ process.env.DATABASE_URL ??= "postgres://test:test@localhost:5432/test";
 process.env.REDIS_URL ??= "redis://localhost:6379";
 const {
   planDepthRefresh,
+  refreshScreeningDepth,
   fetchTradableTokenIdsForSnapshot,
   createBookSnapshotQueue,
 } = await import("./bootstrap.js");
 const { postBooksOnce } = await import("./clobClient.js");
+const hintTime = Date.now();
+const hint = JSON.stringify({
+  at: hintTime,
+  tokens: ["21", "22", "21", "bad", "23", "24"],
+});
+let snapshots = 0;
+const hintDeps: NonNullable<Parameters<typeof refreshScreeningDepth>[1]> = {
+  pending: async () => [
+    String(hintTime),
+    null,
+    String(hintTime + 1),
+    String(hintTime),
+  ],
+  tradable: async (ids) => {
+    assert.deepEqual(ids, ["21", "24"]);
+    return ["21"];
+  },
+  snapshot: async (ids, options) => {
+    assert.deepEqual(ids, ["21"]);
+    assert.deepEqual([...options!.depthDemand!], ["21"]);
+    assert.notEqual(options?.priority, "high");
+    assert.equal(options?.depthOnlyUntil, hintTime + 10000);
+    assert.notEqual(options?.persistLatestBeforeReturn, true);
+    snapshots++;
+    return { requested: 1, failedTokenIds: [], timings: {} };
+  },
+};
+await refreshScreeningDepth(hint, hintDeps, hintTime + 10000);
+await refreshScreeningDepth(hint, hintDeps, hintTime - 1);
+await refreshScreeningDepth(
+  hint,
+  { ...hintDeps, pending: async () => [] },
+  hintTime,
+);
+assert.equal(snapshots, 0);
+await refreshScreeningDepth(hint, hintDeps, hintTime);
+assert.equal(snapshots, 1);
 const wants = new Set(["cold", "fresh"]);
 assert.deepEqual(planDepthRefresh(["fresh", "other"], ["cold"], wants, true), {
   snapshotScope: ["cold"],
