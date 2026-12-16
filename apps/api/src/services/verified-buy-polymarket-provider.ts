@@ -27,6 +27,9 @@ export async function readPolymarketFillCandidates(input: {
     const response = await input.readOrder();
     if (!response.ok)
       return { state: response.status === 404 ? "not_found" : "unavailable" };
+    // Closed FOK orders can disappear from /data/order even after settlement.
+    // A successful JSON null is absence, never an explicit zero fill.
+    if (response.payload === null) return { state: "not_found" };
     const order = response.order;
     const raw = extractSingleOrder(response.payload);
     const tradeIds = isRecord(raw)

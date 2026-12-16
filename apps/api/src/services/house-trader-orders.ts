@@ -51,8 +51,8 @@ import {
   invalidatePolymarketCredentialsForInvalidApiKey,
   submitPolymarketClientSignedOrder,
   syncPolymarketBalanceAllowanceRoute,
-  syncPolymarketOrdersRoute,
 } from "./polymarket-trading-execution-service.js";
+import { syncPolymarketTradesForSigner } from "./positions-sync.js";
 import { venueLifecycleAllowsTradingAction } from "./venue-lifecycle.js";
 import { AuthService } from "../auth.js";
 import { env } from "../env.js";
@@ -71,11 +71,13 @@ import { houseTradeReceipt } from "./house-trader-receipts.js";
 import {
   HOUSE_MAX_FILL_EVIDENCE,
   houseAcknowledgedTransactionHashes,
+  houseTradeHistoryQuery,
+  locateHouseExecution,
   readHouseStoredOrder,
   readHouseTransactionHashes,
   resolveHouseFillLocators,
+  verifyHouseFokReceipts,
 } from "./house-trader-fill-evidence.js";
-import type { PolymarketFillObservation } from "./verified-buy-observer.js";
 import { storeOrder } from "../repos/orders-repo.js";
 
 export async function trackedShares(
@@ -940,6 +942,7 @@ export async function observeTrade(
   )
     return finish(pool, job, "submitted", "order_identity_unavailable");
   const hash = job.reference;
+  const receiptOwner = a.deposit_wallet;
   const side = job.kind === "buy" ? "BUY" : "SELL";
   const signer = a.controller;
   const stored = await readHouseStoredOrder(pool, {
@@ -966,13 +969,18 @@ export async function observeTrade(
   );
   const acknowledged = readHouseTransactionHashes(
     job.result.acknowledgedTransactionHashes,
-  ).map((hash) => ({ provider_tx_hash: hash, provider_status: null }));
-  const local = [...stored.fills, ...acknowledged];
+  );
+  const observedHashes = readHouseTransactionHashes(
+    job.result.observedTransactionHashes,
+  );
+  const previousHashes = observedHashes.length ? observedHashes : acknowledged;
   const hasCredentials =
     current?.apiKey && current.apiSecret && current.apiPassphrase;
-  if (!hasCredentials && !local.length)
+  if (!hasCredentials && !stored.fills.length && !previousHashes.length)
     return finish(pool, job, "submitted", "clob_credentials_pending");
-  let result: PolymarketFillObservation = { state: "unavailable" };
+  const hasSavedExecution =
+    stored.hasExecution || job.result.acknowledgedExecution === true;
+  let locators: ReturnType<typeof resolveHouseFillLocators>;
   if (current?.apiKey && current.apiSecret && current.apiPassphrase) {
     const request = {
       baseUrl: env.polymarketClobBase,
@@ -984,15 +992,16 @@ export async function observeTrade(
         apiPassphrase: current.apiPassphrase,
       },
     };
-    result = await readPolymarketFillCandidates({
+    const consume = () => {
+      if (budget.remaining <= 0) throw new EvidenceBudgetExhausted(1, 0);
+      budget.remaining--;
+    };
+    const result = await readPolymarketFillCandidates({
       owner: a.deposit_wallet,
       orderHash: hash,
       tokenId: instrument.assetId,
       side,
-      consume: () => {
-        if (budget.remaining <= 0) throw new EvidenceBudgetExhausted(1, 0);
-        budget.remaining--;
-      },
+      consume,
       assertBudget: (count) => {
         const available = Math.min(HOUSE_MAX_FILL_EVIDENCE, budget.remaining);
         if (count > available)
@@ -1024,56 +1033,98 @@ export async function observeTrade(
         return read;
       },
     });
+    locators = await locateHouseExecution({
+      local: stored.fills,
+      previousHashes,
+      rememberExecution: () =>
+        finish(pool, job, "submitted", job.reason, {
+          acknowledgedExecution: true,
+        }),
+      remote: result,
+      hasSavedExecution,
+      incompleteReceipt: job.result.incompleteReceipt === true,
+      orderHash: hash,
+      owner: a.deposit_wallet,
+      conditionId: instrument.conditionId,
+      tokenId: instrument.assetId,
+      side,
+      readHistory: () => {
+        consume();
+        return fetchPolymarketTrades({
+          ...request,
+          query: houseTradeHistoryQuery(instrument.conditionId, job.created_at),
+        });
+      },
+    });
+  } else {
+    locators = resolveHouseFillLocators(
+      [
+        ...stored.fills,
+        ...previousHashes.map((hash) => ({
+          provider_tx_hash: hash,
+          provider_status: null,
+        })),
+      ],
+      { state: "unavailable" },
+      hasSavedExecution,
+    );
+    if ("hashes" in locators && previousHashes.length)
+      locators.hintsOnly = true;
   }
-  const locators = resolveHouseFillLocators(
-    local,
-    result,
-    stored.hasExecution || job.result.acknowledgedExecution === true,
-  );
   if ("noFill" in locators) return finishHouseZeroFill(pool, job, hash);
   if ("pending" in locators)
     return finish(pool, job, "submitted", locators.pending);
-  const { hashes } = locators;
-  if (hashes.length > budget.receiptsRemaining)
-    throw new EvidenceBudgetExhausted(hashes.length, budget.receiptsRemaining);
-  let cash = 0n,
-    shares = 0n,
-    maker = 0n;
-  for (const txHash of hashes) {
-    budget.receiptsRemaining--;
-    const receipt = await fetchEmbeddedEthereumTransactionReceipt({
-      chainId: 137,
-      txHash,
-      requireFinalized: true,
+  const candidates = [
+    ...new Set([...locators.hashes, ...previousHashes]),
+  ].slice(0, HOUSE_MAX_FILL_EVIDENCE);
+  // Persist locators BEFORE the finality wait, including on budget deferral.
+  // They prevent a later empty/canceled response from releasing the reserve
+  // but can never count as a fill without re-reading the finalized receipts.
+  if (candidates.some((hash, index) => observedHashes[index] !== hash)) {
+    await finish(pool, job, "submitted", job.reason, {
+      acknowledgedExecution: true,
+      observedTransactionHashes: candidates,
     });
-    if (!receipt)
-      return finish(
-        pool,
-        job,
-        "submitted",
-        "polygon_finalized_receipt_pending",
-      );
-    if (!receipt.succeeded)
-      return finish(pool, job, "submitted", "polygon_fill_reverted");
-    const observed = houseTradeReceipt(receipt.logs, {
-      hash,
-      exchange: instrument.exchangeAddress,
-      owner: a.deposit_wallet,
-      tokenId: instrument.assetId,
-      ledger: instrument.positionContract,
-      collateral: env.polymarketPusdAddress,
-      side,
-    });
-    if (!observed)
-      return finish(pool, job, "submitted", "polygon_fill_receipt_mismatch");
-    cash += observed.cash;
-    shares += observed.shares;
-    maker += observed.maker;
   }
+  if (locators.hashes.length > budget.receiptsRemaining)
+    throw new EvidenceBudgetExhausted(
+      locators.hashes.length,
+      budget.receiptsRemaining,
+    );
+  const verified = await verifyHouseFokReceipts(
+    locators.hintsOnly ? [] : locators.hashes,
+    candidates,
+    BigInt(String(job.result.makerRaw)),
+    async (txHash) => {
+      if (budget.receiptsRemaining <= 0)
+        throw new EvidenceBudgetExhausted(1, 0);
+      budget.receiptsRemaining--;
+      const receipt = await fetchEmbeddedEthereumTransactionReceipt({
+        chainId: 137,
+        txHash,
+        requireFinalized: true,
+      });
+      if (!receipt) return { pending: "polygon_finalized_receipt_pending" };
+      if (!receipt.succeeded) return { pending: "polygon_fill_reverted" };
+      const observed = houseTradeReceipt(receipt.logs, {
+        hash,
+        exchange: instrument.exchangeAddress,
+        owner: receiptOwner,
+        tokenId: instrument.assetId,
+        ledger: instrument.positionContract,
+        collateral: env.polymarketPusdAddress,
+        side,
+      });
+      return observed ?? { pending: "polygon_fill_receipt_mismatch" };
+    },
+  );
   // FOK must match the full signed maker quantity. For BUY the actual cash may
   // include fees and price improvement; never use the quote as actual cost.
-  if (maker !== BigInt(String(job.result.makerRaw)))
-    return finish(pool, job, "submitted", "polygon_fill_amount_mismatch");
+  if ("pending" in verified)
+    return finish(pool, job, "submitted", verified.pending, {
+      incompleteReceipt: true,
+    });
+  const { cash, shares, hashes } = verified;
   const price = Number(cash < 0n ? -cash : cash) / Number(shares);
   if (!stored.venueOrderId)
     await storeOrder(pool, {
@@ -1124,12 +1175,13 @@ export async function observeTrade(
     fillPrice: price,
     cashDeltaRaw: cash.toString(),
     tradeTxHashes: hashes,
+    incompleteReceipt: false,
     sharedFillSyncPending: true,
   });
 }
 
 export async function repairHouseFillHistory(pool: Pool, a: Account) {
-  if (!a.controller) return;
+  if (!a.controller || !a.deposit_wallet) return;
   const {
     rows: [job],
   } = await pool.query<Action>(
@@ -1139,22 +1191,28 @@ export async function repairHouseFillHistory(pool: Pool, a: Account) {
   );
   if (!job || typeof job.result.venueOrderId !== "string") return;
   await finish(pool, job, job.state, job.reason);
-  const synced = await syncPolymarketOrdersRoute({
-    userId: a.user_id,
-    authWalletAddress: a.controller,
-    body: { orderIds: [job.result.venueOrderId] },
-    log: { warn: () => {}, error: () => {} },
-  });
-  if (!synced.ok) return;
-  const {
-    rows: [observed],
-  } = await pool.query<{ raw: string }>(
-    `select coalesce(sum(fills.fill_size),0)::text as raw from orders order_row
-       join order_fills fills on fills.order_id=order_row.id
-      where order_row.user_id=$1 and order_row.venue='polymarket' and order_row.venue_order_id=$2`,
-    [a.user_id, job.result.venueOrderId],
+  // A newer fill on the same account must not advance past this older FOK.
+  const asset = parsePolymarketAssetContext(job.result.assetContext);
+  if (!asset || !job.reference) return;
+  const query = houseTradeHistoryQuery(asset.conditionId, job.created_at);
+  const synced = await syncPolymarketTradesForSigner(
+    pool,
+    { userId: a.user_id, signerAddress: a.controller },
+    {
+      afterSecOverride: query.after,
+      takerScope: {
+        venueOrderId: job.result.venueOrderId,
+        conditionId: query.market,
+        owner: a.deposit_wallet,
+        tokenId: asset.assetId,
+        side: job.kind === "buy" ? "BUY" : "SELL",
+        orderHash: job.reference,
+        transactionHashes: readHouseTransactionHashes(job.result.tradeTxHashes),
+        sharesRaw: String(job.result.fillSharesRaw),
+      },
+    },
   );
-  if (Number(observed.raw) < Number(job.result.fillSize)) return;
+  if (!synced.scopedHistoryVerified) return;
   await pool.query(
     "update house_trader_actions set result=result - 'sharedFillSyncPending' where id=$1",
     [job.id],

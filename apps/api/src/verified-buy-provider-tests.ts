@@ -12,6 +12,7 @@ const owner = `0x${"1".repeat(40)}`,
 async function observe(
   options: {
     status?: number;
+    nullOrder?: boolean;
     raw?: Record<string, unknown>;
     budget?: number;
     failTrade?: boolean;
@@ -44,6 +45,7 @@ async function observe(
     readOrder: async () => {
       if (options.throwOrder)
         throw Error("Authenticated URL must stay private");
+      if (options.nullOrder) return { ok: true, order: null, payload: null };
       return options.status
         ? { ok: false, status: options.status, payload: {} }
         : { ok: true, order: normalizeOpenOrder(raw), payload: raw };
@@ -65,6 +67,7 @@ async function observe(
   return { result, consumed, tradeReads };
 }
 assert.equal((await observe({ status: 404 })).result.state, "not_found");
+assert.equal((await observe({ nullOrder: true })).result.state, "not_found");
 for (const status of [401, 429, 500])
   assert.equal((await observe({ status })).result.state, "unavailable");
 assert.equal((await observe({ throwOrder: true })).result.state, "unavailable");
