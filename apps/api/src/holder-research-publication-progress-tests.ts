@@ -36,7 +36,7 @@ function decision(
   status = "PUBLISH",
 ): HolderResearchPersistDecision {
   return {
-    candidate: { key },
+    candidate: { key, market: { marketId: key.split(":")[0] } },
     output: { status },
     modelMeta: {},
   } as HolderResearchPersistDecision;
@@ -87,6 +87,21 @@ assert.deepEqual(persistedKeys, ["blockade", "hormuz"]);
 assert.equal(progress.stats?.persisted, 1);
 assert.equal(progress.stats?.rejected, 1);
 assert.equal(progress.stats?.considered, 3);
+const pair = createHolderResearchPublicationProgress({
+  maxPublishPerRun: 2,
+  persist: async ({ candidate }) =>
+    result(
+      candidate.key,
+      candidate.key === "game:first" ? "rejected" : "persisted",
+    ),
+});
+await pair.record(decision("game:first"));
+await pair.record(decision("game:context", "CONTEXT"));
+assert.equal(pair.hasPublishedMarket("game"), false);
+await pair.record(decision("game:no"));
+assert.equal(pair.stopped, false);
+assert.equal(pair.hasPublishedMarket("game"), true);
+assert.equal(pair.hasPublishedMarket("another"), false);
 assert.deepEqual(
   progress.publishedDecisions.map((item) => item.candidate.key),
   ["hormuz"],

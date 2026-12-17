@@ -138,6 +138,7 @@ import {
   holderDirectionalEvidence,
   holderPaidResearchBlocked,
   sportsReviewBlockedAfterRefresh,
+  recheckSportsSpecialist,
   buildHolderResearchTriageCandidatePromptJson,
   buildHolderResearchTriageCandidatePromptJsonV2,
   enrichHolderResearchHolderContext,
@@ -637,6 +638,10 @@ type HolderResearchRunReport = {
       persisted: number;
       ordinaryBeforeCache: number;
       ordinaryAfterCache: number;
+      uniqueBooksSelected: number;
+      freshBooks: number;
+      recentBooksDeferred: number;
+      ordinaryRefillKeys: string[];
       jevSlots: number;
       recoveredOnPrice: string[];
       triageKeys: string[];
@@ -2875,7 +2880,9 @@ export function prioritizeHolderBooks(
   const capacity = policy.livePriceCheckMaxCandidatesPerRun;
   const baseline = new Set(ordinary.map((c) => c.key));
   const fresh = (c: HolderResearchCandidate) =>
-    c.discovery?.freshSupport === true || c.discovery?.freshFlow === true;
+    c.discovery?.freshSupport === true ||
+    c.discovery?.freshFlow === true ||
+    c.hasMaterialActivitySincePublication === true;
   const priceRecovery = candidates
     .filter((c) => {
       if (
@@ -2948,7 +2955,7 @@ export function prioritizeHolderBooks(
     (c) => !spareHolderLead(c) && (baseline.has(c.key) || fresh(c)),
   );
   const order = [
-    ...first,
+    ...diverseFirst(first, policy.selectionEventDiversityEnabled),
     ...recovery.filter(fresh),
     ...ready.filter((c) => !first.includes(c) && !spareHolderLead(c)),
     ...probe.slice(0, Math.max(1, Math.floor(capacity / 4))),
@@ -2961,9 +2968,9 @@ export function prioritizeHolderBooks(
       ),
       policy.selectionEventDiversityEnabled,
     ),
-    ...delayed.filter((c) => baseline.has(c.key)),
     ...ready.filter((c) => c.researchOnly !== "watch_move"),
     ...probe,
+    ...delayed.filter((c) => baseline.has(c.key)),
     ...delayed.filter((c) => c.researchOnly !== "watch_move"),
     ...rotated.filter(repeats),
     ...ranked.filter((c) => c.researchOnly === "watch_move"),
@@ -3417,6 +3424,7 @@ export async function runHolderResearch(
     if (observeV2 && !policy.dryRun) {
       observationPool = buildHolderResearchObservationPool({
         candidates,
+        bookRotationAt: observedAt,
         requiredCandidates: quotePriority.slice(
           0,
           policy.livePriceCheckMaxCandidatesPerRun,
@@ -3595,6 +3603,7 @@ export async function runHolderResearch(
       refreshedCandidates,
       selectionPolicy,
       observedAt,
+      recent,
     );
     if (policy.singleGameSportsClusterOnly) {
       toolCalls.push({
@@ -3919,6 +3928,9 @@ export async function runHolderResearch(
       protectedKeys,
     );
     const { slots: jevSlots, shortlist } = ballot;
+    const preCacheSeats = new Set(
+      planHolderResearchBallot(ordinary, [], policy).baseline.map((c) => c.key),
+    );
     let extraCandidates: HolderResearchCandidate[] = [];
     let reservePoolChecked: HolderResearchCandidate[] = [];
     if (!jevPreTriage.skippedReason && env.openRouterKey) {
@@ -4640,6 +4652,16 @@ export async function runHolderResearch(
     for (const selectedCandidate of finalCandidates) {
       if (finalModelCalls >= policy.maxAgentCallsPerRun) break;
       if (publicationProgress.stopped) break;
+      // The public history predates this run. A saved pick already occupies
+      // both sides of its market, even when another route nominated the other side.
+      if (
+        publicationProgress.hasPublishedMarket(
+          selectedCandidate.market.marketId,
+        )
+      ) {
+        stops.set(selectedCandidate.key, "market_already_published_this_run");
+        continue;
+      }
       // Bucket is a discovery route, not a distinct trading thesis.
       if (paidTheses.has(selectedCandidate.thesisKey)) {
         editorialDeferredBeforeSearch++;
@@ -4711,7 +4733,14 @@ export async function runHolderResearch(
           [candidate],
           policy,
         );
-        candidate = checked[0] ?? candidate;
+        if (checked[0]) {
+          candidate =
+            candidate.side &&
+            candidate.market.sides[candidate.side].usd >=
+              policy.minSidePositionUsd
+              ? recheckSportsSpecialist(checked[0], policy)
+              : checked[0];
+        }
         remainingLiveChecks -= checkedHolderCount;
         toolCalls.push({
           name: "live_position_final_check",
@@ -5785,6 +5814,24 @@ export async function runHolderResearch(
           externalChecks: externalSearchCalls,
           persisted: persistence?.persisted ?? 0,
           ordinaryBeforeCache: ordinary.length,
+          uniqueBooksSelected: checkedMarkets.size,
+          freshBooks: new Set(
+            checked
+              .filter((c) => c.market.livePriceCheck?.fresh)
+              .map((c) => c.market.marketId),
+          ).size,
+          recentBooksDeferred: new Set(
+            [...initialSelection.selected, ...reserveBooks]
+              .filter(
+                (c) =>
+                  recent.has(c.thesisKey) &&
+                  !checkedMarkets.has(c.market.marketId),
+              )
+              .map((c) => c.market.marketId),
+          ).size,
+          ordinaryRefillKeys: seated
+            .filter((c) => ordinaryKeys.has(c.key) && !preCacheSeats.has(c.key))
+            .map((c) => c.key),
           ordinaryAfterCache: cacheEligibleCandidates.filter((c) =>
             ordinaryKeys.has(c.key),
           ).length,

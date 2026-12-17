@@ -281,6 +281,56 @@ try {
   );
   assert.equal(unsupportedResult.summary.pendingTokens, 1);
   assert.equal(unsupported.writes, 0);
+  const moduleCondition =
+    "0x04018ac0e51a886009372c218da2a6ecbc008000000000000000000000803c00";
+  const asset = BigInt(moduleCondition);
+  const moduleHint = {
+    tokenId: String(asset),
+    conditionIds: [moduleCondition],
+  };
+  const quarantine = {
+    ...market,
+    requested_token_id: moduleHint.tokenId,
+    condition_id: moduleCondition,
+    market_type: "unsupported",
+    clob_token_ids: "[]",
+    metadata: {
+      version: "v2",
+      polymarketProtocolIncomplete: true,
+      positionIds: [String(asset), String(asset + 1n)],
+    },
+  };
+  const isolated = fixture([quarantine as unknown as Source]);
+  const ignored = await scope(isolated.db, [moduleHint], []);
+  assert.ok(ignored.complete);
+  assert.deepEqual(ignored.tokenIds, []);
+  assert.equal(ignored.summary.skippedUnsupported, 1);
+  assert.equal(isolated.writes, 0);
+  assert.equal(
+    (await scope(isolated.db, [moduleHint], [moduleHint.tokenId])).complete,
+    false,
+  );
+  assert.equal(
+    (
+      await scope(
+        isolated.db,
+        [{ ...moduleHint, conditionIds: [condition] }],
+        [],
+      )
+    ).complete,
+    false,
+  );
+  for (const change of [
+    { market_type: "binary" },
+    {
+      metadata: { ...quarantine.metadata, positionIds: [String(asset), "42"] },
+    },
+  ]) {
+    const invalid = fixture([
+      { ...quarantine, ...change } as unknown as Source,
+    ]);
+    assert.equal((await scope(invalid.db, [moduleHint], [])).complete, false);
+  }
   const wrongMarket = fixture(
     [
       { ...market, requested_token_id: "11" },

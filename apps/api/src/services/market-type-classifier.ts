@@ -12,6 +12,10 @@ export type MarketSegment =
   | "sports_basketball_game"
   | "sports_cricket_game"
   | "sports_esports_game"
+  | "sports_nfl_game"
+  | "sports_cfb_game"
+  | "sports_nhl_game"
+  | "sports_ufc_game"
   | "sports_other_game"
   | "sports_outright"
   | "politics_geo"
@@ -259,10 +263,29 @@ export function classifyMarketTaxonomy(
   fields: MarketTypeFields,
   now: Date = new Date(),
 ): MarketTaxonomy {
-  return classifyMarketTaxonomyFromText(
+  const taxonomy = classifyMarketTaxonomyFromText(
     buildMarketTypeText(fields),
     computeMarketHoursToClose(fields, now),
   );
+  // Only a canonical series can split the residual bucket. Do not mix
+  // college and professional records or infer a league from team names.
+  if (taxonomy.marketSegment === "sports_other_game") {
+    const series = fields.seriesKey
+      ?.trim()
+      .toLowerCase()
+      .replace(/-\d{4}$/, "");
+    if (
+      series === "nfl" ||
+      series === "cfb" ||
+      series === "nhl" ||
+      series === "ufc"
+    )
+      return {
+        marketType: "single_game_sports",
+        marketSegment: `sports_${series}_game`,
+      };
+  }
+  return taxonomy;
 }
 
 export function marketSegmentCategoryFamily(
@@ -296,6 +319,14 @@ export function formatMarketSegmentLabel(
       return "Cricket games";
     case "sports_esports_game":
       return "Esports games";
+    case "sports_nfl_game":
+      return "NFL games";
+    case "sports_cfb_game":
+      return "College football games";
+    case "sports_nhl_game":
+      return "NHL games";
+    case "sports_ufc_game":
+      return "UFC fights";
     case "sports_other_game":
       return "Sports games";
     case "sports_outright":
