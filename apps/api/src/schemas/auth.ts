@@ -38,6 +38,7 @@ export const authPrivyTerminalErrorResponseSchema = z.object({
 });
 
 export const authUserSchema = z.object({
+  worldBuyEnabled: z.boolean().optional(),
   id: z.string(),
   email: z.string().optional(),
   username: z.string().optional(),

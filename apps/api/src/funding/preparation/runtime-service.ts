@@ -1336,7 +1336,10 @@ export class WalletPreparationRuntimeService {
     if (
       !wallet.isVerified ||
       wallet.walletType !== "solana" ||
-      !["fund", "buy"].includes(input.purpose)
+      !["fund", "buy"].includes(input.purpose) ||
+      !(await (
+        await import("../../services/venue-lifecycle.js")
+      ).canBuyWorld(this.db, accountId))
     )
       throw new PreparationContractError(
         "unsupported_market_class",
@@ -2451,7 +2454,10 @@ export class WalletPreparationRuntimeService {
       fundingVenueReceiveEnabled(
         (await resolveFundingPolicy(this.db)).runtime,
         "world",
-      );
+      ) &&
+      (await (
+        await import("../../services/venue-lifecycle.js")
+      ).canBuyWorld(this.db, input.accountId));
     const attempts = this.venueDrivers
       .filter((driver) => driver.venueId !== "world" || includeWorld)
       .filter((driver) =>

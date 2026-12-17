@@ -88,7 +88,7 @@ export async function registerRoutes(
   await app.register(adminRoutes);
   await app.register(feesRoutes);
   await app.register(bridgeRoutes);
-  await app.register(authRoutes);
+  await app.register(authRoutes, { worldConfigured: !!world });
   await app.register(socialRoutes);
   await app.register(socialAssetsRoutes);
   await app.register(onboardingRoutes);

@@ -3,12 +3,21 @@ import {
   filterVenuesByLifecycleCapability,
   getVenuesWithLifecycleCapability,
   venueHasLifecycleCapability,
+  worldBuyAllowed,
   type HunchVenue,
   type VenueLifecycleCapability,
 } from "@hunch/shared";
 
 import type { DbQuery } from "../db.js";
-import { resolveVenueLifecyclePolicy } from "./runtime-policies.js";
+import {
+  resolveIntelPolicy,
+  resolveVenueLifecyclePolicy,
+} from "./runtime-policies.js";
+
+export async function canBuyWorld(db: DbQuery, userId: string) {
+  const policy = await resolveIntelPolicy(db, "venue_lifecycle");
+  return !policy.invalidOverride && worldBuyAllowed(policy.effective, userId);
+}
 
 export const LIVE_INTEL_VENUES = [
   "polymarket",

@@ -133,18 +133,23 @@ export function configuredWorld(input: {
     admit: async (scope, action) => {
       await assertWorldOwner(input.pool, scope);
       if (action === "RECOVERY") return;
-      const { venueLifecycleAllows, lifecycleCapabilityForTradingAction } =
-        await import("../services/venue-lifecycle.js");
+      const {
+        canBuyWorld,
+        venueLifecycleAllows,
+        lifecycleCapabilityForTradingAction,
+      } = await import("../services/venue-lifecycle.js");
       ensure(
-        await venueLifecycleAllows(
-          input.pool,
-          "world",
-          action === "ACCOUNT"
-            ? "accountRead"
-            : action === "SETTLE"
-              ? "reconciliation"
-              : lifecycleCapabilityForTradingAction(action),
-        ),
+        action === "BUY"
+          ? await canBuyWorld(input.pool, scope.userId)
+          : await venueLifecycleAllows(
+              input.pool,
+              "world",
+              action === "ACCOUNT"
+                ? "accountRead"
+                : action === "SETTLE"
+                  ? "reconciliation"
+                  : lifecycleCapabilityForTradingAction(action),
+            ),
         "not_allowed",
       );
     },
