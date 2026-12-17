@@ -1,3 +1,6 @@
+import { CASH } from "../../world/cash.js";
+import { cashAccountSize } from "./cash-validation.js";
+import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "@solana/spl-token";
 import {
   PublicKey,
   TransactionInstruction,
@@ -130,22 +133,35 @@ export async function proveRelaySolanaFeeOnly(input: {
   const destinationAddress = instruction?.accounts[6]?.address;
   if (!instruction || !sourceAddress || !vaultAddress || !destinationAddress)
     return reject("fee_only_action_shape");
+  const cash = instruction.accounts[4]?.address === CASH;
+  const tokenMint = cash ? CASH : SOLANA_USDC;
+  const program = cash ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID;
   const source = new PublicKey(sourceAddress);
   const vault = new PublicKey(vaultAddress);
   const destination = new PublicKey(destinationAddress);
   if (
     vault.toBase58() === input.signer ||
     !destination.equals(
-      getAssociatedTokenAddressSync(new PublicKey(SOLANA_USDC), vault, true),
+      getAssociatedTokenAddressSync(
+        new PublicKey(tokenMint),
+        vault,
+        true,
+        program,
+      ),
     )
   )
     return reject("fee_only_destination_identity");
   const before = await input.connection.getMultipleAccountsInfoAndContext(
-    [source, destination, new PublicKey(input.signer)],
+    [
+      source,
+      destination,
+      new PublicKey(input.signer),
+      ...(cash ? [new PublicKey(CASH)] : []),
+    ],
     "confirmed",
   );
   const rent = await input.connection.getMinimumBalanceForRentExemption(
-    165,
+    cash ? cashAccountSize(before.value[3] ?? null) : 165,
     "confirmed",
   );
   if (!Number.isSafeInteger(rent) || rent <= 0)
@@ -171,8 +187,8 @@ export async function proveRelaySolanaFeeOnly(input: {
   let sourceToken: ReturnType<typeof unpackAccount>;
   let destinationToken: ReturnType<typeof unpackAccount>;
   try {
-    sourceToken = unpackAccount(source, sourceInfo);
-    destinationToken = unpackAccount(destination, destinationInfo);
+    sourceToken = unpackAccount(source, sourceInfo, program);
+    destinationToken = unpackAccount(destination, destinationInfo, program);
   } catch {
     return reject("fee_only_token_account_invalid");
   }
@@ -191,8 +207,8 @@ export async function proveRelaySolanaFeeOnly(input: {
     sourceToken.amount < amount ||
     !sourceToken.owner.equals(new PublicKey(input.signer)) ||
     !destinationToken.owner.equals(vault) ||
-    sourceToken.mint.toBase58() !== SOLANA_USDC ||
-    destinationToken.mint.toBase58() !== SOLANA_USDC ||
+    sourceToken.mint.toBase58() !== tokenMint ||
+    destinationToken.mint.toBase58() !== tokenMint ||
     destinationToken.closeAuthority !== null ||
     destinationToken.delegate !== null
   )
@@ -243,7 +259,7 @@ export async function proveRelaySolanaFeeOnly(input: {
       parsed.info?.authority === input.signer &&
       parsed.info.source === source.toBase58() &&
       parsed.info.destination === destination.toBase58() &&
-      parsed.info.mint === SOLANA_USDC &&
+      parsed.info.mint === tokenMint &&
       parsed.info.tokenAmount?.amount === amount.toString()) ||
     reject("fee_only_unexpected_cpi")
   );

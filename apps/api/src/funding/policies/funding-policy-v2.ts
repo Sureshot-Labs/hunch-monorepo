@@ -33,6 +33,7 @@ export const FUNDING_RECEIVE_ASSET_IDS = deepFreeze([
   "polygon:usdc",
   "polygon:usdce",
   "base:usdc",
+  "solana:cash",
   "solana:usdc",
   "solana:sol",
 ] as const);
@@ -165,6 +166,11 @@ const FUNDING_ASSET_CATALOG: Readonly<
   "base:usdc": stableAsset({
     networkId: "evm:8453",
     assetId: RELAY_PINNED_ASSETS.baseUsdc,
+    decimals: 6,
+  }),
+  "solana:cash": stableAsset({
+    networkId: "solana:mainnet",
+    assetId: RELAY_PINNED_ASSETS.solanaCash,
     decimals: 6,
   }),
   "solana:usdc": stableAsset({

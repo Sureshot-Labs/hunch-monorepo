@@ -1,5 +1,6 @@
+import { CASH } from "../../world/cash.js";
 import { SystemProgram } from "@solana/web3.js";
-import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
+import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "@solana/spl-token";
 import { RELAY_PINNED_ASSETS } from "../../funding-providers/relay/mappings.js";
 import type { SvmTransactionAction } from "../domain/types.js";
 
@@ -41,13 +42,15 @@ export function isDirectSolanaFeeOnlyAction(
     );
   }
   return (
-    ix.programId === TOKEN_PROGRAM_ID.toBase58() &&
+    (ix.accounts[1]?.address === CASH
+      ? ix.programId === TOKEN_2022_PROGRAM_ID.toBase58()
+      : ix.programId === TOKEN_PROGRAM_ID.toBase58() &&
+        ix.accounts[1]?.address === RELAY_PINNED_ASSETS.solanaUsdc) &&
     data.length === 10 &&
     data[0] === 12 &&
     data[9] === 6 &&
     data.readBigUInt64LE(1) > 0n &&
     ix.accounts.length === 4 &&
-    ix.accounts[1]?.address === RELAY_PINNED_ASSETS.solanaUsdc &&
     ix.accounts[3]?.address === signer &&
     ix.accounts[3].signer &&
     ix.accounts.slice(0, 3).every((key) => !key.signer)

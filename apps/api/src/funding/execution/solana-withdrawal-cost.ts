@@ -1,3 +1,6 @@
+import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "@solana/spl-token";
+import { CASH } from "../../world/cash.js";
+import { cashAccountSize } from "../../funding-providers/relay/cash-validation.js";
 import {
   PublicKey,
   SystemProgram,
@@ -73,7 +76,8 @@ export async function inspectSolanaWithdrawalCost(
   if (
     input.asset.networkId !== "solana:mainnet" ||
     (!nativeAsset &&
-      (input.asset.assetId !== RELAY_PINNED_ASSETS.solanaUsdc ||
+      ((input.asset.assetId !== RELAY_PINNED_ASSETS.solanaUsdc &&
+        input.asset.assetId !== CASH) ||
         input.asset.decimals !== 6))
   )
     throw new Error("Unsupported direct withdrawal asset");
@@ -93,27 +97,35 @@ export async function inspectSolanaWithdrawalCost(
   let createRecipientAta = false;
   let accountRentRaw = 0n;
   if (!nativeAsset) {
-    const mint = new PublicKey(RELAY_PINNED_ASSETS.solanaUsdc);
-    const source = getAssociatedTokenAddressSync(mint, signer);
-    const destination = getAssociatedTokenAddressSync(mint, recipient);
+    const mint = new PublicKey(input.asset.assetId);
+    const cash = input.asset.assetId === CASH;
+    const program = cash ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID;
+    const source = getAssociatedTokenAddressSync(mint, signer, false, program);
+    const destination = getAssociatedTokenAddressSync(
+      mint,
+      recipient,
+      false,
+      program,
+    );
     const infos = await connection.getMultipleAccountsInfo(
-      [source, destination],
+      [source, destination, ...(cash ? [mint] : [])],
       "confirmed",
     );
+    const accountSize = cash ? cashAccountSize(infos[2] ?? null) : ACCOUNT_SIZE;
     const sourceInfo = infos[0];
-    if (!sourceInfo) throw new Error("Withdrawal USDC source unavailable");
-    const token = unpackAccount(source, sourceInfo);
+    if (!sourceInfo) throw new Error("Withdrawal SPL source unavailable");
+    const token = unpackAccount(source, sourceInfo, program);
     if (
       !token.isInitialized ||
       token.isFrozen ||
       !token.mint.equals(mint) ||
       !token.owner.equals(signer)
     )
-      throw new Error("Withdrawal USDC source invalid");
+      throw new Error("Withdrawal SPL source invalid");
     if (availableRaw > token.amount) availableRaw = token.amount;
     const destinationInfo = infos[1];
     if (destinationInfo) {
-      const account = unpackAccount(destination, destinationInfo);
+      const account = unpackAccount(destination, destinationInfo, program);
       if (
         !account.isInitialized ||
         account.isFrozen ||
@@ -125,7 +137,7 @@ export async function inspectSolanaWithdrawalCost(
       createRecipientAta = true;
       accountRentRaw = BigInt(
         await connection.getMinimumBalanceForRentExemption(
-          ACCOUNT_SIZE,
+          accountSize,
           "confirmed",
         ),
       );

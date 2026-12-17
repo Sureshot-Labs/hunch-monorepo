@@ -394,7 +394,8 @@ export async function prepareFundingSolanaPayment(input: {
             DIRECT_SOLANA_WITHDRAWAL_FEE_ONLY_POLICY) ||
         !validation ||
         (validation.kind !== "exact_sol_withdrawal" &&
-          validation.kind !== "exact_solana_usdc_withdrawal") ||
+          validation.kind !== "exact_solana_usdc_withdrawal" &&
+          validation.kind !== "exact_solana_cash_withdrawal") ||
         (sponsored && !isDirectSolanaFeeOnlyAction(action, input.signer))
       )
         throw new Error("Direct sponsorship ownership unavailable");
@@ -481,7 +482,7 @@ export async function prepareFundingSolanaPayment(input: {
       )
         throw new SolanaFundingPaymentError(
           "funding_payment_unavailable",
-          "Relay sponsorship requires an existing-account USDC transfer.",
+          "Relay sponsorship requires an existing-account USDC or CASH transfer.",
           "fee_only_policy_mismatch",
         );
       diagnosticReason = "fee_only_rpc_proof";
@@ -498,7 +499,7 @@ export async function prepareFundingSolanaPayment(input: {
       )
         throw new SolanaFundingPaymentError(
           "funding_payment_unavailable",
-          "Relay sponsorship requires an existing-account USDC transfer.",
+          "Relay sponsorship requires an existing-account USDC or CASH transfer.",
           rejectedProof ?? diagnosticReason,
         );
     }

@@ -6,7 +6,8 @@ import {
 import bs58 from "bs58";
 import { z } from "zod";
 
-export const CASH = "CASHx9KJUStyftLFWGvEVf59SGeG9sh5FfcnZMVPCASH";
+import { CASH } from "./cash.js";
+export { CASH };
 export const worldId = (value: string) => "world:" + value;
 const ticker = z
   .string()

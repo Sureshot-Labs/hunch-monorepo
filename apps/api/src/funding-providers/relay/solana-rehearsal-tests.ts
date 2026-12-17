@@ -1,4 +1,8 @@
-import { getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { CASH } from "../../world/cash.js";
+import {
+  getAssociatedTokenAddressSync,
+  TOKEN_2022_PROGRAM_ID,
+} from "@solana/spl-token";
 import { PublicKey } from "@solana/web3.js";
 import assert from "node:assert/strict";
 
@@ -46,12 +50,13 @@ function directRoute(routeId: keyof typeof RELAY_ROUTE_SPECS): RelayRouteSpec {
 
 function routeSourceCurrency(route: RelayRouteSpec) {
   if (route.source.assetId === SOLANA_NATIVE) return SOLANA_NATIVE;
+  if (route.source.assetId === CASH) return CASH;
   if (route.source.assetId === SOLANA_USDC) return SOLANA_USDC;
   throw new Error("test route source is not allowlisted");
 }
 
 function sourceAmount(
-  sourceCurrency: typeof SOLANA_NATIVE | typeof SOLANA_USDC,
+  sourceCurrency: typeof SOLANA_NATIVE | typeof SOLANA_USDC | typeof CASH,
 ): bigint {
   return sourceCurrency === SOLANA_NATIVE ? 14_000_000n : 1_031_000n;
 }
@@ -68,8 +73,10 @@ function directQuote(route: RelayRouteSpec) {
   instructionData.writeBigUInt64LE(sourceRaw, 8);
   ORDER_ID.copy(instructionData, 16);
   const sourceAta = getAssociatedTokenAddressSync(
-    new PublicKey(SOLANA_USDC),
+    new PublicKey(native ? SOLANA_USDC : sourceCurrency),
     new PublicKey(USER),
+    false,
+    sourceCurrency === CASH ? TOKEN_2022_PROGRAM_ID : undefined,
   ).toBase58();
   const keys = native
     ? [
@@ -84,10 +91,24 @@ function directQuote(route: RelayRouteSpec) {
         { pubkey: USER, isSigner: true, isWritable: true },
         { pubkey: USER, isSigner: false, isWritable: false },
         { pubkey: DEPOSITORY_VAULT, isSigner: false, isWritable: false },
-        { pubkey: SOLANA_USDC, isSigner: false, isWritable: false },
+        { pubkey: sourceCurrency, isSigner: false, isWritable: false },
         { pubkey: sourceAta, isSigner: false, isWritable: true },
-        { pubkey: TOKEN_VAULT, isSigner: false, isWritable: true },
-        { pubkey: SPL_TOKEN_PROGRAM, isSigner: false, isWritable: false },
+        {
+          pubkey:
+            sourceCurrency === CASH
+              ? "59G9Yf37fUDdfUtyEktgdMbi5WCcVrKvAuxAD8GHuju5"
+              : TOKEN_VAULT,
+          isSigner: false,
+          isWritable: true,
+        },
+        {
+          pubkey:
+            sourceCurrency === CASH
+              ? TOKEN_2022_PROGRAM_ID.toBase58()
+              : SPL_TOKEN_PROGRAM,
+          isSigner: false,
+          isWritable: false,
+        },
         {
           pubkey: SPL_ASSOCIATED_TOKEN_PROGRAM,
           isSigner: false,
@@ -222,6 +243,8 @@ function validate(route: RelayRouteSpec, quote = directQuote(route)) {
 }
 
 const routeIds = [
+  "solana-cash-to-polygon-pusd",
+  "solana-cash-to-base-usdc",
   "solana-usdc-to-polygon-pusd",
   "solana-usdc-to-base-usdc",
   "solana-sol-to-polygon-pusd",
@@ -230,6 +253,15 @@ const routeIds = [
 
 for (const routeId of routeIds) {
   const route = directRoute(routeId);
+  if (route.source.assetId === CASH) {
+    for (const index of [0, 3, 4, 5, 6, 7]) {
+      const q = directQuote(route);
+      const key = q.steps[0]?.items[0]?.data.instructions[0]?.keys[index];
+      if (!key) throw new Error("missing account");
+      key.pubkey = SPL_TOKEN_PROGRAM;
+      assert.throws(() => validate(route, q));
+    }
+  }
   const validated = validate(route);
   assert.equal(validated.expectedOutputRaw, 1_010_102n, routeId);
   assert.equal(validated.minimumOutputRaw, 1_000_000n, routeId);
@@ -469,5 +501,5 @@ for (const routeId of routeIds) {
 }
 
 console.log(
-  "[relay-solana-rehearsal] four direct SVM routes and strict Depository drift checks passed",
+  "[relay-solana-rehearsal] six direct SVM routes and strict Depository drift checks passed",
 );

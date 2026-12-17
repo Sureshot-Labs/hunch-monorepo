@@ -1,3 +1,5 @@
+import { CASH } from "../../world/cash.js";
+import { matchesCashDeposit } from "./cash-validation.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { PublicKey } from "@solana/web3.js";
 import { getAddress } from "ethers";
@@ -309,7 +311,7 @@ export function validateRelaySolanaDirectQuote(input: {
   minimumOutputFloorRaw: bigint;
   quote: unknown;
   recipient: string;
-  sourceCurrency: typeof SOLANA_NATIVE | typeof SOLANA_USDC;
+  sourceCurrency: typeof SOLANA_NATIVE | typeof SOLANA_USDC | typeof CASH;
   user: string;
 }): ValidatedSolanaDirectRelayQuote {
   if (
@@ -497,43 +499,53 @@ export function validateRelaySolanaDirectQuote(input: {
       throw new Error("unexpected native SOL writable account set");
     }
   } else {
-    if (keys.length !== 10) {
-      throw new Error("Solana USDC direct account layout mismatch");
+    if (input.sourceCurrency === CASH) {
+      if (
+        !matchesCashDeposit(
+          keys.map((k) => k.pubkey),
+          user,
+        )
+      )
+        throw new Error("CASH direct deposit account mismatch");
+    } else {
+      if (keys.length !== 10) {
+        throw new Error("Solana USDC direct account layout mismatch");
+      }
+      assertExact(
+        required(keys[4], "mint account").pubkey,
+        SOLANA_USDC,
+        "mint account",
+      );
+      const expectedSourceAta = getAssociatedTokenAddressSync(
+        new PublicKey(SOLANA_USDC),
+        new PublicKey(user),
+      ).toBase58();
+      assertExact(
+        required(keys[5], "source token account").pubkey,
+        expectedSourceAta,
+        "source token account",
+      );
+      assertExact(
+        required(keys[7], "token program").pubkey,
+        SPL_TOKEN_PROGRAM,
+        "token program",
+      );
+      assertExact(
+        required(keys[8], "associated token program").pubkey,
+        SPL_ASSOCIATED_TOKEN_PROGRAM,
+        "associated token program",
+      );
+      assertExact(
+        required(keys[9], "system program").pubkey,
+        SOLANA_SYSTEM_PROGRAM,
+        "system program",
+      );
     }
-    assertExact(
-      required(keys[4], "mint account").pubkey,
-      SOLANA_USDC,
-      "mint account",
-    );
-    const expectedSourceAta = getAssociatedTokenAddressSync(
-      new PublicKey(SOLANA_USDC),
-      new PublicKey(user),
-    ).toBase58();
-    assertExact(
-      required(keys[5], "source token account").pubkey,
-      expectedSourceAta,
-      "source token account",
-    );
-    assertExact(
-      required(keys[7], "token program").pubkey,
-      SPL_TOKEN_PROGRAM,
-      "token program",
-    );
-    assertExact(
-      required(keys[8], "associated token program").pubkey,
-      SPL_ASSOCIATED_TOKEN_PROGRAM,
-      "associated token program",
-    );
-    assertExact(
-      required(keys[9], "system program").pubkey,
-      SOLANA_SYSTEM_PROGRAM,
-      "system program",
-    );
     const writableIndexes = keys.flatMap((key, index) =>
       key.isWritable ? [index] : [],
     );
     if (writableIndexes.join(",") !== "1,5,6") {
-      throw new Error("unexpected Solana USDC writable account set");
+      throw new Error("unexpected Solana SPL writable account set");
     }
   }
 

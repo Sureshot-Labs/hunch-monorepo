@@ -167,7 +167,7 @@ const evmReceipt = {
   assert.equal(
     await recoverDirectPusdTransaction(transfer, {
       ...reads,
-      logs: async () => [logs[0]!],
+      logs: async () => logs.slice(0, 1),
     }),
     null,
   );
@@ -2677,20 +2677,25 @@ assert.equal(
   }).status,
   "finalized",
 );
+const prefixedReceipt = evaluateSvmActionReceipt({
+  action: svmAction,
+  expectedSignerAddress: svmSigner,
+  transaction: {
+    ...svmTransaction,
+    instructions: [
+      computeBudgetInstruction,
+      ...svmTransaction.instructions,
+      { ...computeBudgetInstruction, dataHex: "030000000000000000" },
+    ],
+  },
+  previous: null,
+});
 assert.equal(
-  evaluateSvmActionReceipt({
-    action: svmAction,
-    expectedSignerAddress: svmSigner,
-    transaction: {
-      ...svmTransaction,
-      instructions: [
-        computeBudgetInstruction,
-        ...svmTransaction.instructions,
-        { ...computeBudgetInstruction, dataHex: "030000000000000000" },
-      ],
-    },
-    previous: null,
-  }).status,
+  prefixedReceipt.evidence.lastBusinessInstructionIndex,
+  svmTransaction.instructions.length,
+);
+assert.equal(
+  prefixedReceipt.status,
   "finalized",
   "wallet-injected accountless ComputeBudget instructions must not obscure the exact committed Relay action",
 );

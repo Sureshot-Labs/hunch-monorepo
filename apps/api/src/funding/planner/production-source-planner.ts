@@ -632,8 +632,11 @@ function sourceFactsForComponent(input: {
           : productionFundingProfileHasNativeGas(input.account, input.profile),
         ...(input.component.amount.asset.networkId === "solana:mainnet" &&
         !nativeSolSource &&
-        input.profile.source !== "external" &&
-        deriveExecutionGas(input.account, input.profile).status !== "ready"
+        (input.component.amount.asset.assetId ===
+          RELAY_PINNED_ASSETS.solanaCash ||
+          (input.profile.source !== "external" &&
+            deriveExecutionGas(input.account, input.profile).status !==
+              "ready"))
           ? { requiresSolanaGasCheck: true }
           : {}),
         suggestionPreferred: input.suggestionPreferred,

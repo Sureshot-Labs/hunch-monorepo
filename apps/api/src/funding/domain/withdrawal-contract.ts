@@ -35,7 +35,8 @@ export function supportsWithdrawalDestinationAsset(asset: AssetRef): boolean {
     (asset.networkId.startsWith("evm:") && isRelayPinnedStableAsset(asset)) ||
     sameAsset(asset, SOLANA_NATIVE_ASSET) ||
     (asset.networkId === "solana:mainnet" &&
-      asset.assetId === RELAY_PINNED_ASSETS.solanaUsdc &&
+      (asset.assetId === RELAY_PINNED_ASSETS.solanaUsdc ||
+        asset.assetId === RELAY_PINNED_ASSETS.solanaCash) &&
       asset.decimals === 6)
   ) {
     return true;
@@ -69,6 +70,12 @@ export function withdrawalRecipientLocationPatternId(
   ) {
     return "withdrawal-base-usdc-v1";
   }
+  if (
+    asset.networkId === "solana:mainnet" &&
+    asset.assetId === RELAY_PINNED_ASSETS.solanaCash &&
+    asset.decimals === 6
+  )
+    return "withdrawal-solana-cash-v1";
   if (sameAsset(asset, SOLANA_NATIVE_ASSET)) {
     return "withdrawal-solana-sol-v1";
   }

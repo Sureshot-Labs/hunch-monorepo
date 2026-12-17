@@ -35,6 +35,7 @@ export function worldRuntime(
             ...rpc,
             owner,
             includeToken2022: true,
+            spendableCashOnly: true,
           })
         ).map((row) => ({ ...row, amount: BigInt(row.amount) })),
       height: async () => Number(await fetchSolanaFinalizedBlockHeight(rpc)),

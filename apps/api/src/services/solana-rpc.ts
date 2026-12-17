@@ -1,3 +1,9 @@
+import { CASH } from "../world/cash.js";
+import { PublicKey } from "@solana/web3.js";
+import {
+  getAssociatedTokenAddressSync,
+  TOKEN_2022_PROGRAM_ID,
+} from "@solana/spl-token";
 import { isAbortError, isRpcRateLimit, sleep } from "@hunch/shared";
 
 import { isRecord } from "../lib/type-guards.js";
@@ -73,6 +79,36 @@ type ParsedTokenAccount = {
   amount: bigint;
   decimals: number;
 };
+
+// CASH transfers debit only the canonical Token-2022 account. An auxiliary
+// account cannot be combined with the ATA in a single Relay instruction.
+export function spendableCashAccount(entry: unknown, owner: string) {
+  const row = parseTokenAccount(entry);
+  if (
+    !row ||
+    row.mint !== CASH ||
+    row.owner !== owner ||
+    row.decimals !== 6 ||
+    !isRecord(entry) ||
+    !isRecord(entry.account) ||
+    entry.account.owner !== TOKEN_2022_PROGRAM_ID.toBase58()
+  )
+    return false;
+  const d = entry.account.data;
+  return (
+    isRecord(d) &&
+    isRecord(d.parsed) &&
+    isRecord(d.parsed.info) &&
+    d.parsed.info.state === "initialized" &&
+    row.pubkey ===
+      getAssociatedTokenAddressSync(
+        new PublicKey(CASH),
+        new PublicKey(owner),
+        true,
+        TOKEN_2022_PROGRAM_ID,
+      ).toBase58()
+  );
+}
 
 function parseTokenAccount(entry: unknown): ParsedTokenAccount | null {
   if (!isRecord(entry)) return null;
@@ -1076,6 +1112,8 @@ export async function fetchSolanaTokenBalanceByOwnerAndMint(inputs: {
     const parsed = parseTokenAccount(entry);
     if (!parsed) continue;
     if (parsed.amount <= 0n) continue;
+    if (inputs.mint === CASH && !spendableCashAccount(entry, inputs.owner))
+      continue;
     total += parsed.amount;
     decimals = parsed.decimals;
   }
@@ -1170,6 +1208,8 @@ export async function fetchFinalizedSolanaOwnedBalanceAtOrAfterSlot(inputs: {
     ) {
       throw new Error("Solana RPC: invalid finalized token account");
     }
+    if (inputs.mint === CASH && !spendableCashAccount(entry, inputs.owner))
+      continue;
     amount += account.amount;
   }
   return { amount, slot };
@@ -1257,6 +1297,7 @@ export async function fetchSolanaTokenBalancesByOwner(inputs: {
   owner: string;
   timeoutMs: number;
   includeToken2022?: boolean;
+  spendableCashOnly?: boolean;
 }): Promise<SolanaTokenBalance[]> {
   const programIds: string[] = [SOLANA_SPL_TOKEN_PROGRAM_ID];
   if (inputs.includeToken2022) programIds.push(SOLANA_TOKEN_2022_PROGRAM_ID);
@@ -1286,6 +1327,12 @@ export async function fetchSolanaTokenBalancesByOwner(inputs: {
       if (!parsed) continue;
       if (parsed.amount <= 0n) continue;
 
+      if (
+        inputs.spendableCashOnly &&
+        parsed.mint === CASH &&
+        !spendableCashAccount(entry, inputs.owner)
+      )
+        continue;
       const existing = balancesByMint.get(parsed.mint);
       if (existing) {
         balancesByMint.set(parsed.mint, {

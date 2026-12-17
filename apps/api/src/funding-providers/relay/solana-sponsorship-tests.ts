@@ -1,8 +1,10 @@
+import { CASH } from "../../world/cash.js";
 import assert from "node:assert/strict";
 import {
   AccountLayout,
   getAssociatedTokenAddressSync,
   TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
   PublicKey,
@@ -183,11 +185,11 @@ assert.equal(
   "client execution key is deliberately not an input",
 );
 
-function tokenData(owner: PublicKey) {
+function tokenData(owner: PublicKey, mintKey = mint) {
   const data = Buffer.alloc(AccountLayout.span);
   AccountLayout.encode(
     {
-      mint,
+      mint: mintKey,
       owner,
       amount: 3_000_000n,
       delegateOption: 0,
@@ -271,6 +273,81 @@ const connection = {
     };
   },
 } as unknown as Connection;
+const cashMint = new PublicKey(CASH);
+const cashAta = (owner: PublicKey) =>
+  getAssociatedTokenAddressSync(
+    cashMint,
+    owner,
+    true,
+    TOKEN_2022_PROGRAM_ID,
+  ).toBase58();
+const cashSource = cashAta(new PublicKey(signer));
+const cashDestination = cashAta(vault);
+const cashAction = {
+  ...action,
+  instructions: action.instructions.map((ix) => ({
+    ...ix,
+    accounts: ix.accounts.map((k, i) => ({
+      ...k,
+      address:
+        [CASH, cashSource, cashDestination, TOKEN_2022_PROGRAM_ID.toBase58()][
+          i - 4
+        ] ?? k.address,
+    })),
+  })),
+};
+const mintData = Buffer.alloc(82);
+mintData[44] = 6;
+mintData[45] = 1;
+const cashInfo = (data: Buffer) => ({
+  owner: TOKEN_2022_PROGRAM_ID,
+  data,
+  lamports: 3000000,
+  executable: false,
+});
+const cpi = {
+  authority: signer,
+  mint: CASH,
+  source: cashSource,
+  destination: cashDestination,
+  tokenAmount: { amount: "2000000" },
+};
+const cashConnection = {
+  ...connection,
+  getMultipleAccountsInfoAndContext: async () => ({
+    context: { slot: 123 },
+    value: [
+      cashInfo(tokenData(new PublicKey(signer), cashMint)),
+      cashInfo(tokenData(vault, cashMint)),
+      null,
+      cashInfo(mintData),
+    ],
+  }),
+  simulateTransaction: async () => ({
+    value: {
+      err: null,
+      innerInstructions: [
+        {
+          instructions: [
+            {
+              programId: TOKEN_2022_PROGRAM_ID,
+              parsed: { type: "transferChecked", info: cpi },
+            },
+          ],
+        },
+      ],
+    },
+  }),
+} as unknown as Connection;
+const proveCash = () =>
+  proveRelaySolanaFeeOnly({
+    connection: cashConnection,
+    action: cashAction,
+    signer,
+  });
+assert.equal(await proveCash(), true);
+cpi.tokenAmount.amount = "2000001";
+assert.equal(await proveCash(), false);
 const prove = () => proveRelaySolanaFeeOnly({ connection, action, signer });
 assert.equal(await prove(), true);
 signerLamports = 0;

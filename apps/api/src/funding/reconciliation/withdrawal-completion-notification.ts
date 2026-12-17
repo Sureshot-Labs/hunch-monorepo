@@ -34,13 +34,16 @@ export async function recordWithdrawalCompletionNotification(
   const id = credit.assetId.toLowerCase();
   const symbol =
     credit.networkId === "solana:mainnet" &&
-    credit.assetId === RELAY_PINNED_ASSETS.solanaNative
-      ? "SOL"
-      : id === RELAY_PINNED_ASSETS.polygonPusd.toLowerCase()
-        ? "pUSD"
-        : id === RELAY_PINNED_ASSETS.polygonUsdce.toLowerCase()
-          ? "USDC.e"
-          : "USDC";
+    credit.assetId === RELAY_PINNED_ASSETS.solanaCash
+      ? "CASH"
+      : credit.networkId === "solana:mainnet" &&
+          credit.assetId === RELAY_PINNED_ASSETS.solanaNative
+        ? "SOL"
+        : id === RELAY_PINNED_ASSETS.polygonPusd.toLowerCase()
+          ? "pUSD"
+          : id === RELAY_PINNED_ASSETS.polygonUsdce.toLowerCase()
+            ? "USDC.e"
+            : "USDC";
   const digits = amount.raw.padStart(credit.assetDecimals + 1, "0");
   const formattedAmount =
     credit.assetDecimals === 0

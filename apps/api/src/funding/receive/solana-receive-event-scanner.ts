@@ -1,6 +1,8 @@
+import { CASH } from "../../world/cash.js";
 import {
   getAssociatedTokenAddressSync,
   TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
 } from "@solana/spl-token";
 import { PublicKey, SystemProgram } from "@solana/web3.js";
 
@@ -123,7 +125,7 @@ function tokenAccount(variant: TransferDestination): string {
     new PublicKey(variant.asset.assetId),
     new PublicKey(variant.destinationAddress),
     true,
-    TOKEN_PROGRAM_ID,
+    variant.asset.assetId === CASH ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID,
   ).toBase58();
 }
 
@@ -218,6 +220,7 @@ function parseTransferInstruction(
   if (!isRecord(info)) return null;
   if (info.destination !== input.tokenAccount) return null;
   const source = info.source;
+  if (source === input.tokenAccount) return null;
   if (typeof source !== "string" || source.trim().length === 0) return null;
   if (
     typeof info.mint === "string" &&
@@ -226,6 +229,17 @@ function parseTransferInstruction(
   ) {
     return null;
   }
+  if (
+    input.mint === CASH &&
+    (instruction.programId !== TOKEN_2022_PROGRAM_ID.toBase58() ||
+      input.decimals !== 6 ||
+      parsed.type !== "transferChecked" ||
+      info.mint !== CASH ||
+      !isRecord(info.tokenAmount) ||
+      info.tokenAmount.decimals !== 6 ||
+      info.amount !== undefined)
+  )
+    return null;
   const tokenAmount = isRecord(info.tokenAmount) ? info.tokenAmount : null;
   const amountRaw =
     typeof info.amount === "string"
