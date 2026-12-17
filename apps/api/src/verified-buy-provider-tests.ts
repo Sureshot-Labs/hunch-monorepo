@@ -35,6 +35,7 @@ async function observe(
     owner,
     orderHash,
     tokenId: "123",
+    conditionId: "expected-condition",
     consume: () => {
       consumed++;
     },
@@ -72,6 +73,19 @@ for (const status of [401, 429, 500])
   assert.equal((await observe({ status })).result.state, "unavailable");
 assert.equal((await observe({ throwOrder: true })).result.state, "unavailable");
 assert.equal((await observe({ raw: {} })).result.state, "malformed");
+for (const mismatch of [
+  { id: txHash },
+  { side: "SELL" },
+  { asset_id: "456" },
+  { maker_address: orderHash },
+  { market: "other-condition" },
+]) {
+  assert.equal(
+    (await observe({ raw: { ...mismatch, associate_trades: [null] } })).result
+      .state,
+    "identity_conflict",
+  );
+}
 assert.equal(
   (
     await observe({
@@ -125,6 +139,19 @@ const empty = {
   side: "BUY",
   associate_trades: [],
 };
+assert.deepEqual(
+  (
+    await observe({
+      raw: {
+        ...empty,
+        associateTrades: ["trade-a"],
+        status: "CANCELED",
+        size_matched: "0",
+      },
+    })
+  ).result,
+  { state: "malformed" },
+);
 assert.deepEqual(
   (await observe({ raw: { ...empty, status: "CANCELED", size_matched: "0" } }))
     .result,
