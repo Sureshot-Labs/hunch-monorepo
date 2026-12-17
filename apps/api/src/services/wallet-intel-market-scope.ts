@@ -65,13 +65,14 @@ export const WALLET_INTEL_MARKET_SCOPE_SQL = `
 // below the five key lookups without materializing a batch of large documents.
 // Non-object metadata still has none of the requested object keys.
 export const WALLET_INTEL_SCOPE_DETAILS_SQL = `
- select market_row.id,market_row.venue,market_row.condition_id,market_row.clob_token_ids,
+ select market_row.id,market_row.venue,market_row.condition_id,market_row.clob_token_ids,market_row.market_type,
    market_row.outcomes,market_row.market_revision,
    jsonb_strip_nulls(jsonb_build_object('polymarketProtocol',market_row.metadata->'polymarketProtocol',
      'version',market_row.metadata->'version','positionIds',market_row.metadata->'positionIds',
+     'polymarketProtocolIncomplete',market_row.metadata->'polymarketProtocolIncomplete',
      'negRisk',market_row.metadata->'negRisk','outcomes',market_row.metadata->'outcomes')) as metadata
  from (
-   select market_row.id,market_row.venue,market_row.condition_id,market_row.clob_token_ids,
+   select market_row.id,market_row.venue,market_row.condition_id,market_row.clob_token_ids,market_row.market_type,
      market_row.outcomes,market_row.xmin::text || ':' || market_row.ctid::text as market_revision,
      market_row.metadata || '{}'::jsonb as metadata
    from unnest($1::text[]) as wanted_row(market_id)
@@ -162,7 +163,7 @@ type CatalogEvidenceRow =
       requested_token_id: string;
     });
 type ScopedToken = {
-  kind: "verified" | "pending" | "outside";
+  kind: "verified" | "pending" | "outside" | "unsupported";
   bindings: PolymarketAssetBinding[];
 };
 export type CatalogPass = {
@@ -207,6 +208,7 @@ export async function scopeWalletIntelPolymarketTokens(
     discoveredTokens: number;
     inScopeTokens: number;
     skippedOutsideCatalog: number;
+    skippedUnsupported?: number;
     pendingTokens: number;
     repairedBindings: number;
   };
@@ -249,6 +251,7 @@ export async function scopeWalletIntelPolymarketTokens(
   const tokenIds: string[] = [],
     verifiedBindings: PolymarketAssetBinding[] = [];
   let skippedOutsideCatalog = 0,
+    skippedUnsupported = 0,
     pendingTokens = 0,
     repairedBindings = 0,
     reused = 0,
@@ -311,6 +314,10 @@ export async function scopeWalletIntelPolymarketTokens(
         skippedOutsideCatalog++;
         continue;
       }
+      if (token.kind === "unsupported") {
+        skippedUnsupported++;
+        continue;
+      }
       tokenIds.push(id);
       if (token.kind === "pending") pendingTokens++;
       else verifiedBindings.push(...token.bindings);
@@ -332,10 +339,52 @@ export async function scopeWalletIntelPolymarketTokens(
       discoveredTokens: discovered.length,
       inScopeTokens: tokenIds.length,
       skippedOutsideCatalog,
+      ...(skippedUnsupported ? { skippedUnsupported } : {}),
       pendingTokens,
       repairedBindings,
     },
   };
+}
+
+type MarketDetails = PolymarketBindingMarketSource & {
+  market_revision: string;
+  market_type: string | null;
+};
+
+// Exclude only an untracked asset that the indexer explicitly quarantined.
+// A malformed supported module, missing hint, or legacy holding stays pending.
+function unsupportedModule(
+  id: string,
+  conditions: string[],
+  detail: MarketDetails,
+) {
+  const condition = detail.condition_id?.toLowerCase();
+  if (
+    !condition ||
+    conditions.length !== 1 ||
+    conditions[0] !== condition ||
+    !/^0x[0-9a-f]{62}00$/.test(condition) ||
+    detail.market_type !== "unsupported" ||
+    detail.clob_token_ids !== "[]"
+  )
+    return false;
+  const meta = detail.metadata as Record<string, unknown> | null;
+  if (
+    meta?.version !== "v2" ||
+    meta.polymarketProtocolIncomplete !== true ||
+    meta.polymarketProtocol != null
+  )
+    return false;
+  const ids = meta.positionIds;
+  const moduleId = Number(BigInt(condition) >> 248n);
+  return (
+    moduleId > 2 &&
+    Array.isArray(ids) &&
+    ids.length === 2 &&
+    ids[0] === BigInt(condition).toString() &&
+    ids[1] === (BigInt(condition) + 1n).toString() &&
+    ids.includes(id)
+  );
 }
 
 async function scopePage(
@@ -412,21 +461,19 @@ async function scopePage(
   );
   const unknown = matches.filter((m) => !trusted.has(m.requested_token_id));
   const marketIds = [...new Set(unknown.map((m) => m.id))];
-  const details = new Map<
-    string,
-    PolymarketBindingMarketSource & { market_revision: string }
-  >();
+  const details = new Map<string, MarketDetails>();
   for (let i = 0; i < marketIds.length; i += WALLET_INTEL_CATALOG_SQL_BATCH) {
-    const result = await db.query<
-      PolymarketBindingMarketSource & { market_revision: string }
-    >(WALLET_INTEL_SCOPE_DETAILS_SQL, [
-      marketIds.slice(i, i + WALLET_INTEL_CATALOG_SQL_BATCH),
-    ]);
+    const result = await db.query<MarketDetails>(
+      WALLET_INTEL_SCOPE_DETAILS_SQL,
+      [marketIds.slice(i, i + WALLET_INTEL_CATALOG_SQL_BATCH)],
+    );
     for (const row of result.rows) details.set(row.id, row);
   }
   const byKey = new Map<string, PolymarketAssetBinding>();
   const ambiguous = new Set<string>();
   const unresolvedSourceTokens = new Set<string>();
+  const unsupported = new Set<string>();
+  const conditions = groupRows(hints, (h) => h.tokenId);
   const frozenByKey = new Map(frozen.map((row) => [bindingKey(row), row]));
   const frozenMarketCoverage = new Set(
     frozen.map((row) =>
@@ -445,6 +492,22 @@ async function scopePage(
       proofs.delete(match.requested_token_id);
     const source = { ...detail, requested_token_id: match.requested_token_id };
     const bindings = buildPolymarketAssetBindings(source);
+    if (
+      !bindings.length &&
+      !previous.has(match.requested_token_id) &&
+      !byToken.has(match.requested_token_id) &&
+      mapped.get(match.requested_token_id)?.length === 1 &&
+      unsupportedModule(
+        match.requested_token_id,
+        (conditions.get(match.requested_token_id) ?? []).map(
+          (h) => h.conditionId,
+        ),
+        detail,
+      )
+    ) {
+      unsupported.add(match.requested_token_id);
+      continue;
+    }
     if (
       !bindings.length ||
       (source.condition_id != null &&
@@ -538,6 +601,8 @@ async function scopePage(
       !bindings.length
     ) {
       resolved.set(id, { kind: "outside", bindings: [] });
+    } else if (unsupported.has(id) && !bindings.length) {
+      resolved.set(id, { kind: "unsupported", bindings: [] });
     } else resolved.set(id, { kind: "pending", bindings: [] });
   }
   return { resolved, repairedBindings, restored: trusted.size, save };

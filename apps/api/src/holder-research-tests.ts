@@ -11,6 +11,7 @@ import {
   sportsPositionProof,
   sportsReviewBlockedAfterRefresh,
   sportsSpecialistProof,
+  recheckSportsSpecialist,
   holderChangeBrief,
   holderDirectionalEvidence,
 } from "./services/holder-research.js";
@@ -1299,6 +1300,20 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           new Set([a.thesisKey]),
         ).map((x) => x.market.marketId);
       assert.deepEqual(rank(1), ["new"]);
+      const one = { ...p, maxCandidatesPerRun: 1, maxAgentCallsPerRun: 1 };
+      const recent = new Set([a.thesisKey]);
+      const pick = (items: (typeof a)[]) =>
+        selectHolderResearchCandidates(items, one, now, recent).selected[0]
+          ?.key;
+      assert.equal(pick([a, b]), b.key);
+      assert.equal(pick([a]), a.key);
+      assert.equal(
+        pick([
+          { ...a, score: 1, hasMaterialActivitySincePublication: true },
+          b,
+        ]),
+        a.key,
+      );
       assert.deepEqual(rank(3), ["new", "stale-price", a.market.marketId]);
       const many = Array.from({ length: 17 }, (_, i) =>
         sharpMinorityCandidate(p, {
@@ -4213,6 +4228,16 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         side: "YES" as const,
         score: 0.01,
       };
+      const rotated = (hour: number) =>
+        buildHolderResearchObservationPool({
+          candidates: [...candidates, opposite],
+          requiredCandidates: [highestRanked],
+          policy: p,
+          limit: 2,
+          bookRotationAt: new Date(hour * 3600000),
+        }).map((r) => r.candidate.market.marketId);
+      assert.deepEqual(rotated(0), ["market-1", "market-2"]);
+      assert.deepEqual(rotated(1), ["market-1", "market-3"]);
       const replay = holderReplayPool(
         [...candidates, opposite],
         [...pool.map((e) => e.candidate), opposite, opposite],
@@ -5753,6 +5778,33 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
   {
     name: "market taxonomy keeps coarse type and adds granular segment",
     run: () => {
+      const game = {
+        category: "Sports",
+        eventTitle: "Bills vs. Packers",
+        marketTitle: "Spread -2.5",
+      };
+      for (const league of ["nfl", "cfb", "nhl", "ufc"]) {
+        assert.equal(
+          classifyMarketTaxonomy({ ...game, seriesKey: league + "-2026" })
+            .marketSegment,
+          "sports_" + league + "_game",
+        );
+      }
+      for (const seriesKey of [null, "nfl-other", "nhl-playoffs"]) {
+        assert.equal(
+          classifyMarketTaxonomy({ ...game, seriesKey }).marketSegment,
+          "sports_other_game",
+        );
+      }
+      assert.equal(
+        classifyMarketTaxonomy({
+          ...game,
+          eventTitle: "Super Bowl Winner",
+          seriesKey: "nfl",
+          marketTitle: "Bills",
+        }).marketSegment,
+        "sports_outright",
+      );
       assert.deepEqual(
         classifyMarketTaxonomy({
           category: "Sports",
@@ -8263,6 +8315,26 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(result(c), "PUBLISH");
       const proof = sportsPositionProof(c, p, ids, now);
       assert.ok(proof);
+      const nominated = (candidate: typeof c) =>
+        recheckSportsSpecialist(
+          {
+            ...candidate,
+            publicationHistory: { status: "ok", items: [] },
+            researchOnly: "sports_lead",
+            jevPreTriage: { model: "jev", selectedAt: at },
+          },
+          p,
+          now,
+        );
+      assert.equal(nominated(c).researchOnly, undefined);
+      assert.equal(
+        nominated(change({ confirmedSportsBuyAt: null })).researchOnly,
+        "sports_lead",
+      );
+      assert.equal(
+        nominated(change({ positionShares: 1 })).researchOnly,
+        "sports_lead",
+      );
       for (const bad of [
         { walletId: "other" },
         { resolvedEdgeSampleCount: 3 },
@@ -8387,6 +8459,42 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           );
           assert.equal(
             result(updated),
+            shares === 30000 ? "PUBLISH" : "CONTEXT",
+          );
+          // Below the source's mean size at discovery; while Jev works the
+          // same shares reprice above it. A sale in between must still fail.
+          const smaller = change({
+            ...before.market.holders[0],
+            positionUsd: 9900,
+          });
+          smaller.discovery = holderDiscovery(smaller, p);
+          const [soft] = selectHolderResearchJevShortlist({
+            candidates: [smaller],
+            baseline: [],
+            policy: p,
+            now,
+          });
+          assert.equal(soft?.researchOnly, "sports_lead");
+          assert.ok(soft);
+          const [confirmed] = await enrichHolderResearchLivePositions(
+            db,
+            [
+              {
+                ...soft,
+                jevPreTriage: { model: "jev", selectedAt: at },
+                publicationHistory: { status: "ok", items: [] },
+              },
+            ],
+            p,
+          );
+          assert.ok(confirmed);
+          const reviewed = recheckSportsSpecialist(confirmed, p, now);
+          assert.equal(
+            reviewed.researchOnly,
+            shares === 30000 ? undefined : "sports_lead",
+          );
+          assert.equal(
+            result(reviewed),
             shares === 30000 ? "PUBLISH" : "CONTEXT",
           );
         }
@@ -8569,6 +8677,73 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         (entry) => entry.id === `holder:${holder("NO").walletId}:NO`,
       );
       assert.ok(citedSpecialist);
+      const lead: typeof candidate = {
+        ...candidate,
+        researchOnly: "sports_lead",
+        jevPreTriage: { selectedAt: quoteAt, model: "jev" },
+        publicationHistory: { status: "ok", items: [] },
+        liveQuantitiesComplete: true,
+        market: {
+          ...candidate.market,
+          holders: candidate.market.holders.map((h) => ({
+            ...h,
+            positionShares: 60000,
+            livePositionConfirmedAt: quoteAt,
+            positionSnapshotAt: quoteAt,
+          })),
+        },
+      };
+      assert.equal(
+        recheckSportsSpecialist(lead, p, now).researchOnly,
+        undefined,
+      );
+      for (const invalid of [
+        { ...lead, jevPreTriage: undefined },
+        { ...lead, comparisonPositionsUnavailable: true },
+        { ...lead, lostDirectionalSupport: true },
+        {
+          ...lead,
+          market: { ...lead.market, smallExposureDiscoveryOnly: true },
+        },
+        { ...lead, market: { ...lead.market, livePriceCheck: null } },
+        {
+          ...lead,
+          market: {
+            ...lead.market,
+            holders: lead.market.holders.map((h) => ({
+              ...h,
+              livePositionConfirmedAt: null,
+            })),
+          },
+        },
+        {
+          ...lead,
+          market: {
+            ...lead.market,
+            holders: lead.market.holders.map((h) => ({
+              ...h,
+              marketSegmentMetrics30d: null,
+            })),
+          },
+        },
+        {
+          ...lead,
+          comparisonPositions: [
+            {
+              walletId: holder("NO").walletId,
+              side: "YES" as const,
+              positionShares: 1,
+              observedAt: quoteAt,
+              currentPrice: 0.55,
+              strong: false,
+            },
+          ],
+        },
+      ])
+        assert.equal(
+          recheckSportsSpecialist(invalid, p, now).researchOnly,
+          "sports_lead",
+        );
       assert.equal(sportsSpecialistProof(candidate, p, []), null);
       assert.deepEqual(
         sportsSpecialistProof(candidate, p, [citedSpecialist.id]),

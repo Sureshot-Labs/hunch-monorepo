@@ -72,7 +72,7 @@ try {
   );
   await client.query(`
     create temp table unified_markets(id text primary key,venue text,condition_id text,
-      clob_token_ids text,outcomes text,metadata jsonb) on commit drop;
+      clob_token_ids text,outcomes text,metadata jsonb,market_type text) on commit drop;
     create index on unified_markets(condition_id);
     create temp table unified_tokens(token_id text primary key,market_id text,venue text) on commit drop;
     create temp table unified_market_tokens(market_id text,token_id text,venue text,primary key(market_id,token_id)) on commit drop;

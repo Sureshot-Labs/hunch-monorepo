@@ -78,9 +78,10 @@ export function holderDiscovery(
 export function diverseFirst<T extends { market: { eventId: string | null } }>(
   items: T[],
   enabled: boolean,
+  occupied: Iterable<string> = [],
 ) {
   if (!enabled) return items;
-  const events = new Set<string>();
+  const events = new Set(occupied);
   const first: T[] = [],
     siblings: T[] = [];
   for (const item of items) {
