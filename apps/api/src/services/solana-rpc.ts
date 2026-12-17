@@ -506,6 +506,7 @@ export function fetchSolanaExecutionReceipt(inputs: {
 }
 
 export async function fetchSolanaParsedTransaction(inputs: {
+  maxSupportedTransactionVersion?: 0 | 1;
   rpcUrls: string[];
   timeoutMs: number;
   signature: string;
@@ -523,7 +524,8 @@ export async function fetchSolanaParsedTransaction(inputs: {
       {
         encoding: "jsonParsed",
         commitment: "finalized",
-        maxSupportedTransactionVersion: 0,
+        maxSupportedTransactionVersion:
+          inputs.maxSupportedTransactionVersion ?? 0,
       },
     ],
   });
@@ -916,25 +918,34 @@ export type SolanaTokenBalance = {
   uiAmountString: string;
 };
 
-// Simulation of the unsigned message only. Lander is the sole broadcast path.
+// Compare the simulated effects against a single bank snapshot. Never broadcast.
 async function simulatePayerAtSlot(input: {
   rpcUrls: string[];
   timeoutMs: number;
   transaction: string;
-  owner: string;
+  addresses: string[];
+  minContextSlot?: number;
 }) {
-  const [balance, result] = await Promise.all([
-    solanaRpcRequest<{ context?: { slot?: number }; value?: number }>({
-      rpcUrls: input.rpcUrls,
-      timeoutMs: input.timeoutMs,
-      totalTimeoutMs: input.timeoutMs,
-      method: "getBalance",
-      params: [input.owner, { commitment: "confirmed" }],
+  const rpc = {
+    rpcUrls: input.rpcUrls,
+    timeoutMs: input.timeoutMs,
+    totalTimeoutMs: input.timeoutMs,
+  };
+  const [pre, post] = await Promise.all([
+    solanaRpcRequest<{ context?: { slot?: number }; value?: unknown[] }>({
+      ...rpc,
+      method: "getMultipleAccounts",
+      params: [
+        input.addresses,
+        {
+          commitment: "confirmed",
+          encoding: "base64",
+          minContextSlot: input.minContextSlot,
+        },
+      ],
     }),
     solanaRpcRequest<unknown>({
-      rpcUrls: input.rpcUrls,
-      timeoutMs: input.timeoutMs,
-      totalTimeoutMs: input.timeoutMs,
+      ...rpc,
       method: "simulateTransaction",
       params: [
         input.transaction,
@@ -942,40 +953,69 @@ async function simulatePayerAtSlot(input: {
           encoding: "base64",
           sigVerify: false,
           commitment: "confirmed",
-          accounts: { encoding: "base64", addresses: [input.owner] },
+          minContextSlot: input.minContextSlot,
+          accounts: { encoding: "base64", addresses: input.addresses },
         },
       ],
     }),
   ]);
   if (
-    !isRecord(result) ||
-    !isRecord(result.context) ||
-    !isRecord(result.value) ||
-    result.value.err !== null ||
-    !Array.isArray(result.value.accounts) ||
-    typeof balance.value !== "number" ||
-    !Number.isSafeInteger(balance.value)
+    !isRecord(post) ||
+    !isRecord(post.context) ||
+    !isRecord(post.value) ||
+    !Array.isArray(pre.value)
   )
     return null;
   if (
-    !Number.isSafeInteger(result.context.slot) ||
-    result.context.slot !== balance.context?.slot
+    !Number.isSafeInteger(post.context.slot) ||
+    post.context.slot !== pre.context?.slot ||
+    (pre.context?.slot ?? -1) < (input.minContextSlot ?? 0)
   )
     return "slot_changed" as const;
-  const payer = result.value.accounts[0];
+  const initial = pre.value[0];
+  const err = post.value.err;
+  if (
+    initial === null ||
+    err === "InsufficientFundsForFee" ||
+    err === "AccountNotFound" ||
+    (isRecord(err) && "InsufficientFundsForRent" in err)
+  )
+    return "insufficient_gas" as const;
+  if (
+    !isRecord(initial) ||
+    typeof initial.lamports !== "number" ||
+    !Number.isSafeInteger(initial.lamports) ||
+    initial.lamports < 0
+  )
+    return null;
+  if (initial.lamports === 0) return "insufficient_gas" as const;
+  if (err !== null || !Array.isArray(post.value.accounts)) return null;
+
+  const payer = post.value.accounts[0];
   if (
     !isRecord(payer) ||
     typeof payer.lamports !== "number" ||
     !Number.isSafeInteger(payer.lamports) ||
-    payer.lamports < 0 ||
-    payer.lamports >= balance.value
+    payer.lamports < 0
   )
     return null;
+  const net = BigInt(initial.lamports) - BigInt(payer.lamports);
+  const fee = post.value.fee;
+  if (
+    fee !== undefined &&
+    (typeof fee !== "number" || !Number.isSafeInteger(fee) || fee < 0)
+  )
+    return null;
+  const cost = typeof fee === "number" && BigInt(fee) > net ? BigInt(fee) : net;
+  if (cost <= 0n) return null;
   return {
-    before: BigInt(balance.value),
-    cost: BigInt(balance.value) - BigInt(payer.lamports),
+    before: BigInt(initial.lamports),
+    cost,
+    pre: pre.value,
+    post: post.value.accounts as unknown[],
   };
 }
+
 export async function simulateSolanaPayer(
   input: Parameters<typeof simulatePayerAtSlot>[0],
 ) {

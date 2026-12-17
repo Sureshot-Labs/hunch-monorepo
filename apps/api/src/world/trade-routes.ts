@@ -95,15 +95,16 @@ export function registerWorldRoutes(
   route("GET", "pending", (s, r) =>
     service.pending(s, parse(z.strictObject({ mint: address }), r.query).mint),
   );
-  route("POST", "settle", (s, r) =>
-    service.settle(
-      s,
-      parse(
-        z.strictObject({ cursor: z.string().min(1).max(256).optional() }),
-        r.body,
-      ).cursor,
-    ),
-  );
+  route("POST", "settle", (s, r) => {
+    const input = parse(
+      z.strictObject({
+        cursor: z.string().min(1).max(256).optional(),
+        outcomeMint: address.optional(),
+      }),
+      r.body,
+    );
+    return service.settle(s, input.cursor, input.outcomeMint);
+  });
   route("GET", "account", (s) => service.account(s));
   route("GET", "activity", (s, r) =>
     service.history(

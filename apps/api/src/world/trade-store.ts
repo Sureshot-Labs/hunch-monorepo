@@ -13,6 +13,9 @@ export type Ticket = {
   lastValidBlockHeight: number;
   minOutAmount: string;
   outAmount: string;
+  cashLeg?: string;
+  contextSlot?: number;
+  requiredLamports?: string;
   userIndex: number;
 };
 export type Attempt = {

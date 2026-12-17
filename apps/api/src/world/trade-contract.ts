@@ -84,6 +84,17 @@ export function termsFor(
 }
 
 export const orderResponse = z.object({
+  routePlan: z
+    .array(
+      z.object({
+        inputMint: address,
+        outputMint: address,
+        inAmount: positive,
+        outAmount: positive,
+      }),
+    )
+    .max(8)
+    .optional(),
   transactionVersion: z.literal("v0"),
   executionMode: z.literal("sync"),
   inputMint: address,
@@ -120,4 +131,29 @@ export function validateOrder(terms: Terms, order: WorldOrder) {
       min >= (out * BigInt(10000 - terms.slippageBps)) / 10000n,
     "quote_mismatch",
   );
+}
+
+export function worldCashLeg(
+  terms: Terms,
+  quote: Pick<WorldOrder, "routePlan" | "outAmount">,
+) {
+  if (terms.currency !== "USDC" || !quote.routePlan) return undefined;
+  const [first, second] = quote.routePlan;
+  ensure(
+    quote.routePlan.length === 2 &&
+      first &&
+      second &&
+      first.inputMint === terms.inputMint &&
+      first.inAmount === terms.amountRaw &&
+      first.outputMint === CASH &&
+      second.inputMint === CASH &&
+      (first.outAmount === second.inAmount ||
+        (terms.side === "SELL" &&
+          BigInt(first.outAmount) + 1n === BigInt(second.inAmount))) &&
+      second.outputMint === terms.outputMint &&
+      second.outAmount === quote.outAmount,
+    "quote_mismatch",
+  );
+  // SELL route quotes can round one micro-CASH apart. Bind the exact encoded leg; simulation still forbids a CASH loss.
+  return second.inAmount;
 }

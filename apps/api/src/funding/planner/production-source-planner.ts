@@ -1673,6 +1673,9 @@ export class ProductionFundingSourcePlanner {
     });
     const adapter = new RelayWalletQuoteAdapter(
       new RelayClient({
+        ...(input.destination.venueId === "world"
+          ? { quoteVersion: "world-v3" as const }
+          : {}),
         apiKey,
         timeoutMs: Math.min(input.timeoutMs, 10_000),
       }),

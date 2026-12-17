@@ -11,11 +11,12 @@ the existing market form and FundingFlow. Telegram sends a navigation-only
 - Server: explicit `WORLD_TRADING_ENABLED=true`, World API key, configured
   Solana RPC and `WORLD_TRADING_PINS` are all required to mount the module.
   The latter is a reviewed JSON object (see `apps/api/src/world/trade-host.ts`)
-  containing the Lander public key, max lamports, and accepted router layouts
-  (program, discriminator, size, exact input/minimum offsets, account indices).
-  Nothing in a provider response can supply these settings. No live layout
-  or signer is assumed from the synthetic tests. A missing pin disables
-  execution; never populate it with fixture identities.
+  containing `router: "dflow-v4"`, `lander: "LanderCPY8SMqLtqft8QHJSWe1efUTo8BSsqyGM6jXA"`
+  and a reviewed positive `maxLamports` decimal string. The former development-only
+  offset layouts are not valid. Unknown routers/actions fail closed. Set the same
+  signer on web. Only the single-wallet, direct CASH and reviewed Manifest/Whirlpool
+  USDC paths are admitted. The unsigned simulation checks SOL net cost and
+  exact token debits, including no extra CASH from a multihop wallet.
 - Lifecycle is independent. A legacy, unreleased or read-only catalog cannot
   authorize orders. Active/full is required to buy. Exit-only permits SELL.
   Account reads and settlement use their respective lifecycle capabilities.
@@ -70,3 +71,13 @@ Before live, independently verify provider-supplied unsigned v0 BUY and SELL
 examples for both settlement mints, Lander identity, route ABI and SOL/rent
 limits, eligible jurisdiction rules, real receipt variants and release flags.
 The offline tests are not evidence of live provider compatibility.
+
+## Fixture provenance
+
+World unsigned quotes and Relay quotes were sampled December 17, 2026 on
+synthetic addresses. World fixtures contain only decompiled instructions,
+with opaque record IDs erased. Relay request IDs and salts were replaced
+and commitments recalculated. Quote V3 is selected only for World; the
+depository remains V2. See [Relay validation](https://docs.relay.link/references/api/api_core_concepts/input-validation),
+[settlement SDK](https://github.com/relayprotocol/relay-settlement/blob/main/packages/sdk/src/order/index.ts)
+and [router types](https://github.com/sevenlabs-hq/carbon/tree/main/decoders/dflow-aggregator-v4-decoder/src/types).

@@ -10,12 +10,22 @@ import {
   validateOrder,
   USDC,
 } from "./trade-contract.js";
-import { assertMarket, inspectOrder, assemble } from "./trade-signing.js";
-import { activityPage, activityRows, portfolio } from "./trade-portfolio.js";
+import {
+  program,
+  assertMarket,
+  inspectOrder,
+  assemble,
+} from "./trade-signing.js";
+import {
+  positionPage,
+  activityPage,
+  activityRows,
+  portfolio,
+} from "./trade-portfolio.js";
 import { worldProvider } from "./trade-provider.js";
 import { sample } from "./trade-fixtures.js";
 import { verifyBudget } from "./trade-policy.js";
-import { outcome } from "./trade-receipt.js";
+import { outcome, redemptionCredit } from "./trade-receipt.js";
 
 test("SELL uses actual CASH/USDC credit, not quote; failure and missing data remain distinct", async () => {
   for (const currency of ["CASH", "USDC"] as const) {
@@ -256,4 +266,110 @@ test("CASH is not USDC, missing marks remain null, delayed positions use actual 
   );
   assert.equal(history.items[0].settlementRaw, null);
   assert.equal(history.nextCursor, "next");
+});
+
+test("real World fractional micro-USD marks don't invalidate positions; burns and redirected redemptions stay distinct", () => {
+  const f = sample();
+  const market = {
+    marketTicker: "WXPRESNOM-28R-JVAN",
+    eventTicker: "WXPRESNOM-28R",
+    marketTitle: "Presidential nominee",
+    outcomeMint: f.terms.tokenId.slice(6),
+    outcome: "yes",
+    settlementMint: CASH,
+  };
+  const row = {
+    ...market,
+    size: "28696987",
+    avgEntryPrice: "0.348468",
+    costBasisUsd: "10000000",
+    marketValueUsd: "9040059.98954938",
+    markPrice: "0.31501774",
+    status: "active",
+  };
+  const p = positionPage.parse({ positions: [row] }).positions[0];
+  assert.ok(p);
+  assert.equal(p.marketValueUsd, "9040060");
+  assert.equal(p.size, "28696987");
+  assert.equal(
+    positionPage.safeParse({ positions: [{ ...row, size: "0.9" }] }).success,
+    false,
+  );
+  const e = { ...market, signature: f.sig, blockTimestamp: fixtureTime };
+  const rows = activityRows(
+    activityPage.parse({
+      activity: [
+        {
+          ...e,
+          kind: "burn",
+          eventIndex: 0,
+          side: "burn_yes",
+          outcomeAmount: "4369336",
+          totalUsd: "0",
+          realizedPnlUsd: "-1999999.9999999999999999999999",
+        },
+        {
+          ...e,
+          kind: "redeem",
+          eventIndex: 1,
+          side: "redeem_yes",
+          outcomeAmount: "11323178",
+          totalUsd: "11323178",
+          receiver: USDC,
+          isAutoRedeem: true,
+          realizedPnlUsd: "6323177.9999999999999999999998",
+        },
+      ],
+    }),
+  ).items;
+  assert.equal(rows[0]?.creditedRaw, "0");
+  assert.equal(rows[1]?.creditedRaw, null);
+  assert.equal(rows[0]?.action, "BURN");
+  assert.equal(rows[1]?.receiver, USDC);
+  assert.equal(rows[1]?.settlementRaw, "11323178");
+  assert.notEqual(rows[1]?.receiver, f.scope.wallet);
+});
+
+test("redemption credit never assigns a combined CASH delta to two different outcomes", () => {
+  const f = sample();
+  const { wallet } = f.scope;
+  const entry = (accountIndex: number, mint: string, amount: string) => ({
+    accountIndex,
+    mint,
+    owner: wallet,
+    uiTokenAmount: { amount, decimals: 6 },
+  });
+  const tx = {
+    transaction: {
+      signatures: [f.sig],
+      message: { instructions: [{ programId: program.toBase58() }] },
+    },
+    meta: {
+      err: null,
+      preBalances: [10, 5, 8],
+      postBalances: [0, 5, 0],
+      preTokenBalances: [entry(0, f.terms.outputMint, "11323178")],
+      postTokenBalances: [entry(1, CASH, "11323178")],
+    },
+  };
+  const item = {
+    kind: "redeem",
+    tokenId: f.terms.tokenId,
+    sharesRaw: "11323178",
+    receiver: wallet,
+    signature: f.sig,
+  };
+  assert.equal(
+    redemptionCredit(wallet, item, {
+      ...tx,
+      meta: { ...tx.meta, preBalances: [10, 0, 8] },
+    }),
+    "11323178",
+  );
+  assert.equal(redemptionCredit(wallet, { ...item, receiver: USDC }, tx), null);
+  tx.meta.preBalances[1] = 0;
+  tx.meta.preTokenBalances.push(
+    entry(2, Keypair.generate().publicKey.toBase58(), "12"),
+  );
+  assert.equal(redemptionCredit(wallet, item, tx), null);
 });

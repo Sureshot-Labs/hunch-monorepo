@@ -1,8 +1,9 @@
+import { CASH } from "./catalog.js";
 import { VersionedTransaction } from "@solana/web3.js";
 import bs58 from "bs58";
 import { z } from "zod";
 import { atoms, ensure } from "./trade-contract.js";
-import { sha } from "./trade-signing.js";
+import { sha, program } from "./trade-signing.js";
 import type { Attempt, Outcome } from "./trade-store.js";
 
 const token = z.object({
@@ -78,4 +79,78 @@ export function outcome(row: Attempt, value: unknown): Outcome | null {
   )
     return { state: "review" };
   return { state: "filled", amount: actual.toString() };
+}
+
+// An activity USD mark is not a wallet receipt. Credit only the same signature,
+// the exact burned position and a positive CASH token delta for this receiver.
+const parsedSettlement = z.object({
+  transaction: z.object({
+    signatures: z.array(z.string()),
+    message: z.object({
+      instructions: z.array(z.object({ programId: z.string() })),
+    }),
+  }),
+  meta: z.object({
+    err: z.null(),
+    preTokenBalances: z.array(token),
+    postTokenBalances: z.array(token),
+    preBalances: z.array(z.number()),
+    postBalances: z.array(z.number()),
+  }),
+});
+export function redemptionCredit(
+  wallet: string,
+  item: {
+    signature: string;
+    tokenId: string;
+    sharesRaw: string;
+    receiver: string | null;
+    kind: string;
+  },
+  value: unknown,
+) {
+  if (item.kind !== "redeem" || item.receiver !== wallet) return null;
+  const parsed = parsedSettlement.safeParse(value);
+  if (!parsed.success) return null;
+  const { transaction, meta } = parsed.data;
+  if (
+    transaction.signatures[0] !== item.signature ||
+    transaction.message.instructions.filter(
+      (i) => i.programId === program.toBase58(),
+    ).length !== 1
+  )
+    return null;
+  const mint = item.tokenId.slice(6);
+  const relevant = (b: z.infer<typeof token>) => b.owner === wallet;
+  const changes = new Map<string, bigint>();
+  for (const [entries, opposite, lamports, sign] of [
+    [meta.preTokenBalances, meta.postTokenBalances, meta.postBalances, -1n],
+    [meta.postTokenBalances, meta.preTokenBalances, meta.preBalances, 1n],
+  ] as const) {
+    const seen = new Set<string>();
+    for (const row of entries.filter(relevant)) {
+      if (
+        (row.mint !== mint && row.mint !== CASH) ||
+        seen.has(row.mint) ||
+        row.uiTokenAmount.decimals !== 6
+      )
+        return null;
+      seen.add(row.mint);
+      const peer = opposite.find((x) => x.accountIndex === row.accountIndex);
+      if (
+        peer
+          ? peer.owner !== row.owner || peer.mint !== row.mint
+          : lamports[row.accountIndex] !== 0
+      )
+        return null;
+      changes.set(
+        row.mint,
+        (changes.get(row.mint) ?? 0n) + sign * BigInt(row.uiTokenAmount.amount),
+      );
+    }
+  }
+  const paid = changes.get(CASH) ?? 0n;
+  return paid > 0n && changes.get(mint) === -BigInt(item.sharesRaw)
+    ? paid.toString()
+    : null;
 }

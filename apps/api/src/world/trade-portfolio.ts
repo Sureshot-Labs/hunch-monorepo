@@ -8,6 +8,19 @@ const raw = z
   .regex(/^[0-9]{1,20}(?:\.0+)?$/)
   .transform((s) => s.split(".")[0].replace(/^0+(?=\d)/, ""))
   .pipe(atoms);
+// Mark-to-market and average-cost valuations can include fractional microdollars.
+// Round once for the integer USD projection. Never round actual token quantities.
+const valuation = z
+  .string()
+  .max(64)
+  .regex(/^\d{1,20}(?:\.\d+)?$/)
+  .transform((v) => {
+    const [units, frac] = v.split(".");
+    return (
+      BigInt(units) + (frac && frac.charAt(0) >= "5" ? 1n : 0n)
+    ).toString();
+  })
+  .pipe(atoms);
 const price = z
   .string()
   .max(48)
@@ -30,8 +43,8 @@ export const positionPage = z.object({
     base.extend({
       size: raw,
       avgEntryPrice: price,
-      costBasisUsd: raw,
-      marketValueUsd: raw.nullish(),
+      costBasisUsd: valuation,
+      marketValueUsd: valuation.nullish(),
       markPrice: price.nullish(),
       unrealizedPnlUsd: pnl,
       status: z.string(),
@@ -93,6 +106,9 @@ export function activityRows(page: z.infer<typeof activityPage>) {
       at: row.blockTimestamp,
       sharesRaw: row.outcomeAmount,
       settlementRaw: row.totalUsd ?? null,
+      // A receiver can be different from the outcome holder. Never infer
+      // wallet income from a win, the current balance, or another receiver.
+      creditedRaw: row.kind === "burn" ? "0" : (null as string | null),
       price: row.price ?? null,
       realizedPnlRaw: row.realizedPnlUsd ?? null,
       auto: row.isAutoRedeem ?? null,

@@ -1,6 +1,7 @@
 import type { Pool } from "@hunch/infra";
 import {
   fetchSolanaExecutionReceipt,
+  fetchSolanaParsedTransaction,
   fetchSolanaFinalizedBlockHeight,
   fetchSolanaRawAccountInfo,
   fetchSolanaTokenBalancesByOwner,
@@ -37,6 +38,12 @@ export function worldRuntime(
           })
         ).map((row) => ({ ...row, amount: BigInt(row.amount) })),
       height: async () => Number(await fetchSolanaFinalizedBlockHeight(rpc)),
+      settlementReceipt: (signature) =>
+        fetchSolanaParsedTransaction({
+          ...rpc,
+          signature,
+          maxSupportedTransactionVersion: 1,
+        }),
       receipt: (signature) =>
         fetchSolanaExecutionReceipt({ ...rpc, signature }),
     },

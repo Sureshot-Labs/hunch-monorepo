@@ -1,3 +1,4 @@
+import { program } from "./trade-signing.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -339,8 +340,15 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
     isAutoRedeem: true,
     receiver: scope.wallet,
     realizedPnlUsd: "990123",
-    totalUsd: "1990123",
+    totalUsd: "1990000",
   };
+  let ready = false;
+  const entry = (accountIndex: number, mint: string, amount: string) => ({
+    accountIndex,
+    mint,
+    owner: scope.wallet,
+    uiTokenAmount: { amount, decimals: 6 },
+  });
   const settled = worldCore({
     ...options,
     provider: {
@@ -349,10 +357,37 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
     },
     chain: {
       ...options.chain,
-      holdings: async () => [{ mint: CASH, amount: 1990123n, decimals: 6 }],
+      settlementReceipt: async (signature) =>
+        ready
+          ? {
+              transaction: {
+                signatures: [signature],
+                message: { instructions: [{ programId: program.toBase58() }] },
+              },
+              meta: {
+                err: null,
+                preBalances: [10, 5],
+                postBalances: [0, 5],
+                preTokenBalances: [
+                  entry(0, event.outcomeMint, event.outcomeAmount),
+                  entry(1, CASH, "5"),
+                ],
+                postTokenBalances: [entry(1, CASH, "1990128")],
+              },
+            }
+          : null,
+      holdings: async () => [{ mint: CASH, amount: 1990128n, decimals: 6 }],
     },
   });
-  assert.equal((await settled.settle(scope)).cashRaw, "1990123");
+  assert.equal((await settled.settle(scope)).items[0]?.creditedRaw, null);
+  ready = true;
+  const firstSettlement = await settled.settle(
+    scope,
+    undefined,
+    event.outcomeMint,
+  );
+  assert.equal(firstSettlement.cashRaw, "1990128");
+  assert.equal(firstSettlement.items[0]?.creditedRaw, "1990123");
   assert.equal((await settled.settle(scope)).positions.length, 0);
   assert.equal(
     (

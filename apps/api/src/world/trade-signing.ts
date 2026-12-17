@@ -9,7 +9,12 @@ import {
 } from "@solana/web3.js";
 import bs58 from "bs58";
 import { CASH, type WorldMarket } from "./catalog.js";
-import { ensure, type Terms, type WorldOrder } from "./trade-contract.js";
+import {
+  worldCashLeg,
+  ensure,
+  type Terms,
+  type WorldOrder,
+} from "./trade-contract.js";
 
 export const program = new PublicKey(
   "prediCtPZCttYMvm2W3PtxmMxLmT1dtN7riU6Cxh6tM",
@@ -70,6 +75,8 @@ export type SigningPolicy = {
     instructions: TransactionInstruction[];
     terms: Readonly<Terms>;
     minOut: string;
+    quotedOut: string;
+    cashLeg?: string;
     messageHash: string;
     feePayer: string;
   }) => Promise<boolean>;
@@ -99,8 +106,8 @@ export async function inspectOrder(
   terms: Terms,
   quote: Pick<
     WorldOrder,
-    "transaction" | "lastValidBlockHeight" | "minOutAmount"
-  >,
+    "transaction" | "lastValidBlockHeight" | "minOutAmount" | "outAmount"
+  > & { routePlan?: WorldOrder["routePlan"]; cashLeg?: string },
   read: AccountReader,
   policy: SigningPolicy,
 ) {
@@ -153,10 +160,13 @@ export async function inspectOrder(
     "invalid_trade_accounts",
   );
   const messageHash = sha(msg.serialize());
+  const cashLeg = quote.routePlan ? worldCashLeg(terms, quote) : quote.cashLeg;
   const valid = await policy.verifyRoute({
     instructions,
     terms: { ...terms },
     minOut: quote.minOutAmount,
+    quotedOut: quote.outAmount,
+    cashLeg,
     messageHash,
     feePayer: payer,
   });
@@ -164,6 +174,7 @@ export async function inspectOrder(
   return {
     messageHash,
 
+    ...(cashLeg ? { cashLeg } : {}),
     userIndex: signers.indexOf(terms.wallet),
     transaction: quote.transaction,
     lastValidBlockHeight: quote.lastValidBlockHeight,

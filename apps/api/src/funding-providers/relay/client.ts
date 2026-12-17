@@ -1,3 +1,4 @@
+import { worldRelayQuote } from "./world-quote-v3.js";
 import {
   parseRelayRequestList,
   relayQuoteResponseSchema,
@@ -84,12 +85,14 @@ export type RelayQuoteRequest = Readonly<{
 
 export type RelayClientConfig = Readonly<{
   apiKey: string;
+  quoteVersion?: "world-v3";
   fetchImpl?: FetchLike;
   timeoutMs?: number;
 }>;
 
 export class RelayClient {
   readonly #apiKey: string;
+  readonly #world: boolean;
   readonly #baseUrl: URL;
   readonly #fetch: FetchLike;
   readonly #timeoutMs: number;
@@ -100,6 +103,7 @@ export class RelayClient {
       throw new Error("Relay API key must not be empty");
     }
     this.#apiKey = config.apiKey;
+    this.#world = config.quoteVersion === "world-v3";
     this.#baseUrl = new URL(DEFAULT_RELAY_API_BASE_URL);
     this.#fetch = config.fetchImpl ?? fetch;
     this.#budget = requestBudget(this.#fetch, config.apiKey);
@@ -116,14 +120,22 @@ export class RelayClient {
   async quote(request: RelayQuoteRequest): Promise<RelayQuoteResponse> {
     const response = await this.#request(
       "POST",
-      "/quote/v2",
+      this.#world ? "/quote/v3" : "/quote/v2",
       undefined,
-      request,
+      this.#world ? { ...request, includeProtocolData: true } : request,
     );
-    const parsed = relayQuoteResponseSchema.safeParse(response);
-    if (!parsed.success) {
+    const parsed = relayQuoteResponseSchema.safeParse(
+      this.#world ? worldRelayQuote(response) : response,
+    );
+    if (
+      !parsed.success ||
+      (this.#world &&
+        (request.tradeType === "EXPECTED_OUTPUT"
+          ? parsed.data.details.currencyOut.amount
+          : parsed.data.details.currencyIn.amount) !== request.amount)
+    ) {
       throw new RelayClientError(
-        "Relay Quote v2 response failed the pinned schema",
+        "Relay Quote response failed the pinned schema",
         "invalid_response",
         false,
       );
@@ -202,7 +214,7 @@ export class RelayClient {
     body?: unknown,
   ): Promise<unknown> {
     const startedAt = Date.now();
-    const isQuote = path === "/quote/v2";
+    const isQuote = path === "/quote/v2" || path === "/quote/v3";
     if (isQuote) {
       while (true) {
         // Short Retry-After windows belong inside the existing request budget.
@@ -245,6 +257,7 @@ export class RelayClient {
     try {
       const response = await this.#fetch(url, {
         method,
+        redirect: "error",
         headers: {
           accept: "application/json",
           "content-type": "application/json",

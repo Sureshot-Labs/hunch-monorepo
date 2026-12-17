@@ -1,3 +1,4 @@
+import { tradeAccounts, checkTokenChanges } from "./trade-simulation.js";
 import type { Pool } from "@hunch/infra";
 import {
   getAssociatedTokenAddressSync,
@@ -12,44 +13,29 @@ import {
 } from "@solana/web3.js";
 import { z } from "zod";
 import { simulateSolanaPayer } from "../services/solana-rpc.js";
-import { address, ensure, positive } from "./trade-contract.js";
+import { ensure, positive } from "./trade-contract.js";
 import { worldRuntime } from "./trade-runtime.js";
 import type { SigningPolicy } from "./trade-signing.js";
 import type { Scope } from "./trade-store.js";
 
-// Deployment pins come from reviewed router layouts, not from an order response.
-// A discriminator alone is insufficient: bind the exact two amounts and ATAs.
-// There is intentionally no permissive default for an unknown World ABI.
-const index = z.int().min(0).max(255);
-const layout = z
-  .strictObject({
-    program: address,
-    discriminator: z.string().regex(/^[0-9a-f]{16}$/),
-    size: z.int().min(24).max(1232),
-    inputOffset: z.int().min(8),
-    minimumOffset: z.int().min(8),
-    ownerIndex: index,
-    sourceIndex: index,
-    destinationIndex: index,
-    marketIndex: index,
-  })
-  .refine(
-    (l) =>
-      Math.abs(l.inputOffset - l.minimumOffset) >= 8 &&
-      Math.max(l.inputOffset, l.minimumOffset) + 8 <= l.size &&
-      new Set([l.ownerIndex, l.sourceIndex, l.destinationIndex, l.marketIndex])
-        .size === 4,
-  );
+import { verifyWorldSwap } from "./trade-swap.js";
+
 const settings = z.strictObject({
-  lander: address,
+  lander: z.literal("LanderCPY8SMqLtqft8QHJSWe1efUTo8BSsqyGM6jXA"),
   maxLamports: positive,
-  layouts: z.array(layout).min(1).max(32),
+  router: z.literal("dflow-v4"),
 });
 export function pinnedWorldPolicy(config: unknown): SigningPolicy {
   const pins = settings.parse(config);
   return {
     lander: pins.lander,
-    verifyRoute: async ({ instructions, terms, minOut }) => {
+    verifyRoute: async ({
+      instructions,
+      terms,
+      minOut,
+      quotedOut,
+      cashLeg,
+    }) => {
       const wallet = new PublicKey(terms.wallet);
       const accounts = (mint: string) =>
         [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].map((p) =>
@@ -60,12 +46,12 @@ export function pinnedWorldPolicy(config: unknown): SigningPolicy {
             p,
           ).toBase58(),
         );
-      const src = accounts(terms.inputMint),
-        dst = accounts(terms.outputMint);
+      const dst = accounts(terms.outputMint);
       let routed = false;
       let units: bigint | undefined, price: bigint | undefined;
       for (const ix of instructions) {
         const key = (i: number) => ix.keys[i]?.pubkey.toBase58() ?? "";
+        if (routed) return false;
         if (ix.programId.equals(ComputeBudgetProgram.programId)) {
           if (
             ix.keys.length ||
@@ -104,30 +90,7 @@ export function pinnedWorldPolicy(config: unknown): SigningPolicy {
           continue;
         }
         if (
-          routed ||
-          [
-            TOKEN_PROGRAM_ID,
-            TOKEN_2022_PROGRAM_ID,
-            SystemProgram.programId,
-          ].some((p) => p.equals(ix.programId))
-        )
-          return false;
-        const rule = pins.layouts.find(
-          (p) =>
-            p.program === ix.programId.toBase58() &&
-            p.size === ix.data.length &&
-            p.discriminator === ix.data.subarray(0, 8).toString("hex"),
-        );
-        if (
-          !rule ||
-          key(rule.ownerIndex) !== terms.wallet ||
-          !ix.keys[rule.ownerIndex].isSigner ||
-          key(rule.marketIndex) !== terms.marketLedger ||
-          !src.includes(key(rule.sourceIndex)) ||
-          !dst.includes(key(rule.destinationIndex)) ||
-          ix.data.readBigUInt64LE(rule.inputOffset) !==
-            BigInt(terms.amountRaw) ||
-          ix.data.readBigUInt64LE(rule.minimumOffset) !== BigInt(minOut)
+          !verifyWorldSwap(ix, terms, pins.lander, quotedOut, minOut, cashLeg)
         )
           return false;
         routed = true;
@@ -185,17 +148,19 @@ export function configuredWorld(input: {
         "not_allowed",
       );
     },
-    budget: async (s, _terms, transaction) => {
-      const owner = s.wallet;
+    budget: async (_s, terms, transaction, min, minContextSlot) => {
       const estimate = await simulateSolanaPayer({
         ...rpc,
-        owner,
+        addresses: tradeAccounts(terms).addresses,
+        minContextSlot,
         transaction,
       });
+      ensure(estimate !== "insufficient_gas", "insufficient_gas");
       ensure(
         estimate !== null && estimate.cost <= BigInt(pins.maxLamports),
         "simulation_failed",
       );
+      checkTokenChanges(terms, min, estimate.pre, estimate.post);
       // Core caps this by the live mint holding, then the atomic claim deducts
       // World attempts and shared balance reservations under the source lock.
       return {

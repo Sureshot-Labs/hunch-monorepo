@@ -108,7 +108,7 @@ export async function publishBalances(
       ev.kind === "burn"
         ? "0"
         : ev.receiver === s.wallet
-          ? ev.settlementRaw
+          ? ev.creditedRaw
           : null;
     const accounted = credited === null ? null : ev.realizedPnlRaw;
     const saved = await db.query(

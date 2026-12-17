@@ -19,7 +19,7 @@ import {
 } from "./trade-portfolio.js";
 import type { Provider } from "./trade-provider.js";
 import { verifyBudget, type WalletBudget } from "./trade-policy.js";
-import { outcome } from "./trade-receipt.js";
+import { outcome, redemptionCredit } from "./trade-receipt.js";
 import {
   assemble,
   assertMarket,
@@ -34,6 +34,7 @@ export type Chain = {
   holdings: (wallet: string) => Promise<Holding[]>;
   height: () => Promise<number>;
   receipt: (signature: string) => Promise<unknown>;
+  settlementReceipt?: (signature: string) => Promise<unknown>;
 };
 export type CoreOptions = {
   provider: Provider;
@@ -49,6 +50,8 @@ export type CoreOptions = {
     scope: Scope,
     terms: Terms,
     transaction: string,
+    minOut: string,
+    minContextSlot?: number,
   ) => Promise<WalletBudget>;
   now?: () => number;
 };
@@ -63,6 +66,7 @@ function result(a: Attempt) {
     terms: t.terms,
     minOutAmount: t.minOutAmount,
     outAmount: t.outAmount,
+    requiredLamports: t.requiredLamports,
     ...(a.state === "prepared"
       ? {
           transaction: t.transaction,
@@ -99,10 +103,16 @@ export function worldCore({
     ensure(row, "unknown_attempt");
     return row;
   }
-  async function funds(s: Scope, t: Terms, transaction: string) {
+  async function funds(
+    s: Scope,
+    t: Terms,
+    transaction: string,
+    minOut: string,
+    minContextSlot?: number,
+  ) {
     const [assets, limits] = await Promise.all([
       chain.holdings(s.wallet),
-      budget(s, t, transaction),
+      budget(s, t, transaction, minOut, minContextSlot),
     ]);
     const raw = balance(assets, t.inputMint);
     verifyBudget(t, limits);
@@ -131,7 +141,13 @@ export function worldCore({
     const quote = await provider.order(terms, true);
     validateOrder(terms, quote);
     const checked = await inspectOrder(terms, quote, chain.account, policy);
-    await funds(s, terms, checked.transaction);
+    const estimated = await funds(
+      s,
+      terms,
+      checked.transaction,
+      quote.minOutAmount,
+      quote.contextSlot,
+    );
     ensure(
       (await chain.height()) <= checked.lastValidBlockHeight,
       "quote_expired",
@@ -140,6 +156,8 @@ export function worldCore({
       await store.save(s, {
         terms,
         ...checked,
+        contextSlot: quote.contextSlot,
+        requiredLamports: estimated.requiredLamports.toString(),
         minOutAmount: quote.minOutAmount,
         outAmount: quote.outAmount,
       }),
@@ -228,7 +246,18 @@ export function worldCore({
     // At most one refresh of the unsigned budget. No repeat signing or Lander call.
     async function claim() {
       const revision = await store.revision(s);
-      const available = await funds(s, terms, transaction);
+      const available = await funds(
+        s,
+        terms,
+        transaction,
+        a.ticket.minOutAmount,
+        a.ticket.contextSlot,
+      );
+      if (a.ticket.requiredLamports)
+        ensure(
+          available.requiredLamports <= BigInt(a.ticket.requiredLamports),
+          "fee_changed",
+        );
       await scope(s, terms.side);
       if ((await chain.height()) > lastValidBlockHeight) {
         await store.expire(s, id);
@@ -240,11 +269,27 @@ export function worldCore({
         approvedUntil: freshMarketClose,
       });
     }
-    const claimed = await claim().catch(async (e) => {
-      if (!(e instanceof WorldError) || e.code !== "world_budget_changed")
+    const claimed = await claim()
+      .catch(async (e) => {
+        if (!(e instanceof WorldError) || e.code !== "world_budget_changed")
+          throw e;
+        return claim();
+      })
+      .catch(async (e) => {
+        // A stale local budget is not a lost Lander acknowledgement. Retire only
+        // a still-unsigned-on-server ticket. A concurrent submit wins the DB guard.
+        if (
+          e instanceof WorldError &&
+          [
+            "fee_changed",
+            "insufficient_gas",
+            "simulation_amount_mismatch",
+          ].includes(e.code)
+        ) {
+          await store.expire(s, id);
+        }
         throw e;
-      return claim();
-    });
+      });
     if (claimed) {
       try {
         await provider.land(payload.encoded, payload.signature);
@@ -313,7 +358,7 @@ export function worldCore({
     },
     // Auto-redemption is performed by World. A refresh never signs, redeems
     // twice or treats a winning result as proof of a CASH transfer.
-    async settle(s: Scope, cursor?: string) {
+    async settle(s: Scope, cursor?: string, outcomeMint?: string) {
       await scope(s, "SETTLE");
       const version = await store.revision(s);
       const [recent, activity, assets] = await Promise.all([
@@ -322,6 +367,31 @@ export function worldCore({
         chain.holdings(s.wallet),
       ]);
       const page = activityRows(activity);
+      const payable = page.items.filter(
+        (item) =>
+          item.kind === "redeem" &&
+          item.receiver === s.wallet &&
+          (!outcomeMint || item.tokenId === "world:" + outcomeMint),
+      );
+      // Bound bulk refresh work; the market's targeted read always gets priority.
+      await Promise.all(
+        payable.slice(0, 4).map(async (item) => {
+          if (
+            page.items.some(
+              (other) =>
+                other !== item &&
+                other.kind === "redeem" &&
+                other.signature === item.signature &&
+                other.receiver === s.wallet,
+            )
+          )
+            return;
+          const proof = await chain
+            .settlementReceipt?.(item.signature)
+            .catch(() => null);
+          item.creditedRaw = redemptionCredit(s.wallet, item, proof);
+        }),
+      );
       const candidates = [
         ...recent.map((r) => r.ticket.terms),
         ...page.items.filter((item) => item.kind !== "swap"),
