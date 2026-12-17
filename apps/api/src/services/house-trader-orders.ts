@@ -28,7 +28,11 @@ import {
   readHouseTrail,
   advanceHouseTrailSql,
 } from "./house-trader-trailing.js";
-import { houseExecutableBuyMenu } from "./house-trader-buy-menu.js";
+import {
+  houseExecutableBuyMenu,
+  profitableHouseEntry,
+} from "./house-trader-buy-menu.js";
+import { houseSourceMovements } from "./house-trader-source.js";
 import { houseExitBasis } from "./house-trader-exit-retry.js";
 import {
   exactNews,
@@ -489,6 +493,34 @@ export async function doTrade(
     position && parsePolymarketAssetContext(position.result.assetContext);
   if (side === "SELL" && !held)
     return finish(pool, job, "skipped", "position_binding_unavailable");
+  const trackedSource =
+    side === "BUY"
+      ? policy.aiEntry
+        ? job
+        : null
+      : auto && job.request.trigger === "ai" && policy.aiExit
+        ? position
+        : null;
+  const sourceMovement = trackedSource
+    ? ((
+        await houseSourceMovements(pool, [trackedSource], {
+          rpcUrl: env.polygonRpcUrl,
+          timeoutMs: env.polygonRpcTimeoutMs,
+        }).catch(() => null)
+      )?.get(trackedSource.id) ?? null)
+    : null;
+  if (
+    side === "BUY" &&
+    policy.aiEntry &&
+    sourceMovement?.state !== "retained"
+  ) {
+    return finish(
+      pool,
+      job,
+      "skipped",
+      sourceMovement ? "signal_source_reduced" : "signal_source_unverified",
+    );
+  }
   let { context, instrument } = await contextFor(pool, job, held ?? undefined);
   const token = job.token_id;
   let quote: ReturnType<typeof sellQuote>;
@@ -545,6 +577,7 @@ export async function doTrade(
           side: job.outcome,
           signalId: job.request.noteId,
           signalPublishedAt: job.request.publishedAt,
+          sourceMovement,
           entryAsk: job.request.entry,
           quote: tentative.price,
           bestAsk: tentative.bestAsk,
@@ -579,6 +612,11 @@ export async function doTrade(
       buyAtDecision =
         samples.get(size) ??
         decisionBuyTerms(oldBook, token, size, decisionPolicy);
+      if (
+        model.reason !== "supports_signal" ||
+        !profitableHouseEntry(model.probabilityFloorBps, buyAtDecision)
+      )
+        return finish(pool, job, "skipped", "ai_entry_edge_unconfirmed");
       decisionReason = model.reason;
       ({ context, instrument } = await contextFor(pool, job));
     }
@@ -722,6 +760,7 @@ export async function doTrade(
           bestAsk: full.bestAsk,
           signedFloor: full.price,
           sellExamples,
+          sourceMovement,
           closesAt: position?.request.closesAt ?? null,
           ...((await originalHouseSignal(pool, position)) ?? {
             originalSignal: null,
@@ -749,6 +788,7 @@ export async function doTrade(
         houseExitBasis(
           evidence,
           Number((sellNet(full) * 10000n) / BigInt(full.makerAmount)),
+          sourceMovement?.state,
         ),
         context.bookSnapshot?.expiresAt,
       );
@@ -978,7 +1018,7 @@ export async function observeTrade(
     current?.apiKey && current.apiSecret && current.apiPassphrase;
   if (!hasCredentials && !stored.fills.length && !previousHashes.length)
     return finish(pool, job, "submitted", "clob_credentials_pending");
-  const hasSavedExecution =
+  let hasSavedExecution =
     stored.hasExecution || job.result.acknowledgedExecution === true;
   let locators: ReturnType<typeof resolveHouseFillLocators>;
   if (current?.apiKey && current.apiSecret && current.apiPassphrase) {
@@ -996,9 +1036,18 @@ export async function observeTrade(
       if (budget.remaining <= 0) throw new EvidenceBudgetExhausted(1, 0);
       budget.remaining--;
     };
+    const rememberExecution = async () => {
+      if (hasSavedExecution) return;
+      await finish(pool, job, "submitted", job.reason, {
+        acknowledgedExecution: true,
+      });
+      hasSavedExecution = true;
+    };
     const result = await readPolymarketFillCandidates({
+      rememberExecution,
       owner: a.deposit_wallet,
       orderHash: hash,
+      conditionId: instrument.conditionId,
       tokenId: instrument.assetId,
       side,
       consume,
@@ -1036,10 +1085,7 @@ export async function observeTrade(
     locators = await locateHouseExecution({
       local: stored.fills,
       previousHashes,
-      rememberExecution: () =>
-        finish(pool, job, "submitted", job.reason, {
-          acknowledgedExecution: true,
-        }),
+      rememberExecution,
       remote: result,
       hasSavedExecution,
       incompleteReceipt: job.result.incompleteReceipt === true,

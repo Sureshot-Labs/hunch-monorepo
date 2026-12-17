@@ -26,7 +26,7 @@ export const MAX_LINKS = 12;
 // charging the entire 24 KB input plus 1024 framing tokens separately for
 // each of the 12 questions would cost < $0.013, below the common $0.04 reserve.
 // The provider filter also refuses a higher tariff instead of routing there.
-// https://openrouter.ai/typesafe/jev-1.14-20261014
+// https://openrouter.ai/typesafe/jev-1.16-20261216
 export function moonLinkAccepted(link: unknown) {
   return link === "direct" || link === "attention";
 }

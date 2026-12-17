@@ -41,6 +41,11 @@ import {
   pruneRetiredInterests,
 } from "./discovery.js";
 import { runJob } from "./worker.js";
+import {
+  legacyApprovalRevision,
+  LEGACY_MATCHER_MODEL,
+  readMatchingPolicy,
+} from "./policy.js";
 import { resolveMarketLinks, resolveEventLinks } from "./resolver.js";
 import { boostRelatedMarkets } from "./similar.js";
 import { makeRequest, InferenceError, type JevResult } from "./jev.js";
@@ -1164,6 +1169,51 @@ integration(
 );
 
 integration(
+  "PG16: unchanged approved legacy evidence survives every discovery lane without rebilling",
+  { skip: !url },
+  async () => {
+    await clearJobs();
+    const [a, b] = await seed("jev-upgrade");
+    await enqueue(pool, "contract", a, b, "warm");
+    await runJob(pool, { key: "test", infer });
+    const policy = await readMatchingPolicy(pool);
+    const changed = await pool.query(
+      "update matching_evaluations set model=$1,policy_version=$2 where id in (select evaluation_id from market_links where left_id=$3 or right_id=$3) and disposition='approved'",
+      [LEGACY_MATCHER_MODEL, legacyApprovalRevision(policy), a.id],
+    );
+    assert.equal(changed.rowCount, 1);
+    // There cannot be a completed *new* job protecting this legacy link.
+    const removed = await pool.query(
+      "delete from market_matching_jobs where status='completed' and (left_id=$1 or right_id=$1)",
+      [a.id],
+    );
+    assert.equal(removed.rowCount, 1);
+    for (const src of ["warm", "lazy", "revalidation"])
+      await enqueue(pool, "contract", b, a, src);
+    assert.equal(
+      (
+        await pool.query(
+          "select id from market_matching_jobs where status='queued'",
+        )
+      ).rowCount,
+      0,
+    );
+    assert.equal((await resolveMarketLinks(pool, a.id)).length, 1);
+    await enqueue(pool, "contract", a, b, "warm", {
+      ...policy,
+      contractConfidence: 0.999,
+    });
+    assert.equal(
+      (
+        await pool.query(
+          "select id from market_matching_jobs where status='queued'",
+        )
+      ).rowCount,
+      1,
+    );
+  },
+);
+integration(
   "PG16: trusted enqueue promotes queued lazy work without taking running leases or resetting attempts",
   { skip: !url },
   async () => {
@@ -1585,7 +1635,7 @@ integration(
 );
 
 integration(
-  "PG16: captured Jev decisions replay through snapshots, queue, publication and resolver",
+  "PG16: replay recorded scores with simulated current identity through snapshots, queue, publication and resolver",
   { skip: !url },
   async () => {
     const fixture = JSON.parse(
@@ -1651,7 +1701,8 @@ integration(
             recorded.questions,
             `Replay prompt changed: ${entry.id}`,
           );
-          return { ...entry.recordedResult, request };
+          assert.equal(entry.recordedResult.model, LEGACY_MATCHER_MODEL);
+          return { ...entry.recordedResult, model: EXPECTED_MODEL, request };
         },
       });
       assert.equal(status, "approved", entry.id);

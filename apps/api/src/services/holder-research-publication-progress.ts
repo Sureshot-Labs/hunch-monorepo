@@ -65,6 +65,11 @@ export function createHolderResearchPublicationProgress(input: {
   return {
     stats,
     publishedDecisions,
+    hasPublishedMarket(marketId: string) {
+      return publishedDecisions.some(
+        ({ candidate }) => candidate.market.marketId === marketId,
+      );
+    },
     get stopped() {
       return (
         uncertainCommit ||

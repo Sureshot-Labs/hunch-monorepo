@@ -2349,6 +2349,27 @@ export function hasHolderResearchSportsSpecialist(
   return sportsSpecialistProof(candidate, policy, evidenceIds) !== null;
 }
 
+// A large recent move can substitute for specialist-level statistical
+// confidence, never for a positive record in the actual game segment.
+function qualifyingSportsRecord(
+  h: HolderResearchHolder,
+  c: HolderResearchCandidate,
+  p: HolderResearchPolicy,
+) {
+  const m = h.marketSegmentMetrics30d;
+  return m &&
+    m.walletId === h.walletId &&
+    m.period === "30d" &&
+    m.marketType === "single_game_sports" &&
+    m.marketSegment !== "sports_other_game" &&
+    m.marketSegment === classifyHolderResearchMarketSegment(c.market) &&
+    m.resolvedEdgeSampleCount >= p.minResolvedEdgeSampleCount30d &&
+    (m.resolvedWinRateEdge ?? -Infinity) >= p.minResolvedWinRateEdge30d &&
+    (!p.singleGameSportsRequirePositivePnl || (m.pnlUsd ?? 0) > 0)
+    ? m
+    : null;
+}
+
 export function sportsSpecialistProof(
   candidate: HolderResearchCandidate,
   policy: HolderResearchPolicy,
@@ -2381,13 +2402,8 @@ export function sportsSpecialistProof(
     !holderHasStrongCredential({ holder, policy })
   )
     return null;
-  const metric = holder.marketSegmentMetrics30d;
+  const metric = qualifyingSportsRecord(holder, candidate, policy);
   return metric != null &&
-    metric.marketSegment ===
-      classifyHolderResearchMarketSegment(candidate.market) &&
-    metric.resolvedEdgeSampleCount >= policy.minResolvedEdgeSampleCount30d &&
-    (metric.resolvedWinRateEdge ?? -Infinity) >=
-      policy.minResolvedWinRateEdge30d &&
     (metric.resolvedEdgeZScore ?? -Infinity) >= policy.minResolvedEdgeZScore30d
     ? {
         version: 1,
@@ -2474,6 +2490,7 @@ export function sportsPositionProof(
   if (
     actor.mode !== "single_holder" ||
     actor.primaryHolder?.walletId !== h.walletId ||
+    !qualifyingSportsRecord(h, candidate, policy) ||
     !evidenceIds.includes(buildHolderEvidenceId(h)) ||
     !isConfirmedSharpSideHolder(h, side, policy, +now) ||
     h.confirmedSportsBuyAt !== activityAt ||
@@ -2505,6 +2522,68 @@ export function sportsPositionProof(
     activityAt,
     observedAt: h.positionSnapshotAt,
   };
+}
+
+/** A Jev lead can acquire its exact segment record after the first shortlist.
+ * The tag is not evidence. Only re-enter the ordinary path for an independently
+ * qualified specialist or a verified relative position after the live pass,
+ * never for a below-floor lead. */
+export function recheckSportsSpecialist(
+  c: HolderResearchCandidate,
+  policy: HolderResearchPolicy,
+  now = new Date(),
+) {
+  const { side, market } = c;
+  if (
+    c.researchOnly !== "sports_lead" ||
+    !c.jevPreTriage ||
+    !side ||
+    c.bucket !== "sharp_side" ||
+    !policy.singleGameSportsClusterOnly ||
+    market.smallExposureDiscoveryOnly ||
+    !(market.sides[side].usd >= policy.minSidePositionUsd) ||
+    c.lostDirectionalSupport ||
+    c.comparisonPositionsUnavailable ||
+    c.publicationHistory?.status !== "ok" ||
+    !market.livePriceCheck?.fresh ||
+    !holderResearchCurrentAsk(c, now) ||
+    market.livePriceCheck.blockersBySide[side].length
+  )
+    return c;
+  const ordinary = { ...c, researchOnly: undefined };
+  const ids = c.evidence.map((e) => e.id);
+  const proof =
+    sportsSpecialistProof(ordinary, policy, ids) ??
+    sportsPositionProof(ordinary, policy, ids, now);
+  const source =
+    proof &&
+    market.holders.find(
+      (h) => h.walletId === proof.walletId && h.side === side,
+    );
+  if (
+    !source ||
+    !isConfirmedSharpSideHolder(source, side, policy, +now) ||
+    !(source.positionShares && source.positionShares > 0) ||
+    source.positionSnapshotAt !== source.livePositionConfirmedAt
+  )
+    return c;
+  const positions = holderResearchPublicPositions(c, policy).filter(
+    (row) => row.walletId === source.walletId,
+  );
+  if (
+    !positions.some(
+      (row) =>
+        row.side === side &&
+        row.positionShares === source.positionShares &&
+        row.observedAt === source.positionSnapshotAt,
+    ) ||
+    positions.some((row) => row.side !== side && row.positionShares !== 0)
+  )
+    return c;
+  return buildHolderResearchCandidateActionability(ordinary, policy)
+    .isPrimaryResearchCandidate
+    ? ordinary
+    : c;
 }
 
 /** A shortlist is provisional. No paid search can fix a lost sports proof. */
@@ -3230,7 +3309,12 @@ export function withHolderPublicComparison(
         hasHolderResearchSportsSpecialist(candidate, policy),
       ...((
         stage === "triage"
-          ? sportsPositionLead(candidate, policy)
+          ? candidate.market.holders.some(
+              (h) =>
+                h.side === candidate.side &&
+                qualifyingSportsRecord(h, candidate, policy) &&
+                sportsPositionLead(candidate, policy)?.holder === h,
+            )
           : sportsPositionProof(
               candidate,
               policy,
@@ -5154,6 +5238,9 @@ export function buildHolderResearchObservationPool(input: {
   requiredCandidates: HolderResearchCandidate[];
   policy: HolderResearchPolicy;
   limit: number;
+  // Only for the pre-price pass: each book returns BOTH sides. The replay
+  // and final observation pools still retain individual side identities.
+  bookRotationAt?: Date;
 }): HolderResearchObservationCandidate[] {
   const rankedByThesis = new Map<string, HolderResearchCandidate>();
   const rankedCandidates = [...input.candidates]
@@ -5196,7 +5283,43 @@ export function buildHolderResearchObservationPool(input: {
   const limit = Math.max(0, Math.trunc(input.limit));
   if (limit === 0) return [];
   const selected = new Map<string, HolderResearchCandidate>(requiredByThesis);
-  for (const candidate of ranked) {
+  let fill = ranked;
+  if (input.bookRotationAt && selected.size < limit) {
+    const markets = new Set(
+      [...selected.values()].map((c) => c.market.marketId),
+    );
+    const events = [...selected.values()].flatMap((c) =>
+      c.market.eventId ? [c.market.eventId] : [],
+    );
+    const at = input.bookRotationAt.getTime();
+    const directional = (c: HolderResearchCandidate) =>
+      c.side != null &&
+      c.direction !== "mixed" &&
+      c.score >= input.policy.minScore &&
+      !(Date.parse(c.cooldownUntil ?? "") > at);
+    const extraBooks = [
+      ...ranked.filter(directional),
+      ...ranked.filter((c) => !directional(c)),
+    ].filter((c) => {
+      if (markets.has(c.market.marketId)) return false;
+      markets.add(c.market.marketId);
+      return true;
+    });
+    const hour = Math.floor(at / 3600000);
+    const rotate = (books: HolderResearchCandidate[]) => {
+      const start = books.length ? hour % books.length : 0;
+      return diverseFirst(
+        books.slice(start).concat(books.slice(0, start)),
+        input.policy.selectionEventDiversityEnabled,
+        events,
+      );
+    };
+    fill = [
+      ...rotate(extraBooks.filter(directional)),
+      ...rotate(extraBooks.filter((c) => !directional(c))),
+    ];
+  }
+  for (const candidate of fill) {
     if (selected.size >= limit) break;
     if (!selected.has(candidate.thesisKey)) {
       selected.set(candidate.thesisKey, candidate);
@@ -5336,6 +5459,7 @@ export function selectHolderResearchCandidates(
   candidates: HolderResearchCandidate[],
   policy: HolderResearchPolicy,
   now: Date = new Date(),
+  recent?: ReadonlySet<string>,
 ): HolderResearchSelectionResult {
   const maxSelected = Math.min(
     policy.maxAgentCallsPerRun,
@@ -5384,10 +5508,20 @@ export function selectHolderResearchCandidates(
 
   // Exhaust quota and diversity refill for new/materially changed candidates
   // before a cooled unchanged thesis may consume otherwise unused capacity.
+  // After quotes the score sort can put the same just-reviewed side back
+  // ahead of a new one. Keep it as a refill, not a veto: only the full
+  // cache comparison (including news and live quantities) can skip it.
+  const pending = sorted.filter(
+    (c) => !isUnchangedHolderResearchPublication(c),
+  );
+  const defer = (c: HolderResearchCandidate) =>
+    recent?.has(c.thesisKey) &&
+    !c.discovery?.freshSupport &&
+    !c.discovery?.freshFlow &&
+    !c.hasMaterialActivitySincePublication;
   const selectionPhases = [
-    sorted.filter(
-      (candidate) => !isUnchangedHolderResearchPublication(candidate),
-    ),
+    pending.filter((c) => !defer(c)),
+    pending.filter(defer),
     sorted.filter(isUnchangedHolderResearchPublication),
   ];
   for (const cohort of selectionPhases) {
@@ -6930,9 +7064,29 @@ export async function enrichHolderResearchLivePositions(
   // Compare the finalist to the original BUY, not just to that moving baseline.
   const confirmedBuys = new Map<HolderResearchHolder, string>();
   for (const candidate of candidates) {
-    const lead = sportsPositionLead(candidate, policy);
-    if (!lead) continue;
-    const { holder, activityAt } = lead;
+    // Collect evidence for a nominated lead without promoting it. Only
+    // recheckSportsSpecialist may lift the restriction after live validation.
+    const holder =
+      candidate.researchOnly === "sports_lead" && candidate.jevPreTriage
+        ? candidate.market.holders.find(
+            (h) =>
+              h.side === candidate.side &&
+              isSharpHolder(h, policy) &&
+              h.discoveryActivity?.action === "BUY" &&
+              (h.discoveryActivity.deltaShares ?? 0) > 0,
+          )
+        : sportsPositionLead(candidate, policy)?.holder;
+    const activityAt = holder?.discoveryActivity?.at;
+    if (
+      !holder ||
+      !activityAt ||
+      !isRecentHolderResearchTimestamp(
+        activityAt,
+        policy.activityLookbackHours,
+        Date.now(),
+      )
+    )
+      continue;
     const { marketId, venue } = candidate.market;
     const { walletId, side } = holder;
     const live = liveByKey.get(

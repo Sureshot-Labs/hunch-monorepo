@@ -51,6 +51,23 @@ assert.equal(
   null,
 );
 const hold = { ...attempt, reason: "risk" };
+const watch = (before: string, after?: string) =>
+  nextHouseAiExitReview(
+    { ...old, basis: queued },
+    { ...hold, state: "done", evaluated: { ...executed, sourceState: before } },
+    {
+      ...next,
+      basis: houseExitBasis([noteB, note], 5100, after),
+      priceChangeBps: 0,
+    },
+    t + 60_000,
+  );
+assert.equal(watch("retained", "reduced"), 0);
+assert.equal(watch("reduced", "reduced"), null);
+assert.equal(watch("reduced", "halved"), 0);
+assert.equal(watch("halved", "opposite"), 0);
+assert.equal(watch("halved"), null);
+assert.equal(watch("halved", "retained"), null);
 const change = (rows: (typeof note)[], price = 5100, evaluated = executed) =>
   nextHouseAiExitReview(
     { ...old, basis: queued },

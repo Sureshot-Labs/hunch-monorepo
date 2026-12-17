@@ -9,8 +9,8 @@ import { HOLDER_RESEARCH_JEV_MODEL } from "./services/holder-research-jev.js";
 import { MAP_SEARCH_FOCUS_MODEL } from "./services/map-search-focus.js";
 import { SEMANTIC_REVIEW_MODEL } from "./services/market-map-semantic-review.js";
 
-assert.equal(DEFAULT_JEV_MODEL, "typesafe/jev-1.14-20261014");
-assert.equal(jevRequestModel(DEFAULT_JEV_MODEL), "typesafe/jev-1.14");
+assert.equal(DEFAULT_JEV_MODEL, "typesafe/jev-1.16-20261216");
+assert.equal(jevRequestModel(DEFAULT_JEV_MODEL), "typesafe/jev-1.16");
 for (const model of [
   HOLDER_RESEARCH_JEV_MODEL,
   MAP_SEARCH_FOCUS_MODEL,

@@ -29,7 +29,7 @@ const answer: Answer = {
     insufficient_information: 0,
   },
 };
-test("captured parent-rule calibration preserves election/price matches and rejects conflicts", async () => {
+test("replay historical scores with current identity; reject the original revision", async () => {
   const fixture = JSON.parse(
     await readFile(
       new URL("../fixtures/parent-rule-calibration.json", import.meta.url),
@@ -47,17 +47,26 @@ test("captured parent-rule calibration preserves election/price matches and reje
     }[];
   };
   for (const entry of fixture.cases) {
+    assert.ok(
+      approveContract(
+        normalizeContract(entry.a),
+        normalizeContract(entry.b),
+        entry.answer,
+        entry.model,
+        entry.outcomeAnswers,
+      ).blockers.includes("model_drift"),
+    );
     const gate = approveContract(
       normalizeContract(entry.a),
       normalizeContract(entry.b),
       entry.answer,
-      entry.model,
+      EXPECTED_MODEL,
       entry.outcomeAnswers,
     );
     assert.equal(gate.approved, entry.expectedApproval, entry.id);
   }
 });
-test("captured normalization regressions preserve useful matches and reject unresolved rules", async () => {
+test("normalization with historical scores and simulated current model preserves matches and rejects unresolved rules", async () => {
   const fixture = JSON.parse(
     await readFile(
       new URL("../fixtures/normalization-regressions.json", import.meta.url),
@@ -77,11 +86,59 @@ test("captured normalization regressions preserve useful matches and reject unre
       normalizeContract(c.a),
       normalizeContract(c.b),
       c.result.answer,
-      c.result.model,
+      EXPECTED_MODEL,
       c.result.outcomeAnswers,
     );
     assert.equal(gate.approved, c.expectedApproval, c.note);
   }
+});
+test("Jev 1.16 named child: 94% is still below the exact payout threshold", async () => {
+  const { cases } = JSON.parse(
+    await readFile(
+      new URL("../fixtures/calibration-replay.json", import.meta.url),
+      "utf8",
+    ),
+  ) as {
+    cases: {
+      id: string;
+      a: ReturnType<typeof normalizeContract>;
+      b: ReturnType<typeof normalizeContract>;
+    }[];
+  };
+  const pair = cases.find((x) => x.id === "named-named-child")!;
+  const captured = {
+    relation: {
+      type: "choice",
+      choice: "different",
+      probabilities: {
+        equivalent: 0.15,
+        inverse: 0.01,
+        different: 0.59,
+        insufficient_information: 0.25,
+      },
+      confidence: 0.45,
+    },
+    outcome_0_0: {
+      type: "choice",
+      choice: "equivalent",
+      probabilities: {
+        equivalent: 0.94,
+        inverse: 0,
+        different: 0.05,
+        insufficient_information: 0.01,
+      },
+      confidence: 0.92,
+    },
+  };
+  const result = approveContract(
+    pair.a,
+    pair.b,
+    captured.relation,
+    "typesafe/jev-1.16-20261216",
+    captured,
+  );
+  assert.ok(result.blockers.includes("model_gate_or_no_matching_claim"));
+  assert.deepEqual(result.mapping, []);
 });
 export function fixture(
   id = "polymarket:a",

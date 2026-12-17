@@ -12,6 +12,10 @@ export type MarketSegment =
   | "sports_basketball_game"
   | "sports_cricket_game"
   | "sports_esports_game"
+  | "sports_nfl_game"
+  | "sports_cfb_game"
+  | "sports_nhl_game"
+  | "sports_ufc_game"
   | "sports_other_game"
   | "sports_outright"
   | "politics_geo"
@@ -99,12 +103,30 @@ export function classifyMarketSegmentFromText(
 }
 
 function sportsGameSegment(text: string): MarketSegment {
+  // A format ("Game 1 winner", BO3) or competition ("World Cup") is
+  // weaker evidence than the explicit sport or league.
   if (
-    /\b(esports?|fifae|ea sports fc|counter-strike|counter strike|cs2|league of legends|dota|valorant|bo3|bo5|game [1-5] winner)\b/.test(
+    /\b(esports?|fifae|ea sports fc|counter-strike|counter strike|cs2|league of legends|dota|valorant)\b/.test(
+      text,
+    )
+  )
+    return "sports_esports_game";
+  if (
+    /\b(nfl|ncaaf|american football|college football|canadian football|nhl|hockey|rugby)\b/.test(
+      text,
+    )
+  )
+    return "sports_other_game";
+  if (/\b(cricket|icc|t20|ipl)\b/.test(text)) return "sports_cricket_game";
+  if (/\b(baseball|mlb)\b/.test(text)) return "sports_baseball_game";
+  if (/\b(basketball|nba|wnba|ncaab)\b/.test(text))
+    return "sports_basketball_game";
+  if (
+    /\b(tennis|wta|atp|wimbledon|roland garros|us open|australian open|bad homburg|eastbourne)\b/.test(
       text,
     )
   ) {
-    return "sports_esports_game";
+    return "sports_tennis_game";
   }
   if (
     /\b(soccer|fifa|world cup|uefa|premier league|champions league|laliga|la liga|serie a|bundesliga|mls|football)\b/.test(
@@ -113,18 +135,8 @@ function sportsGameSegment(text: string): MarketSegment {
   ) {
     return "sports_soccer_game";
   }
-  if (
-    /\b(tennis|wta|atp|wimbledon|roland garros|us open|australian open|bad homburg|eastbourne)\b/.test(
-      text,
-    )
-  ) {
-    return "sports_tennis_game";
-  }
-  if (/\b(baseball|mlb)\b/.test(text)) return "sports_baseball_game";
-  if (/\b(basketball|nba|wnba|ncaab)\b/.test(text)) {
-    return "sports_basketball_game";
-  }
-  if (/\b(cricket|icc|t20|ipl)\b/.test(text)) return "sports_cricket_game";
+  if (/\b(bo3|bo5|game [1-5] winner)\b/.test(text))
+    return "sports_esports_game";
   return "sports_other_game";
 }
 
@@ -251,10 +263,29 @@ export function classifyMarketTaxonomy(
   fields: MarketTypeFields,
   now: Date = new Date(),
 ): MarketTaxonomy {
-  return classifyMarketTaxonomyFromText(
+  const taxonomy = classifyMarketTaxonomyFromText(
     buildMarketTypeText(fields),
     computeMarketHoursToClose(fields, now),
   );
+  // Only a canonical series can split the residual bucket. Do not mix
+  // college and professional records or infer a league from team names.
+  if (taxonomy.marketSegment === "sports_other_game") {
+    const series = fields.seriesKey
+      ?.trim()
+      .toLowerCase()
+      .replace(/-\d{4}$/, "");
+    if (
+      series === "nfl" ||
+      series === "cfb" ||
+      series === "nhl" ||
+      series === "ufc"
+    )
+      return {
+        marketType: "single_game_sports",
+        marketSegment: `sports_${series}_game`,
+      };
+  }
+  return taxonomy;
 }
 
 export function marketSegmentCategoryFamily(
@@ -288,6 +319,14 @@ export function formatMarketSegmentLabel(
       return "Cricket games";
     case "sports_esports_game":
       return "Esports games";
+    case "sports_nfl_game":
+      return "NFL games";
+    case "sports_cfb_game":
+      return "College football games";
+    case "sports_nhl_game":
+      return "NHL games";
+    case "sports_ufc_game":
+      return "UFC fights";
     case "sports_other_game":
       return "Sports games";
     case "sports_outright":
