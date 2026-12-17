@@ -42,8 +42,12 @@ export function houseDecisionRequest(
         role: "system",
         content:
           position === "entry"
-            ? "Entry: " + policy.aiEntryInstruction
-            : "Exit: " + policy.aiExitInstruction,
+            ? "Entry: " +
+              policy.aiEntryInstruction +
+              " Your entry is independent: publication, general profitability or large size alone give no edge. Test the strongest counterargument. For buy give a defensible conservative lower estimate of the selected side's win probability in probabilityFloorBps (0–10000; 6000 means 60%). Require it to exceed breakEvenBps after fees at your chosen size. Do not copy the ask, a historical win rate or add a mechanical offset. Name the specific evidence and why it outweighs the risk. If unsupported or a material conflict remains, skip and use 0."
+            : "Exit: " +
+              policy.aiExitInstruction +
+              " Reassess weakening source support; never sell just because of it. For grossOnly, remainingPct compares selected shares, not net exposure. A hedge is not proof of selling. Missing is unknown.",
       },
       {
         role: "user",
@@ -100,8 +104,18 @@ export function houseDecisionRequest(
         schema: {
           type: "object",
           additionalProperties: false,
-          required: ["action", "buyUsd", "sellBps", "reason", "explanation"],
+          required: [
+            "action",
+            "buyUsd",
+            "sellBps",
+            "reason",
+            "explanation",
+            ...(position === "entry" ? ["probabilityFloorBps"] : []),
+          ],
           properties: {
+            ...(position === "entry"
+              ? { probabilityFloorBps: { type: "integer" } }
+              : {}),
             action: {
               type: "string",
               enum: ["skip", "buy", "hold", "sell"],

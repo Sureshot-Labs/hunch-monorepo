@@ -1,5 +1,6 @@
 import {
   DEFAULT_MARKET_MATCHING_POLICY,
+  JEV_FAMILY,
   type MarketMatchingPolicy,
 } from "@hunch/shared";
 import {
@@ -60,7 +61,7 @@ export function makeRequest(
   variant: PromptVariant = "evidence",
 ) {
   const request = {
-    model: "typesafe/jev-1.13",
+    model: JEV_FAMILY,
     state: { A: a, B: b },
     questions: {
       relation: {

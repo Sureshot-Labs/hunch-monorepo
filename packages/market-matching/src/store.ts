@@ -1,6 +1,8 @@
 import {
   readMatchingPolicy,
   approvalRevision,
+  LEGACY_MATCHER_MODEL,
+  legacyApprovalRevision,
   type MarketMatchingPolicy,
 } from "./policy.js";
 import { randomUUID } from "node:crypto";
@@ -135,6 +137,27 @@ export async function enqueue(
     return;
   const revision = approvalRevision(matching);
   const [left, right] = a.id < b.id ? [a, b] : [b, a];
+  // Avoid rebilling unchanged links on warm, lazy and revalidation scans.
+  // Bind the live link and evaluation, not just a past completed job.
+  const table = kind === "event" ? "event_links" : "market_links";
+  const previous = await db.query(
+    `select 1 from ${table} link_row join matching_evaluations ev on ev.id=link_row.evaluation_id
+     where link_row.left_id=$1 and link_row.right_id=$2 and link_row.left_version=$3 and link_row.right_version=$4
+       and ev.left_version=$3 and ev.right_version=$4 and ev.entity_kind=$5
+       and ev.policy_version=$6 and ev.model=$7 and ev.disposition=link_row.disposition
+       and (link_row.disposition='approved' or (link_row.decision='related' and ev.decision='related')
+         or (link_row.disposition='review' and ev.diagnostics->'blockers' ? 'unresolved_parent_rules'))`,
+    [
+      left.id,
+      right.id,
+      versionId(left),
+      versionId(right),
+      kind,
+      legacyApprovalRevision(matching),
+      LEGACY_MATCHER_MODEL,
+    ],
+  );
+  if (previous.rows.length) return;
   const lv = await saveVersion(db, kind, left),
     rv = await saveVersion(db, kind, right);
   const jobId = hash([kind, lv, rv, revision]);

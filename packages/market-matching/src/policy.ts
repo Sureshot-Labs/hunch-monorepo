@@ -46,10 +46,21 @@ export async function enabledConsumer(
 
 /** Only decision-affecting settings invalidate evidence; budget/queue edits do not rebill pairs. */
 export function approvalRevision(p: MarketMatchingPolicy): string {
+  return revisionForModel(p, EXPECTED_MODEL);
+}
+
+// Read-only compatibility for existing links, never for new inference or jobs.
+// Both revisions are bound to today's exact prompt, policy and thresholds.
+export const LEGACY_MATCHER_MODEL = "typesafe/jev-1.13-20260917";
+export function legacyApprovalRevision(p: MarketMatchingPolicy): string {
+  return revisionForModel(p, LEGACY_MATCHER_MODEL);
+}
+
+function revisionForModel(p: MarketMatchingPolicy, model: string): string {
   return hash([
     POLICY_VERSION,
     PROMPT_VERSION,
-    EXPECTED_MODEL,
+    model,
     p.eventProbability,
     p.eventConfidence,
     p.contractProbability,

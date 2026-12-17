@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { JEV_REVISION } from "@hunch/shared";
 import {
   DEFAULT_MARKET_MATCHING_POLICY,
   MATCHING_SUPPORTED_VENUES,
@@ -15,7 +16,7 @@ import { fetchActiveRuntimePolicy, type RuntimePolicyQuery } from "@hunch/db";
 // Decision-affecting changes invalidate old approvals; operational budget edits do not.
 export const POLICY_VERSION = "matching-v3-source-links";
 export const PROMPT_VERSION = "matching-evidence-v3";
-export const EXPECTED_MODEL = "typesafe/jev-1.13-20260917";
+export const EXPECTED_MODEL = JEV_REVISION;
 export const SUPPORTED_VENUES: readonly string[] = MATCHING_SUPPORTED_VENUES;
 export type EntityKind = "event" | "contract";
 export type Outcome = {

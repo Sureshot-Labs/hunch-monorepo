@@ -143,6 +143,7 @@ export function houseContext(
           title: str(s.title),
           side: str(s.side),
           entryReason: str(s.entryReason),
+          sourceMovement: s.sourceMovement ?? null,
           sharesRaw: str(s.sharesRaw),
           costPusdRaw: str(s.costRaw),
           valuePusdRaw: marked ? str(v.valueRaw) : null,

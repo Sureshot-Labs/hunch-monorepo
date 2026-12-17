@@ -13,6 +13,25 @@ import {
 type Book = Parameters<
   typeof quotePolymarketMarketBuyWithinBudget
 >[0]["context"];
+
+// Fixed payout is 1 pUSD per share. Compare raw integers, including all
+// fees, not the rounded headline ask or the rounded display break-even.
+export function profitableHouseEntry(
+  floorBps: number | undefined,
+  quote: { totalRequiredUsdcRaw: string | null; takerAmount: string },
+) {
+  if (
+    !floorBps ||
+    !Number.isInteger(floorBps) ||
+    floorBps > 10000 ||
+    !quote.totalRequiredUsdcRaw
+  )
+    return false;
+  const cost = BigInt(quote.totalRequiredUsdcRaw);
+  return (
+    cost > 0n && BigInt(floorBps) * BigInt(quote.takerAmount) > 10000n * cost
+  );
+}
 export function thinHouseBuyBudget(
   book: Book,
   token: string,
@@ -78,6 +97,12 @@ export function houseExecutableBuyMenu(
         sharesRaw: sample.takerAmount,
         estimatedFeesRaw: sample.totalFeeEstimateRaw,
         totalCostRaw: sample.totalRequiredUsdcRaw,
+        breakEvenBps: sample.totalRequiredUsdcRaw
+          ? Math.ceil(
+              (Number(sample.totalRequiredUsdcRaw) * 10000) /
+                Number(sample.takerAmount),
+            )
+          : null,
       };
     } catch (e) {
       if (!(e instanceof PolymarketQuoteError)) throw e;

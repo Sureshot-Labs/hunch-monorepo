@@ -1,12 +1,17 @@
 import { createHash } from "node:crypto";
 
 type Version = { id: string; createdAt: string; digest: string };
-export type HouseExitBasis = { versions: Version[]; price: number };
+export type HouseExitBasis = {
+  versions: Version[];
+  price: number;
+  sourceState?: string;
+};
 export function houseExitBasis<
   T extends { id: string; at: string; createdAt: string },
->(facts: T[], price: number): HouseExitBasis {
+>(facts: T[], price: number, sourceState?: string): HouseExitBasis {
   return {
     price,
+    ...(sourceState ? { sourceState } : {}),
     versions: facts
       .map(({ at: _checked, createdAt, id, ...content }) => ({
         id,
@@ -109,7 +114,10 @@ export function nextHouseAiExitReview(
     now - (attempt.review_at ?? attempt.updated_at).getTime() >= 10 * 60_000;
   const changed =
     (basis && next.basis
-      ? addsEvidence(basis.versions, next.basis.versions)
+      ? addsEvidence(basis.versions, next.basis.versions) ||
+        (!!next.basis.sourceState &&
+          next.basis.sourceState !== "retained" &&
+          next.basis.sourceState !== basis.sourceState)
       : old.hash !== next.hash) ||
     (priceReviewReady &&
       next.priceChangeBps > 0 &&

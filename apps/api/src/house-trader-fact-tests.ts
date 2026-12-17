@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { exactNews, signalFactSheet } from "./services/house-trader-facts.js";
 import { houseDecisionRequest } from "./services/house-trader-prompt.js";
+import { profitableHouseEntry } from "./services/house-trader-buy-menu.js";
 import {
   houseBuyExamples,
   houseExitEconomics,
@@ -90,6 +91,19 @@ const req = houseDecisionRequest(
   shared,
   { originalSignal: signal },
 );
+assert.ok(
+  req.response_format.json_schema.schema.required.includes(
+    "probabilityFloorBps",
+  ),
+);
+const priceWithFees = {
+  totalRequiredUsdcRaw: "1060000",
+  takerAmount: "2000000",
+};
+assert.equal(profitableHouseEntry(undefined, priceWithFees), false);
+assert.equal(profitableHouseEntry(5200, priceWithFees), false);
+assert.equal(profitableHouseEntry(5300, priceWithFees), false);
+assert.equal(profitableHouseEntry(5301, priceWithFees), true);
 assert.deepEqual(houseBuyExamples(1_000_000n, 100_000_000n, 100_000_000n), [
   1_000_000n,
   25_750_000n,

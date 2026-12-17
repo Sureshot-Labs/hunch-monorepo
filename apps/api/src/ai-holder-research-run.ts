@@ -49,6 +49,12 @@ import {
 import { getDedicatedRedis, discardDedicatedRedis } from "./redis.js";
 import { env } from "./env.js";
 import {
+  observeSources,
+  sourceAtSnapshot,
+  sourcePublicationIssue,
+  type HolderObservation,
+} from "./services/holder-source-balance.js";
+import {
   extractProviderCostUsd,
   resolveAiCost,
   type ResolvedCost,
@@ -105,6 +111,7 @@ import {
   asContextHolderResearchOutput,
   withHolderPublicComparison,
   buildHolderResearchCandidateActionability,
+  buildHolderResearchActorSummary,
   buildHolderResearchPublicContext,
   holderResearchCurrentAsk,
   holderResearchPublicPositions,
@@ -4920,6 +4927,81 @@ export async function runHolderResearch(
           publicComparison.reason,
         );
       }
+      let verified: HolderObservation | undefined;
+      let sourceIssue: ReturnType<typeof sourcePublicationIssue> = null;
+      if (
+        shouldPersist &&
+        gatedOutput.status === "PUBLISH" &&
+        candidate.market.venue === "polymarket" &&
+        candidate.side
+      ) {
+        const { side, market, key } = candidate;
+        const actor = buildHolderResearchActorSummary({
+          candidate,
+          policy,
+          evidenceIds: gatedOutput.evidence_ids,
+        });
+        const publishedPositions = holderResearchPublicPositions(
+          candidate,
+          policy,
+        );
+        const sources = market.holders
+          .filter(
+            (h) =>
+              h.side === side &&
+              (isSharpHolder(h, policy) ||
+                h.walletId === actor.primaryHolder?.walletId),
+          )
+          .map((h) => ({
+            walletId: h.walletId,
+            address: h.address,
+            ...sourceAtSnapshot(
+              h.walletId,
+              side,
+              publishedPositions,
+              policy.candidateLookbackHours,
+              Date.now(),
+            ),
+          }));
+        try {
+          verified = (
+            await observeSources(
+              [
+                {
+                  key,
+                  side,
+                  token: market.livePriceCheck?.tops?.[side]?.tokenId ?? "",
+                  metadata: market.metadata,
+                  sources,
+                },
+              ],
+              { rpcUrl: env.polygonRpcUrl, timeoutMs: env.polygonRpcTimeoutMs },
+            )
+          ).get(key);
+        } catch {
+          /* An incomplete read is a technical miss, never a sale. */
+        }
+        sourceIssue = sourcePublicationIssue(
+          verified,
+          holderResearchCurrentAsk(candidate)?.ask ?? 0,
+          policy,
+        );
+        toolCalls.push({
+          name: "holder_polygon_final",
+          count: sources.length,
+          status: sourceIssue === "source_unverified" ? "error" : "ok",
+          detail: sourceIssue ?? "confirmed",
+        });
+        if (sourceIssue) {
+          if (sourceIssue === "source_unverified")
+            technicalSkips.push({
+              key,
+              reason: sourceIssue,
+              detail: "Missing fresh two-leg position proof; retry next run.",
+            });
+          gatedOutput = asContextHolderResearchOutput(gatedOutput, sourceIssue);
+        }
+      }
       const horizonException = assessHolderResearchHorizonException({
         candidate,
         policy,
@@ -4929,6 +5011,7 @@ export async function runHolderResearch(
       const modelMeta = {
         ...rawDecision.modelMeta,
         holder_freshness: freshness,
+        holderConvictionV1: verified,
         public_thesis_comparison: {
           ...publicComparison,
           comparison: rawDecision.output.publicationComparison ?? null,
@@ -5068,7 +5151,10 @@ export async function runHolderResearch(
           (saved.reason === "no_meaningful_delta" ||
             saved.reason === "duplicate_delta"),
         modelMeta: decision.modelMeta,
-        technicalFailure: contextSaveFailed || staleHolderEvidence,
+        technicalFailure:
+          contextSaveFailed ||
+          staleHolderEvidence ||
+          sourceIssue === "source_unverified",
         decisionCache,
       });
     }

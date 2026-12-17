@@ -19,7 +19,7 @@ export type SportsSpecialistProof = {
   walletId: string;
 };
 
-// Separate from the specialist proof: no segment track record is implied.
+// The relative position exception does not require the specialist z-score.
 export type SportsPositionProof = SportsSpecialistProof & {
   kind: "relative_position";
   observedAt: string;
@@ -40,6 +40,8 @@ function sharpQualification(row: Record<string, unknown>) {
 export function sportsPositionQualification(value: unknown) {
   const row = (value ?? {}) as Record<string, unknown>;
   return JSON.stringify([
+    "segment-v2",
+    row.singleGameSportsRequirePositivePnl ?? true,
     ...sharpQualification(row),
     row.minSidePositionUsd ?? 25_000,
     row.activityLookbackHours ?? 24,
@@ -52,6 +54,7 @@ export function sportsPositionQualification(value: unknown) {
 export function specialistQualification(value: unknown) {
   const row = (value ?? {}) as Record<string, unknown>;
   return JSON.stringify([
+    "segment-v2",
     row.singleGameSportsMinHolderUsd ?? 25_000,
     row.singleGameSportsMinEdge ?? 0.15,
     row.singleGameSportsMinSamples ?? 20,

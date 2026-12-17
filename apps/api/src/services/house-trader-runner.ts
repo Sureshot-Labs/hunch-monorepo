@@ -71,6 +71,7 @@ import {
 import { EvidenceBudgetExhausted } from "./verified-buy.js";
 import { safePolymarketRelayerDiagnostic } from "./polymarket-deposit-wallet-relayer.js";
 import { scanHouseSignals } from "./house-trader-scan.js";
+import { houseSourceMovements } from "./house-trader-source.js";
 import {
   housePositionMarketSql,
   houseQueuedWorkSql,
@@ -259,6 +260,12 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
   const marks = await loadHousePositionMarks(pool, [...assets.values()]).catch(
     () => null,
   );
+  // One bounded page, both outcome legs. This is informational even when
+  // the operator has turned off all automatic exits.
+  const movements = await houseSourceMovements(pool, positions, {
+    rpcUrl: env.polygonRpcUrl,
+    timeoutMs: env.polygonRpcTimeoutMs,
+  }).catch(() => null);
   const prior = Array.isArray(a.snapshot?.positions)
     ? a.snapshot.positions.filter(
         (p): p is { id: string } => typeof p?.id === "string",
@@ -333,7 +340,9 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
         available,
       );
       const asset = assets.get(pos.id);
+      const sourceMovement = movements?.get(pos.id) ?? null;
       const positionValue = {
+        sourceMovement,
         id: pos.id,
         market: pos.market_id,
         event: pos.event_id,
@@ -495,7 +504,11 @@ async function managePositions(pool: Pool, wallet: HouseWallet, a: Account) {
       if (reviewAi) {
         const published = await evidenceFor(pool, pos.market_id, pos.event_id);
         const priceBps = Number((net * 10_000n) / BigInt(quote.makerAmount));
-        const basis = houseExitBasis(published, priceBps);
+        const basis = houseExitBasis(
+          published,
+          priceBps,
+          sourceMovement?.state,
+        );
         const fingerprint = "evidence-v2";
         await tx(pool, async (db) => {
           const current = await account(db, true);

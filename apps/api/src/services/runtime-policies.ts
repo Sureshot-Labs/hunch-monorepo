@@ -96,7 +96,11 @@ const fortunaPolicy = z
   .object({
     enabled: z.boolean(),
     dayBudgetUsd: z.number().min(0).max(10).multipleOf(0.01),
-    model: z.enum([DEFAULT_JEV_MODEL, "typesafe/jev-1.13-20260917"]),
+    model: z.enum([
+      DEFAULT_JEV_MODEL,
+      "typesafe/jev-1.14-20261014",
+      "typesafe/jev-1.13-20260917",
+    ]),
     writer: z.literal("openai/gpt-6.2-sol"),
   })
   .strict();

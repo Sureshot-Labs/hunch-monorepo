@@ -2349,6 +2349,27 @@ export function hasHolderResearchSportsSpecialist(
   return sportsSpecialistProof(candidate, policy, evidenceIds) !== null;
 }
 
+// A large recent move can substitute for specialist-level statistical
+// confidence, never for a positive record in the actual game segment.
+function qualifyingSportsRecord(
+  h: HolderResearchHolder,
+  c: HolderResearchCandidate,
+  p: HolderResearchPolicy,
+) {
+  const m = h.marketSegmentMetrics30d;
+  return m &&
+    m.walletId === h.walletId &&
+    m.period === "30d" &&
+    m.marketType === "single_game_sports" &&
+    m.marketSegment !== "sports_other_game" &&
+    m.marketSegment === classifyHolderResearchMarketSegment(c.market) &&
+    m.resolvedEdgeSampleCount >= p.minResolvedEdgeSampleCount30d &&
+    (m.resolvedWinRateEdge ?? -Infinity) >= p.minResolvedWinRateEdge30d &&
+    (!p.singleGameSportsRequirePositivePnl || (m.pnlUsd ?? 0) > 0)
+    ? m
+    : null;
+}
+
 export function sportsSpecialistProof(
   candidate: HolderResearchCandidate,
   policy: HolderResearchPolicy,
@@ -2381,13 +2402,8 @@ export function sportsSpecialistProof(
     !holderHasStrongCredential({ holder, policy })
   )
     return null;
-  const metric = holder.marketSegmentMetrics30d;
+  const metric = qualifyingSportsRecord(holder, candidate, policy);
   return metric != null &&
-    metric.marketSegment ===
-      classifyHolderResearchMarketSegment(candidate.market) &&
-    metric.resolvedEdgeSampleCount >= policy.minResolvedEdgeSampleCount30d &&
-    (metric.resolvedWinRateEdge ?? -Infinity) >=
-      policy.minResolvedWinRateEdge30d &&
     (metric.resolvedEdgeZScore ?? -Infinity) >= policy.minResolvedEdgeZScore30d
     ? {
         version: 1,
@@ -2474,6 +2490,7 @@ export function sportsPositionProof(
   if (
     actor.mode !== "single_holder" ||
     actor.primaryHolder?.walletId !== h.walletId ||
+    !qualifyingSportsRecord(h, candidate, policy) ||
     !evidenceIds.includes(buildHolderEvidenceId(h)) ||
     !isConfirmedSharpSideHolder(h, side, policy, +now) ||
     h.confirmedSportsBuyAt !== activityAt ||
@@ -3230,7 +3247,12 @@ export function withHolderPublicComparison(
         hasHolderResearchSportsSpecialist(candidate, policy),
       ...((
         stage === "triage"
-          ? sportsPositionLead(candidate, policy)
+          ? candidate.market.holders.some(
+              (h) =>
+                h.side === candidate.side &&
+                qualifyingSportsRecord(h, candidate, policy) &&
+                sportsPositionLead(candidate, policy)?.holder === h,
+            )
           : sportsPositionProof(
               candidate,
               policy,

@@ -25,6 +25,7 @@ import {
   type Action,
 } from "./services/house-trader-store.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
+import { houseSourcesSql } from "./services/house-trader-source.js";
 import { advanceHouseTrailSql } from "./services/house-trader-trailing.js";
 import {
   housePortfolioTotalsSql,
@@ -96,7 +97,8 @@ try {
     "create table users(id uuid primary key default gen_random_uuid())",
   );
   await db.query(`create table unified_markets(id text primary key,event_id text,venue text,category text,status text,
-    token_yes text,token_no text,close_time timestamptz,expiration_time timestamptz)`);
+    token_yes text,token_no text,close_time timestamptz,expiration_time timestamptz,metadata jsonb)`);
+  await db.query("create table wallets(id uuid primary key,address text)");
   await db.query(
     "create table unified_market_tokens(market_id text, token_id text, outcome_side text)",
   );
@@ -238,6 +240,11 @@ try {
   const a = await account(db);
   assert.ok(a);
   assert.equal(await houseBuyEligibility(db, a, first), null);
+  assert.equal(
+    (await db.query(houseSourcesSql, [[first.request.noteId]])).rowCount,
+    0,
+    "absent source evidence is not a reported exit",
+  );
   const observedEvidence = (
     await db.query(recentHouseEvidenceSql, [first.market_id, first.event_id])
   ).rows;
