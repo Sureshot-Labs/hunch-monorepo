@@ -102,6 +102,11 @@ const reasons = new Map(
     signal: "The signal met the strategy rules.",
     price_moved: "The price moved beyond the entry limit.",
     ai_entry_quote_changed: "The buy price changed after the AI review.",
+    signal_source_unverified:
+      "Couldn’t verify the source wallet’s current position.",
+    signal_source_reduced:
+      "Current source wallet support is too low or offset by the other side.",
+    ai_entry_edge_unconfirmed: "The AI didn’t justify an edge after fees.",
     ai_exit_quote_changed: "The sell price changed after the AI review.",
     invalid_or_expired_quote: "No valid price was available.",
     stale_orderbook: "The price was out of date.",

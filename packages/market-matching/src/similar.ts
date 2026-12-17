@@ -5,7 +5,12 @@ import {
   readPolicy,
   type Answer,
 } from "./contracts.js";
-import { approvalRevision, readMatchingPolicy } from "./policy.js";
+import {
+  approvalRevision,
+  readMatchingPolicy,
+  legacyApprovalRevision,
+  LEGACY_MATCHER_MODEL,
+} from "./policy.js";
 import { loadContracts, loadEvent, versionId, type Db } from "./store.js";
 import type { LinkRow } from "./resolver.js";
 
@@ -35,7 +40,7 @@ export async function boostRelatedMarkets<T extends { id: string }>(
     `select el.*, evaluation_row.response_payload
      from event_links el join matching_evaluations evaluation_row on evaluation_row.id=el.evaluation_id
      where el.decision='related' and evaluation_row.decision='related'
-       and evaluation_row.policy_version=$3 and evaluation_row.model=$4
+       and (evaluation_row.policy_version,evaluation_row.model) in (($3,$4),($5,$6))
        and (el.left_id=$1 or el.right_id=$1)
        and exists (select 1 from unified_markets candidate_market
          where candidate_market.id=any($2::text[])
@@ -46,6 +51,8 @@ export async function boostRelatedMarkets<T extends { id: string }>(
       items.slice(0, 200).map((x) => x.id),
       approvalRevision(matching),
       EXPECTED_MODEL,
+      legacyApprovalRevision(matching),
+      LEGACY_MATCHER_MODEL,
     ],
   );
   if (!rows.length) return items;

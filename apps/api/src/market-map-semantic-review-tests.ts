@@ -111,7 +111,7 @@ const summary = await reviewSemanticGroups(reviewed, {
   fetchImpl: async (_url, options) => {
     const request = JSON.parse(String(options?.body));
     calls++;
-    assert.equal(request.model, "typesafe/jev-1.14");
+    assert.equal(request.model, "typesafe/jev-1.16");
     assert.ok(options?.signal);
     if (calls === 1) assert.ok(request.state.B.includes("Micron earnings"));
     else assert.ok(request.state.A.includes("Micron earnings"));

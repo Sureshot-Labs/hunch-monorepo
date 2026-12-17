@@ -8189,6 +8189,29 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         livePositionConfirmedAt: at,
         confirmedSportsBuyAt: prior,
         resolvedStakeUsd30d: 240000,
+        marketSegmentMetrics30d: {
+          walletId: holder("NO").walletId,
+          marketType: "single_game_sports",
+          marketSegment: "sports_basketball_game",
+          period: "30d",
+          asOf: at,
+          tradesCount: 12,
+          volumeUsd: null,
+          pnlUsd: 6408,
+          roi: null,
+          winRate: null,
+          resolvedEdgeSampleCount: 11,
+          resolvedActualWinRate: null,
+          resolvedExpectedWinRate: null,
+          resolvedWinRateEdge: 0.179,
+          resolvedEdgeZScore: 1.27,
+          resolvedBrierScore: null,
+          resolvedStakeWeightedEdge: null,
+          resolvedStakeUsd: 21826,
+          lastTradeAt: null,
+          approximate: true,
+          unmarkedOpenLegCount: 0,
+        },
         discoveryActivity: {
           action: "BUY",
           at: prior,
@@ -8240,6 +8263,25 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(result(c), "PUBLISH");
       const proof = sportsPositionProof(c, p, ids, now);
       assert.ok(proof);
+      for (const bad of [
+        { walletId: "other" },
+        { resolvedEdgeSampleCount: 3 },
+        { pnlUsd: -8079 },
+        { resolvedWinRateEdge: -0.055 },
+      ]) {
+        const failed = change({
+          marketSegmentMetrics30d: {
+            ...mover.marketSegmentMetrics30d!,
+            ...bad,
+          },
+        });
+        assert.equal(result(failed), "CONTEXT");
+        assert.equal(sportsReviewBlockedAfterRefresh(failed, p), true);
+      }
+      assert.equal(
+        result(change({ marketSegmentMetrics30d: null })),
+        "CONTEXT",
+      );
       assert.equal(sportsSpecialistProof(c, p, ids), null);
       assert.equal(result(c, []), "CONTEXT");
       assert.equal(result(c, ["holder:wrong:NO"]), "CONTEXT");
@@ -8500,7 +8542,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
                 asOf: quoteAt,
                 tradesCount: 40,
                 volumeUsd: null,
-                pnlUsd: null,
+                pnlUsd: 1500,
                 roi: null,
                 winRate: null,
                 resolvedEdgeSampleCount: 40,
@@ -10659,7 +10701,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.deepEqual(
         parseHolderBackgroundJevProbabilities(
           {
-            model: "typesafe/jev-1.14-20261014",
+            model: "typesafe/jev-1.16-20261216",
             answers: {
               d0: {
                 type: "choice",
@@ -10675,7 +10717,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(
         parseHolderBackgroundJevProbabilities(
           {
-            model: "typesafe/jev-1.14-20261014",
+            model: "typesafe/jev-1.16-20261216",
             answers: {},
           },
           1,
@@ -12563,7 +12605,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         reasonSource: "jev",
       });
       assert.equal(calls.length, 1);
-      assert.equal(JSON.parse(calls[0]).model, "typesafe/jev-1.14");
+      assert.equal(JSON.parse(calls[0]).model, "typesafe/jev-1.16");
       assert.doesNotMatch(calls[0] ?? "", /walletId|publish_horizon_too_long/);
       const obsoleteModel = await chooseHolderResearchJevCandidates({
         candidates: shortlist,

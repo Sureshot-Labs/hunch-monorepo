@@ -654,6 +654,7 @@ export async function fetchErc20TransferLogs(inputs: {
 }
 
 async function fetchErc1155BalanceBatch(inputs: {
+  maxAttempts?: number;
   blockNumber?: number;
   blockHash?: string;
   rpcUrl: string;
@@ -670,6 +671,7 @@ async function fetchErc1155BalanceBatch(inputs: {
   const result = await ethRpcRequest<string>({
     rpcUrl: inputs.rpcUrl,
     timeoutMs: inputs.timeoutMs,
+    maxAttempts: inputs.maxAttempts,
     method: "eth_call",
     params: [
       { to: inputs.contractAddress, data },
@@ -808,6 +810,7 @@ function mergeErc1155BalanceBatch(
 }
 
 async function fetchErc1155OwnedTokenPairBalances(inputs: {
+  maxAttempts?: number;
   blockNumber?: number;
   blockHash?: string;
   rpcUrl: string;
@@ -826,6 +829,7 @@ async function fetchErc1155OwnedTokenPairBalances(inputs: {
   for (let i = 0; i < inputs.pairs.length; i += maxPairsPerCall) {
     const chunk = inputs.pairs.slice(i, i + maxPairsPerCall);
     const balances = await fetchErc1155BalanceBatch({
+      maxAttempts: inputs.maxAttempts,
       blockHash: inputs.blockHash,
       blockNumber: inputs.blockNumber,
       rpcUrl: inputs.rpcUrl,
@@ -910,6 +914,7 @@ export async function fetchErc1155BalancesByOwners(inputs: {
 }
 
 export async function fetchErc1155BalancesForOwnerTokenPairs(inputs: {
+  maxAttempts?: number;
   blockNumber?: number;
   blockHash?: string;
   rpcUrl: string;

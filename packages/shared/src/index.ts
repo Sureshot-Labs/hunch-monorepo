@@ -1,5 +1,9 @@
 import pino from "pino";
 
+// Decisions accepts family IDs but reports the exact deployed revision.
+export const JEV_FAMILY = "typesafe/jev-1.16";
+export const JEV_REVISION = "typesafe/jev-1.16-20261216";
+
 export { chunkArray } from "./array.js";
 export { catalogTokenVenue } from "./catalog-token.js";
 export { sleep } from "./async.js";

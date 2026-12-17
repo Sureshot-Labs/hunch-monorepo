@@ -344,6 +344,12 @@ function asObject(value: unknown): Record<string, unknown> {
   return {};
 }
 
+function publicSignalModelMeta(value: unknown) {
+  const meta = { ...asObject(value) };
+  delete meta.holderConvictionV1;
+  return meta;
+}
+
 function asStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value
@@ -1001,7 +1007,7 @@ async function fetchSignals(params: {
       confidence: toNumber(row.confidence),
       reasonCodes: asStringArray(row.reason_codes),
       metrics: asObject(row.metrics),
-      modelMeta: asObject(row.model_meta),
+      modelMeta: publicSignalModelMeta(row.model_meta),
       createdAt: toIsoString(row.created_at),
       updatedAt: toIsoString(row.updated_at),
       primaryTarget: {

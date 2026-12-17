@@ -16,6 +16,7 @@ import { recordHouseModelUsage } from "./house-trader-ai-usage.js";
 const response = z
   .object({
     action: z.enum(["skip", "buy", "hold", "sell"]),
+    probabilityFloorBps: z.number().int().min(0).max(10000).optional(),
     buyUsd: z.string().regex(/^(0|[1-9]\d{0,5})(\.\d{1,6})?$/),
     sellBps: z.number().int().min(0).max(10_000),
     explanation: z.string().optional(),

@@ -63,10 +63,11 @@ assert.equal(
 );
 assert.equal(policy.enabled, false);
 assert.equal(policy.writerModel, "openai/gpt-6.1-sol");
-assert.equal(policy.jevModel, "typesafe/jev-1.14-20261014");
+assert.equal(policy.jevModel, "typesafe/jev-1.16-20261216");
 for (const [family, revision] of [
   ["typesafe/jev-1.13", "typesafe/jev-1.13-20260917"],
   ["typesafe/jev-1.14", "typesafe/jev-1.14-20261014"],
+  ["typesafe/jev-1.16", "typesafe/jev-1.16-20261216"],
 ]) {
   assert.equal(jevRequestModel(revision), family);
   assert.equal(jevRequestModel(family), family);
@@ -80,6 +81,13 @@ assert.equal(
 );
 assert.deepEqual(DEFAULT_AGENT_THESES_POLICY.authors, []);
 assert.deepEqual(normalizeAgentThesesPolicy({}).authors, []);
+assert.equal(
+  normalizeAgentThesesPolicy({
+    ...policy,
+    jevModel: "typesafe/jev-1.14-20261014",
+  }).jevModel,
+  policy.jevModel,
+);
 const legacyPolicy = normalizeAgentThesesPolicy({
   ...policy,
   version: 1,
@@ -620,7 +628,7 @@ await selectAgentCandidate({
       model: string;
       state: { author: Record<string, unknown> };
     };
-    assert.equal(body.model, "typesafe/jev-1.14");
+    assert.equal(body.model, "typesafe/jev-1.16");
     assert.equal(
       body.state.author.interests,
       "Путин, переговоры, погода в Москве",

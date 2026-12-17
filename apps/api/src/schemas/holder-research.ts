@@ -703,7 +703,7 @@ export function parseHolderResearchFinalOutputV2(
 }
 
 const SPORTS_POSITION_GUIDANCE =
-  "For an individual match, a verified sportsPositionException on the proposed side can stand in for a cluster, not for other checks. This is a material, recently observed position by a profitable qualified holder, not evidence of a recent buy or sports specialization. Check the exact team, line, map or series, stage, remaining price and opposing exposure. Do not equate missing segment history with failure or demand news. Cite the qualifying holder. Unknowns that materially undermine the side still warrant a pass.";
+  "For an individual match, sportsPositionException can replace a cluster only with a positive exact-segment record and material activity. A shortlist is provisional. Do not substitute general profits for segment evidence or claim a specialist-level score. Check the team, line, map or series, stage, remaining price and opposing exposure. Cite the qualifying holder. News is not mandatory.";
 
 const HOLDER_RESEARCH_OUTCOME_INVESTIGATION_RULES = [
   "publicThesisHistory is the delivered chronology of THIS exact contract, oldest to newest, across both directions. Compare against latestNoteId and the last public thesis, not only the older same-side priorNote. Event-level history is separate editorial context and can include saved, not yet delivered notes. Never infer a trader switched sides from Hunch publishing another view.",

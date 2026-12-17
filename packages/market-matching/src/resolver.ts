@@ -1,6 +1,12 @@
-import { readMatchingPolicy, approvalRevision } from "./policy.js";
+import {
+  readMatchingPolicy,
+  approvalRevision,
+  legacyApprovalRevision,
+  LEGACY_MATCHER_MODEL,
+} from "./policy.js";
 import {
   eligible,
+  EXPECTED_MODEL,
   readPolicy,
   type Contract,
   type EventContract,
@@ -47,11 +53,14 @@ async function resolveApprovedMarketLinks(
   const policy = await readPolicy(db);
   const matching = await readMatchingPolicy(db);
   const rows = await db.query<LinkRow>(
-    `select ml.* from market_links ml join matching_evaluations evaluation_row on evaluation_row.id=ml.evaluation_id where evaluation_row.policy_version=$3 and ml.disposition='approved' and ml.decision='equivalent' and ${ids ? "ml.id=any($1::text[])" : "(left_id=$1 or right_id=$1)"} order by ml.id limit $2`,
+    `select ml.* from market_links ml join matching_evaluations evaluation_row on evaluation_row.id=ml.evaluation_id where (evaluation_row.policy_version,evaluation_row.model) in (($3,$4),($5,$6)) and ml.disposition='approved' and ml.decision='equivalent' and ${ids ? "ml.id=any($1::text[])" : "(left_id=$1 or right_id=$1)"} order by ml.id limit $2`,
     [
       ids ?? marketId,
       Math.min(100, Math.max(1, limit)),
       approvalRevision(matching),
+      EXPECTED_MODEL,
+      legacyApprovalRevision(matching),
+      LEGACY_MATCHER_MODEL,
     ],
   );
   const contracts = await loadContracts(db, [
@@ -112,8 +121,14 @@ export async function resolveEventLinks(db: Db, eventId: string) {
   )
     return { eventId, source: "hunch_matcher" as const, alternatives: [] };
   const { rows } = await db.query<LinkRow>(
-    "select el.* from event_links el join matching_evaluations evaluation_row on evaluation_row.id=el.evaluation_id where evaluation_row.policy_version=$2 and el.disposition='approved' and el.decision='same_event' and (left_id=$1 or right_id=$1) order by el.id limit 20",
-    [eventId, approvalRevision(matching)],
+    "select el.* from event_links el join matching_evaluations evaluation_row on evaluation_row.id=el.evaluation_id where (evaluation_row.policy_version,evaluation_row.model) in (($2,$3),($4,$5)) and el.disposition='approved' and el.decision='same_event' and (left_id=$1 or right_id=$1) order by el.id limit 20",
+    [
+      eventId,
+      approvalRevision(matching),
+      EXPECTED_MODEL,
+      legacyApprovalRevision(matching),
+      LEGACY_MATCHER_MODEL,
+    ],
   );
   const alternatives: {
     event: EventContract;

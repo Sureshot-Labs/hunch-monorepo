@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEFAULT_JEV_MODEL } from "../lib/jev-model-identity.js";
 import type { DbQuery } from "../db.js";
 import { socialFingerprint } from "./social-primitives.js";
 
@@ -121,7 +122,7 @@ export function agentInterests(author: AgentAuthor): string {
 export const DEFAULT_AGENT_THESES_POLICY: AgentThesesPolicy = {
   version: 2,
   enabled: false,
-  jevModel: "typesafe/jev-1.14-20261014",
+  jevModel: DEFAULT_JEV_MODEL,
   writerModel: "openai/gpt-6.1-sol",
   dayBudgetUsd: 2,
   previewDayBudgetUsd: 2,
@@ -153,6 +154,14 @@ const legacyInterests = {
 export function normalizeAgentThesesPolicy(
   payload: unknown,
 ): AgentThesesPolicy {
+  // Upgrade the previously persisted default on read, without rewriting the audit log.
+  if (
+    payload &&
+    typeof payload === "object" &&
+    "jevModel" in payload &&
+    payload.jevModel === "typesafe/jev-1.14-20261014"
+  )
+    payload = { ...payload, jevModel: DEFAULT_JEV_MODEL };
   const version = z
     .object({ version: z.number().optional() })
     .parse(payload).version;
