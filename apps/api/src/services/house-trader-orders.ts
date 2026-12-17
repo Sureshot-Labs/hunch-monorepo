@@ -1018,7 +1018,7 @@ export async function observeTrade(
     current?.apiKey && current.apiSecret && current.apiPassphrase;
   if (!hasCredentials && !stored.fills.length && !previousHashes.length)
     return finish(pool, job, "submitted", "clob_credentials_pending");
-  const hasSavedExecution =
+  let hasSavedExecution =
     stored.hasExecution || job.result.acknowledgedExecution === true;
   let locators: ReturnType<typeof resolveHouseFillLocators>;
   if (current?.apiKey && current.apiSecret && current.apiPassphrase) {
@@ -1036,9 +1036,18 @@ export async function observeTrade(
       if (budget.remaining <= 0) throw new EvidenceBudgetExhausted(1, 0);
       budget.remaining--;
     };
+    const rememberExecution = async () => {
+      if (hasSavedExecution) return;
+      await finish(pool, job, "submitted", job.reason, {
+        acknowledgedExecution: true,
+      });
+      hasSavedExecution = true;
+    };
     const result = await readPolymarketFillCandidates({
+      rememberExecution,
       owner: a.deposit_wallet,
       orderHash: hash,
+      conditionId: instrument.conditionId,
       tokenId: instrument.assetId,
       side,
       consume,
@@ -1076,10 +1085,7 @@ export async function observeTrade(
     locators = await locateHouseExecution({
       local: stored.fills,
       previousHashes,
-      rememberExecution: () =>
-        finish(pool, job, "submitted", job.reason, {
-          acknowledgedExecution: true,
-        }),
+      rememberExecution,
       remote: result,
       hasSavedExecution,
       incompleteReceipt: job.result.incompleteReceipt === true,

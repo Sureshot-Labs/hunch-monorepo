@@ -119,8 +119,19 @@ export async function locateHouseExecution(
           hintsOnly: true,
         }
       : resolved;
+  // /order may omit associate_trades or reference a trade that /trades?id
+  // does not yet return. A scoped history read can supply receipt locators,
+  // never finality or proof of a zero fill. Avoid another request when the
+  // local receipt candidate is sufficient; retry if its proof was incomplete.
+  // Even with a lost ACK, don't release on a stale cancellation when scoped
+  // history already contains the signed taker execution.
+  const recoverIncomplete =
+    (remote.state === "malformed" || remote.state === "terminal_zero_fill") &&
+    (!("hashes" in direct) || input.incompleteReceipt);
   if (
-    (remote.state !== "not_found" && remote.state !== "fills") ||
+    (remote.state !== "not_found" &&
+      remote.state !== "fills" &&
+      !recoverIncomplete) ||
     ("hashes" in direct && !input.incompleteReceipt && fills.some(seen)) ||
     ("pending" in direct &&
       (direct.pending === "fill_transaction_identity_conflict" ||
@@ -142,6 +153,11 @@ export async function locateHouseExecution(
     return { pending: "fill_evidence_limit_review" };
   if (matches.some((trade) => !matchesPolymarketTaker(trade, input)))
     return { pending: "clob_evidence_identity_conflict" };
+  if (
+    "noFill" in direct &&
+    matches.every((trade) => trade.status?.toUpperCase() === "FAILED")
+  )
+    return direct;
   if (
     !hasSavedExecution &&
     !fills.some(seen) &&
