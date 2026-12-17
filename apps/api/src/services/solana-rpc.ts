@@ -1,3 +1,9 @@
+import { CASH } from "../world/cash.js";
+import { PublicKey } from "@solana/web3.js";
+import {
+  getAssociatedTokenAddressSync,
+  TOKEN_2022_PROGRAM_ID,
+} from "@solana/spl-token";
 import { isAbortError, isRpcRateLimit, sleep } from "@hunch/shared";
 
 import { isRecord } from "../lib/type-guards.js";
@@ -73,6 +79,36 @@ type ParsedTokenAccount = {
   amount: bigint;
   decimals: number;
 };
+
+// CASH transfers debit only the canonical Token-2022 account. An auxiliary
+// account cannot be combined with the ATA in a single Relay instruction.
+export function spendableCashAccount(entry: unknown, owner: string) {
+  const row = parseTokenAccount(entry);
+  if (
+    !row ||
+    row.mint !== CASH ||
+    row.owner !== owner ||
+    row.decimals !== 6 ||
+    !isRecord(entry) ||
+    !isRecord(entry.account) ||
+    entry.account.owner !== TOKEN_2022_PROGRAM_ID.toBase58()
+  )
+    return false;
+  const d = entry.account.data;
+  return (
+    isRecord(d) &&
+    isRecord(d.parsed) &&
+    isRecord(d.parsed.info) &&
+    d.parsed.info.state === "initialized" &&
+    row.pubkey ===
+      getAssociatedTokenAddressSync(
+        new PublicKey(CASH),
+        new PublicKey(owner),
+        true,
+        TOKEN_2022_PROGRAM_ID,
+      ).toBase58()
+  );
+}
 
 function parseTokenAccount(entry: unknown): ParsedTokenAccount | null {
   if (!isRecord(entry)) return null;
@@ -483,7 +519,30 @@ export async function fetchSolanaAddressSignatures(inputs: {
   });
 }
 
+/** Keep the signed message and net token balances in the same finalized RPC read. */
+export function fetchSolanaExecutionReceipt(inputs: {
+  rpcUrls: string[];
+  timeoutMs: number;
+  signature: string;
+}): Promise<unknown> {
+  return solanaRpcRequest<unknown>({
+    rpcUrls: inputs.rpcUrls,
+    timeoutMs: inputs.timeoutMs,
+    totalTimeoutMs: inputs.timeoutMs,
+    method: "getTransaction",
+    params: [
+      inputs.signature,
+      {
+        encoding: "base64",
+        commitment: "finalized",
+        maxSupportedTransactionVersion: 0,
+      },
+    ],
+  });
+}
+
 export async function fetchSolanaParsedTransaction(inputs: {
+  maxSupportedTransactionVersion?: 0 | 1;
   rpcUrls: string[];
   timeoutMs: number;
   signature: string;
@@ -501,7 +560,8 @@ export async function fetchSolanaParsedTransaction(inputs: {
       {
         encoding: "jsonParsed",
         commitment: "finalized",
-        maxSupportedTransactionVersion: 0,
+        maxSupportedTransactionVersion:
+          inputs.maxSupportedTransactionVersion ?? 0,
       },
     ],
   });
@@ -540,7 +600,7 @@ export async function fetchSolanaFinalizedSerializedTransaction(inputs: {
 }
 
 /** Exact finalized SPL-token loss from one owner in a persisted transaction. */
-export function parseFinalizedSolanaOwnedTokenDebit(
+export function parseFinalizedSolanaOwnedTokenChange(
   transaction: unknown,
   input: Readonly<{ owner: string; mint: string; decimals: number }>,
 ): Readonly<{ raw: string; slot: string }> | null {
@@ -623,8 +683,15 @@ export function parseFinalizedSolanaOwnedTokenDebit(
     found = true;
     debit += account.pre - account.post;
   }
-  return found && debit > 0n
-    ? { raw: debit.toString(), slot: String(slot) }
+  return found ? { raw: (-debit).toString(), slot: String(slot) } : null;
+}
+export function parseFinalizedSolanaOwnedTokenDebit(
+  transaction: unknown,
+  input: Readonly<{ owner: string; mint: string; decimals: number }>,
+) {
+  const delta = parseFinalizedSolanaOwnedTokenChange(transaction, input);
+  return delta && BigInt(delta.raw) < 0n
+    ? { raw: (-BigInt(delta.raw)).toString(), slot: delta.slot }
     : null;
 }
 
@@ -887,6 +954,114 @@ export type SolanaTokenBalance = {
   uiAmountString: string;
 };
 
+// Compare the simulated effects against a single bank snapshot. Never broadcast.
+async function simulatePayerAtSlot(input: {
+  rpcUrls: string[];
+  timeoutMs: number;
+  transaction: string;
+  addresses: string[];
+  minContextSlot?: number;
+}) {
+  const rpc = {
+    rpcUrls: input.rpcUrls,
+    timeoutMs: input.timeoutMs,
+    totalTimeoutMs: input.timeoutMs,
+  };
+  const [pre, post] = await Promise.all([
+    solanaRpcRequest<{ context?: { slot?: number }; value?: unknown[] }>({
+      ...rpc,
+      method: "getMultipleAccounts",
+      params: [
+        input.addresses,
+        {
+          commitment: "confirmed",
+          encoding: "base64",
+          minContextSlot: input.minContextSlot,
+        },
+      ],
+    }),
+    solanaRpcRequest<unknown>({
+      ...rpc,
+      method: "simulateTransaction",
+      params: [
+        input.transaction,
+        {
+          encoding: "base64",
+          sigVerify: false,
+          commitment: "confirmed",
+          minContextSlot: input.minContextSlot,
+          accounts: { encoding: "base64", addresses: input.addresses },
+        },
+      ],
+    }),
+  ]);
+  if (
+    !isRecord(post) ||
+    !isRecord(post.context) ||
+    !isRecord(post.value) ||
+    !Array.isArray(pre.value)
+  )
+    return null;
+  if (
+    !Number.isSafeInteger(post.context.slot) ||
+    post.context.slot !== pre.context?.slot ||
+    (pre.context?.slot ?? -1) < (input.minContextSlot ?? 0)
+  )
+    return "slot_changed" as const;
+  const initial = pre.value[0];
+  const err = post.value.err;
+  if (
+    initial === null ||
+    err === "InsufficientFundsForFee" ||
+    err === "AccountNotFound" ||
+    (isRecord(err) && "InsufficientFundsForRent" in err)
+  )
+    return "insufficient_gas" as const;
+  if (
+    !isRecord(initial) ||
+    typeof initial.lamports !== "number" ||
+    !Number.isSafeInteger(initial.lamports) ||
+    initial.lamports < 0
+  )
+    return null;
+  if (initial.lamports === 0) return "insufficient_gas" as const;
+  if (err !== null || !Array.isArray(post.value.accounts)) return null;
+
+  const payer = post.value.accounts[0];
+  if (
+    !isRecord(payer) ||
+    typeof payer.lamports !== "number" ||
+    !Number.isSafeInteger(payer.lamports) ||
+    payer.lamports < 0
+  )
+    return null;
+  const net = BigInt(initial.lamports) - BigInt(payer.lamports);
+  const fee = post.value.fee;
+  if (
+    fee !== undefined &&
+    (typeof fee !== "number" || !Number.isSafeInteger(fee) || fee < 0)
+  )
+    return null;
+  const cost = typeof fee === "number" && BigInt(fee) > net ? BigInt(fee) : net;
+  if (cost <= 0n) return null;
+  return {
+    before: BigInt(initial.lamports),
+    cost,
+    pre: pre.value,
+    post: post.value.accounts as unknown[],
+  };
+}
+
+export async function simulateSolanaPayer(
+  input: Parameters<typeof simulatePayerAtSlot>[0],
+) {
+  for (let i = 0; i < 2; i++) {
+    const result = await simulatePayerAtSlot(input);
+    if (result !== "slot_changed") return result;
+  }
+  return null;
+}
+
 export async function fetchSolanaBalanceLamports(inputs: {
   rpcUrls: string[];
   owner: string;
@@ -937,6 +1112,8 @@ export async function fetchSolanaTokenBalanceByOwnerAndMint(inputs: {
     const parsed = parseTokenAccount(entry);
     if (!parsed) continue;
     if (parsed.amount <= 0n) continue;
+    if (inputs.mint === CASH && !spendableCashAccount(entry, inputs.owner))
+      continue;
     total += parsed.amount;
     decimals = parsed.decimals;
   }
@@ -1031,6 +1208,8 @@ export async function fetchFinalizedSolanaOwnedBalanceAtOrAfterSlot(inputs: {
     ) {
       throw new Error("Solana RPC: invalid finalized token account");
     }
+    if (inputs.mint === CASH && !spendableCashAccount(entry, inputs.owner))
+      continue;
     amount += account.amount;
   }
   return { amount, slot };
@@ -1118,6 +1297,7 @@ export async function fetchSolanaTokenBalancesByOwner(inputs: {
   owner: string;
   timeoutMs: number;
   includeToken2022?: boolean;
+  spendableCashOnly?: boolean;
 }): Promise<SolanaTokenBalance[]> {
   const programIds: string[] = [SOLANA_SPL_TOKEN_PROGRAM_ID];
   if (inputs.includeToken2022) programIds.push(SOLANA_TOKEN_2022_PROGRAM_ID);
@@ -1147,6 +1327,12 @@ export async function fetchSolanaTokenBalancesByOwner(inputs: {
       if (!parsed) continue;
       if (parsed.amount <= 0n) continue;
 
+      if (
+        inputs.spendableCashOnly &&
+        parsed.mint === CASH &&
+        !spendableCashAccount(entry, inputs.owner)
+      )
+        continue;
       const existing = balancesByMint.get(parsed.mint);
       if (existing) {
         balancesByMint.set(parsed.mint, {

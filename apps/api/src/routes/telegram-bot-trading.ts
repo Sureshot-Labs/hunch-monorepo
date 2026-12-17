@@ -7,6 +7,8 @@ import type {
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import { isTelegramFundingNavigationMarketId } from "../services/telegram-funding-navigation.js";
+import { fetchMarketDetails } from "../repos/unified-read.js";
+import { buildSignalBotMarketStartParam } from "../services/signal-bot-mini-app-links.js";
 import { filterVenuesForLifecycleCapability } from "../services/venue-lifecycle.js";
 
 import { createAuthMiddleware } from "../auth.js";
@@ -221,8 +223,8 @@ const internalMarketSearchBodySchema = z
     sort: z.enum(["trending", "totalvol", "time"]).optional(),
     query: z.string().trim().max(240).optional().nullable(),
     venues: z
-      .array(z.enum(["polymarket", "limitless", "kalshi"]))
-      .max(3)
+      .array(z.enum(["polymarket", "limitless", "kalshi", "world"]))
+      .max(4)
       .optional(),
   })
   .strict();
@@ -1741,6 +1743,40 @@ async function registerTelegramBotTradingRoutes(
       schema: { body: internalMarketCardBodySchema },
     },
     async (request) => {
+      if (request.body.marketRef.startsWith("world:")) {
+        const { venues } = await filterVenuesForLifecycleCapability(
+          routePool,
+          ["world"],
+          "discovery",
+        );
+        const market = venues.includes("world")
+          ? (await fetchMarketDetails(routePool, request.body.marketRef))[0]
+          : null;
+        const startParam =
+          market &&
+          market.market_id === request.body.marketRef &&
+          market.event_id.startsWith("world:")
+            ? buildSignalBotMarketStartParam({
+                eventId: market.event_id,
+                marketId: market.market_id,
+              })
+            : null;
+        const button =
+          startParam &&
+          buildHunchMiniAppWebButton({
+            appBaseUrl: request.body.appBaseUrl,
+            enabled: request.body.telegramMiniAppEnabled === true,
+            startParam,
+            text: "Open World in Hunch",
+          });
+        return button
+          ? {
+              marketFound: true,
+              text: "Review World market in Hunch",
+              reply_markup: { inline_keyboard: [[button]] },
+            }
+          : { marketFound: false, text: "Market unavailable" };
+      }
       if (reconciliationEnabled) {
         return buildTelegramBotTradingMarketMessage({
           appBaseUrl: request.body.appBaseUrl,

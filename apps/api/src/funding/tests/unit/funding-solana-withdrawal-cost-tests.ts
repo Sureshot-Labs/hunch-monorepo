@@ -7,7 +7,11 @@ import {
   type VersionedTransaction,
   type TransactionError,
 } from "@solana/web3.js";
-import { AccountLayout, TOKEN_PROGRAM_ID } from "@solana/spl-token";
+import {
+  AccountLayout,
+  TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+} from "@solana/spl-token";
 import { RELAY_PINNED_ASSETS } from "../../../funding-providers/relay/mappings.js";
 import { inspectSolanaWithdrawalCost } from "../../execution/solana-withdrawal-cost.js";
 import { SOLANA_NATIVE_ASSET } from "../../domain/network-fees.js";
@@ -203,70 +207,106 @@ assert.equal(
   false,
 );
 
-const mint = new PublicKey(RELAY_PINNED_ASSETS.solanaUsdc);
-function tokenInfo(owner: PublicKey, state = 1) {
-  const data = Buffer.alloc(AccountLayout.span);
-  AccountLayout.encode(
-    {
-      mint,
-      owner,
-      amount: 2_000_000n,
-      delegateOption: 0,
-      delegate: SystemProgram.programId,
-      state,
-      isNativeOption: 0,
-      isNative: 0n,
-      delegatedAmount: 0n,
-      closeAuthorityOption: 0,
-      closeAuthority: SystemProgram.programId,
-    },
-    data,
+for (const cash of [false, true]) {
+  const mint = new PublicKey(
+    cash ? RELAY_PINNED_ASSETS.solanaCash : RELAY_PINNED_ASSETS.solanaUsdc,
   );
-  return {
-    data,
-    owner: TOKEN_PROGRAM_ID,
-    lamports: 2039280,
-    executable: false,
+  const mintData = Buffer.alloc(82);
+  mintData[44] = 6;
+  mintData[45] = 1;
+  function tokenInfo(owner: PublicKey, state = 1) {
+    const data = Buffer.alloc(AccountLayout.span);
+    AccountLayout.encode(
+      {
+        mint,
+        owner,
+        amount: 2_000_000n,
+        delegateOption: 0,
+        delegate: SystemProgram.programId,
+        state,
+        isNativeOption: 0,
+        isNative: 0n,
+        delegatedAmount: 0n,
+        closeAuthorityOption: 0,
+        closeAuthority: SystemProgram.programId,
+      },
+      data,
+    );
+    return {
+      data,
+      owner: cash ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID,
+      lamports: 2039280,
+      executable: false,
+    };
+  }
+  fee = 5000;
+  let destinationExists = true;
+  let sourceState = 1;
+  let tokenOwner = sender;
+  const tokenConnection = {
+    ...connection,
+    getMultipleAccountsInfo: async () => [
+      tokenInfo(tokenOwner, sourceState),
+      destinationExists ? tokenInfo(recipient) : null,
+      ...(cash
+        ? [
+            {
+              owner: TOKEN_2022_PROGRAM_ID,
+              data: mintData,
+              lamports: 2039280,
+              executable: false,
+            },
+          ]
+        : []),
+    ],
+    getMinimumBalanceForRentExemption: async () => 2039280,
+  } as unknown as Connection;
+  const tokenInput = {
+    ...input,
+    connection: tokenConnection,
+    asset: {
+      networkId: "solana:mainnet",
+      assetId: mint.toBase58(),
+      decimals: 6,
+    },
+    availableRaw: 2_000_000n,
+    availableSolRaw: 0n,
+    sponsorEligible: true,
   };
+  assert.equal(
+    (await inspectSolanaWithdrawalCost(tokenInput)).maximumSourceRaw,
+    2_000_000n,
+  );
+  assert.equal(
+    (
+      await inspectSolanaWithdrawalCost({
+        ...tokenInput,
+        availableRaw: 4000000n,
+      })
+    ).maximumSourceRaw,
+    2000000n,
+  );
+  destinationExists = false;
+  const missing = await inspectSolanaWithdrawalCost(tokenInput);
+  assert.equal(missing.payer, "user");
+  assert.equal(missing.reasonCode, "insufficient_sol_for_rent");
+  assert.equal(missing.built, null);
+  const creation = await inspectSolanaWithdrawalCost({
+    ...tokenInput,
+    availableSolRaw: 2044280n,
+  });
+  assert.equal(creation.maximumSourceRaw, 2_000_000n);
+  assert.equal(creation.built?.action.instructions.length, 2);
+  assert.equal(creation.userSolCostRaw, 2044280n);
+  sourceState = 2;
+  await assert.rejects(
+    inspectSolanaWithdrawalCost(tokenInput),
+    /source invalid/,
+  );
+  sourceState = 1;
+  tokenOwner = recipient;
+  await assert.rejects(
+    inspectSolanaWithdrawalCost(tokenInput),
+    /source invalid/,
+  );
 }
-fee = 5000;
-let destinationExists = true;
-let sourceState = 1;
-let tokenOwner = sender;
-const tokenConnection = {
-  ...connection,
-  getMultipleAccountsInfo: async () => [
-    tokenInfo(tokenOwner, sourceState),
-    destinationExists ? tokenInfo(recipient) : null,
-  ],
-  getMinimumBalanceForRentExemption: async () => 2039280,
-} as unknown as Connection;
-const tokenInput = {
-  ...input,
-  connection: tokenConnection,
-  asset: { networkId: "solana:mainnet", assetId: mint.toBase58(), decimals: 6 },
-  availableRaw: 2_000_000n,
-  availableSolRaw: 0n,
-  sponsorEligible: true,
-};
-assert.equal(
-  (await inspectSolanaWithdrawalCost(tokenInput)).maximumSourceRaw,
-  2_000_000n,
-);
-destinationExists = false;
-const missing = await inspectSolanaWithdrawalCost(tokenInput);
-assert.equal(missing.payer, "user");
-assert.equal(missing.reasonCode, "insufficient_sol_for_rent");
-assert.equal(missing.built, null);
-const creation = await inspectSolanaWithdrawalCost({
-  ...tokenInput,
-  availableSolRaw: 2044280n,
-});
-assert.equal(creation.maximumSourceRaw, 2_000_000n);
-assert.equal(creation.built?.action.instructions.length, 2);
-assert.equal(creation.userSolCostRaw, 2044280n);
-sourceState = 2;
-await assert.rejects(inspectSolanaWithdrawalCost(tokenInput), /source invalid/);
-sourceState = 1;
-tokenOwner = recipient;
-await assert.rejects(inspectSolanaWithdrawalCost(tokenInput), /source invalid/);

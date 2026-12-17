@@ -1002,7 +1002,8 @@ export async function applyFundingStepReceiptEvidenceInTransaction(
     }
     if (
       (validation?.kind === "exact_sol_withdrawal" ||
-        validation?.kind === "exact_solana_usdc_withdrawal") &&
+        validation?.kind === "exact_solana_usdc_withdrawal" ||
+        validation?.kind === "exact_solana_cash_withdrawal") &&
       typeof transactionSignature === "string" &&
       signatureLength === 64 &&
       row.ledger_height &&
@@ -1017,10 +1018,15 @@ export async function applyFundingStepReceiptEvidenceInTransaction(
         assetDecimals: validation.expectedSourceAssetDecimals,
         txHash: transactionSignature,
         eventIndex:
-          validation.kind === "exact_solana_usdc_withdrawal" &&
-          validation.createRecipientAta
-            ? "1"
-            : "0",
+          typeof row.evidence.lastBusinessInstructionIndex === "number" &&
+          Number.isSafeInteger(row.evidence.lastBusinessInstructionIndex) &&
+          row.evidence.lastBusinessInstructionIndex >= 0
+            ? String(row.evidence.lastBusinessInstructionIndex)
+            : (validation.kind === "exact_solana_usdc_withdrawal" ||
+                  validation.kind === "exact_solana_cash_withdrawal") &&
+                validation.createRecipientAta
+              ? "1"
+              : "0",
         fromAddress: validation.expectedSourceAddress,
         toAddress: validation.expectedSourceRecipient,
         rawAmount: validation.expectedSourceRaw,

@@ -1,0 +1,118 @@
+import type {
+  FastifyInstance,
+  FastifyRequest,
+  preHandlerHookHandler,
+} from "fastify";
+import { z } from "zod";
+import {
+  address,
+  signature,
+  tradeIntent,
+  WorldError,
+  ensure,
+} from "./trade-contract.js";
+import type { WorldCore } from "./trade-core.js";
+import type { Scope } from "./trade-store.js";
+
+// Opt-in only. Authentication resolves X-HUNCH-WALLET against the session;
+// the body can neither supply a user id nor change the signing wallet.
+export function registerWorldRoutes(
+  app: FastifyInstance,
+  service: WorldCore,
+  auth: preHandlerHookHandler,
+) {
+  function route(
+    method: "GET" | "POST",
+    path: string,
+    handle: (s: Scope, r: FastifyRequest) => Promise<unknown>,
+  ) {
+    app.route({
+      method,
+      url: "/trade/world/" + path,
+      preHandler: auth,
+      bodyLimit: 4096,
+      handler: async (req, reply) => {
+        reply.header("cache-control", "private, no-store");
+        if (!req.user?.id || !req.walletAddress)
+          return reply.code(401).send({ code: "unauthorized" });
+        try {
+          const scope = { userId: req.user.id, wallet: req.walletAddress };
+          const value = await handle(scope, req);
+          return reply.send(value);
+        } catch (e) {
+          if (e instanceof WorldError) {
+            const status =
+              e.code === "unknown_attempt"
+                ? 404
+                : e.code === "world_unavailable"
+                  ? 503
+                  : e.code === "not_allowed"
+                    ? 403
+                    : 409;
+            return reply.code(status).send({ code: e.code });
+          }
+          return reply.code(503).send({ code: "world_unavailable" });
+        }
+      },
+    });
+  }
+  function parse<T>(schema: z.ZodType<T>, data: unknown) {
+    const value = schema.safeParse(data);
+    ensure(value.success, "bad_request");
+    return value.data;
+  }
+  route("POST", "quote", (s, r) =>
+    service.quote(s, parse(tradeIntent, r.body)),
+  );
+  route("POST", "prepare", (s, r) =>
+    service.prepare(s, parse(tradeIntent, r.body)),
+  );
+  route("POST", "acknowledge", (s, r) =>
+    service.acknowledge(
+      s,
+      parse(
+        z.strictObject({
+          requestId: z.uuid(),
+          acceptUnknownResult: z.literal(true),
+        }),
+        r.body,
+      ).requestId,
+    ),
+  );
+  route("POST", "submit", (s, r) => {
+    const input = parse(
+      z.strictObject({ requestId: z.uuid(), signature }),
+      r.body,
+    );
+    return service.submit(s, input.requestId, input.signature);
+  });
+  route("GET", "orders/:requestId", (s, r) =>
+    service.status(
+      s,
+      parse(z.object({ requestId: z.uuid() }), r.params).requestId,
+    ),
+  );
+  route("GET", "pending", (s, r) =>
+    service.pending(s, parse(z.strictObject({ mint: address }), r.query).mint),
+  );
+  route("POST", "settle", (s, r) => {
+    const input = parse(
+      z.strictObject({
+        cursor: z.string().min(1).max(256).optional(),
+        outcomeMint: address.optional(),
+      }),
+      r.body,
+    );
+    return service.settle(s, input.cursor, input.outcomeMint);
+  });
+  route("GET", "account", (s) => service.account(s));
+  route("GET", "activity", (s, r) =>
+    service.history(
+      s,
+      parse(
+        z.strictObject({ cursor: z.string().min(1).max(256).optional() }),
+        r.query,
+      ).cursor,
+    ),
+  );
+}

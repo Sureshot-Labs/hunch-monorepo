@@ -1,3 +1,5 @@
+import { CASH } from "../../world/cash.js";
+import { matchesCashDeposit, cashAccountSize } from "./cash-validation.js";
 import {
   ComputeBudgetProgram,
   PublicKey,
@@ -82,6 +84,7 @@ export function isRelaySplGasTransaction(
     ix.keys.length !== 10
   )
     return false;
+  const cash = ix.keys[4]?.pubkey.toBase58() === CASH;
   const exact: Record<number, string> = {
     1: signer,
     2: signer,
@@ -95,10 +98,15 @@ export function isRelaySplGasTransaction(
     9: SOLANA_SYSTEM_PROGRAM,
   };
   return (
-    Object.entries(exact).every(
-      ([index, address]) =>
-        ix.keys[Number(index)]?.pubkey.toBase58() === address,
-    ) &&
+    (cash
+      ? matchesCashDeposit(
+          ix.keys.map((k) => k.pubkey.toBase58()),
+          signer,
+        )
+      : Object.entries(exact).every(
+          ([index, address]) =>
+            ix.keys[Number(index)]?.pubkey.toBase58() === address,
+        )) &&
     // Decompilation restores message-global privileges: signer and depositor
     // are the same address, so both positions are writable signers.
     ix.keys.flatMap((key, index) => (key.isSigner ? [index] : [])).join(",") ===
@@ -129,6 +137,13 @@ export async function estimateRelaySplGas(input: {
     addressLookupTableAccounts: tables,
   });
   if (!isRelaySplGasTransaction(tx, message.instructions, signer)) return null;
+  if (
+    message.instructions.some((ix) => ix.keys[4]?.pubkey.toBase58() === CASH)
+  ) {
+    cashAccountSize(
+      await connection.getAccountInfo(new PublicKey(CASH), "confirmed"),
+    );
+  }
   const payer = new PublicKey(signer);
   const before = await connection.getAccountInfoAndContext(payer, "confirmed");
   if (

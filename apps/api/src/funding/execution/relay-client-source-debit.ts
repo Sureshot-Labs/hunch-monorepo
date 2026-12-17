@@ -4,6 +4,7 @@ import {
 } from "../domain/asset-identity.js";
 import { isPositiveRawAmount } from "../domain/raw-amount.js";
 import type { JsonValue, Money, NormalizedAction } from "../domain/types.js";
+import { RELAY_ROUTE_SPECS } from "../../funding-providers/relay/mappings.js";
 import { RELAY_DEPOSITORY_V2 } from "../../funding-providers/relay/rehearsal.js";
 import { RELAY_EVM_FUNDING_PROFILE_SPECS } from "./relay-evm-profile-specs.js";
 
@@ -44,6 +45,7 @@ function relayDepositRecipient(action: NormalizedAction): string | null {
 export function withRelayClientSourceDebitPostcondition(
   input: Readonly<{
     action: NormalizedAction;
+    worldDestination?: boolean;
     actionValidationResult: JsonRecord;
     routeId: string | null | undefined;
     sourceAmount: Money | null | undefined;
@@ -52,14 +54,23 @@ export function withRelayClientSourceDebitPostcondition(
   if (relayClientSourceDebitPostcondition(input.actionValidationResult)) {
     return input.actionValidationResult;
   }
-  const routeSourceAsset = input.routeId
-    ? RELAY_EVM_ROUTE_SOURCE_ASSETS.get(input.routeId)
-    : null;
+  const spec = input.routeId ? RELAY_ROUTE_SPECS[input.routeId] : undefined;
+  const solanaRoute =
+    input.worldDestination === true &&
+    (spec?.worldFundingOnly || spec?.routeId === "polygon-pusd-to-solana-usdc");
+  const routeSourceAsset = solanaRoute
+    ? spec.source
+    : input.routeId
+      ? RELAY_EVM_ROUTE_SOURCE_ASSETS.get(input.routeId)
+      : null;
   const sourceAmount = input.sourceAmount;
   const signerAddress = input.actionValidationResult.signerAddress;
   const recipient = relayDepositRecipient(input.action);
   if (
     !routeSourceAsset ||
+    (solanaRoute &&
+      (routeSourceAsset.networkId !== input.action.networkId ||
+        routeSourceAsset.decimals !== sourceAmount?.asset.decimals)) ||
     !sourceAmount ||
     !isPositiveRawAmount(sourceAmount.raw) ||
     canonicalAssetId(routeSourceAsset) !==

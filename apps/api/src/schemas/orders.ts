@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { env } from "../env.js";
-import { zCsvString, zVenue } from "./common.js";
+import { zCsvString, zCatalogVenue } from "./common.js";
 
 const zVenueOptional = z.preprocess(
   (v) => (typeof v === "string" ? v.toLowerCase() : v),
-  zVenue.optional(),
+  zCatalogVenue.optional(),
 );
 
 const zOrderKind = z.preprocess(

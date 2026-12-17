@@ -20,7 +20,8 @@
   },
   "scripts": {
     "indexer:world": "tsx src/indexer-world.ts",
-    "test:world": "tsx --test src/world/catalog.test.ts src/world/market-data.test.ts",
+    "test:world": "tsx --test src/world/catalog.test.ts src/world/market-data.test.ts src/world/trade.test.ts src/world/trade-funding.test.ts",
+    "test:world:trade:pg": "tsx --test src/world/trade.pg.test.ts",
     "test:world:stream": "tsx --test src/world/stream.pg.test.ts",
     "test:world:pg": "tsx --test src/world/catalog.pg.test.ts",
     "dev": "tsx src/server.ts",

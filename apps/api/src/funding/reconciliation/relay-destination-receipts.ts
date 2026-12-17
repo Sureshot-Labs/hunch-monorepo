@@ -1,6 +1,12 @@
 import { tx, type Pool } from "@hunch/infra";
 import { assertFundingEvidenceRepairFence } from "./funding-evidence-repair-fence.js";
 import { ethers } from "ethers";
+import {
+  fetchSolanaBlockhash,
+  fetchSolanaParsedTransaction,
+  parseFinalizedSolanaOwnedTokenChange,
+} from "../../services/solana-rpc.js";
+import { parseTransactionTransfers } from "../receive/solana-receive-event-scanner.js";
 
 import { isRecord } from "../../lib/type-guards.js";
 import type { RelayReferenceCodec } from "../../funding-providers/relay/reference-codec.js";
@@ -16,6 +22,81 @@ import {
   recordOwnedRouteCanonicalDestinationCredit,
   type OwnedRouteCanonicalDestinationEvent,
 } from "./owned-route-destination-observer.js";
+
+export async function observeSolanaRelayCredit(
+  input: Readonly<{
+    asset: AssetRef;
+    destinationAddress: string;
+    transactionHashes: readonly string[];
+    now: Date;
+  }>,
+  rpc = {
+    transaction: fetchSolanaParsedTransaction,
+    blockhash: fetchSolanaBlockhash,
+  },
+): Promise<OwnedRouteCanonicalDestinationEvent[]> {
+  const { asset, destinationAddress } = input;
+  const config = fundingSidecarRuntimeConfig;
+  if (
+    asset.networkId !== "solana:mainnet" ||
+    asset.assetId !== config.solanaUsdcMint ||
+    asset.decimals !== 6
+  )
+    return [];
+  const network = {
+    rpcUrls: [...config.solanaRpcUrls],
+    timeoutMs: config.solanaRpcTimeoutMs,
+  };
+  const events: OwnedRouteCanonicalDestinationEvent[] = [];
+  for (const transactionHash of new Set(input.transactionHashes)) {
+    if (!/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(transactionHash)) continue;
+    const receipt = await rpc.transaction({
+      ...network,
+      signature: transactionHash,
+      maxAttempts: 1,
+    });
+    if (
+      !isRecord(receipt) ||
+      !isRecord(receipt.transaction) ||
+      !Array.isArray(receipt.transaction.signatures) ||
+      receipt.transaction.signatures[0] !== transactionHash
+    )
+      continue;
+    const delta = parseFinalizedSolanaOwnedTokenChange(receipt, {
+      owner: destinationAddress,
+      mint: asset.assetId,
+      decimals: asset.decimals,
+    });
+    if (!delta || BigInt(delta.raw) <= 0n) continue;
+    const transfers = parseTransactionTransfers(receipt, {
+      variant: { asset, destinationAddress },
+    });
+    if (
+      !transfers?.length ||
+      transfers.reduce((sum, t) => sum + t.rawAmount, 0n) !== BigInt(delta.raw)
+    )
+      continue;
+    const blockHash = await rpc.blockhash({
+      ...network,
+      slot: BigInt(delta.slot),
+    });
+    if (!blockHash) continue;
+    for (const transfer of transfers)
+      events.push({
+        networkId: asset.networkId,
+        asset,
+        destinationAddress,
+        sourceAddress: transfer.sourceAddress,
+        transactionHash,
+        rawAmount: transfer.rawAmount.toString(),
+        eventIndex: transfer.eventIndex,
+        blockHash,
+        ledgerHeight: delta.slot,
+        observedAt: input.now,
+      });
+  }
+  return events;
+}
 
 const TRANSFER_TOPIC = ethers.id("Transfer(address,address,uint256)");
 const DEFAULT_RPC = {
@@ -37,6 +118,8 @@ export async function observeRelayErc20DestinationReceipts(
   }>,
   rpc = DEFAULT_RPC,
 ): Promise<readonly OwnedRouteCanonicalDestinationEvent[]> {
+  if (input.asset.networkId === "solana:mainnet")
+    return observeSolanaRelayCredit(input);
   const config = fundingSidecarRuntimeConfig;
   const network =
     input.asset.networkId === "evm:137"

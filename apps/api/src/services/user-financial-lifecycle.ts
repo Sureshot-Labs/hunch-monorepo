@@ -2,6 +2,7 @@ import type { DbQuery } from "../db.js";
 import { listFundingLifecycleProjectionsForUsers } from "../funding/lifecycle/funding-lifecycle-read-model.js";
 
 type FinancialLifecycleDbRow = {
+  active_world_trade: boolean;
   active_funding_movement: boolean;
   active_legacy_bridge: boolean;
   active_position_action: boolean;
@@ -59,6 +60,10 @@ export async function fetchUserFinancialLifecycleSummary(
   const { rows } = await db.query<FinancialLifecycleDbRow>(
     `
       select
+        exists (
+          select 1 from world_trade_attempts world_attempt
+          where world_attempt.user_id = any($1::uuid[]) and world_attempt.trade_state = 'submitted'
+        ) as active_world_trade,
         (
           exists (
             select 1
@@ -247,6 +252,9 @@ export async function fetchUserFinancialLifecycleSummary(
           union all
           select 1 from executions where user_id = any($1::uuid[])
           union all
+          select 1 from world_trade_attempts world_attempt
+          where world_attempt.user_id = any($1::uuid[]) and world_attempt.tx_signature is not null
+          union all
           select 1 from copy_attributions where copier_user_id = any($1::uuid[])
             and state in ('pending', 'confirmed', 'revoked')
           limit 1
@@ -303,6 +311,7 @@ export async function fetchUserFinancialLifecycleSummary(
   const activeFundingMovement =
     row.active_funding_movement || nonTerminalOperationIds.size > 0;
   const activeReasons = [
+    row.active_world_trade ? "active_world_trade" : null,
     row.active_copy_observation ? "active_copy_observation" : null,
     activeFundingMovement ? "active_funding_movement" : null,
     row.active_preparation ? "active_funding_preparation" : null,

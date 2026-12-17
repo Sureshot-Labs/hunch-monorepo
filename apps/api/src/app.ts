@@ -45,7 +45,9 @@ function sanitizeErrorEnvelope(
   return sanitized;
 }
 
-export async function buildApp() {
+export async function buildApp(
+  world?: import("./world/trade-core.js").WorldCore,
+) {
   const trustProxy = resolveTrustedProxy(env.trustProxy, env.trustProxyHops);
   const app = Fastify({
     logger: true,
@@ -185,7 +187,30 @@ export async function buildApp() {
     );
   }
 
-  await registerRoutes(app);
+  await registerRoutes(app, world);
+  if (world) {
+    let repair: Promise<void> | undefined;
+    const timer = setInterval(() => {
+      if (repair) return;
+      repair = world
+        .recover()
+        .then(({ errors }) => {
+          if (errors)
+            app.log.warn({ errors }, "World status repair incomplete");
+        })
+        .catch(() => {
+          app.log.warn("World status repair unavailable");
+        })
+        .finally(() => {
+          repair = undefined;
+        });
+    }, 5000);
+    timer.unref();
+    app.addHook("onClose", async () => {
+      clearInterval(timer);
+      await repair;
+    });
+  }
 
   return app;
 }

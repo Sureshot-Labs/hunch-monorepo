@@ -18,7 +18,7 @@ import {
   subtractUnsignedDecimals,
 } from "./decimal.js";
 
-type SupportedValuedVenue = "polymarket" | "limitless";
+type SupportedValuedVenue = "polymarket" | "limitless" | "world";
 
 type MarketEntry = ReturnType<typeof mapMarketsByTokenRows>[number];
 type ExactMarketEntry = Readonly<{

@@ -5,6 +5,7 @@ import { authRoutes } from "./auth.js";
 import { bridgeRoutes } from "./bridge.js";
 import { clustersRoutes } from "./clusters.js";
 import { dflowPrivateRoutes } from "./dflow-private.js";
+import type { WorldCore } from "../world/trade-core.js";
 import { embeddedWalletRoutes } from "./embedded-wallets.js";
 import { adminAuthRoutes } from "./admin-auth.js";
 import { adminServicePrincipalRoutes } from "./admin-service-principals.js";
@@ -60,7 +61,10 @@ import { createAuthMiddleware } from "../auth.js";
 import { checkRateLimit } from "../lib/rate-limit.js";
 import { resolveSecurityClientIp } from "../lib/request-ip.js";
 
-export async function registerRoutes(app: FastifyInstance): Promise<void> {
+export async function registerRoutes(
+  app: FastifyInstance,
+  world?: WorldCore,
+): Promise<void> {
   await app.register(metricsRoutes);
   await app.register(healthRoutes);
   if (env.contentEnabled) {
@@ -84,7 +88,7 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   await app.register(adminRoutes);
   await app.register(feesRoutes);
   await app.register(bridgeRoutes);
-  await app.register(authRoutes);
+  await app.register(authRoutes, { worldConfigured: !!world });
   await app.register(socialRoutes);
   await app.register(socialAssetsRoutes);
   await app.register(onboardingRoutes);
@@ -93,6 +97,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   await app.register(embeddedWalletRoutes);
   await app.register(polymarketPrivateRoutes, { prefix: "/trade/polymarket" });
   await app.register(limitlessPrivateRoutes, { prefix: "/trade/limitless" });
+  if (world) {
+    const { registerWorldRoutes } = await import("../world/trade-routes.js");
+    registerWorldRoutes(
+      app,
+      world,
+      createAuthMiddleware({ requireWallet: true }),
+    );
+  }
   await app.register(dflowPrivateRoutes, {
     prefix: "/trade/kalshi",
     strictKalshiSubmit: true,

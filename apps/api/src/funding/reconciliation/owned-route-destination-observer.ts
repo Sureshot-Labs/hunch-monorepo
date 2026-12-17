@@ -35,6 +35,7 @@ const OWNED_ROUTE_DESTINATION_OBSERVER_ID =
 
 export type OwnedRouteDestinationTarget = Readonly<{
   operationId: string;
+  worldDestination?: boolean;
   providerSegments: readonly Readonly<{
     segmentId: string;
     ordinal: number;
@@ -1171,6 +1172,7 @@ async function loadTarget(
     userId: row.user_id,
     purpose: row.purpose,
     marketId: row.market_id,
+    worldDestination: details?.venueId === "world",
     venueBindingOptionId: requiredString(
       row.operation_support_metadata.venueBindingOptionId ??
         row.venue_binding_snapshot.venueBindingOptionId,
@@ -1546,6 +1548,15 @@ export class OwnedRouteDestinationObserver {
         }),
       );
       return { destinationsPolled: 1, destinationSatisfied };
+    }
+    // A wallet balance delta cannot identify a World Relay leg. Only a
+    // canonical destination event linked to a provider tx may credit it.
+    if (
+      target.worldDestination &&
+      target.asset.networkId === "solana:mainnet" &&
+      target.providerSegments.length > 0
+    ) {
+      return { destinationsPolled: 1, destinationSatisfied: false };
     }
     const observation = await (this.dependencies.observe ?? observeDestination)(
       pool,

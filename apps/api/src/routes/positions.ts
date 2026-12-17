@@ -628,6 +628,10 @@ export const positionsRoutes: FastifyPluginAsync = async (app) => {
 
       const query = request.query;
       const venues = query.venues;
+      if (query.venue === "world" || venues?.includes("world"))
+        return reply
+          .code(400)
+          .send({ error: "Use the World account settlement sync." });
       const usingVenueList = Boolean(venues && venues.length);
       const forceSync = query.force === true;
       const startedAt = Date.now();

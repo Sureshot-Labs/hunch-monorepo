@@ -356,7 +356,9 @@ function verifySolanaSignature(params: {
   return crypto.verify(null, messageBytes, key, signatureBytes);
 }
 
-export const authRoutes: FastifyPluginAsync = async (app) => {
+export const authRoutes: FastifyPluginAsync<{
+  worldConfigured?: boolean;
+}> = async (app, options) => {
   registerPolymarketSafeReadRoute(app, {
     authenticate: createAuthMiddleware(),
     getWalletAddresses: async (request) =>
@@ -689,8 +691,13 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
         );
 
         reply.header("Content-Type", "application/json; charset=utf-8");
+        const access = options.worldConfigured
+          ? (await import("../world/access.js"))
+              .worldAccess(pool, user.id, true)
+              .catch(() => ({}))
+          : {};
         return reply.send({
-          user: buildAuthUserPayload(user),
+          user: { ...buildAuthUserPayload(user), ...(await access) },
           wallets: buildAuthWalletPayloads(wallets, walletProfiles),
           polymarketCredentials: polymarketCreds
             ? {

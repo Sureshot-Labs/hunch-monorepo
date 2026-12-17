@@ -47,7 +47,9 @@ export type VenueLifecyclePolicyEntry = {
 
 export type VenueLifecyclePolicy = {
   version: 1;
-  venues: Record<HunchVenue, VenueLifecyclePolicyEntry>;
+  venues: Record<HunchVenue, VenueLifecyclePolicyEntry> & {
+    world: VenueLifecyclePolicyEntry & { buyAccess?: "all" | string[] };
+  };
 };
 
 const venueLifecycleModeSchema = z.enum(["active", "exit-only", "unreleased"]);
@@ -68,9 +70,19 @@ export const venueLifecyclePolicySchema = z
         limitless: venueLifecycleEntrySchema,
         kalshi: venueLifecycleEntrySchema,
         hyperliquid: venueLifecycleEntrySchema,
-        // Catalog only. Existing policy payloads predate the World indexer.
+        // Existing policy payloads predate the World indexer.
         world: venueLifecycleEntrySchema
-          .extend({ lifecycle: z.enum(["unreleased", "read-only"]) })
+          .extend({
+            buyAccess: z
+              .union([z.literal("all"), z.array(z.string().uuid()).max(500)])
+              .optional(),
+            lifecycle: z.enum([
+              "unreleased",
+              "read-only",
+              "active",
+              "exit-only",
+            ]),
+          })
           .default({ lifecycle: "unreleased", indexerMode: "off" }),
       })
       .strict(),
@@ -155,7 +167,9 @@ export function normalizeHunchVenue(value: unknown): HunchVenue | null {
 // (or switching World fully off before rollback) must stay readable by them.
 export function venueLifecycleSnapshot(policy: VenueLifecyclePolicy) {
   const { world, ...venues } = policy.venues;
-  return world.lifecycle === "unreleased" && world.indexerMode === "off"
+  return world.buyAccess === undefined &&
+    world.lifecycle === "unreleased" &&
+    world.indexerMode === "off"
     ? { version: policy.version, venues }
     : policy;
 }
@@ -176,7 +190,46 @@ export function getVenueLifecycleCapabilities(
   const { lifecycle, indexerMode } = policy.venues[normalized];
   if (lifecycle === "read-only" && indexerMode !== "full")
     return CAPABILITIES_BY_LIFECYCLE.unreleased;
+  if (
+    normalized === "world" &&
+    (lifecycle === "active" || lifecycle === "exit-only")
+  ) {
+    // Wallet trading only. Never route World to bots, signal execution or legacy DFlow.
+    const buying = lifecycle === "active" && indexerMode === "full";
+    return {
+      ...CAPABILITIES_BY_LIFECYCLE["exit-only"],
+      cancel: false,
+      discovery: buying,
+      increaseExposure: buying,
+    };
+  }
   return CAPABILITIES_BY_LIFECYCLE[lifecycle];
+}
+
+export function publicVenueLifecycle(
+  policy: VenueLifecyclePolicy,
+  venue: HunchVenue,
+) {
+  const { lifecycle, indexerMode } = policy.venues[venue];
+  return {
+    lifecycle,
+    indexerMode,
+    capabilities: getVenueLifecycleCapabilities(policy, venue),
+  };
+}
+
+export function worldBuyAllowed(
+  policy: VenueLifecyclePolicy,
+  userId: string,
+): boolean {
+  const access = policy.venues.world.buyAccess;
+  return (
+    !!userId &&
+    venueHasLifecycleCapability(policy, "world", "increaseExposure") &&
+    (access === "all" ||
+      (Array.isArray(access) &&
+        access.some((id) => id.toLowerCase() === userId.toLowerCase())))
+  );
 }
 
 export function venueHasLifecycleCapability(

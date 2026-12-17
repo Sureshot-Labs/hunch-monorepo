@@ -26,12 +26,14 @@ import { RELAY_EVM_FUNDING_PROFILE_SPECS } from "../execution/relay-evm-profile-
 export const FUNDING_VENUE_IDS = deepFreeze([
   "polymarket",
   "limitless",
+  "world",
 ] as const);
 export const FUNDING_RECEIVE_ASSET_IDS = deepFreeze([
   "polygon:pusd",
   "polygon:usdc",
   "polygon:usdce",
   "base:usdc",
+  "solana:cash",
   "solana:usdc",
   "solana:sol",
 ] as const);
@@ -166,6 +168,11 @@ const FUNDING_ASSET_CATALOG: Readonly<
     assetId: RELAY_PINNED_ASSETS.baseUsdc,
     decimals: 6,
   }),
+  "solana:cash": stableAsset({
+    networkId: "solana:mainnet",
+    assetId: RELAY_PINNED_ASSETS.solanaCash,
+    decimals: 6,
+  }),
   "solana:usdc": stableAsset({
     networkId: "solana:mainnet",
     assetId: RELAY_PINNED_ASSETS.solanaUsdc,
@@ -212,6 +219,13 @@ const FUNDING_VENUE_CATALOG: Readonly<Record<FundingVenueId, CatalogVenue>> =
       // route and converts to pUSD; pUSD remains a crypto-receive asset only.
       cardReceiveAssets: ["polygon:usdc"],
       privyMethodId: "privy-polymarket-pusd-v1",
+    },
+    world: {
+      settlementAsset: "solana:usdc",
+      settlementLocationPatternId: "world-venue-cash-v1",
+      directReceiveAssets: ["solana:usdc"],
+      cardReceiveAssets: [],
+      privyMethodId: "world-unavailable",
     },
     limitless: {
       settlementAsset: "base:usdc",
@@ -335,7 +349,7 @@ function walletPreparation(
     venueId,
     purpose: "fund" as const,
     readinessClass,
-    signerPath,
+    signerPath: venueId === "world" ? "web_client" : signerPath,
     selectable: true,
     enabled: true,
   }));
@@ -418,6 +432,7 @@ export function compileFundingIntentPolicy(
       const relayProfileIds = Object.values(
         RELAY_EVM_FUNDING_PROFILE_SPECS,
       ).flatMap((profile) =>
+        venueId !== "world" &&
         profile.venueIds.includes(venueId) &&
         routes.some(
           (route) =>
@@ -428,6 +443,7 @@ export function compileFundingIntentPolicy(
           : [],
       );
       const delegatedRelayEvm =
+        venueId !== "world" &&
         !policy.paused &&
         relayProfileIds.length > 0 &&
         policy.receive.delegatedRelayEvmDailyCapUsd !== undefined;

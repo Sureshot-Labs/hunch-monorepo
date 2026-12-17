@@ -90,6 +90,7 @@ const SUPPORTED_POSITION_READ_VENUES: Position["venue"][] = [
   "polymarket",
   "kalshi",
   "limitless",
+  "world",
 ];
 const SUPPORTED_POSITION_READ_VENUE_SET = new Set<string>(
   SUPPORTED_POSITION_READ_VENUES,
@@ -125,7 +126,9 @@ const RESOLVED_FLAT_POSITION_SQL = `
       )
     )
     or (
-      p.venue <> 'kalshi'
+      p.venue='world' and exists (select 1 from world_wallet_events we where we.user_id=p.user_id and we.wallet_address=p.wallet_address and we.outcome_id=p.token_id)
+    ) or (
+      p.venue not in ('kalshi','world')
       and (
         exists (
           select 1

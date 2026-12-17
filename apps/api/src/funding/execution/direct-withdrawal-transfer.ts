@@ -1,3 +1,5 @@
+import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from "@solana/spl-token";
+import { CASH } from "../../world/cash.js";
 import { ethers } from "ethers";
 import { PublicKey, SystemProgram } from "@solana/web3.js";
 import {
@@ -70,8 +72,10 @@ export type ExactUsdcWithdrawalActionValidation = Omit<
   "kind" | "postconditionEvidenceKind"
 > &
   Readonly<{
-    kind: "exact_solana_usdc_withdrawal";
-    postconditionEvidenceKind: "exact_solana_usdc_source_debit_v1";
+    kind: "exact_solana_usdc_withdrawal" | "exact_solana_cash_withdrawal";
+    postconditionEvidenceKind:
+      | "exact_solana_usdc_source_debit_v1"
+      | "exact_solana_cash_source_debit_v1";
     createRecipientAta: boolean;
   }>;
 
@@ -272,16 +276,27 @@ export function buildExactUsdcWithdrawalAction(input: {
   if (
     input.amount.asset.networkId !== "solana:mainnet" ||
     input.profile.networkId !== "solana:mainnet" ||
-    input.amount.asset.assetId !== RELAY_PINNED_ASSETS.solanaUsdc ||
+    (input.amount.asset.assetId !== RELAY_PINNED_ASSETS.solanaUsdc &&
+      input.amount.asset.assetId !== CASH) ||
     input.amount.asset.decimals !== 6 ||
     !isPositiveRawAmount(input.amount.raw)
   )
-    throw new Error("Direct USDC withdrawal requires canonical Solana USDC");
+    throw new Error("Unsupported SPL withdrawal");
   const signer = new PublicKey(input.profile.address);
   const recipient = new PublicKey(input.recipient.address);
-  const mint = new PublicKey(RELAY_PINNED_ASSETS.solanaUsdc);
-  const source = getAssociatedTokenAddressSync(mint, signer);
-  const destination = getAssociatedTokenAddressSync(mint, recipient);
+  const mint = new PublicKey(input.amount.asset.assetId);
+  const cash = input.amount.asset.assetId === CASH;
+  const program = cash ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID;
+  const kind = cash
+    ? "exact_solana_cash_withdrawal"
+    : "exact_solana_usdc_withdrawal";
+  const source = getAssociatedTokenAddressSync(mint, signer, false, program);
+  const destination = getAssociatedTokenAddressSync(
+    mint,
+    recipient,
+    false,
+    program,
+  );
   if (source.equals(destination))
     throw new Error("Withdrawal recipient must differ from source");
   const instructions = [
@@ -292,6 +307,7 @@ export function buildExactUsdcWithdrawalAction(input: {
             destination,
             recipient,
             mint,
+            program,
           ),
         ]
       : []),
@@ -302,6 +318,8 @@ export function buildExactUsdcWithdrawalAction(input: {
       signer,
       BigInt(input.amount.raw),
       6,
+      [],
+      program,
     ),
   ];
   return {
@@ -312,7 +330,7 @@ export function buildExactUsdcWithdrawalAction(input: {
       actionId: stableOpaqueId(
         "funding_action",
         canonicalJsonHash({
-          kind: "exact_solana_usdc_withdrawal",
+          kind,
           amount: input.amount,
           signer: signer.toBase58(),
           recipient: recipient.toBase58(),
@@ -332,12 +350,14 @@ export function buildExactUsdcWithdrawalAction(input: {
       addressLookupTables: [],
     },
     validation: {
-      kind: "exact_solana_usdc_withdrawal",
+      kind,
       signerAddress: signer.toBase58(),
       signerWalletId: input.profile.walletId,
       recipientAddress: recipient.toBase58(),
       recipientAddressFingerprint: input.recipient.addressFingerprint,
-      postconditionEvidenceKind: "exact_solana_usdc_source_debit_v1",
+      postconditionEvidenceKind: cash
+        ? "exact_solana_cash_source_debit_v1"
+        : "exact_solana_usdc_source_debit_v1",
       expectedSourceAssetId: mint.toBase58(),
       expectedSourceAssetDecimals: 6,
       expectedSourceAddress: signer.toBase58(),
@@ -518,11 +538,13 @@ export function directWithdrawalActionValidation(
   if (
     (value.kind !== "exact_erc20_withdrawal" &&
       value.kind !== "exact_sol_withdrawal" &&
-      value.kind !== "exact_solana_usdc_withdrawal") ||
+      value.kind !== "exact_solana_usdc_withdrawal" &&
+      value.kind !== "exact_solana_cash_withdrawal") ||
     (value.postconditionEvidenceKind !== "exact_erc20_source_debit_v1" &&
       value.postconditionEvidenceKind !== "exact_sol_source_debit_v1" &&
+      value.postconditionEvidenceKind !== "exact_solana_usdc_source_debit_v1" &&
       value.postconditionEvidenceKind !==
-        "exact_solana_usdc_source_debit_v1") ||
+        "exact_solana_cash_source_debit_v1") ||
     value.observationKind !== "destination_credit" ||
     typeof value.signerAddress !== "string" ||
     typeof value.recipientAddress !== "string" ||
@@ -541,9 +563,17 @@ export function directWithdrawalActionValidation(
       value.postconditionEvidenceKind !== "exact_erc20_source_debit_v1") ||
     (value.kind === "exact_sol_withdrawal" &&
       value.postconditionEvidenceKind !== "exact_sol_source_debit_v1") ||
-    (value.kind === "exact_solana_usdc_withdrawal" &&
+    (value.kind === "exact_solana_cash_withdrawal" &&
       (value.postconditionEvidenceKind !==
-        "exact_solana_usdc_source_debit_v1" ||
+        "exact_solana_cash_source_debit_v1" ||
+        value.expectedSourceAssetId !== CASH ||
+        value.expectedSourceAssetDecimals !== 6 ||
+        typeof value.signerWalletId !== "string" ||
+        typeof value.createRecipientAta !== "boolean")) ||
+    (value.kind === "exact_solana_usdc_withdrawal" &&
+      (value.expectedSourceAssetId !== RELAY_PINNED_ASSETS.solanaUsdc ||
+        value.postconditionEvidenceKind !==
+          "exact_solana_usdc_source_debit_v1" ||
         typeof value.signerWalletId !== "string" ||
         typeof value.createRecipientAta !== "boolean"))
   ) {
@@ -650,7 +680,8 @@ export function assertDirectWithdrawalActionMatchesRecipient(
   }
   if (
     validation.kind === "exact_sol_withdrawal" ||
-    validation.kind === "exact_solana_usdc_withdrawal"
+    validation.kind === "exact_solana_usdc_withdrawal" ||
+    validation.kind === "exact_solana_cash_withdrawal"
   ) {
     if (input.action.kind !== "svm_transaction") {
       throw new Error("direct withdrawal action differs from frozen recipient");
@@ -661,7 +692,8 @@ export function assertDirectWithdrawalActionMatchesRecipient(
         : buildExactUsdcWithdrawalAction;
     const expected = builder({
       createRecipientAta:
-        validation.kind === "exact_solana_usdc_withdrawal" &&
+        (validation.kind === "exact_solana_usdc_withdrawal" ||
+          validation.kind === "exact_solana_cash_withdrawal") &&
         validation.createRecipientAta,
       amount: {
         asset: {

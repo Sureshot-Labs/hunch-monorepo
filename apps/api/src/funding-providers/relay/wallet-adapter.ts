@@ -1,3 +1,4 @@
+import { CASH } from "../../world/cash.js";
 import type {
   ProviderQuoteCandidate,
   ProviderDescriptor,
@@ -362,9 +363,11 @@ export class RelayWalletQuoteAdapter {
       const sourceCurrency =
         input.route.source.assetId === SOLANA_NATIVE
           ? SOLANA_NATIVE
-          : input.route.source.assetId === SOLANA_USDC
-            ? SOLANA_USDC
-            : null;
+          : input.route.source.assetId === CASH
+            ? CASH
+            : input.route.source.assetId === SOLANA_USDC
+              ? SOLANA_USDC
+              : null;
       if (!sourceCurrency) {
         throw new Error("Relay SVM source asset is not allowlisted");
       }

@@ -21,7 +21,20 @@ export async function start() {
   await getRedis().catch(() => {}); // optional
   await waitForDatabaseReady();
 
-  const app = await buildApp();
+  let world;
+  if (process.env.WORLD_TRADING_ENABLED === "true") {
+    const { configuredWorld } = await import("./world/trade-host.js");
+    world = configuredWorld({
+      pool,
+      apiKey: process.env.WORLD_API_KEY ?? "",
+      rpcUrls: [...env.solanaRpcUrls],
+      timeoutMs: env.solanaRpcTimeoutMs,
+      pins: process.env.WORLD_TRADING_PINS,
+    });
+    if (!world)
+      console.warn("World trading disabled: missing or invalid runtime pins");
+  }
+  const app = await buildApp(world);
   app.addHook("onClose", async () => discoveryService.stop());
   app.addHook("onClose", stopTraderCollections);
   app.addHook("onClose", async () => stopMoonshots());

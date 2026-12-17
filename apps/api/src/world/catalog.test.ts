@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  venueHasLifecycleCapability,
   catalogTokenVenue,
   DEFAULT_VENUE_LIFECYCLE_POLICY,
   parseVenueLifecyclePolicy,
@@ -37,14 +38,25 @@ test("legacy policy survives missing World; catalog cannot enable execution", ()
   assert.deepEqual(venueLifecycleSnapshot(enabled), enabled);
   assert.deepEqual(policy?.venues.world, world);
   assert.equal(policy?.venues.limitless.lifecycle, "exit-only");
-  for (const lifecycle of ["active", "exit-only"])
+  for (const lifecycle of ["active", "exit-only"]) {
+    const trading = parseVenueLifecyclePolicy({
+      version: 1,
+      venues: { ...venues, world: { lifecycle, indexerMode: "full" } },
+    });
+    assert.ok(trading);
     assert.equal(
-      parseVenueLifecyclePolicy({
-        version: 1,
-        venues: { ...venues, world: { lifecycle, indexerMode: "full" } },
-      }),
-      null,
+      venueHasLifecycleCapability(trading, "world", "increaseExposure"),
+      lifecycle === "active",
     );
+    assert.equal(
+      venueHasLifecycleCapability(trading, "world", "automation"),
+      false,
+    );
+    assert.equal(
+      venueHasLifecycleCapability(trading, "world", "signalDelivery"),
+      false,
+    );
+  }
   const full = parseVenueLifecyclePolicy({
     version: 1,
     venues: { ...venues, world: { ...world, indexerMode: "full" } },

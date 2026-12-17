@@ -6,7 +6,7 @@ import {
   polymarketOrderOutcomeSideSql,
 } from "../lib/polymarket-order-ledger-sql.js";
 
-const ORDER_MARKET_ID_SQL = polymarketOrderMarketIdSql("o", "ut.market_id");
+const ORDER_MARKET_ID_SQL = `case when o.venue='world' then o.order_payload->>'marketId' else ${polymarketOrderMarketIdSql("o", "ut.market_id")} end`;
 const ORDER_MARKET_JOIN_SQL = `
   ${polymarketOrderBindingJoinSql("o")}
   left join unified_tokens ut on ut.token_id = o.token_id and ut.venue = o.venue
@@ -323,12 +323,12 @@ const buildOrdersSelect = (whereClause: string): string => `
     null::text as amount_out,
     null::text as input_decimals,
     null::text as output_decimals,
-    null::text as tx_signature
+    case when o.venue='world' then o.venue_order_id end as tx_signature
   from (
     select
       o.*,
       ${ORDER_MARKET_ID_SQL} as market_id,
-      case when o.venue = 'polymarket' then ${polymarketOrderOutcomeSideSql("o", "upper(ut.side)")} else null end as resolved_outcome_side,
+      case when o.venue='world' then o.order_payload->>'outcome' when o.venue = 'polymarket' then ${polymarketOrderOutcomeSideSql("o", "upper(ut.side)")} else null end as resolved_outcome_side,
       row_number() over (
         partition by o.user_id, o.venue, o.venue_order_id
         order by
@@ -406,7 +406,12 @@ export async function fetchUnifiedOrders(
 
   const selects: string[] = [];
   if (includeOrders) selects.push(buildOrdersSelect(orderWhere));
-  if (includeSwaps) selects.push(buildExecutionsSelect(execWhere));
+  if (includeSwaps)
+    selects.push(
+      buildExecutionsSelect(
+        includeOrders ? execWhere + " and e.venue <> 'world'" : execWhere,
+      ),
+    );
 
   const unionSql =
     selects.length === 1 ? selects[0] : selects.join(" union all ");

@@ -1,3 +1,4 @@
+import { CASH } from "../../world/cash.js";
 import { getAddress, ZeroAddress } from "ethers";
 import { PublicKey } from "@solana/web3.js";
 
@@ -47,6 +48,8 @@ export type RelayRouteSpec = Readonly<{
   routeId:
     | RelayRehearsalScenarioId
     | "solana-sol-to-base-usdc"
+    | "solana-cash-to-base-usdc"
+    | "solana-cash-to-polygon-pusd"
     | "solana-usdc-to-base-usdc"
     | "polygon-usdce-to-base-usdc"
     | "polygon-usdc-to-polygon-pusd"
@@ -57,6 +60,7 @@ export type RelayRouteSpec = Readonly<{
   sourceVm: RelayVm;
   destinationVm: RelayVm;
   quoteMode: "exact_input" | "expected_output";
+  worldFundingOnly?: true;
   rehearsalScenario: RelayRehearsalScenario | null;
   solanaDirectDestination?: RelaySolanaDirectDestinationConfig;
 }>;
@@ -183,6 +187,55 @@ const route = (
   };
 };
 
+function directSplRoutes(
+  token: "cash" | "usdc",
+): Record<string, RelayRouteSpec> {
+  const mint = token === "cash" ? CASH : SOLANA_USDC;
+  return {
+    [`solana-${token}-to-polygon-pusd`]: {
+      routeId: `solana-${token}-to-polygon-pusd`,
+      source: {
+        networkId: "solana:mainnet",
+        assetId: mint,
+        decimals: 6,
+      },
+      destination: {
+        networkId: "evm:137",
+        assetId: POLYGON_PUSD,
+        decimals: 6,
+      },
+      sourceVm: "svm",
+      destinationVm: "evm",
+      quoteMode: "expected_output",
+      rehearsalScenario: null,
+      solanaDirectDestination: {
+        destinationChain: "polygon",
+        destinationRefundCurrency: POLYGON_USDCE_LEGACY,
+      },
+    },
+    [`solana-${token}-to-base-usdc`]: {
+      routeId: `solana-${token}-to-base-usdc`,
+      source: {
+        networkId: "solana:mainnet",
+        assetId: mint,
+        decimals: 6,
+      },
+      destination: {
+        networkId: "evm:8453",
+        assetId: BASE_USDC,
+        decimals: 6,
+      },
+      sourceVm: "svm",
+      destinationVm: "evm",
+      quoteMode: "expected_output",
+      rehearsalScenario: null,
+      solanaDirectDestination: {
+        destinationChain: "base",
+        destinationRefundCurrency: BASE_USDC,
+      },
+    },
+  };
+}
 export const RELAY_ROUTE_SPECS: Readonly<Record<string, RelayRouteSpec>> = {
   "polygon-pol-to-base-eth": route("polygon-pol-to-base-eth", 18, 18),
   "polygon-pusd-to-base-usdc": route(
@@ -216,49 +269,17 @@ export const RELAY_ROUTE_SPECS: Readonly<Record<string, RelayRouteSpec>> = {
     "expected_output",
   ),
   "polygon-pol-to-solana-sol": route("polygon-pol-to-solana-sol", 18, 9),
+  "base-usdc-to-solana-usdc": {
+    ...route("base-usdc-to-solana-usdc", 6, 6, "expected_output"),
+    worldFundingOnly: true,
+  },
+  "polygon-usdc-to-solana-usdc": {
+    ...route("polygon-usdc-to-solana-usdc", 6, 6, "expected_output"),
+    worldFundingOnly: true,
+  },
   "polygon-pusd-to-solana-usdc": route("polygon-pusd-to-solana-usdc", 6, 6),
-  "solana-usdc-to-polygon-pusd": {
-    routeId: "solana-usdc-to-polygon-pusd",
-    source: {
-      networkId: "solana:mainnet",
-      assetId: SOLANA_USDC,
-      decimals: 6,
-    },
-    destination: {
-      networkId: "evm:137",
-      assetId: POLYGON_PUSD,
-      decimals: 6,
-    },
-    sourceVm: "svm",
-    destinationVm: "evm",
-    quoteMode: "expected_output",
-    rehearsalScenario: null,
-    solanaDirectDestination: {
-      destinationChain: "polygon",
-      destinationRefundCurrency: POLYGON_USDCE_LEGACY,
-    },
-  },
-  "solana-usdc-to-base-usdc": {
-    routeId: "solana-usdc-to-base-usdc",
-    source: {
-      networkId: "solana:mainnet",
-      assetId: SOLANA_USDC,
-      decimals: 6,
-    },
-    destination: {
-      networkId: "evm:8453",
-      assetId: BASE_USDC,
-      decimals: 6,
-    },
-    sourceVm: "svm",
-    destinationVm: "evm",
-    quoteMode: "expected_output",
-    rehearsalScenario: null,
-    solanaDirectDestination: {
-      destinationChain: "base",
-      destinationRefundCurrency: BASE_USDC,
-    },
-  },
+  ...directSplRoutes("usdc"),
+  ...directSplRoutes("cash"),
   "solana-sol-to-polygon-pusd": {
     routeId: "solana-sol-to-polygon-pusd",
     source: {
@@ -369,6 +390,7 @@ export const RELAY_PINNED_ASSETS = {
   polygonUsdc: "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359",
   polygonUsdce: POLYGON_USDCE_LEGACY.toLowerCase(),
   solanaNative: SOLANA_NATIVE,
+  solanaCash: CASH,
   solanaUsdc: SOLANA_USDC,
 } as const;
 
@@ -409,6 +431,7 @@ const RELAY_WALLET_LOCATION_PATTERN_BY_ASSET = new Map<string, string>([
     6,
     "wallet-base-usdc-v1",
   ),
+  relayWalletLocation("solana:mainnet", CASH, 6, "wallet-solana-cash-v1"),
   relayWalletLocation(
     "solana:mainnet",
     RELAY_PINNED_ASSETS.solanaUsdc,
@@ -446,14 +469,16 @@ export function isRelayPinnedStableAsset(asset: AssetRef): boolean {
         normalized === RELAY_PINNED_ASSETS.polygonUsdc ||
         normalized === RELAY_PINNED_ASSETS.polygonUsdce)) ||
     (asset.networkId === "solana:mainnet" &&
-      asset.assetId === RELAY_PINNED_ASSETS.solanaUsdc)
+      (asset.assetId === CASH ||
+        asset.assetId === RELAY_PINNED_ASSETS.solanaUsdc))
   );
 }
 
 export function relayStableAssetSymbol(
   asset: AssetRef,
-): "pUSD" | "USDC" | null {
+): "pUSD" | "USDC" | "CASH" | null {
   if (!isRelayPinnedStableAsset(asset)) return null;
+  if (asset.assetId === CASH) return "CASH";
   return asset.networkId === "evm:137" &&
     sameAsset(asset, {
       networkId: "evm:137",
@@ -476,6 +501,7 @@ const RELAY_PINNED_ASSET_IDS_BY_NETWORK: Readonly<
   "evm:8453": new Set([ZeroAddress, RELAY_PINNED_ASSETS.baseUsdc]),
   "solana:mainnet": new Set([
     RELAY_PINNED_ASSETS.solanaNative,
+    CASH,
     RELAY_PINNED_ASSETS.solanaUsdc,
   ]),
 };

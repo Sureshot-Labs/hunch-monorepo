@@ -1247,6 +1247,7 @@ export function evaluateSvmActionReceipt(
     input.transaction.addressLookupTables.every(
       (table, index) => table === input.action.addressLookupTables[index],
     );
+  const lastInstruction = businessInstructions.at(-1);
   const matches =
     input.transaction.signers.includes(input.expectedSignerAddress) &&
     instructionsMatch &&
@@ -1301,6 +1302,10 @@ export function evaluateSvmActionReceipt(
     evidence: evidence({
       confirmationStatus: input.transaction.confirmationStatus,
       transactionObserved: true,
+      // Wallet-added prefix instructions shift the actual on-chain transfer index.
+      lastBusinessInstructionIndex: lastInstruction
+        ? input.transaction.instructions.lastIndexOf(lastInstruction)
+        : -1,
     }),
   };
 }

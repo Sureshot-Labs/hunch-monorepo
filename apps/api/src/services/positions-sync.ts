@@ -250,6 +250,7 @@ export function normalizePositionRefreshTokenIds(
   for (const rawTokenId of tokenIds) {
     const tokenId = rawTokenId?.trim();
     if (!tokenId) continue;
+    if (venue === "world") continue;
     if (venue === "kalshi") {
       if (tokenId.startsWith("sol:")) output.add(tokenId);
       continue;
@@ -262,7 +263,8 @@ export function normalizePositionRefreshTokenIds(
 
 function toPositionRefreshVenue(
   venue: Position["venue"],
-): PositionRefreshVenue {
+): PositionRefreshVenue | null {
+  if (venue === "world") return null;
   return venue === "kalshi" ? "dflow" : venue;
 }
 
@@ -277,6 +279,7 @@ function requestPositionMarketRefresh(inputs: {
   if (!tokenIds.length) return;
 
   const refreshVenue = toPositionRefreshVenue(inputs.venue);
+  if (!refreshVenue) return;
   void markHotTokens({
     tokenIds,
     venue: refreshVenue,

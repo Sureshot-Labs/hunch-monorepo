@@ -1,3 +1,4 @@
+import { CASH } from "../world/cash.js";
 import type { AssetRef } from "../funding/domain/types.js";
 import { canonicalAssetKey } from "../funding/domain/asset-identity.js";
 import { SOLANA_NATIVE_ASSET } from "../funding/domain/network-fees.js";
@@ -10,8 +11,8 @@ export type KnownAccountAsset = Readonly<{
   asset: AssetRef;
   category: "cash" | "token";
   exactStable: boolean;
-  symbol: "pUSD" | "SOL" | "USDC" | "USDC.e";
-  venueId: "kalshi" | "limitless" | "polymarket" | null;
+  symbol: "pUSD" | "SOL" | "USDC" | "USDC.e" | "CASH";
+  venueId: "kalshi" | "limitless" | "polymarket" | "world" | null;
 }>;
 
 const KNOWN_ACCOUNT_ASSETS: readonly KnownAccountAsset[] = [
@@ -69,6 +70,18 @@ const KNOWN_ACCOUNT_ASSETS: readonly KnownAccountAsset[] = [
     exactStable: true,
     symbol: "USDC",
     venueId: "kalshi",
+  },
+  {
+    asset: {
+      networkId: "solana:mainnet",
+      assetId: CASH,
+      decimals: 6,
+    },
+    category: "cash",
+    // Nominal portfolio mark only. Conversion always requires a fresh Relay quote.
+    exactStable: true,
+    symbol: "CASH",
+    venueId: "world",
   },
   {
     asset: SOLANA_NATIVE_ASSET,

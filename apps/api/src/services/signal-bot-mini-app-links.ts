@@ -17,6 +17,7 @@ const SIGNAL_BOT_MINI_APP_VENUE_CODES: Record<string, string> = {
   kalshi: "k",
   limitless: "l",
   polymarket: "p",
+  world: "w",
 };
 
 function isSignalBotRouteId(value: string): boolean {
@@ -71,6 +72,12 @@ export function buildSignalBotBuyStartParam(input: {
   const marketId = input.marketId.trim();
   if (!isSignalBotRouteId(eventId) || !isSignalBotRouteId(marketId)) {
     return null;
+  }
+  // A World deep link is navigation, never an authorization or server order.
+  if (eventId.startsWith("world:") || marketId.startsWith("world:")) {
+    if (!eventId.startsWith("world:") || !marketId.startsWith("world:"))
+      return null;
+    return buildSignalBotMarketStartParam(input);
   }
   const amount = (() => {
     if (

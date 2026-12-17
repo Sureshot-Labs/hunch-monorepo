@@ -84,6 +84,7 @@ function stableUsdValue(amount: Money): string | null {
 }
 
 async function validatedSteps(input: {
+  worldDestination: boolean;
   actions: readonly NormalizedAction[];
   minimumOutput: Money;
   policyRevision: string;
@@ -156,6 +157,7 @@ async function validatedSteps(input: {
             })),
           };
     const actionValidationResult = withRelayClientSourceDebitPostcondition({
+      worldDestination: input.worldDestination,
       action,
       actionValidationResult: jsonRecord({
         ...validation,
@@ -167,6 +169,13 @@ async function validatedSteps(input: {
       routeId: input.route.routeId,
       sourceAmount: input.sourceAmount,
     });
+    if (
+      input.worldDestination &&
+      relayStepKind !== "approve" &&
+      actionValidationResult.postconditionEvidenceKind !==
+        "exact_erc20_source_debit_v1"
+    )
+      throw Error("Unsupported World Relay receipt shape");
     return {
       ordinal,
       segmentOrdinal: 0,
@@ -499,9 +508,12 @@ export async function buildRelayPlanningQuote(
   // following Relay calls in the same client execution plan; server authority
   // starts only after the funds are in the controller wallet on a later plan.
   const useServerExecution = Boolean(
-    input.serverExecutionProfileId && !input.source.preRouteHandoff,
+    input.destination.venueId !== "world" &&
+    input.serverExecutionProfileId &&
+    !input.source.preRouteHandoff,
   );
   const relaySteps = await validatedSteps({
+    worldDestination: input.destination.venueId === "world",
     actions: input.quote.actions,
     minimumOutput: input.quote.candidate.minimumOutput,
     policyRevision: input.policyRevision,

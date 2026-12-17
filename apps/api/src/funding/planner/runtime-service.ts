@@ -1332,6 +1332,15 @@ export class FundingPlanningRuntime {
         fundingSubjectLookupHmac(subjectUserId, lookupKey),
       subjectLookupKeyVersion: keyVersion,
       verifySourceCommit: async (client, input) => {
+        if (input.operation.venueId === "world") {
+          const { canBuyWorld } =
+            await import("../../services/venue-lifecycle.js");
+          if (!(await canBuyWorld(client, input.userId)))
+            throw new FundingPlannerError(
+              "invalid_policy",
+              "World funding is not available for this account",
+            );
+        }
         for (const profile of controllerProfiles) {
           await lockFundingControllerWallet(client, input.userId, profile);
         }

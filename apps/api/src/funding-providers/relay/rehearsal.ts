@@ -34,6 +34,8 @@ export type RelayRehearsalScenarioId =
   | "polygon-usdc-to-polygon-pusd"
   | "base-usdc-to-polygon-pusd"
   | "polygon-pol-to-solana-sol"
+  | "base-usdc-to-solana-usdc"
+  | "polygon-usdc-to-solana-usdc"
   | "polygon-pusd-to-solana-usdc";
 
 export type RelayRehearsalScenario = {
@@ -144,6 +146,32 @@ export const relayRehearsalScenarios: Record<
     destinationAsset: "SOL",
     originDecimals: 18,
     destinationDecimals: 9,
+  },
+  "base-usdc-to-solana-usdc": {
+    id: "base-usdc-to-solana-usdc",
+    originChainId: 8453,
+    destinationChainId: RELAY_SOLANA_CHAIN_ID,
+    originVm: "evm",
+    destinationVm: "svm",
+    originCurrency: BASE_USDC,
+    destinationCurrency: SOLANA_USDC,
+    sourceAsset: "USDC",
+    destinationAsset: "USDC",
+    originDecimals: 6,
+    destinationDecimals: 6,
+  },
+  "polygon-usdc-to-solana-usdc": {
+    id: "polygon-usdc-to-solana-usdc",
+    originChainId: 137,
+    destinationChainId: RELAY_SOLANA_CHAIN_ID,
+    originVm: "evm",
+    destinationVm: "svm",
+    originCurrency: POLYGON_USDC,
+    destinationCurrency: SOLANA_USDC,
+    sourceAsset: "USDC",
+    destinationAsset: "USDC",
+    originDecimals: 6,
+    destinationDecimals: 6,
   },
   "polygon-pusd-to-solana-usdc": {
     id: "polygon-pusd-to-solana-usdc",

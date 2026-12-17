@@ -1,3 +1,5 @@
+import { resolveFundingPolicy } from "../policies/funding-policy-service.js";
+import { fundingVenueReceiveEnabled } from "../policies/funding-policy-v2.js";
 import type { Pool } from "@hunch/infra";
 import { ethers } from "ethers";
 import {
@@ -74,6 +76,7 @@ import {
 import {
   stableOpaqueId,
   stableWalletOpaqueId,
+  stableWalletAssetLocationIdentity,
 } from "../../account-value/canonical.js";
 import type {
   DestinationOptionsInput,
@@ -410,7 +413,13 @@ function walletId(wallet: UserWallet, networkId: string): string {
   });
 }
 
-function assetFor(venue: RuntimeVenue): AssetRef {
+function assetFor(venue: RuntimeVenue | "world"): AssetRef {
+  if (venue === "world")
+    return {
+      assetId: fundingSidecarRuntimeConfig.solanaUsdcMint,
+      networkId: "solana:mainnet",
+      decimals: 6,
+    };
   return venue === "polymarket"
     ? {
         networkId: "evm:137",
@@ -426,7 +435,7 @@ function assetFor(venue: RuntimeVenue): AssetRef {
 
 function bindingFor(input: {
   accountId: string;
-  venue: RuntimeVenue;
+  venue: RuntimeVenue | "world";
   wallet: UserWallet;
   accountRef: string;
 }): VenueAccountBinding {
@@ -447,10 +456,18 @@ function bindingFor(input: {
     accountRef: input.accountRef,
     settlementLocation: {
       kind: "venue_account",
-      locationId: stableOpaqueId(
-        "location",
-        `${bindingId}:${canonicalAssetKey(asset)}`,
-      ),
+      locationId:
+        input.venue === "world"
+          ? stableWalletAssetLocationIdentity({
+              accountId: input.accountId,
+              address: input.accountRef,
+              asset,
+              balanceClass: "wallet",
+            }).locationId
+          : stableOpaqueId(
+              "location",
+              `${bindingId}:${canonicalAssetKey(asset)}`,
+            ),
       accountId: input.accountId,
       asset,
       details: {
@@ -460,9 +477,10 @@ function bindingFor(input: {
         address: input.accountRef,
       },
     },
-    signingMode: input.wallet.isInternalWallet
-      ? "privy_authorization"
-      : "web_client",
+    signingMode:
+      input.venue !== "world" && input.wallet.isInternalWallet
+        ? "privy_authorization"
+        : "web_client",
   };
 }
 
@@ -1311,10 +1329,128 @@ export class WalletPreparationRuntimeService {
     }
   }
 
+  private async inspectWorld(
+    input: RuntimeVenueInspectionInput,
+  ): Promise<PreparedRuntimeDestination> {
+    const { wallet, accountId } = input;
+    if (
+      !wallet.isVerified ||
+      wallet.walletType !== "solana" ||
+      !["fund", "buy"].includes(input.purpose) ||
+      !(await (
+        await import("../../services/venue-lifecycle.js")
+      ).canBuyWorld(this.db, accountId))
+    )
+      throw new PreparationContractError(
+        "unsupported_market_class",
+        "World requires a verified Solana wallet",
+      );
+    const accountRef = wallet.walletAddress;
+    const asset = assetFor("world");
+    const binding = bindingFor({
+      venue: "world",
+      accountId,
+      wallet,
+      accountRef,
+    });
+    const { fetchSolanaTokenBalanceByOwnerAndMint } =
+      await import("../../services/solana-rpc.js");
+    const [observed, reservedRaw] = await Promise.all([
+      fetchSolanaTokenBalanceByOwnerAndMint({
+        rpcUrls: [...fundingSidecarRuntimeConfig.solanaRpcUrls],
+        timeoutMs: fundingSidecarRuntimeConfig.solanaRpcTimeoutMs,
+        owner: accountRef,
+        mint: asset.assetId,
+      }),
+      reservedRawForLocation({
+        db: this.db,
+        userId: accountId,
+        locationId: binding.settlementLocation.locationId,
+        asset,
+      }),
+    ]);
+    if (observed && observed.decimals !== 6)
+      throw new PreparationContractError(
+        "evidence_invalid",
+        "Unexpected USDC decimals",
+      );
+    const observedRaw = String(observed?.amount ?? 0n);
+    const now = this.clock();
+    const inspectionInput: PreparationInspectionInput = {
+      accountId,
+      binding,
+      purpose: input.purpose,
+      marketClass: "world_svm",
+      marketContextId: input.marketContextId,
+    };
+    const preparation: PreparationResult = {
+      status: "ready",
+      binding,
+      safeLabel: walletAuthority(wallet).displayLabel ?? "Solana",
+      purpose: input.purpose,
+      marketClass: "world_svm",
+      readinessClass: wallet.isInternalWallet
+        ? "internal_managed"
+        : "external_ready",
+      executionMode: "web_client",
+      topology: "solana_wallet",
+      inspectionRevision: stableOpaqueId(
+        "inspection",
+        canonicalJsonHash({ inspectionInput, observedRaw, reservedRaw }),
+      ),
+      inspectedAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + PREPARATION_TTL_MS).toISOString(),
+      requiredActions: [],
+      postconditions: [],
+      reasonCodes: [],
+      evidence: { checks: [], facts: { walletAddress: accountRef } },
+    };
+    return {
+      wallet,
+      inspectionInput,
+      observedRaw,
+      reservedRaw,
+      adapter: {
+        adapterId: "world_solana",
+        inspect: async () => preparation,
+        prepare: async () => [],
+      },
+      frozen: frozenDestination({
+        preparation,
+        observedRaw,
+        lockedRaw: "0",
+        reservedRaw,
+        destinationLocationPatternId: "world-venue-cash-v1",
+        networkLabel: "Solana",
+        sourcePlanningEvidence: null,
+        now,
+      }),
+    };
+  }
+
   private defaultVenueDrivers(): readonly WalletPreparationRuntimeDriver[] {
     const isSupportedEvmWallet = (wallet: UserWallet) =>
       wallet.walletType === "ethereum" && wallet.isVerified;
     return [
+      {
+        venueId: "world",
+        supportedMarketClasses: ["world_svm"],
+        supportsWallet: (w) => w.walletType === "solana" && w.isVerified,
+        inspect: (input) => this.inspectWorld(input),
+        ownerCandidates: async ({ wallets, ownerAddress }) => {
+          const candidateWallets = wallets.filter(
+            (w) =>
+              w.isVerified &&
+              w.walletType === "solana" &&
+              w.walletAddress === ownerAddress,
+          );
+          return {
+            candidateWallets,
+            ownershipHinted: candidateWallets.length > 0,
+          };
+        },
+        matchesAccountRef: (a, b) => a === b,
+      },
       {
         venueId: "polymarket",
         supportedMarketClasses: ["standard", "neg_risk", "protocol_v2"],
@@ -2310,7 +2446,21 @@ export class WalletPreparationRuntimeService {
               input.marketClass,
             )
           : undefined;
+    const includeWorld =
+      process.env.WORLD_TRADING_ENABLED === "true" &&
+      wallets.some((w) => w.walletType === "solana") &&
+      input.purpose === "fund" &&
+      !targetVenueId &&
+      !input.marketContextId &&
+      fundingVenueReceiveEnabled(
+        (await resolveFundingPolicy(this.db)).runtime,
+        "world",
+      ) &&
+      (await (
+        await import("../../services/venue-lifecycle.js")
+      ).canBuyWorld(this.db, input.accountId));
     const attempts = this.venueDrivers
+      .filter((driver) => driver.venueId !== "world" || includeWorld)
       .filter((driver) =>
         isDestinationDriverApplicable({
           driverVenueId: driver.venueId,

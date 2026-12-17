@@ -88,7 +88,7 @@ type AccountAssetCatalogEntry = Readonly<{
   asset: AssetRef;
   category: "cash" | "token";
   symbol: string;
-  venueId: "polymarket" | "limitless" | "kalshi" | null;
+  venueId: "polymarket" | "limitless" | "kalshi" | "world" | null;
   pricePolicyId: string;
   verified: boolean;
 }>;
@@ -398,7 +398,12 @@ function summarizeVenues(inputs: {
       entry.venueId,
     ]),
   );
-  const venues = ["polymarket", "limitless", "kalshi"];
+  const venues = [
+    "polymarket",
+    "limitless",
+    "kalshi",
+    ...(inputs.catalog.some((e) => e.venueId === "world") ? ["world"] : []),
+  ];
   return Object.fromEntries(
     venues.map((venueId) => {
       const cashEstimatedUsd = addUnsignedDecimals(
@@ -457,7 +462,20 @@ export async function buildAccountValueReadModel(inputs: {
     AuthService.getUserWallets(inputs.userId),
     loadBalanceWalletLookup(inputs.userId),
   ]);
-  const catalog = mergeCatalogWithPolicy(resolvedPolicy.runtime.assets);
+  const includeWorld =
+    linkedWallets.some((w) => w.walletType === "solana") &&
+    (
+      await (
+        await import("../world/access.js")
+      ).worldAccess(
+        inputs.pool,
+        inputs.userId,
+        process.env.WORLD_TRADING_ENABLED === "true",
+      )
+    ).worldAccountEnabled;
+  const catalog = mergeCatalogWithPolicy(resolvedPolicy.runtime.assets).filter(
+    (entry) => includeWorld || entry.venueId !== "world",
+  );
   const resolutions = [...balanceLookup.values()];
   const credentialFacts = await Promise.all(
     linkedWallets
@@ -705,6 +723,7 @@ export async function buildAccountValueReadModel(inputs: {
     [
       ["polymarket", "polymarket-position-value"] as const,
       ["limitless", "limitless-position-value"] as const,
+      ...(includeWorld ? [["world", "world-position-value"] as const] : []),
     ].map(async ([venue, collectorId]) => {
       try {
         return await collectVenuePositionValues({

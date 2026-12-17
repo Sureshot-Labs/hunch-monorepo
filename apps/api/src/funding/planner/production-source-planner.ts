@@ -632,8 +632,11 @@ function sourceFactsForComponent(input: {
           : productionFundingProfileHasNativeGas(input.account, input.profile),
         ...(input.component.amount.asset.networkId === "solana:mainnet" &&
         !nativeSolSource &&
-        input.profile.source !== "external" &&
-        deriveExecutionGas(input.account, input.profile).status !== "ready"
+        (input.component.amount.asset.assetId ===
+          RELAY_PINNED_ASSETS.solanaCash ||
+          (input.profile.source !== "external" &&
+            deriveExecutionGas(input.account, input.profile).status !==
+              "ready"))
           ? { requiresSolanaGasCheck: true }
           : {}),
         suggestionPreferred: input.suggestionPreferred,
@@ -670,6 +673,12 @@ export function deriveProductionRelayEligibleSourceFacts(input: {
   );
   const facts: RelayEligibleSourceFact[] = [];
   for (const component of input.account.projection.components) {
+    if (
+      input.purpose === "convert_asset" &&
+      input.confirmedSourceAmount &&
+      !sameAsset(input.confirmedSourceAmount.asset, component.amount.asset)
+    )
+      continue;
     if (
       input.purpose === "withdrawal" &&
       input.withdrawalSourceComponentId != null &&
@@ -1667,6 +1676,9 @@ export class ProductionFundingSourcePlanner {
     });
     const adapter = new RelayWalletQuoteAdapter(
       new RelayClient({
+        ...(input.destination.venueId === "world"
+          ? { quoteVersion: "world-v3" as const }
+          : {}),
         apiKey,
         timeoutMs: Math.min(input.timeoutMs, 10_000),
       }),
@@ -1799,6 +1811,12 @@ export class ProductionFundingSourcePlanner {
       }
     }
     if (input.signal.aborted) return null;
+    if (
+      input.destination.venueId === "world" &&
+      quote.routeShape !== "relay-depository-v2-erc20"
+    ) {
+      return { kind: "rejected", reasonCode: "provider_quote_invalid" };
+    }
     return buildRelayPlanningQuote({
       codec,
       destination: input.destination,

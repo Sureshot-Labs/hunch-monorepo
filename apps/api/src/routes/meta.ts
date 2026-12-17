@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import {
-  getVenueLifecycleCapabilities,
+  publicVenueLifecycle,
   HUNCH_VENUES,
   venueHasLifecycleCapability,
 } from "@hunch/shared";
@@ -513,13 +513,7 @@ export const metaRoutes: FastifyPluginAsync = async (app) => {
     const policyVenues = Object.fromEntries(
       HUNCH_VENUES.map((venue) => [
         venue,
-        {
-          ...lifecycle.effective.venues[venue],
-          capabilities: getVenueLifecycleCapabilities(
-            lifecycle.effective,
-            venue,
-          ),
-        },
+        publicVenueLifecycle(lifecycle.effective, venue),
       ]),
     );
 

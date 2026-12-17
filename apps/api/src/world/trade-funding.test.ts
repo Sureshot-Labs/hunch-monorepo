@@ -1,0 +1,445 @@
+import { checkTokenChanges, tradeAccounts } from "./trade-simulation.js";
+import { worldCashLeg } from "./trade-contract.js";
+import { RelayClient } from "../funding-providers/relay/client.js";
+import { RelayWalletQuoteAdapter } from "../funding-providers/relay/wallet-adapter.js";
+import { worldRelayQuote } from "../funding-providers/relay/world-quote-v3.js";
+import quotes from "./world-relay.live.json" with { type: "json" };
+import assert from "node:assert/strict";
+import test from "node:test";
+import { pinnedWorldPolicy } from "./trade-host.js";
+import orders from "./world-orders.live.json" with { type: "json" };
+import { CASH } from "./catalog.js";
+import { tradeIntent } from "./trade-contract.js";
+import { withRelayClientSourceDebitPostcondition } from "../funding/execution/relay-client-source-debit.js";
+import {
+  RELAY_DEPOSITORY_V2,
+  RELAY_APPROVAL_PROXY_V3,
+} from "../funding-providers/relay/rehearsal.js";
+import { RELAY_ROUTE_SPECS } from "../funding-providers/relay/mappings.js";
+import {
+  Keypair,
+  TransactionInstruction,
+  ComputeBudgetProgram,
+} from "@solana/web3.js";
+import {
+  getAssociatedTokenAddressSync,
+  TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+} from "@solana/spl-token";
+import { PublicKey } from "@solana/web3.js";
+import {
+  validateFundingIntentPolicy,
+  fundingVenueReceiveEnabled,
+} from "../funding/policies/funding-policy-v2.js";
+import { observeSolanaRelayCredit } from "../funding/reconciliation/relay-destination-receipts.js";
+import { buildSignalBotBuyStartParam } from "../services/signal-bot-mini-app-links.js";
+import { USDC } from "./trade-contract.js";
+
+function required<T>(value: T | undefined): T {
+  if (value === undefined) throw Error("Missing World fixture data");
+  return value;
+}
+test("World v0 direct and multi-hop BUY/SELL: captured unsigned DFlow messages bind actual tokens and limits", async () => {
+  const policy = pinnedWorldPolicy({
+    lander: "LanderCPY8SMqLtqft8QHJSWe1efUTo8BSsqyGM6jXA",
+    router: "dflow-v4",
+    maxLamports: "1000000",
+  });
+  for (const o of orders.orders) {
+    const terms = { ...o.terms, ...tradeIntent.strip().parse(o.terms) };
+    const route = new TransactionInstruction({
+      programId: new PublicKey(required(orders.keys[5]).slice(2)),
+      data: Buffer.from(o.hex, "hex"),
+      keys: o.keys.split(" ").map((k) => {
+        const meta = required(orders.keys[Number(k)]);
+        return {
+          pubkey: new PublicKey(meta.slice(2)),
+          isSigner: meta[0] === "s",
+          isWritable: meta[1] === "w",
+        };
+      }),
+    });
+    const budget = o.budget.map(
+      (data) =>
+        new TransactionInstruction({
+          programId: ComputeBudgetProgram.programId,
+          keys: [],
+          data: Buffer.from(data, "hex"),
+        }),
+    );
+    const input = {
+      instructions: [...budget, route],
+      terms,
+      feePayer: terms.wallet,
+      messageHash: "local",
+      minOut: o.min,
+      quotedOut: o.out,
+      cashLeg: o.cashLeg,
+    };
+    const verify = (p: Partial<typeof input> = {}) =>
+      policy.verifyRoute({ ...input, ...p });
+    assert.equal(
+      await verify(),
+      true,
+      terms.side + terms.currency + terms.outcome,
+    );
+    assert.equal(await verify({ minOut: "1" }), false);
+    if (o.cashLeg) {
+      assert.equal(await verify({ cashLeg: "1" }), false);
+      const plan = [
+        {
+          inputMint: terms.inputMint,
+          outputMint: CASH,
+          inAmount: terms.amountRaw,
+          outAmount: required(o.firstOut),
+        },
+        {
+          inputMint: CASH,
+          outputMint: terms.outputMint,
+          inAmount: o.cashLeg,
+          outAmount: o.out,
+        },
+      ];
+      assert.equal(
+        worldCashLeg(terms, { outAmount: o.out, routePlan: plan }),
+        o.cashLeg,
+      );
+      const edited = Buffer.from(route.data);
+      edited.writeBigUInt64LE(1n, terms.side === "BUY" ? 94 : 103);
+      assert.equal(
+        await verify({
+          instructions: [
+            new TransactionInstruction({ ...route, data: edited }),
+          ],
+        }),
+        false,
+      );
+      const changed = Buffer.from(route.data);
+      changed.writeBigUInt64LE(
+        999999999n,
+        terms.side === "BUY" ? changed.length - 25 : changed.length - 21,
+      );
+      assert.equal(
+        await verify({
+          instructions: [
+            new TransactionInstruction({ ...route, data: changed }),
+          ],
+        }),
+        false,
+      );
+    }
+    const vault = route.keys.findIndex((k) =>
+      k.pubkey.toBase58().startsWith("JanusX"),
+    );
+    assert.ok(vault >= 0);
+    const old = required(route.keys[vault + 6]).pubkey;
+    required(route.keys[vault + 6]).pubkey = required(route.keys[13]).pubkey;
+    assert.equal(await verify(), false);
+    required(route.keys[vault + 6]).pubkey = old;
+    assert.equal(await verify({ terms: { ...terms, amountRaw: "1" } }), false);
+    assert.equal(
+      await verify({ terms: { ...terms, marketLedger: terms.wallet } }),
+      false,
+    );
+    assert.equal(await verify({ instructions: [route, route] }), false);
+    assert.equal(
+      await verify({
+        instructions: [
+          ComputeBudgetProgram.setComputeUnitPrice({
+            microLamports: 99999999999n,
+          }),
+          route,
+        ],
+      }),
+      false,
+    );
+    for (const offset of [
+      8,
+      12,
+      89,
+      route.data.length - 12,
+      route.data.length - 4,
+      route.data.length - 1,
+    ]) {
+      const data = Buffer.from(route.data);
+      data[offset] = required(data[offset]) ^ 1;
+      assert.equal(
+        await verify({
+          instructions: [new TransactionInstruction({ ...route, data })],
+        }),
+        false,
+      );
+    }
+    const dst = route.keys.find((k) =>
+      k.pubkey.equals(
+        getAssociatedTokenAddressSync(
+          new PublicKey(terms.outputMint),
+          new PublicKey(terms.wallet),
+          false,
+          terms.outputMint === USDC ? TOKEN_PROGRAM_ID : TOKEN_2022_PROGRAM_ID,
+        ),
+      ),
+    );
+    assert.ok(dst);
+    dst.pubkey = Keypair.generate().publicKey;
+    assert.equal(await verify(), false);
+  }
+});
+test("World debit evidence is scoped to the validated V2 deposit; V3 is not assumed to be the receiver", () => {
+  const routeId = "polygon-pusd-to-solana-usdc",
+    asset = RELAY_ROUTE_SPECS[routeId].source;
+  const receipt = (to: string, worldDestination: boolean) =>
+    withRelayClientSourceDebitPostcondition({
+      routeId,
+      sourceAmount: { asset, raw: "1" },
+      worldDestination,
+      actionValidationResult: {
+        signerAddress: "0x1111111111111111111111111111111111111111",
+      },
+      action: {
+        kind: "evm_transaction",
+        networkId: asset.networkId,
+        to,
+        actionId: "relay:deposit",
+      } as Parameters<
+        typeof withRelayClientSourceDebitPostcondition
+      >[0]["action"],
+    });
+  assert.equal(receipt(RELAY_DEPOSITORY_V2, true).expectedSourceRaw, "1");
+  assert.equal(
+    receipt(RELAY_APPROVAL_PROXY_V3, true).expectedSourceRaw,
+    undefined,
+  );
+  assert.equal(
+    receipt(RELAY_DEPOSITORY_V2, false).expectedSourceRaw,
+    undefined,
+  );
+});
+test("World funding is opt-in and permits no delegation", () => {
+  const policy = validateFundingIntentPolicy({
+    version: 2,
+    venues: ["world"],
+    receive: {
+      assets: ["solana:usdc", "polygon:pusd", "polygon:usdc", "base:usdc"],
+      privy: false,
+    },
+    paused: false,
+  });
+  assert.ok(policy.ok, JSON.stringify(policy.issues));
+  const runtime = policy.runtimePolicy;
+  assert.equal(fundingVenueReceiveEnabled(runtime, "world"), true);
+  assert.equal(runtime.venues[0]?.delegatedExecutionEnabled, false);
+  assert.equal(runtime.routes.length, 3);
+  assert.ok(runtime.routes.every((r) => r.destinationAsset.assetId === USDC));
+  assert.ok(
+    runtime.walletPreparation.every((w) => w.signerPath === "web_client"),
+  );
+  const start = buildSignalBotBuyStartParam({
+    eventId: "world:BTC",
+    marketId: "world:BTC-5",
+    side: "NO",
+    amountUsd: 5,
+  });
+  assert.equal(
+    start,
+    "m_" + Buffer.from("w:BTC|BTC-5|N").toString("base64url"),
+  );
+});
+test("Relay credits only matched finalized Solana receipt, correct owner, signature, mint and delta", async () => {
+  const owner = Keypair.generate().publicKey;
+  const wallet = owner.toBase58();
+  const ata = getAssociatedTokenAddressSync(
+    new PublicKey(USDC),
+    owner,
+  ).toBase58();
+  const sig = "A".repeat(87);
+  const tx = {
+    slot: 11,
+    transaction: {
+      signatures: [sig],
+      message: { accountKeys: [ata], instructions: [{}] },
+    },
+    meta: {
+      err: null,
+      preTokenBalances: [],
+      postTokenBalances: [
+        {
+          accountIndex: 0,
+          mint: USDC,
+          owner: wallet,
+          uiTokenAmount: { amount: "100", decimals: 6 },
+        },
+      ],
+      innerInstructions: [
+        {
+          index: 0,
+          instructions: [
+            {
+              program: "spl-token",
+              parsed: {
+                type: "transfer",
+                info: { amount: "100", source: "source", destination: ata },
+              },
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const input = {
+    asset: { networkId: "solana:mainnet", assetId: USDC, decimals: 6 },
+    now: new Date(),
+    transactionHashes: [sig, sig],
+    destinationAddress: wallet,
+  };
+  const rpc = { transaction: async () => tx, blockhash: async () => "block" };
+  const events = await observeSolanaRelayCredit(input, rpc);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].eventIndex, "inner:0:0");
+  assert.equal(events[0].rawAmount, "100");
+  for (const bad of [
+    { ...input, destinationAddress: ata },
+    { ...input, transactionHashes: ["B".repeat(87)] },
+    { ...input, asset: { ...input.asset, assetId: wallet } },
+  ])
+    assert.deepEqual(await observeSolanaRelayCredit(bad, rpc), []);
+  tx.meta.postTokenBalances[0].uiTokenAmount.amount = "99";
+  assert.deepEqual(await observeSolanaRelayCredit(input, rpc), []);
+});
+
+test("World Relay V3 preserves request and V2 deposit, recipient and fee semantics", async () => {
+  const ids = [
+    "base-usdc-to-solana-usdc",
+    "polygon-usdc-to-solana-usdc",
+    "polygon-pusd-to-solana-usdc",
+  ] as const;
+  for (const [index, { q, body }] of quotes.entries()) {
+    const route = {
+      ...RELAY_ROUTE_SPECS[required(ids[index % 3])],
+      quoteMode:
+        body.tradeType === "EXACT_INPUT"
+          ? ("exact_input" as const)
+          : ("expected_output" as const),
+    };
+    const client = new RelayClient({
+      apiKey: "offline",
+      quoteVersion: "world-v3",
+      fetchImpl: async (url) => {
+        assert.equal(String(url), "https://api.relay.link/quote/v3");
+        return Response.json(q);
+      },
+    });
+    const adapter = new RelayWalletQuoteAdapter(client);
+    if (body.tradeType === "EXPECTED_OUTPUT")
+      await assert.rejects(
+        client.quote({
+          ...body,
+          tradeType: "EXPECTED_OUTPUT",
+          amount: "4000000",
+        }),
+        /failed the pinned schema/,
+      );
+    const source = {
+      kind: "owned_location" as const,
+      location: {
+        kind: "wallet",
+        accountId: "test",
+        locationId: "source",
+        asset: route.source,
+        details: { walletId: "test", address: body.user },
+      },
+    };
+    const destination = {
+      kind: "owned_location" as const,
+      location: {
+        kind: "venue_account",
+        accountId: "test",
+        locationId: "dest",
+        asset: route.destination,
+        details: { walletId: "test", address: body.recipient },
+      },
+    };
+    const result = await adapter.quote({
+      route,
+      userAddress: body.user,
+      recipientAddress: body.recipient,
+      senderWalletId: "test",
+      source,
+      destination,
+      sourceAmount: { asset: route.source, raw: q.details.currencyIn.amount },
+      minimumOutput: {
+        asset: route.destination,
+        raw: body.tradeType === "EXACT_INPUT" ? "1" : "4950000",
+      },
+      quoteCorrelationId: "fixture-order",
+      deadline: new Date(Date.now() + 30000),
+    });
+    assert.equal(result.routeShape, "relay-depository-v2-erc20");
+    assert.equal(result.requestId, q.requestId);
+    assert.equal(
+      result.candidate.minimumOutput.raw,
+      q.details.currencyOut.minimumAmount,
+    );
+    assert.equal(result.actions.length, 2);
+    const bad = structuredClone(q);
+    required(bad.protocol.v2.orderData.output.payments[0]).recipient =
+      body.user;
+    assert.equal(worldRelayQuote(bad), null);
+    const zeroFee = structuredClone(q);
+    zeroFee.fees.execution.usd = "-0.000001";
+    assert.equal(worldRelayQuote(zeroFee), null);
+    const noExecution = structuredClone(q);
+    noExecution.fees.execution.amount = "0";
+    noExecution.fees.execution.usd = "0";
+    assert.equal(worldRelayQuote(noExecution), null);
+    const corrupt = structuredClone(q);
+    corrupt.protocol.v2.orderData.salt = "0x" + "59".repeat(32);
+    assert.equal(worldRelayQuote(corrupt), null);
+    const changed = structuredClone(q);
+    required(changed.steps[0]).data.data += "aabb";
+    assert.equal(worldRelayQuote(changed), null);
+    const gas = structuredClone(q);
+    gas.originGas.amount = "0";
+    assert.equal(worldRelayQuote(gas), null);
+    assert.equal(
+      worldRelayQuote({ ...q, steps: [...q.steps, q.steps[0]] }),
+      null,
+    );
+    assert.throws(() => worldRelayQuote({ ...q, gasless: true }));
+  }
+});
+
+test("World simulation accepts exact token deltas and rejects any extra debit of existing CASH", () => {
+  for (const o of orders.orders) {
+    const terms = { ...o.terms, ...tradeIntent.strip().parse(o.terms) };
+    const { accounts } = tradeAccounts(terms);
+    const snapshot = (amounts: bigint[]) => [
+      {},
+      ...accounts.map(({ mint, program }, i) => {
+        const b = Buffer.alloc(165);
+        mint.toBuffer().copy(b);
+        new PublicKey(terms.wallet).toBuffer().copy(b, 32);
+        b.writeBigUInt64LE(required(amounts[i]), 64);
+        b[108] = 1;
+        return { owner: program, data: [b.toString("base64"), "base64"] };
+      }),
+    ];
+    const before = snapshot([BigInt(terms.amountRaw), 0n, 99n]);
+    checkTokenChanges(terms, o.min, before, snapshot([0n, BigInt(o.out), 99n]));
+    assert.throws(
+      () => checkTokenChanges(terms, o.min, before, snapshot([0n, 1n, 99n])),
+      /simulation_amount_mismatch/,
+    );
+    if (o.cashLeg)
+      assert.throws(
+        () =>
+          checkTokenChanges(
+            terms,
+            o.min,
+            before,
+            snapshot([0n, BigInt(o.out), 98n]),
+          ),
+        /simulation_amount_mismatch/,
+      );
+  }
+});

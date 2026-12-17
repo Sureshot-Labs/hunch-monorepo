@@ -129,7 +129,7 @@ export async function readSignalBotMarketSearchSession(input: {
           : "trending",
       venues: Array.isArray(parsed.venues)
         ? parsed.venues.filter((venue) =>
-            ["polymarket", "limitless", "kalshi"].includes(venue),
+            ["polymarket", "limitless", "kalshi", "world"].includes(venue),
           )
         : [],
       chatId: parsed.chatId,

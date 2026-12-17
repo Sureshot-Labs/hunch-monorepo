@@ -1032,6 +1032,17 @@ async function checkSourceReservationCapacity(
         [["funding-source-reservation", key].join(":")],
       );
     }
+    if (reservation.networkId === "solana:mainnet") {
+      const world = await client.query(
+        `select 1 from world_trade_attempts where user_id=$1 and trade_state='submitted' and (attempt_data->'heldLocations') ? $2::text limit 1`,
+        [userId, reservation.locationId],
+      );
+      if (world.rowCount)
+        throw new FundingPersistenceError(
+          "quote_invalidated",
+          "Solana wallet has a pending World settlement; refresh after confirmation",
+        );
+    }
     const conflict = await client.query<{
       raw_amount: string;
       component_id: string;

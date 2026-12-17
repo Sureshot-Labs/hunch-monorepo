@@ -219,7 +219,10 @@ export class DirectWithdrawalSourceAdapter implements FundingSourceAdapter {
         !sameAsset(input.requiredAmount.asset, SOLANA_NATIVE_ASSET) &&
         !(
           input.requiredAmount.asset.networkId === "solana:mainnet" &&
-          input.requiredAmount.asset.assetId === RELAY_PINNED_ASSETS.solanaUsdc
+          (input.requiredAmount.asset.assetId ===
+            RELAY_PINNED_ASSETS.solanaUsdc ||
+            input.requiredAmount.asset.assetId ===
+              RELAY_PINNED_ASSETS.solanaCash)
         )) ||
       !isPositiveRawAmount(input.requiredAmount.raw)
     ) {
