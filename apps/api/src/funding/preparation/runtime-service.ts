@@ -2447,6 +2447,7 @@ export class WalletPreparationRuntimeService {
             )
           : undefined;
     const includeWorld =
+      process.env.WORLD_TRADING_ENABLED === "true" &&
       wallets.some((w) => w.walletType === "solana") &&
       input.purpose === "fund" &&
       !targetVenueId &&

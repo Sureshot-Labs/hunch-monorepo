@@ -117,6 +117,12 @@ export class RelayClient {
     }
   }
 
+  async solanaConversion(request: RelayQuoteRequest): Promise<unknown> {
+    return this.#request("POST", "/quote/v3", undefined, {
+      ...request,
+      includeProtocolData: true,
+    });
+  }
   async quote(request: RelayQuoteRequest): Promise<RelayQuoteResponse> {
     const response = await this.#request(
       "POST",

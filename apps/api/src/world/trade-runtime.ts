@@ -1,3 +1,9 @@
+import { cashSwapQuote } from "./cash-swap.js";
+import { ensure } from "./trade-contract.js";
+import {
+  fetchSolanaLatestBlockhash,
+  sendSolanaRawTransaction,
+} from "../services/solana-rpc.js";
 import type { Pool } from "@hunch/infra";
 import {
   fetchSolanaExecutionReceipt,
@@ -23,6 +29,24 @@ export function worldRuntime(
   const rpc = { rpcUrls: input.rpcUrls, timeoutMs: input.timeoutMs };
   return worldCore({
     provider: worldProvider(input.apiKey),
+    conversion: {
+      quote: async (t, build) => {
+        if (!build) return cashSwapQuote(t);
+        const block = await fetchSolanaLatestBlockhash(rpc);
+        ensure(block, "world_unavailable");
+        return cashSwapQuote(t, block);
+      },
+      dispatch: async (signedTransaction, expected) => {
+        const id = await sendSolanaRawTransaction({
+          ...rpc,
+          rpcUrls: rpc.rpcUrls.slice(0, 1),
+          signedTransaction,
+          maxRetries: 0,
+          skipPreflight: false,
+        });
+        ensure(id === expected, "signature_mismatch");
+      },
+    },
     store: tradeStore(input.pool),
     admit: input.admit,
     budget: input.budget,

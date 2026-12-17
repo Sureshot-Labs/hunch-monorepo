@@ -271,7 +271,11 @@ export function tradeStore(pool: Pool) {
           ],
         );
         const row = updated.rows[0];
-        if (row?.state === "filled" && snapshot)
+        if (
+          row?.state === "filled" &&
+          snapshot &&
+          !row.ticket.terms.cashConversion
+        )
           await publishFill(client, s, row, snapshot.holding);
         return updated;
       });
@@ -318,7 +322,8 @@ export function tradeStore(pool: Pool) {
       const result = await pool.query<Attempt>(
         `select ${cols} from world_trade_attempts
        where user_id=$1 and wallet_address=$2 and trade_state in ('filled','submitted','review','reviewed')
-       order by updated_at desc,request_id limit 101`,
+       and (trade_state in ('submitted','review') or not (attempt_data->'terms' ? 'cashConversion'))
+       order by (trade_state in ('submitted','review')) desc,updated_at desc,request_id limit 101`,
         [s.userId, s.wallet],
       );
       return result.rows;

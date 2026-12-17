@@ -38,6 +38,7 @@ export type Chain = {
 };
 export type CoreOptions = {
   provider: Provider;
+  conversion?: { quote: Provider["order"]; dispatch: Provider["land"] };
   store: Store;
   chain: Chain;
   policy: SigningPolicy;
@@ -78,6 +79,7 @@ function result(a: Attempt) {
 }
 export function worldCore({
   provider,
+  conversion,
   store,
   chain,
   policy,
@@ -91,6 +93,11 @@ export function worldCore({
   ) {
     address.parse(s.wallet);
     await admit(s, action);
+  }
+  function order(terms: Terms, build: boolean) {
+    if (!terms.cashConversion) return provider.order(terms, build);
+    ensure(conversion, "not_allowed");
+    return conversion.quote(terms, build);
   }
   async function resolve(i: Intent) {
     const market = await provider.market(i.marketId);
@@ -138,7 +145,7 @@ export function worldCore({
     const existing = await store.find(s, intent.requestId);
     if (existing) return same(existing);
     const terms = await resolve(intent);
-    const quote = await provider.order(terms, true);
+    const quote = await order(terms, true);
     validateOrder(terms, quote);
     const checked = await inspectOrder(terms, quote, chain.account, policy);
     const estimated = await funds(
@@ -242,7 +249,9 @@ export function worldCore({
       messageHash,
       signature.parse(detached),
       policy,
+      terms.cashConversion ? { terms, out: a.ticket.outAmount } : undefined,
     );
+    if (terms.cashConversion) ensure(conversion, "not_allowed");
     // At most one refresh of the unsigned budget. No repeat signing or Lander call.
     async function claim() {
       const revision = await store.revision(s);
@@ -292,7 +301,9 @@ export function worldCore({
       });
     if (claimed) {
       try {
-        await provider.land(payload.encoded, payload.signature);
+        if (terms.cashConversion && conversion)
+          await conversion.dispatch(payload.encoded, payload.signature);
+        else await provider.land(payload.encoded, payload.signature);
       } catch {
         /* Even a lost response must be reconciled by the original signature. */
       }
@@ -330,10 +341,7 @@ export function worldCore({
       ensure(intent.wallet === s.wallet, "wallet_mismatch");
       await scope(s, intent.side);
       const t = await resolve(intent);
-      const { outAmount, minOutAmount, priceImpactPct } = await provider.order(
-        t,
-        false,
-      );
+      const { outAmount, minOutAmount, priceImpactPct } = await order(t, false);
       return { terms: t, outAmount, minOutAmount, priceImpactPct };
     },
     async status(s: Scope, id: string) {

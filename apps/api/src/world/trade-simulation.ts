@@ -13,7 +13,7 @@ export function tradeAccounts(t: Terms) {
   const mints = [
     t.inputMint,
     t.outputMint,
-    ...(t.currency === "USDC" ? [CASH] : []),
+    ...(t.currency === "USDC" && !t.cashConversion ? [CASH] : []),
   ];
   const accounts = mints.map((mint) => {
     const token = mint === USDC ? TOKEN_PROGRAM_ID : TOKEN_2022_PROGRAM_ID;

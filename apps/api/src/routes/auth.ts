@@ -691,13 +691,13 @@ export const authRoutes: FastifyPluginAsync<{
         );
 
         reply.header("Content-Type", "application/json; charset=utf-8");
-        const worldBuyEnabled =
-          options.worldConfigured === true &&
-          (await import("../services/venue-lifecycle.js")
-            .then((m) => m.canBuyWorld(pool, user.id))
-            .catch(() => false));
+        const access = options.worldConfigured
+          ? (await import("../world/access.js"))
+              .worldAccess(pool, user.id, true)
+              .catch(() => ({}))
+          : {};
         return reply.send({
-          user: { ...buildAuthUserPayload(user), worldBuyEnabled },
+          user: { ...buildAuthUserPayload(user), ...(await access) },
           wallets: buildAuthWalletPayloads(wallets, walletProfiles),
           polymarketCredentials: polymarketCreds
             ? {

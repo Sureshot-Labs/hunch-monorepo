@@ -1,3 +1,4 @@
+import { cashSwapMessage } from "./cash-swap.js";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import {
   AddressLookupTableAccount,
@@ -121,6 +122,25 @@ export async function inspectOrder(
     .slice(0, msg.header.numRequiredSignatures)
     .map((k) => k.toBase58());
   const payer = terms.wallet;
+  if (terms.cashConversion) {
+    const rebuilt = cashSwapMessage(
+      terms,
+      quote.outAmount,
+      msg.recentBlockhash,
+    );
+    ensure(
+      BigInt(quote.minOutAmount) === (BigInt(quote.outAmount) * 99n) / 100n &&
+        tx.signatures.every((s) => s.every((v) => v === 0)) &&
+        Buffer.from(rebuilt.serialize()).equals(msg.serialize()),
+      "invalid_conversion",
+    );
+    return {
+      messageHash: sha(msg.serialize()),
+      userIndex: 0,
+      transaction: quote.transaction,
+      lastValidBlockHeight: quote.lastValidBlockHeight,
+    };
+  }
   const expected = [payer, policy.lander];
   ensure(
     new Set(expected).size === expected.length &&
@@ -209,6 +229,7 @@ export async function assemble(
   hash: string,
   userSignature: string,
   policy: SigningPolicy,
+  conversion?: { terms: Terms; out: string },
 ) {
   const tx = decode(transaction),
     bytes = tx.message.serialize();
@@ -222,15 +243,26 @@ export async function assemble(
   ensure(validSignature(holder, bytes, sig), "invalid_signature");
   tx.addSignature(holder, sig);
   ensure(
-    signers.length === 2 &&
-      signers[0].toBase58() === wallet &&
-      signers[1].toBase58() === policy.lander &&
-      signers.some((s) => s.toBase58() === policy.lander) &&
-      signers.every((s, i) =>
-        s.toBase58() === policy.lander
-          ? tx.signatures[i].every((b) => b === 0)
-          : validSignature(s, bytes, tx.signatures[i]),
-      ),
+    conversion
+      ? signers.length === 1 &&
+          signers[0].equals(holder) &&
+          conversion.terms.wallet === wallet &&
+          Buffer.from(
+            cashSwapMessage(
+              conversion.terms,
+              conversion.out,
+              tx.message.recentBlockhash,
+            ).serialize(),
+          ).equals(bytes)
+      : signers.length === 2 &&
+          signers[0].toBase58() === wallet &&
+          signers[1].toBase58() === policy.lander &&
+          signers.some((s) => s.toBase58() === policy.lander) &&
+          signers.every((s, i) =>
+            s.toBase58() === policy.lander
+              ? tx.signatures[i].every((b) => b === 0)
+              : validSignature(s, bytes, tx.signatures[i]),
+          ),
     "invalid_signers",
   );
   return {

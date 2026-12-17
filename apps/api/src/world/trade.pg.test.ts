@@ -1,3 +1,4 @@
+import { worldAccess } from "./access.js";
 import { program } from "./trade-signing.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -32,6 +33,10 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
     { scope, intent, market } = f,
     id = intent.requestId;
   const store = tradeStore(db);
+  assert.deepEqual(await worldAccess(db, scope.userId, false), {
+    worldBuyEnabled: false,
+    worldAccountEnabled: false,
+  });
   await db.query("insert into users(id) values($1)", [scope.userId]);
   await assert.rejects(assertWorldOwner(db, scope), /not_allowed/);
   await db.query(
@@ -153,6 +158,11 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
     core.submit(scope, id, f.sig),
   ]);
   assert.ok(submissions.every((x) => x.state === "submitted"));
+  assert.deepEqual(await worldAccess(db, scope.userId, false), {
+    worldBuyEnabled: false,
+    worldAccountEnabled: true,
+  });
+  await store.recent(scope);
   const asset = {
     assetId: f.terms.inputMint,
     decimals: 6,

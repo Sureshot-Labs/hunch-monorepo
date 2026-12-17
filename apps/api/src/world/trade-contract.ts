@@ -31,6 +31,7 @@ export const tradeIntent = z.strictObject({
   tokenId: z.string().max(50).startsWith("world:"),
   outcome: z.enum(["YES", "NO"]),
   side: z.enum(["BUY", "SELL"]),
+  cashConversion: z.literal(true).optional(),
   currency: z.enum(["USDC", "CASH"]),
   amountRaw: positive,
   slippageBps: z.int().min(0).max(500),
@@ -72,6 +73,20 @@ export function termsFor(
       worldId(mint) === intent.tokenId,
     "market_changed",
   );
+  if (intent.cashConversion) {
+    ensure(
+      intent.side === "BUY" &&
+        intent.currency === "USDC" &&
+        intent.slippageBps === 100,
+      "invalid_conversion",
+    );
+    return {
+      ...intent,
+      inputMint: USDC,
+      outputMint: CASH,
+      marketLedger: account.marketLedger,
+    };
+  }
   const currency = intent.currency === "USDC" ? USDC : CASH;
   const [inputMint, outputMint] =
     intent.side === "BUY" ? [currency, mint] : [mint, currency];
