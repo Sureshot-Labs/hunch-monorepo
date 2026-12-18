@@ -49,6 +49,8 @@ export {
   getVenuesWithLifecycleCapability,
   HUNCH_VENUES,
   CATALOG_ONLY_VENUES,
+  categoryVenueScope,
+  isCatalogVenue,
   TRADE_ADAPTER_VENUES,
   normalizeHunchVenue,
   parseVenueLifecyclePolicy,
