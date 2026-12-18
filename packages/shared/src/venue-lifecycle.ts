@@ -211,6 +211,19 @@ export function publicVenueLifecycle(
   venue: HunchVenue,
 ) {
   const { lifecycle, indexerMode } = policy.venues[venue];
+  // Public clients cannot establish membership. Keep the existing catalog contract.
+  if (
+    venue === "world" &&
+    policy.venues.world.buyAccess !== "all" &&
+    lifecycle === "active" &&
+    indexerMode === "full"
+  ) {
+    return {
+      lifecycle: "read-only" as const,
+      indexerMode,
+      capabilities: CAPABILITIES_BY_LIFECYCLE["read-only"],
+    };
+  }
   return {
     lifecycle,
     indexerMode,

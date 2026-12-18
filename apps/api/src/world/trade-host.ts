@@ -1,3 +1,4 @@
+import { worldAccess } from "./access.js";
 import { tradeAccounts, checkTokenChanges } from "./trade-simulation.js";
 import type { Pool } from "@hunch/infra";
 import {
@@ -132,24 +133,24 @@ export function configuredWorld(input: {
     policy: pinnedWorldPolicy(pins),
     admit: async (scope, action) => {
       await assertWorldOwner(input.pool, scope);
-      if (action === "RECOVERY") return;
-      const {
-        canBuyWorld,
-        venueLifecycleAllows,
-        lifecycleCapabilityForTradingAction,
-      } = await import("../services/venue-lifecycle.js");
+      const access = await worldAccess(input.pool, scope.userId, true);
       ensure(
-        action === "BUY"
-          ? await canBuyWorld(input.pool, scope.userId)
-          : await venueLifecycleAllows(
-              input.pool,
-              "world",
-              action === "ACCOUNT"
-                ? "accountRead"
-                : action === "SETTLE"
-                  ? "reconciliation"
-                  : lifecycleCapabilityForTradingAction(action),
-            ),
+        action === "BUY" ? access.worldBuyEnabled : access.worldAccountEnabled,
+        "not_allowed",
+      );
+      if (action === "RECOVERY" || action === "BUY") return;
+      const { venueLifecycleAllows, lifecycleCapabilityForTradingAction } =
+        await import("../services/venue-lifecycle.js");
+      ensure(
+        await venueLifecycleAllows(
+          input.pool,
+          "world",
+          action === "ACCOUNT"
+            ? "accountRead"
+            : action === "SETTLE"
+              ? "reconciliation"
+              : lifecycleCapabilityForTradingAction(action),
+        ),
         "not_allowed",
       );
     },

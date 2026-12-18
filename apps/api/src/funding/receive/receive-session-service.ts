@@ -565,7 +565,7 @@ export class FundingReceiveSessionService {
       projectionId: liquidity.liquidityProjectionId,
       now,
     });
-    const resolvedPolicy = await resolveFundingPolicy(this.db);
+    const resolvedPolicy = await resolveFundingPolicy(this.db, userId);
     if (resolvedPolicy.revision !== planning?.policyRevision) {
       throw new FundingPlannerError(
         "stale_projection",

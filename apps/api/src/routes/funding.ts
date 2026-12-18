@@ -140,7 +140,7 @@ export type FundingRouteDependencies = Readonly<{
   withdrawalCapacity?: FundingPlanningRuntime["withdrawalCapacity"];
   authenticate: preHandlerHookHandler;
   rateLimit(userId: string, endpoint: string): Promise<boolean>;
-  capabilities(): Promise<
+  capabilities(userId: string): Promise<
     Readonly<{
       fundingApiVersion: 1;
       receiveSessionsVersion: 1;
@@ -921,8 +921,8 @@ export function registerFundingRoutes(
           logMessage: "Funding capabilities failed",
           publicError: "Funding capabilities are unavailable",
         },
-        async () => {
-          const capabilities = await dependencies.capabilities();
+        async (userId) => {
+          const capabilities = await dependencies.capabilities(userId);
           return reply.send(
             fundingCapabilitiesResponseSchema.parse({
               ok: true,
@@ -1970,7 +1970,7 @@ export const fundingRoutes: FastifyPluginAsync = async (app) => {
           onError: "fail_closed",
         },
       ),
-    capabilities: () => runtime.capabilities(),
+    capabilities: (userId) => runtime.capabilities(userId),
     destinations: (userId, query, trace) =>
       runtime.destinations(userId, query, trace),
     receiveOptions: (userId) => receiveSessions.options(userId),
