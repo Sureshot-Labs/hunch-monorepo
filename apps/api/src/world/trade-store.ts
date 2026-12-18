@@ -1,3 +1,5 @@
+import { consumeWorldBuyFunding } from "../funding/persistence/funding-evidence-repository.js";
+import { buildFundingTradeConsumerIntent } from "../funding/persistence/funding-trade-consumer-intent.js";
 import { stableWalletAssetLocationIdentity } from "../account-value/canonical.js";
 import { fundingReservationHoldSql } from "../funding/persistence/source-reservation-hold.js";
 import { SOLANA_NATIVE } from "../funding-providers/relay/rehearsal.js";
@@ -170,6 +172,33 @@ export function tradeStore(pool: Pool) {
               [debit.key],
             );
           const locationIds = debitLocations.map((d) => d.locationId);
+          if (t.fundingOperationId && t.fundingReservationId) {
+            const locationId = debitLocations.find(
+              (d) => d.assetId === t.inputMint,
+            )!.locationId;
+            await consumeWorldBuyFunding(client, {
+              ...s,
+              locationId,
+              requestId: id,
+              link: {
+                operationId: t.fundingOperationId,
+                reservationId: t.fundingReservationId,
+              },
+              intent: buildFundingTradeConsumerIntent({
+                venueId: "world",
+                marketId: t.marketId,
+                marketContextId: t.tokenId.slice(6),
+                spend: {
+                  raw: t.amountRaw,
+                  asset: {
+                    networkId: "solana:mainnet",
+                    assetId: t.inputMint,
+                    decimals: 6,
+                  },
+                },
+              }),
+            });
+          }
           const holds = await client.query<{
             asset_id: string;
             held_raw: string;
@@ -177,7 +206,7 @@ export function tradeStore(pool: Pool) {
             `select asset_id,sum(raw_amount::numeric)::text as held_raw
             from balance_reservations
             where user_id=$1 and location_id=any($2::text[]) and network_id='solana:mainnet'
-              and mode='subtract_available' and state='active' and ${fundingReservationHoldSql("balance_reservations")}
+              and mode in ('subtract_available','settled_for_consumer') and state='active' and ${fundingReservationHoldSql("balance_reservations")}
             group by asset_id`,
             [s.userId, locationIds],
           );
@@ -210,7 +239,7 @@ export function tradeStore(pool: Pool) {
               available.requiredLamports,
             "insufficient_gas",
           );
-          return client.query(
+          const claimed = await client.query(
             `update world_trade_attempts set trade_state='submitted',tx_signature=$4,updated_at=now(),
          attempt_data=(attempt_data-'transaction')||jsonb_build_object('heldLamports',$6::text,'heldLocations',to_jsonb($8::text[]))
          where ${where} and trade_state='prepared' and attempt_data->>'messageHash'=$5
@@ -228,6 +257,9 @@ export function tradeStore(pool: Pool) {
               locationIds,
             ],
           );
+          if (t.fundingOperationId)
+            ensure(claimed.rowCount === 1, "funding_conflict");
+          return claimed;
         });
         return result.rowCount === 1;
       } catch (e) {

@@ -42,6 +42,7 @@ import type { ValuedAssetComponent } from "../../domain/types.js";
 import type { PreparationResult } from "../../domain/contracts.js";
 import {
   assertFundingReservationReadyForTrade,
+  consumeWorldBuyFunding,
   fetchFundingConsumerReservationForUser,
   consumeFundingReservationForLinkedConsumerInTransaction,
   fetchFundingWithdrawalDestinationForUser,
@@ -6089,6 +6090,158 @@ async function testTerminalFundingMergeLifecycle(): Promise<void> {
   }
 }
 
+async function testWorldCredit(
+  client: PoolClient,
+  userId: string,
+  eventId: string,
+) {
+  const venueMarketId = opaque("world-test");
+  const marketId = "world:" + venueMarketId;
+  await client.query(
+    `insert into unified_markets(id,venue,venue_market_id,event_id,title,status,market_type)
+  values($1,'world',$2,$3,'World test','ACTIVE','binary')`,
+    [marketId, venueMarketId, eventId],
+  );
+  const wallet = opaque("wallet");
+  const locationId = opaque("world-location");
+  const asset = {
+    networkId: "solana:mainnet",
+    assetId: (await import("../../../world/trade-contract.js")).USDC,
+    decimals: 6,
+  };
+  const base = buildPlan({
+    venueId: "world",
+    marketId,
+    purpose: "trade_shortfall",
+  });
+  const destinationTargetSnapshot = {
+    kind: "owned_location",
+    location: { locationId, details: { accountRef: wallet } },
+  };
+  const requestedDestinationAmount = { asset, raw: "990000" };
+  const marketContextId = opaque("yes");
+  const plan = {
+    ...base,
+    operation: {
+      ...base.operation,
+      destinationTargetSnapshot,
+      requestedDestinationAmount,
+      marketContextSnapshot: {
+        marketId,
+        venueId: "world",
+        marketContextId,
+        side: "YES",
+        collateralAsset: asset,
+        requestedCollateralRaw: "1000000",
+      },
+    },
+    segments: base.segments.map((s) => ({
+      ...s,
+      destinationTargetSnapshot,
+      quotedExpectedOutput: requestedDestinationAmount,
+      quotedMinOutput: requestedDestinationAmount,
+    })),
+  };
+  const token = opaque("world-consent");
+  const quote = await createFundingQuoteInTransaction(
+    client,
+    quoteInput(userId, plan, token),
+  );
+  const {
+    operation: { id: operationId },
+  } = await commitFundingOperationInTransaction(
+    client,
+    commitInput(userId, quote.id, token, plan),
+  );
+  const segmentId = (
+    await client.query(
+      "select id from funding_operation_segments where operation_id=$1",
+      [operationId],
+    )
+  ).rows[0].id;
+  await ingestFundingObservationInTransaction(client, {
+    discoverySource: "polling",
+    observation: {
+      operationId,
+      segmentId,
+      kind: "destination_credit",
+      networkId: asset.networkId,
+      assetId: asset.assetId,
+      assetDecimals: 6,
+      txHash: opaque("world-credit"),
+      eventIndex: "0",
+      fromAddress: "router",
+      toAddress: wallet,
+      rawAmount: "990000",
+      observedAt: new Date(),
+      ledgerHeight: "103",
+      blockHash: opaque("block"),
+      finalityStatus: "finalized",
+      finalizedAt: new Date(),
+    },
+  });
+  const ready = await reduceFundingOperationInTransaction(client, {
+    operationId,
+  });
+  assert.equal(ready.finalState.status, "ready");
+  const credit = (
+    await client.query(
+      "select id,location_id from balance_reservations where operation_id=$1 and mode='settled_for_consumer'",
+      [operationId],
+    )
+  ).rows[0];
+  assert.equal(credit.location_id, locationId);
+  const competing = {
+    ...base,
+    reservations: base.reservations!.map((r) => ({
+      ...r,
+      networkId: asset.networkId,
+      assetId: asset.assetId,
+      locationId,
+    })),
+  };
+  await assert.rejects(
+    checkQuoteSourceReservations(client, userId, competing, async (sources) => {
+      assert.equal(sources[0].heldRaw, "990000");
+      throw Error("held for World");
+    }),
+    /held for World/,
+  );
+  const intent = (raw: string) =>
+    buildFundingTradeConsumerIntent({
+      venueId: "world",
+      marketId,
+      marketContextId,
+      spend: { asset, raw },
+    });
+  const args = {
+    userId,
+    link: { operationId, reservationId: credit.id },
+    wallet,
+    locationId,
+    requestId: crypto.randomUUID(),
+    intent: intent("1000000"),
+  };
+  await expectFundingError(
+    consumeWorldBuyFunding(client, { ...args, wallet: "other" }),
+    "invalid_state_transition",
+  );
+  await expectFundingError(
+    consumeWorldBuyFunding(client, { ...args, intent: intent("990000") }),
+    "invalid_state_transition",
+  );
+  await consumeWorldBuyFunding(client, args);
+  await expectFundingError(
+    consumeWorldBuyFunding(client, args),
+    "invalid_state_transition",
+  );
+  assert.equal(
+    (await fetchFundingOperationForUser(client, { userId, operationId }))
+      ?.status,
+    "completed",
+  );
+}
+
 async function testTransactionalPersistenceContracts(): Promise<void> {
   const client = await pool.connect();
   await client.query("begin");
@@ -6210,6 +6363,7 @@ async function testTransactionalPersistenceContracts(): Promise<void> {
        values ($1, 'polymarket', $2, 'YES')`,
       [marketContextId, marketId],
     );
+    await testWorldCredit(client, await insertUser(client), eventId);
     const tokenB = opaque("consent");
     const quoteB = await createFundingQuoteInTransaction(
       client,

@@ -32,6 +32,8 @@ export const tradeIntent = z.strictObject({
   outcome: z.enum(["YES", "NO"]),
   side: z.enum(["BUY", "SELL"]),
   cashConversion: z.literal(true).optional(),
+  fundingOperationId: z.uuid().optional(),
+  fundingReservationId: z.uuid().optional(),
   currency: z.enum(["USDC", "CASH"]),
   amountRaw: positive,
   slippageBps: z.int().min(0).max(500),
@@ -57,6 +59,15 @@ export function termsFor(
   market: WorldMarket,
   now: number,
 ): Terms {
+  ensure(
+    (!intent.fundingOperationId && !intent.fundingReservationId) ||
+      (intent.fundingOperationId &&
+        intent.fundingReservationId &&
+        intent.side === "BUY" &&
+        intent.currency === "USDC" &&
+        !intent.cashConversion),
+    "invalid_funding",
+  );
   const account = market.accounts[CASH];
   ensure(
     market.status === "active" &&

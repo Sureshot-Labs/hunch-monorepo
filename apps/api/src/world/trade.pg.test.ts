@@ -1,3 +1,4 @@
+import { resolveTradeMarketOutcomeIdentity } from "../services/api-trading-market-repo.js";
 import { worldAccess } from "./access.js";
 import { program } from "./trade-signing.js";
 import test from "node:test";
@@ -64,6 +65,26 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
       worldId(market.accounts[CASH].noMint),
     ],
   );
+  await db.query(
+    `update unified_markets set is_initialized=true,metadata='{"status":"active"}',
+    open_time=now()+interval '1 minute',close_time=now()+interval '5 minutes' where id=$1`,
+    [intent.marketId],
+  );
+  const identity = (marketContextId: string) =>
+    resolveTradeMarketOutcomeIdentity(db, {
+      marketId: intent.marketId,
+      venue: "world",
+      marketContextId,
+    });
+  assert.equal(await identity(intent.tokenId.slice(6)), null);
+  await db.query(
+    "update unified_markets set open_time=now()-interval '1 minute' where id=$1",
+    [intent.marketId],
+  );
+  assert.equal((await identity(intent.tokenId.slice(6)))?.side, "YES");
+  assert.equal((await identity(market.accounts[CASH].noMint))?.side, "NO");
+  assert.equal(await identity(intent.tokenId), null);
+  assert.equal(await identity("unknown"), null);
   let height = 499,
     sends = 0,
     allowed = true;

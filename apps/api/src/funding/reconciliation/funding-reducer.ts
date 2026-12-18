@@ -516,10 +516,19 @@ async function ensureSettledConsumerReservation(
     typeof operation.destinationTargetSnapshot.componentId === "string"
       ? operation.destinationTargetSnapshot.componentId
       : `funding-destination:${operation.id}`;
+  const worldLocation =
+    operation.venueId === "world"
+      ? operation.destinationTargetSnapshot.location
+      : null;
   const locationId =
-    typeof operation.destinationTargetSnapshot.locationId === "string"
-      ? operation.destinationTargetSnapshot.locationId
-      : `funding-destination:${operation.id}`;
+    worldLocation &&
+    typeof worldLocation === "object" &&
+    "locationId" in worldLocation &&
+    typeof worldLocation.locationId === "string"
+      ? worldLocation.locationId
+      : typeof operation.destinationTargetSnapshot.locationId === "string"
+        ? operation.destinationTargetSnapshot.locationId
+        : `funding-destination:${operation.id}`;
   await client.query(
     `
       insert into balance_reservations (
