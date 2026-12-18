@@ -18,6 +18,7 @@ import {
 import { isRecord } from "../../lib/type-guards.js";
 import {
   findTradeMarketByRef,
+  findWorldFundingMarket,
   findTradeMarketByRefForVenue,
   isOrderable,
   type ApiTradeMarket,
@@ -2374,12 +2375,24 @@ export class WalletPreparationRuntimeService {
         "resolved market context does not match the requested canonical market",
       );
     }
-    const targetMarket =
-      resolvedMarket ??
-      (input.marketContextId
-        ? await findTradeMarketByRef(this.db, input.marketContextId)
-        : null);
-    const targetVenueId = targetMarket?.venue ?? null;
+    const worldBuy =
+      input.purpose === "buy" && input.marketContextId?.startsWith("world:");
+    const targetMarket = worldBuy
+      ? null
+      : (resolvedMarket ??
+        (input.marketContextId
+          ? await findTradeMarketByRef(this.db, input.marketContextId)
+          : null));
+    const targetVenueId = worldBuy ? "world" : (targetMarket?.venue ?? null);
+    if (
+      worldBuy &&
+      (!input.controllerWalletRef ||
+        !(await findWorldFundingMarket(this.db, input.marketContextId!)))
+    )
+      throw new PreparationContractError(
+        "unsupported_market_class",
+        "World requires an active market and an exact wallet",
+      );
     const targetRuntimeVenue =
       targetVenueId === "polymarket" || targetVenueId === "limitless"
         ? targetVenueId
@@ -2449,9 +2462,10 @@ export class WalletPreparationRuntimeService {
     const includeWorld =
       process.env.WORLD_TRADING_ENABLED === "true" &&
       wallets.some((w) => w.walletType === "solana") &&
-      input.purpose === "fund" &&
-      !targetVenueId &&
-      !input.marketContextId &&
+      (worldBuy ||
+        (input.purpose === "fund" &&
+          !targetVenueId &&
+          !input.marketContextId)) &&
       fundingVenueReceiveEnabled(
         (await resolveFundingPolicy(this.db)).runtime,
         "world",

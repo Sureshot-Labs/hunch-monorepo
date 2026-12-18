@@ -892,6 +892,12 @@ export async function loadFundingLifecycleFactsForOperationsInTransaction(
                  from funding_trade_attempts trade_attempt
                 where trade_attempt.operation_id = operation_ids.operation_id
                   and trade_attempt.state = 'accepted'
+             ) or exists (
+               select 1 from balance_reservations world_credit
+               where world_credit.operation_id=operation_ids.operation_id
+                 and world_credit.mode='settled_for_consumer'
+                 and world_credit.state='consumed'
+                 and world_credit.consumer_kind='world_trade_attempt'
              ) as completed,
              exists (
                select 1

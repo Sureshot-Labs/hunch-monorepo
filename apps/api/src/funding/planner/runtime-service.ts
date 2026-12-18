@@ -1040,7 +1040,22 @@ export class FundingPlanningRuntime {
             "trade consumer intent differs from the resolved funding market",
           );
         }
-        resolvedMarketForPreparation = market;
+        if (
+          market.venue === "world" &&
+          (!request.controllerWalletRef ||
+            !request.venueBindingOptionId ||
+            request.serverExecutionProfileId ||
+            requestedAmount.raw !== consumerIntent.spend.raw ||
+            consumerIntent.spend.asset.networkId !== "solana:mainnet" ||
+            consumerIntent.spend.asset.decimals !== 6 ||
+            consumerIntent.spend.asset.assetId !==
+              (await import("../../world/trade-contract.js")).USDC)
+        )
+          throw new FundingPlannerError(
+            "invalid_market_context",
+            "World requires a wallet-bound USDC Buy",
+          );
+        resolvedMarketForPreparation = market.venue === "world" ? null : market;
         // The opaque binding is still revalidated by the one authoritative
         // destination discovery below. Do not perform the same live wallet
         // inspection once here merely to rediscover an ID the client already

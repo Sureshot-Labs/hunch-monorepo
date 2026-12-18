@@ -1054,10 +1054,10 @@ async function checkSourceReservationCapacity(
           and location_id = $2
           and network_id = $3
           and asset_id = $4
-          and mode = 'subtract_available'
+          and (mode = 'subtract_available' or (network_id='solana:mainnet' and mode='settled_for_consumer'))
           and state = 'active'
           and ${fundingReservationHoldSql("balance_reservations")}
-          and not exists (
+          and (mode='settled_for_consumer' or not exists (
             select 1 from funding_observations observation
             where observation.operation_id = balance_reservations.operation_id
               and observation.segment_id is not distinct from
@@ -1065,7 +1065,7 @@ async function checkSourceReservationCapacity(
               and observation.kind = 'source_debit'
               and observation.canonical
               and observation.finality_status = 'finalized'
-          )
+          ))
         order by id
         ${phase === "commit" ? "for update" : ""}
       `,

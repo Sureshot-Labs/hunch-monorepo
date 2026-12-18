@@ -193,6 +193,28 @@ export function venueLocalMarketContextId(
     : marketContextId;
 }
 
+// Funding-only exact lookup. Never add World to the bot or raw-ticker resolver.
+export async function findWorldFundingMarket(db: DbQuery, marketId: string) {
+  if (!marketId.startsWith("world:")) return null;
+  const { rows } = await db.query<{
+    id: string;
+    venue: "world";
+    token_yes: string;
+    token_no: string;
+    status: string;
+    updated_at: Date | string | null;
+    accepting_orders: null;
+  }>(
+    `select m.id,m.token_yes,m.token_no,m.venue::text as venue,m.status::text as status,m.updated_at,null::boolean as accepting_orders
+       from unified_markets m where m.id=$1 and m.venue='world' and m.status='ACTIVE'
+       and m.is_initialized is true and m.metadata->>'status'='active'
+       and m.metadata->>'closedAt' is null and m.open_time<=now() and m.close_time>now()
+       and (m.expiration_time is null or m.expiration_time>now())`,
+    [marketId],
+  );
+  return rows[0] ?? null;
+}
+
 export async function resolveTradeMarketOutcomeIdentity(
   db: DbQuery,
   input: Readonly<{
@@ -200,7 +222,19 @@ export async function resolveTradeMarketOutcomeIdentity(
     marketId: string;
     marketContextId: string;
   }>,
-): Promise<ResolvedTradeMarketRef | null> {
+) {
+  if (input.venue === "world") {
+    const market = await findWorldFundingMarket(db, input.marketId);
+    if (!market || market.token_yes === market.token_no) return null;
+    const token = "world:" + input.marketContextId;
+    const side =
+      market.token_yes === token
+        ? ("YES" as const)
+        : market.token_no === token
+          ? ("NO" as const)
+          : null;
+    return side ? { market, side } : null;
+  }
   const market = await findTradeMarketById(db, input.marketId);
   if (!market || market.venue !== input.venue) return null;
 

@@ -2402,6 +2402,65 @@ export async function assertFundingReservationReadyForTrade(
   return { rawAmount: row.raw_amount, expiresAt: row.expires_at };
 }
 
+// World journals its signed transaction and holds the debit in world_trade_attempts.
+// Move the reserve to that journal in the same transaction, before Lander dispatch.
+// Consumed here means handed to the order, never evidence of a fill.
+export async function consumeWorldBuyFunding(
+  client: Pick<PoolClient, "query">,
+  input: {
+    userId: string;
+    link: FundingTradeReservationLink;
+    intent: FundingTradeConsumerIntent;
+    wallet: string;
+    locationId: string;
+    requestId: string;
+  },
+) {
+  const {
+    userId,
+    link: { operationId, reservationId },
+  } = input;
+  const locked = await client.query(
+    `select op_row.id from funding_operations op_row
+     where op_row.user_id=$1 and op_row.id=$2 and op_row.venue_id='world'
+       and op_row.destination_target_snapshot #>> '{location,locationId}'=$3
+       and op_row.destination_target_snapshot #>> '{location,details,accountRef}'=$4
+     for update`,
+    [userId, operationId, input.locationId, input.wallet],
+  );
+  if (locked.rowCount !== 1)
+    throw new FundingPersistenceError(
+      "invalid_state_transition",
+      "World funding wallet changed",
+    );
+  const held = await client.query(
+    `select id from balance_reservations where user_id=$1 and operation_id=$2 and id=$3
+    and mode='settled_for_consumer' and state='active' and expires_at>clock_timestamp() for update`,
+    [userId, operationId, reservationId],
+  );
+  if (held.rowCount !== 1)
+    throw new FundingPersistenceError(
+      "invalid_state_transition",
+      "World credit no longer available",
+    );
+  const now = new Date();
+  await assertFundingReservationReadyForTrade(client, { ...input, now });
+  await consumeFundingReservationInTransaction(client, {
+    userId,
+    reservationId,
+    consumerKind: "world_trade_attempt",
+    consumerRef: input.requestId,
+    outcomeReason: "world_buy_claimed",
+    now,
+  });
+  await completeReadyFundingOperation(client, {
+    userId,
+    operationId,
+    resolution: "consumed_by_trade",
+    now,
+  });
+}
+
 async function completeReadyFundingOperation(
   client: Pick<PoolClient, "query">,
   input: Readonly<{
