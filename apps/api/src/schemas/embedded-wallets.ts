@@ -71,6 +71,7 @@ export const solanaPrefundErrorResponseSchema = z.object({
 });
 
 export const solanaPrefundOperationSchema = z.enum([
+  "world_buy",
   "dflow_buy",
   "dflow_sell",
   "dflow_redeem",
@@ -116,6 +117,7 @@ export const embeddedSolanaExecuteBodySchema =
   });
 
 export const solanaReadinessBodySchema = z.object({
+  retireUnsentKey: embeddedExecutionKeySchema.optional(),
   walletAddress: z.string().trim().min(1).optional(),
   operation: solanaPrefundOperationSchema,
   marketId: z.string().trim().min(1).max(160).optional(),
@@ -135,6 +137,7 @@ export const solanaPrefundExecuteBodySchema = z.object({
 });
 
 export const solanaReadinessResponseSchema = z.object({
+  previousPrefund: z.string().optional(),
   ok: z.boolean(),
   walletAddress: z.string(),
   operation: solanaPrefundOperationSchema,

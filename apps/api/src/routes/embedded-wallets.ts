@@ -279,6 +279,7 @@ type EmbeddedSolanaPreparedCacheEntry = {
 };
 
 type SolanaPrefundOperation =
+  | "world_buy"
   | "dflow_buy"
   | "dflow_sell"
   | "dflow_redeem"
@@ -362,6 +363,9 @@ const SOLANA_PREFUND_OPERATION_FLOORS: Record<
   SolanaPrefundOperation,
   { minSolLamports: bigint; targetSolLamports: bigint }
 > = {
+  // Only requested after a World simulation reports insufficient SOL.
+  // Leave room for the payer's reserve, two token accounts and network fees.
+  world_buy: { minSolLamports: 3_000_000n, targetSolLamports: 3_500_000n },
   dflow_buy: { minSolLamports: 5_000_000n, targetSolLamports: 30_000_000n },
   dflow_sell: { minSolLamports: 5_000_000n, targetSolLamports: 10_000_000n },
   dflow_redeem: { minSolLamports: 5_000_000n, targetSolLamports: 10_000_000n },
@@ -1231,6 +1235,62 @@ async function isKalshiMarketInitialized(
     [id],
   );
   return rows[0]?.is_initialized ?? null;
+}
+
+// Retiring an unsent review and claiming it for dispatch are mutually exclusive.
+// Never infer non-dispatch from a missing key or from a provider timeout.
+async function worldPrefundMarker(
+  userId: string,
+  signer: string,
+  executionKey: string,
+  action: "prepare" | "retire" | "claim" | { signature: string },
+) {
+  const redis = await getRedis();
+  if (!redis) throw new Error("Network preparation status unavailable");
+  const key =
+    "world:network:" +
+    createHash("sha256")
+      .update(JSON.stringify([userId, signer, executionKey]))
+      .digest("hex");
+  const ttl = 7 * 24 * 3600;
+  if (action === "prepare") {
+    if ((await redis.set(key, "ready", { NX: true, EX: ttl })) !== "OK")
+      throw new Error("Network review conflict");
+    return "ready";
+  }
+  if (typeof action === "object") {
+    await redis.set(key, action.signature, { EX: ttl });
+    return action.signature;
+  }
+  const state = await redis.eval(
+    `
+    local state=redis.call('GET',KEYS[1])
+    if state=='ready' then
+      redis.call('SET',KEYS[1],ARGV[1],'KEEPTTL')
+      return 'ready'
+    end
+    return state or 'unknown'
+  `,
+    { keys: [key], arguments: [action === "claim" ? "sending" : "retired"] },
+  );
+  if (action === "claim" && state !== "ready")
+    throw new Error("Network preparation already claimed or expired");
+  return state === "ready" ? "retired" : String(state);
+}
+
+async function checkWorldPrefundAccess(
+  userId: string,
+  operation: SolanaPrefundOperation,
+) {
+  if (operation !== "world_buy") return;
+  if (
+    process.env.WORLD_TRADING_ENABLED !== "true" ||
+    !(await (
+      await import("../services/venue-lifecycle.js")
+    ).canBuyWorld(pool, userId))
+  ) {
+    throw new Error("World prefund unavailable");
+  }
 }
 
 async function resolveSolanaPrefundPolicyEnabled(): Promise<boolean> {
@@ -2109,6 +2169,7 @@ async function prepareSolanaPrefundRequest(inputs: {
   maxOutLamports: bigint;
   transactionDigest: string;
 }> {
+  await checkWorldPrefundAccess(inputs.user.id, inputs.operation);
   const prefundPolicyEnabled = await resolveSolanaPrefundPolicyEnabled();
   if (!prefundPolicyEnabled) {
     throw new Error("Solana prefund is disabled.");
@@ -2288,6 +2349,7 @@ async function validateSolanaPrefundPreparedEntryForExecute(inputs: {
   if (inputs.entry.expiresAt <= Date.now()) {
     throw new Error("Prepared Solana prefund expired. Refresh and try again.");
   }
+  await checkWorldPrefundAccess(inputs.user.id, inputs.entry.operation);
   if (inputs.entry.userId !== inputs.user.id) {
     throw new Error(
       "Prepared Solana prefund does not match the authenticated user.",
@@ -2423,6 +2485,16 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
         }
 
         const operation = request.body.operation;
+        await checkWorldPrefundAccess(user.id, operation);
+        const previous =
+          operation === "world_buy" && request.body.retireUnsentKey
+            ? await worldPrefundMarker(
+                user.id,
+                signer,
+                request.body.retireUnsentKey,
+                "retire",
+              )
+            : undefined;
         const readiness = await getSolanaPrefundReadiness({
           walletAddress,
           operation,
@@ -2435,6 +2507,7 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
           ok: true,
           walletAddress,
           operation,
+          ...(previous ? { previousPrefund: previous } : {}),
           solBalanceLamports: readiness.solBalanceLamports.toString(),
           solBalance: formatUiAmount(
             readiness.solBalanceLamports,
@@ -2529,6 +2602,8 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
           request: prepared.request,
           providerPayload: prepared.providerPayload,
         };
+        if (entry.operation === "world_buy")
+          await worldPrefundMarker(user.id, signer, executionKey, "prepare");
         await cacheSolanaPrefundPreparedRequest({
           signer,
           executionKey,
@@ -2637,6 +2712,13 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
               signer,
               log: app.log,
             });
+            if (entry.operation === "world_buy")
+              await worldPrefundMarker(
+                user.id,
+                signer,
+                request.body.executionKey,
+                "claim",
+              );
             const signatures = await executeEmbeddedSolanaTransactionRequests({
               requests: [entry.request],
               signatures: request.body.signedRequests,
@@ -2646,6 +2728,13 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
                 "Solana prefund did not return a transaction hash.",
               );
             }
+            if (entry.operation === "world_buy")
+              await worldPrefundMarker(
+                user.id,
+                signer,
+                request.body.executionKey,
+                { signature: signatures[0] },
+              ).catch(() => {});
             await deleteCachedSolanaPrefundPreparedRequest({
               signer,
               executionKey: request.body.executionKey,
