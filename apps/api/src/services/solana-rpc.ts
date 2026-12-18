@@ -954,6 +954,43 @@ export type SolanaTokenBalance = {
   uiAmountString: string;
 };
 
+// Simulate the original blockhash: a fresh blockhash could mask an expired review.
+export async function simulateSelfPaidPrefund(input: {
+  rpcUrls: string[];
+  timeoutMs: number;
+  transaction: string;
+  message: string;
+}) {
+  const rpc = {
+    rpcUrls: input.rpcUrls,
+    timeoutMs: input.timeoutMs,
+    totalTimeoutMs: input.timeoutMs,
+  };
+  const [simulation, fee] = await Promise.all([
+    solanaRpcRequest<{ value?: { err?: unknown } }>({
+      ...rpc,
+      method: "simulateTransaction",
+      params: [
+        input.transaction,
+        { encoding: "base64", sigVerify: false, commitment: "confirmed" },
+      ],
+    }),
+    solanaRpcRequest<{ value?: number | null }>({
+      ...rpc,
+      method: "getFeeForMessage",
+      params: [input.message, { commitment: "confirmed" }],
+    }),
+  ]);
+  if (
+    simulation?.value?.err !== null ||
+    typeof fee?.value !== "number" ||
+    !Number.isSafeInteger(fee.value) ||
+    fee.value <= 0
+  )
+    return null;
+  return BigInt(fee.value);
+}
+
 // Compare the simulated effects against a single bank snapshot. Never broadcast.
 async function simulatePayerAtSlot(input: {
   rpcUrls: string[];

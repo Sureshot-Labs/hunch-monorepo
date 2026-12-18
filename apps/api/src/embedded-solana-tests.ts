@@ -1184,7 +1184,50 @@ const tests: TestCase[] = [
     },
   },
   {
-    name: "solana prefund validator caps sponsored ComputeBudget fees",
+    name: "prefund rejects legacy sponsor requests, zero SOL, failed simulation and fee shortfall",
+    run: async () => {
+      const transaction = buildJupiterPrefundTransaction();
+      const request = buildEmbeddedSolanaSignAndSendRequest({
+        context: walletContext,
+        transaction: {
+          id: "solana-prefund",
+          label: "SOL",
+          transaction,
+          sponsor: false,
+        },
+      });
+      const { assertSelfPaidPrefund: check } = solanaPrefundRouteTestExports;
+      const never = async (): Promise<bigint> =>
+        assert.fail("must reject before simulation");
+      for (const sponsor of [true, undefined]) {
+        const stale = {
+          ...request,
+          input: { ...request.input, body: { ...request.input.body, sponsor } },
+        };
+        await assert.rejects(check(stale, 1n, 10n, 5n, never), /Self-paid/);
+      }
+      await assert.rejects(check(request, 0n, 10n, 5n, never), /Self-paid/);
+      for (const fee of [null, 0n, 6n, 11n])
+        await assert.rejects(
+          check(request, 10n, 95n, 100n, async () => fee),
+          /cannot cover/,
+        );
+      await check(request, 10n, 95n, 100n, async (input) => {
+        assert.equal(input.transaction, transaction);
+        assert.equal(
+          input.message,
+          Buffer.from(
+            VersionedTransaction.deserialize(
+              Buffer.from(transaction, "base64"),
+            ).message.serialize(),
+          ).toString("base64"),
+        );
+        return 5n;
+      });
+    },
+  },
+  {
+    name: "solana prefund validator caps ComputeBudget fees",
     run: () => {
       const validated =
         solanaPrefundRouteTestExports.validateDebridgeSolanaPrefundPayload({
