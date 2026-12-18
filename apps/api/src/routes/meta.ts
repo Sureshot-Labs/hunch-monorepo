@@ -2,6 +2,7 @@ import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import {
   publicVenueLifecycle,
+  categoryVenueScope,
   HUNCH_VENUES,
   venueHasLifecycleCapability,
 } from "@hunch/shared";
@@ -107,7 +108,7 @@ async function loadDefaultCategoriesBody(args: {
   cacheStatus: "disabled" | "fallback" | "hit" | "miss" | "stale";
 }> {
   return defaultCategoryCache.load(
-    `meta:categories:v2:${args.lifecycleRevision}`,
+    `meta:categories:v3:${args.lifecycleRevision}:${args.venues.join(",")}`,
     await getRedis().catch(() => null),
     () => computeDefaultCategoriesBody(args.venues),
     buildFallbackDefaultCategoriesBody,
@@ -132,15 +133,10 @@ export const metaRoutes: FastifyPluginAsync = async (app) => {
 
   z.get("/meta/categories", async (_req, reply) => {
     const lifecycle = await resolveVenueLifecyclePolicy(pool);
-    const discoverableVenues = HUNCH_VENUES.filter((venue) =>
-      venueHasLifecycleCapability(lifecycle.effective, venue, "discovery"),
-    );
-    const catalogs = discoverableVenues.filter(
-      (venue) => lifecycle.effective.venues[venue].lifecycle === "read-only",
-    );
+    const { catalogs, venues } = categoryVenueScope(lifecycle.effective);
     const result = await loadDefaultCategoriesBody({
       lifecycleRevision: lifecycle.revision,
-      venues: discoverableVenues.filter((venue) => !catalogs.includes(venue)),
+      venues,
     });
     applyDefaultCategoryHeaders(reply, result.cacheStatus);
     if (catalogs.length)
@@ -179,14 +175,8 @@ export const metaRoutes: FastifyPluginAsync = async (app) => {
         // Workaround: fuck scanning 20+ GB of market/token tables for category
         // facets. That shit is far too slow, so users intentionally get the
         // default cached facets while the actual feed keeps every requested filter.
-        const discoverableVenues = HUNCH_VENUES.filter(
-          (venue) =>
-            lifecycle.effective.venues[venue].lifecycle !== "read-only" &&
-            venueHasLifecycleCapability(
-              lifecycle.effective,
-              venue,
-              "discovery",
-            ),
+        const { venues: discoverableVenues } = categoryVenueScope(
+          lifecycle.effective,
         );
         const result = await loadDefaultCategoriesBody({
           lifecycleRevision: lifecycle.revision,

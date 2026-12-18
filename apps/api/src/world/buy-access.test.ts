@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  categoryVenueScope,
   worldBuyAllowed,
   publicVenueLifecycle,
   venueLifecyclePolicySchema,
@@ -36,6 +37,20 @@ test("World buy audience is explicit and bounded by lifecycle", () => {
     venueLifecycleSnapshot(policy([id], "unreleased", "off")).venues,
     policy([id], "unreleased", "off").venues,
   );
+});
+test("World catalog visibility is independent of trading audience", () => {
+  const hidden = categoryVenueScope(policy([], "unreleased", "off"));
+  assert.deepEqual(hidden.catalogs, []);
+  assert.deepEqual(categoryVenueScope(policy([id], "active", "off")), hidden);
+  assert.deepEqual(categoryVenueScope(policy([id], "exit-only")), hidden);
+  for (const p of [
+    policy([], "read-only"),
+    policy([id]),
+    policy([]),
+    policy("all"),
+  ]) {
+    assert.deepEqual(categoryVenueScope(p), { ...hidden, catalogs: ["world"] });
+  }
 });
 test("public metadata does not disclose World audience", () => {
   assert.deepEqual(

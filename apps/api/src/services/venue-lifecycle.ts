@@ -2,6 +2,7 @@ import {
   filterVenuesByIndexerMode,
   filterVenuesByLifecycleCapability,
   getVenuesWithLifecycleCapability,
+  isCatalogVenue,
   venueHasLifecycleCapability,
   worldBuyAllowed,
   type HunchVenue,
@@ -65,12 +66,14 @@ export async function filterVenuesForLifecycleCapability(
           venues,
           capability,
         );
-  // Only an explicitly scoped browse request may mix read-only results.
+  // Only an explicitly scoped browse request may mix catalog results.
   return {
     revision: resolved.revision,
     venues: requested.filter(
       (venue) =>
-        resolved.effective.venues[venue].lifecycle !== "read-only" ||
+        (capability === "discovery"
+          ? !isCatalogVenue(venue)
+          : resolved.effective.venues[venue].lifecycle !== "read-only") ||
         venues?.length === 1 ||
         (capability === "discovery" &&
           !!venues &&

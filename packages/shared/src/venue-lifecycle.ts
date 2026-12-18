@@ -206,6 +206,20 @@ export function getVenueLifecycleCapabilities(
   return CAPABILITIES_BY_LIFECYCLE[lifecycle];
 }
 
+// Catalog is a client opt-in feed, not a trading permission. World keeps
+// its dedicated feed even when trading is active for some or all accounts.
+export function isCatalogVenue(venue: HunchVenue) {
+  return CATALOG_ONLY_VENUES.some((catalog) => catalog === venue);
+}
+
+export function categoryVenueScope(policy: VenueLifecyclePolicy) {
+  const visible = getVenuesWithLifecycleCapability(policy, "discovery");
+  return {
+    catalogs: visible.filter(isCatalogVenue),
+    venues: visible.filter((venue) => !isCatalogVenue(venue)),
+  };
+}
+
 export function publicVenueLifecycle(
   policy: VenueLifecyclePolicy,
   venue: HunchVenue,
