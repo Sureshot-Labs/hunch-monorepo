@@ -659,7 +659,15 @@ export class FundingOperationActionRuntime {
         | undefined;
       if (!externalRecipientId) {
         await lockFundingPolicyForTransaction(client);
-        const resolvedPolicy = await resolveFundingPolicy(client);
+        const resolvedPolicy = await resolveFundingPolicy(client, userId);
+        if (
+          operation.venueId === "world" &&
+          !resolvedPolicy.policy.venues.includes("world")
+        )
+          throw new FundingPersistenceError(
+            "quote_invalidated",
+            "World funding is not available for this account",
+          );
         if (
           resolvedPolicy.runtime.creationMode !== "on" ||
           !resolvedPolicy.runtime.gates.startUnsubmittedAction ||

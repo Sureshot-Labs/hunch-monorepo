@@ -40,6 +40,6 @@ test("World buy audience is explicit and bounded by lifecycle", () => {
 test("public metadata does not disclose World audience", () => {
   assert.deepEqual(
     publicVenueLifecycle(policy([id]), "world"),
-    publicVenueLifecycle(policy([]), "world"),
+    publicVenueLifecycle(policy([], "read-only"), "world"),
   );
 });

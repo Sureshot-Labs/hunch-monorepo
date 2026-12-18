@@ -458,7 +458,7 @@ export async function buildAccountValueReadModel(inputs: {
   const now = inputs.now ?? new Date();
   const asOf = now.toISOString();
   const [resolvedPolicy, linkedWallets, balanceLookup] = await Promise.all([
-    resolveFundingPolicy(inputs.pool),
+    resolveFundingPolicy(inputs.pool, inputs.userId),
     AuthService.getUserWallets(inputs.userId),
     loadBalanceWalletLookup(inputs.userId),
   ]);

@@ -152,8 +152,21 @@ function defaultResolvedPolicy(
   };
 }
 
+// Strip capabilities, retaining the stored revision used by workers and quotes.
+export function withoutWorld(policy: FundingIntentPolicy): FundingIntentPolicy {
+  return {
+    ...policy,
+    venues: policy.venues.filter((v) => v !== "world"),
+    receive: {
+      ...policy.receive,
+      assets: policy.receive.assets.filter((a) => a !== "solana:cash"),
+    },
+  };
+}
+
 export async function resolveFundingPolicy(
   db: DbQuery,
+  accountId?: string,
 ): Promise<ResolvedFundingPolicy> {
   const row = await fetchActiveRuntimePolicy(db, FUNDING_POLICY_KEY);
   if (!row) {
@@ -180,10 +193,23 @@ export async function resolveFundingPolicy(
       validationIssues: validated.issues,
     });
   }
+  const scoped =
+    accountId !== undefined &&
+    (validated.policy.venues.includes("world") ||
+      validated.policy.receive.assets.includes("solana:cash")) &&
+    !(
+      process.env.WORLD_TRADING_ENABLED === "true" &&
+      (await import("../../services/venue-lifecycle.js")
+        .then((m) => m.canBuyWorld(db, accountId))
+        .catch(() => false))
+    );
+  const policy = scoped ? withoutWorld(validated.policy) : validated.policy;
   return {
     source: "db",
-    policy: validated.policy,
-    runtime: validated.runtimePolicy,
+    policy,
+    runtime: scoped
+      ? compileFundingIntentPolicy(policy)
+      : validated.runtimePolicy,
     revision: fundingPolicyRevision(validated.policy),
     ...metadata,
     invalidStoredPolicy: false,

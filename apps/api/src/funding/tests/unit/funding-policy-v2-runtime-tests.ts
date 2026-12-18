@@ -2,6 +2,9 @@
 
 import assert from "node:assert/strict";
 
+import { DEFAULT_VENUE_LIFECYCLE_POLICY } from "@hunch/shared";
+import { resolveFundingPolicy } from "../../policies/funding-policy-service.js";
+import { worldAccess } from "../../../world/access.js";
 import type { Pool } from "@hunch/infra";
 
 import type { FundingDestinationOption } from "../../domain/types.js";
@@ -222,6 +225,89 @@ await test("does not turn funding policy into trade or withdrawal authorization"
       [[option.destinationOptionId, true]],
     );
     assert.deepEqual(access.policyDisabledOptions, []);
+  }
+});
+
+await test("World grants only the session account; other routes and CASH visibility stay unchanged", async () => {
+  const before = process.env.WORLD_TRADING_ENABLED;
+  const legacy: FundingIntentPolicy = {
+    version: 2,
+    venues: ["polymarket", "limitless"],
+    receive: {
+      assets: [
+        "polygon:pusd",
+        "polygon:usdc",
+        "polygon:usdce",
+        "base:usdc",
+        "solana:usdc",
+        "solana:sol",
+      ],
+      privy: true,
+      delegatedRelayEvmDailyCapUsd: "20",
+    },
+    paused: false,
+  };
+  const funding = {
+    ...legacy,
+    venues: [...legacy.venues, "world"],
+    receive: {
+      ...legacy.receive,
+      assets: [...legacy.receive.assets, "solana:cash"],
+    },
+  };
+  const world = {
+    lifecycle: "active",
+    indexerMode: "full",
+    buyAccess: [USER_ID],
+  };
+  const db = {
+    async query(sql: string, args: string[]) {
+      if (sql.includes("world_trade_attempts")) return { rows: [] };
+      const payload =
+        args[0] === "funding_control_plane"
+          ? funding
+          : {
+              ...DEFAULT_VENUE_LIFECYCLE_POLICY,
+              venues: { ...DEFAULT_VENUE_LIFECYCLE_POLICY.venues, world },
+            };
+      return { rows: [{ payload }] };
+    },
+  } as unknown as Pool;
+  const other = "10000000-0000-4000-8000-000000000002";
+  try {
+    process.env.WORLD_TRADING_ENABLED = "true";
+    const runtime = new FundingPlanningRuntime(db);
+    const allowed = await resolveFundingPolicy(db, USER_ID);
+    assert.deepEqual(
+      allowed.policy,
+      funding,
+      JSON.stringify(allowed.validationIssues),
+    );
+    assert.deepEqual((await runtime.capabilities(USER_ID)).destinationVenues, [
+      "limitless",
+      "polymarket",
+      "world",
+    ]);
+    assert.equal((await worldAccess(db, USER_ID, true)).worldBuyEnabled, true);
+    assert.equal(
+      (await worldAccess(db, other, true)).worldAccountEnabled,
+      false,
+    );
+    const denied = await resolveFundingPolicy(db, other);
+    assert.deepEqual(denied.runtime, compileFundingIntentPolicy(legacy));
+    assert.equal(allowed.revision, denied.revision);
+    assert.deepEqual((await runtime.capabilities(other)).destinationVenues, [
+      "limitless",
+      "polymarket",
+    ]);
+    world.buyAccess = [];
+    assert.deepEqual((await resolveFundingPolicy(db, USER_ID)).policy, legacy);
+    world.buyAccess = [USER_ID];
+    process.env.WORLD_TRADING_ENABLED = "false";
+    assert.deepEqual((await resolveFundingPolicy(db, USER_ID)).policy, legacy);
+  } finally {
+    if (before === undefined) delete process.env.WORLD_TRADING_ENABLED;
+    else process.env.WORLD_TRADING_ENABLED = before;
   }
 });
 

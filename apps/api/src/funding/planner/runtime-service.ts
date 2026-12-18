@@ -352,8 +352,8 @@ export class FundingPlanningRuntime {
     };
   }
 
-  async capabilities() {
-    const resolvedPolicy = await resolveFundingPolicy(this.db);
+  async capabilities(userId = "") {
+    const resolvedPolicy = await resolveFundingPolicy(this.db, userId);
     return {
       fundingApiVersion: 1 as const,
       preparationAdmissionVersion: 1 as const,
@@ -417,7 +417,7 @@ export class FundingPlanningRuntime {
       return { options: await inspection, policyDisabledOptions: [] };
     }
     const [resolvedPolicy, rawOptions] = await Promise.all([
-      resolveFundingPolicy(this.db),
+      resolveFundingPolicy(this.db, userId),
       inspection,
     ]);
     const options: FundingDestinationOption[] = [];
@@ -946,7 +946,7 @@ export class FundingPlanningRuntime {
           runtime: previewRuntimePolicy,
           revision: preview?.account?.policy.revision ?? "",
         }
-      : await resolveFundingPolicy(this.db);
+      : await resolveFundingPolicy(this.db, userId);
     const sourcePlannerPromise = accountPromise.then((account) => {
       const sources = sessionSourceAccount(
         account,
@@ -1229,7 +1229,7 @@ export class FundingPlanningRuntime {
     commitScope?: FundingQuoteCommitScope,
   ) {
     const [resolvedPolicy, account] = await Promise.all([
-      resolveFundingPolicy(this.db),
+      resolveFundingPolicy(this.db, userId),
       buildAccountValueReadModel({ pool: this.db, userId }),
     ]);
     return new FundingQuoteService({
@@ -1297,7 +1297,7 @@ export class FundingPlanningRuntime {
     options: Readonly<{ commitScope?: FundingQuoteCommitScope }> = {},
   ): Promise<PreparedFundingRuntimeCommit> {
     const [resolvedPolicy, account] = await Promise.all([
-      resolveFundingPolicy(this.db),
+      resolveFundingPolicy(this.db, userId),
       buildAccountValueReadModel({ pool: this.db, userId }),
     ]);
     const lookupKey = process.env.FUNDING_REFERENCE_LOOKUP_HMAC_KEY?.trim();
