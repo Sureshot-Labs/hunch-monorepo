@@ -101,6 +101,7 @@ import {
   type VerifiedSolanaFundingPayment,
 } from "../funding/execution/solana-funding-payment.js";
 import {
+  simulateSelfPaidPrefund,
   fetchSolanaBalanceLamports,
   fetchSolanaTokenBalanceByOwnerAndMint,
   formatUiAmount,
@@ -1357,12 +1358,13 @@ async function getSolanaPrefundReadiness(inputs: {
     !marketBlocksOperation && solBalanceLamports < floor.minSolLamports;
   const prefundAvailable =
     needsPrefund &&
+    solBalanceLamports > 0n &&
     prefundPolicyEnabled &&
     usdcAmount > 0n &&
     !rateLimit.limited;
   const blockingReason = marketBlocksOperation
     ? "market_not_initialized"
-    : needsPrefund && !prefundPolicyEnabled
+    : needsPrefund && (!prefundPolicyEnabled || solBalanceLamports === 0n)
       ? "prefund_disabled"
       : needsPrefund && rateLimit.limited
         ? "prefund_rate_limited"
@@ -1606,6 +1608,7 @@ export const solanaPrefundRouteTestExports = {
   recordMemoryPrefundAttempt,
   resolveSolanaPrefundTopUpBounds,
   resetMemoryPrefundRateLimits,
+  assertSelfPaidPrefund,
   validateDebridgeSolanaPrefundPayload,
 };
 
@@ -2278,10 +2281,16 @@ async function prepareSolanaPrefundRequest(inputs: {
           label: "Add SOL for Solana operations",
           transaction: validated.txData,
           encoding: "base64",
-          sponsor: true,
+          sponsor: false,
         },
-        embeddedSolanaSponsorshipEnabled: true,
+        embeddedSolanaSponsorshipEnabled: false,
       });
+      await assertSelfPaidPrefund(
+        request,
+        readiness.solBalanceLamports,
+        validated.decodedMinOutLamports,
+        readiness.floor.minSolLamports,
+      );
 
       return {
         request,
@@ -2326,6 +2335,46 @@ function parsePreparedPrefundLamports(value: string, label: string): bigint {
     throw new Error(`Prepared Solana prefund ${label} is invalid.`);
   }
   return BigInt(value);
+}
+
+// WSOL creation followed by CloseAccount can refund a sponsor's rent to the trader.
+// Never infer eligibility from the caller-selected operation, including cached requests.
+async function assertSelfPaidPrefund(
+  request: EmbeddedPrivyAuthorizationRequest,
+  balance: bigint,
+  minimumOutput: bigint,
+  floor: bigint,
+  simulate = simulateSelfPaidPrefund,
+) {
+  const body = request.input.body;
+  const transaction = readEmbeddedSolanaPreparedTransaction(request);
+  if (
+    !isRecord(body) ||
+    body.sponsor !== false ||
+    !transaction ||
+    balance <= 0n
+  )
+    throw new Error(
+      "Self-paid network conversion unavailable. Refresh the quote.",
+    );
+  const message = VersionedTransaction.deserialize(
+    Buffer.from(transaction, "base64"),
+  ).message;
+  const fee = await simulate({
+    rpcUrls: env.solanaRpcUrls,
+    timeoutMs: env.solanaRpcTimeoutMs,
+    transaction,
+    message: Buffer.from(message.serialize()).toString("base64"),
+  });
+  if (
+    fee === null ||
+    fee <= 0n ||
+    balance < fee ||
+    balance + minimumOutput - fee < floor
+  )
+    throw new Error(
+      "Network conversion cannot cover costs. Refresh the quote.",
+    );
 }
 
 function getPreparedSolanaTransactionDigest(
@@ -2440,6 +2489,12 @@ async function validateSolanaPrefundPreparedEntryForExecute(inputs: {
       "Prepared Solana prefund amount exceeds the required top-up.",
     );
   }
+  await assertSelfPaidPrefund(
+    inputs.entry.request,
+    readiness.solBalanceLamports,
+    decodedMinOutLamports,
+    readiness.floor.minSolLamports,
+  );
 }
 
 export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
