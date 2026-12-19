@@ -33,7 +33,11 @@ export async function loadPolymarketHoldingMarkRows(
     positionContract?: string;
     assetContext?: PolymarketAssetContext | null;
   }[],
-  options: { skipClosedCtfBook?: boolean; terminalPayoutOnly?: boolean } = {},
+  options: {
+    skipClosedCtfBook?: boolean;
+    terminalPayoutOnly?: boolean;
+    verifiedContexts?: WeakSet<PolymarketAssetContext>;
+  } = {},
 ): Promise<Map<string, PolymarketHoldingMarkRow>> {
   const unique = new Map(
     holdings.map((holding) => {
@@ -57,8 +61,8 @@ export async function loadPolymarketHoldingMarkRows(
   if (!wanted.length) return new Map();
   const { rows } = await db.query<PolymarketHoldingMarkRow>(
     `with wanted as (
-       select * from unnest($1::text[], $2::text[], $3::text[], $4::text[])
-         as holding_row(token_id, position_contract, market_id, outcome_side)
+       select * from unnest($1::text[], $2::text[], $3::text[], $4::text[], $7::boolean[])
+         as holding_row(token_id, position_contract, market_id, outcome_side, binding_verified)
      ), resolved_assets as (
        select holding_row.token_id, holding_row.position_contract,
          coalesce(binding_row.market_id, holding_row.market_id, legacy_token.market_id) as market_id,
@@ -66,7 +70,7 @@ export async function loadPolymarketHoldingMarkRows(
            holding_row.outcome_side, legacy_token.side) as outcome_side
        from wanted holding_row
        left join polymarket_asset_bindings binding_row
-         on binding_row.chain_id = 137 and binding_row.asset_id = holding_row.token_id
+         on binding_row.chain_id = 137 and binding_row.asset_id = case when not holding_row.binding_verified then holding_row.token_id end
         and binding_row.position_contract = coalesce(nullif(holding_row.position_contract, ''), '0x4d97dcd97ec945f40cf65f87097ace5ea0476045')
        -- A join filter alone still probes legacy tokens for resolved assets.
        left join unified_tokens legacy_token
@@ -107,6 +111,11 @@ export async function loadPolymarketHoldingMarkRows(
       ),
       options.skipClosedCtfBook === true,
       options.terminalPayoutOnly === true,
+      wanted.map(
+        ({ assetContext }) =>
+          !!assetContext &&
+          options.verifiedContexts?.has(assetContext) === true,
+      ),
     ],
   );
   return new Map(

@@ -21,7 +21,36 @@ const DATA = PREFIX + "snapshot",
 const INTERVAL = 120;
 const KEEP = 48 * 3600;
 const TRIGGER_LIMIT = 4;
-type Page = { data: (FlowPrint | null)[]; nextCursor: string | null };
+type Page = {
+  data: (FlowPrint | null)[];
+  nextCursor: string | null;
+  unsupported?: number;
+};
+
+// Exclude only the upstream unassigned-market sentinel from broad discovery.
+// In a contract-specific read every missing fill still invalidates the story.
+export function flowPageRow(
+  row: unknown,
+  scoped: boolean,
+  rejected: (reason: string) => void,
+) {
+  if (
+    !scoped &&
+    row &&
+    typeof row === "object" &&
+    "outcome_index" in row &&
+    row.outcome_index === 999 &&
+    "condition_id" in row &&
+    typeof row.condition_id === "string" &&
+    /^0x03[0-9a-f]{60}$/i.test(row.condition_id) &&
+    "outcome" in row &&
+    row.outcome === "" &&
+    "slug" in row &&
+    row.slug === ""
+  )
+    return "unsupported" as const;
+  return parseFlowPrint(row, rejected);
+}
 type Story = EditorialFlow & { context: ReturnType<typeof relatedHeadline> };
 type Snapshot = {
   items: Story[];
@@ -65,6 +94,7 @@ export async function collectEditorialFlows(input: {
     overlappingPages: 0,
     rollingPriceRounds: 0,
     invalid: 0,
+    unsupported: 0,
     triggered: 0,
     scanned: 0,
     failed: 0,
@@ -97,6 +127,7 @@ export async function collectEditorialFlows(input: {
       }
       return {
         data: first.data.concat(second.data),
+        unsupported: (first.unsupported ?? 0) + (second.unsupported ?? 0),
         nextCursor: second.nextCursor,
       };
     } catch {
@@ -123,7 +154,8 @@ export async function collectEditorialFlows(input: {
     };
   }
   const valid = page.data.filter((t): t is FlowPrint => !!t);
-  diagnostics.sampled = page.data.length;
+  diagnostics.unsupported = page.unsupported ?? 0;
+  diagnostics.sampled = page.data.length + diagnostics.unsupported;
   diagnostics.invalid = page.data.length - valid.length;
   if (
     page.nextCursor &&
@@ -269,21 +301,28 @@ export function startEditorialFlows(baseUrl: string, log: FastifyBaseLogger) {
       const result = await collectEditorialFlows({
         now: Math.floor(Date.now() / 1000),
         prior: await loadSnapshot(redis),
-        read: (params, cursor) =>
-          fetchPolymarketDataApiV2Page({
+        read: async (params, cursor) => {
+          const page = await fetchPolymarketDataApiV2Page({
             baseUrl,
             cursor,
             params,
             endpoint: "trades",
             parseRow: (row) =>
-              parseFlowPrint(row, (reason) => {
+              flowPageRow(row, !!params.condition, (reason) => {
                 const key = "invalid_" + reason;
                 rejected[key] = (rejected[key] ?? 0) + 1;
               }),
             timeoutMs: 4000,
             signal,
             lane: "background",
-          }),
+          });
+          const data = page.data.filter((r) => r !== "unsupported");
+          return {
+            data,
+            nextCursor: page.nextCursor,
+            unsupported: page.data.length - data.length,
+          };
+        },
         headlines: () => loadHeadlines(redis),
       });
       Object.assign(result.diagnostics, rejected);

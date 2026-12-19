@@ -233,6 +233,27 @@ try {
   }
   assert.equal(scopedLedgers.length, 2);
   const rows = await loadWalletIntelPolymarketMarks(client, holdings);
+  const verifiedHoldings = scopedLedgers.flatMap((l) =>
+    Array.from(l.tokenContexts, ([tokenId, assetContext]) => ({
+      tokenId,
+      assetContext,
+    })),
+  );
+  const proofFlags: boolean[] = [];
+  const observedReader = {
+    query: (sql: string, args: unknown[]) => {
+      proofFlags.push(...(args[6] as boolean[]));
+      return client.query(sql, args);
+    },
+  } as typeof client;
+  assert.deepEqual(
+    await loadWalletIntelPolymarketMarks(observedReader, verifiedHoldings),
+    rows,
+  );
+  assert.equal(proofFlags.filter(Boolean).length, 2400);
+  proofFlags.length = 0;
+  await loadWalletIntelPolymarketMarks(observedReader, holdings);
+  assert.ok(proofFlags.every((f) => !f));
   assert.equal(
     rows.size,
     2400,
@@ -397,8 +418,8 @@ try {
   const sampleHoldings = holdings.slice(0, 1);
   const sample = [
     ...(await loadWalletIntelPolymarketMarks(client, sampleHoldings)).values(),
-  ][0]!;
-  assert.ok(sample.top_ts);
+  ][0];
+  assert.ok(sample?.top_ts);
   await client.query("savepoint terminal_mark_fixture");
   await client.query(
     "update pg_temp.unified_markets set status='SETTLED',resolved_outcome='NO' where id=$1",
@@ -406,7 +427,8 @@ try {
   );
   const terminal = [
     ...(await loadWalletIntelPolymarketMarks(client, sampleHoldings)).values(),
-  ][0]!;
+  ][0];
+  assert.ok(terminal);
   assert.equal(terminal.top_ts, null);
   assert.equal(terminal.resolved_outcome, "NO");
   assert.equal(terminal.current_token_id, sample.current_token_id);
@@ -674,6 +696,9 @@ try {
       metadataSource: source,
       prefetchedBalances: [{ ...ctf, size }],
     });
+  await assert.rejects(() => repeat("", "followed_wallet"), /Invalid followed/);
+  assert.equal(await repeat("0", "followed_wallet"), 0);
+  assert.equal(retryPass.queried, 0);
   assert.equal(await repeat("1", "followed_wallet"), 1);
   assert.equal(
     await physicalRow(),

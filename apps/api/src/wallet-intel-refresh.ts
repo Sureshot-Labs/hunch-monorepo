@@ -1791,16 +1791,19 @@ export async function snapshotFollowedWalletHoldingsEvm(
 
   const snapshotTokenBalances = async (tokenBalances: WalletTokenBalance[]) => {
     if (inputs.venue === "polymarket") {
-      const held = tokenBalances.filter((b) => trackedTokenIds.has(b.tokenId));
+      const held = tokenBalances.filter((b) => {
+        if (!trackedTokenIds.has(b.tokenId)) return false;
+        const shares = Number(b.size);
+        if (!Number.isFinite(shares) || shares < 0 || !b.size.trim())
+          throw Error("Invalid followed wallet balance");
+        return shares > 0;
+      });
       const marks = await loadPolymarketWalletIntelTokenIndex(client, held, {
         followedPass: inputs.followedPass,
       });
       const candidates: AutoTrackedSnapshotCandidate[] = [];
       for (const balance of held) {
         const shares = Number(balance.size);
-        if (!Number.isFinite(shares) || shares < 0 || !balance.size.trim())
-          throw Error("Invalid followed wallet balance");
-        if (shares === 0) continue;
         const positionContract = positionStorageContract({
           venue: inputs.venue,
           ...balance,

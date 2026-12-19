@@ -13,6 +13,8 @@ import {
   sportsSpecialistProof,
   recheckSportsSpecialist,
   missingSportsRecord,
+  sportsRecordBlocker,
+  alreadyReviewedBuy,
   holderChangeBrief,
   holderDirectionalEvidence,
 } from "./services/holder-research.js";
@@ -3067,6 +3069,25 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         output: { status: "SKIP", rationale: "seen" },
         now: new Date("2026-10-01T10:30Z"),
       });
+      assert.equal(alreadyReviewedBuy(late, seenCache), true);
+      assert.equal(
+        alreadyReviewedBuy(
+          {
+            ...late,
+            market: {
+              ...late.market,
+              holders: late.market.holders.map((h) => ({
+                ...h,
+                discoveryActivity: h.discoveryActivity
+                  ? { ...h.discoveryActivity, usd: 9000 }
+                  : undefined,
+              })),
+            },
+          },
+          seenCache,
+        ),
+        false,
+      );
       assert.equal(
         evaluateHolderResearchDecisionCache({
           candidate: late,
@@ -8353,6 +8374,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         nominated(change({ positionShares: 1 })).researchOnly,
         "sports_lead",
       );
+      assert.ok(mover.marketSegmentMetrics30d);
       for (const bad of [
         { walletId: "other" },
         { resolvedEdgeSampleCount: 3 },
@@ -8361,7 +8383,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       ]) {
         const failed = change({
           marketSegmentMetrics30d: {
-            ...mover.marketSegmentMetrics30d!,
+            ...mover.marketSegmentMetrics30d,
             ...bad,
           },
         });
@@ -8376,7 +8398,8 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(result(c, []), "CONTEXT");
       assert.equal(result(c, ["holder:wrong:NO"]), "CONTEXT");
       const old = new Date(+now - 25 * 3600000).toISOString();
-      const move = mover.discoveryActivity!;
+      const move = mover.discoveryActivity;
+      assert.ok(move);
       for (const v of [
         { pnl30dUsd: 0 },
         { mmSuspected: true },
@@ -8696,6 +8719,25 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       assert.ok(citedSpecialist);
       assert.equal(missingSportsRecord(candidate, p), false);
+      assert.equal(sportsRecordBlocker(candidate, p), null);
+      assert.equal(
+        sportsRecordBlocker(
+          {
+            ...candidate,
+            market: {
+              ...candidate.market,
+              holders: candidate.market.holders.map((h) => ({
+                ...h,
+                marketSegmentMetrics30d: h.marketSegmentMetrics30d
+                  ? { ...h.marketSegmentMetrics30d, resolvedEdgeSampleCount: 0 }
+                  : null,
+              })),
+            },
+          },
+          p,
+        ),
+        "sports_sample_insufficient",
+      );
       assert.equal(
         missingSportsRecord(
           {
@@ -12308,7 +12350,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           }),
           p,
           now,
-        ).find((x) => x.bucket === "sharp_side" && x.side === "NO")!;
+        ).find((x) => x.bucket === "sharp_side" && x.side === "NO");
         assert.ok(c);
         c.discovery = holderDiscovery(c, p, undefined, +now);
         c.publicationHistory = { status: "ok", items: [] };
@@ -12341,8 +12383,8 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         policy: p,
         now,
         beforeComparison: true,
-      })[0]!;
-      assert.ok(preview.lowPriceReview);
+      })[0];
+      assert.ok(preview?.lowPriceReview);
       preview.comparisonPositions = [
         {
           walletId: mover.walletId,
@@ -12354,8 +12396,9 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         },
       ];
       assert.ok(short(preview)?.lowPriceReview);
+      assert.ok(preview.comparisonPositions[0]);
       preview.comparisonPositions.push({
-        ...preview.comparisonPositions[0]!,
+        ...preview.comparisonPositions[0],
         side: "YES",
         positionShares: 2000,
       });
@@ -12401,8 +12444,8 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       });
       assert.equal(writes.length, 1);
       const c = sample(0.078);
-      const lead = short(c)!;
-      assert.ok(lead.lowPriceReview);
+      const lead = short(c);
+      assert.ok(lead?.lowPriceReview);
       assert.equal(holderPaidResearchBlocked(lead, p, now), true);
       assert.notEqual(
         applyHolderResearchPublishQualityGate({
@@ -12433,7 +12476,8 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           }),
       });
       assert.deepEqual(ballot.selectedKeys, []);
-      const vote = ballot.votes[0]!;
+      const vote = ballot.votes[0];
+      assert.ok(vote);
       assert.equal(vote.round, "price");
       const standard = sample(0.55);
       assert.equal(earlyPriceLast([lead, standard])[0], standard);
@@ -12486,13 +12530,15 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         ),
         undefined,
       );
-      c.market.livePriceCheck!.fresh = false;
+      assert.ok(c.market.livePriceCheck);
+      assert.ok(mover.discoveryActivity);
+      c.market.livePriceCheck.fresh = false;
       assert.equal(short(c), undefined);
-      c.market.livePriceCheck!.fresh = true;
-      mover.discoveryActivity!.lastSeen = at;
+      c.market.livePriceCheck.fresh = true;
+      mover.discoveryActivity.lastSeen = at;
       assert.equal(short(c), undefined);
-      mover.discoveryActivity!.lastSeen = null;
-      mover.discoveryActivity!.deltaShares = 0;
+      mover.discoveryActivity.lastSeen = null;
+      mover.discoveryActivity.deltaShares = 0;
       assert.equal(short(c), undefined);
     },
   },

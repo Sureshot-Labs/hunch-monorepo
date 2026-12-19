@@ -2373,7 +2373,7 @@ function qualifyingSportsRecord(
 
 // A refreshed size or quote cannot create a missing league record. A
 // cluster is independent of the single-holder exception and stays eligible.
-export function missingSportsRecord(
+export function sportsRecordBlocker(
   c: HolderResearchCandidate,
   p: HolderResearchPolicy,
 ) {
@@ -2384,11 +2384,36 @@ export function missingSportsRecord(
     classifyHolderResearchMarketType(c.market) !== "single_game_sports" ||
     c.market.sides[c.side].sharpHolders !== 1
   )
-    return false;
+    return null;
   const sources = c.market.holders.filter(
     (h) => h.side === c.side && isSharpHolder(h, p),
   );
-  return sources.length === 1 && !qualifyingSportsRecord(sources[0]!, c, p);
+  const source = sources[0];
+  if (!source || sources.length !== 1 || qualifyingSportsRecord(source, c, p))
+    return null;
+  const segment = classifyHolderResearchMarketSegment(c.market);
+  if (segment === "sports_other_game") return "sports_segment_unknown";
+  const m = source.marketSegmentMetrics30d;
+  if (
+    !m ||
+    m.walletId !== source.walletId ||
+    m.period !== "30d" ||
+    m.marketType !== "single_game_sports" ||
+    m.marketSegment !== segment
+  )
+    return "sports_record_missing";
+  if (m.resolvedEdgeSampleCount < p.minResolvedEdgeSampleCount30d)
+    return "sports_sample_insufficient";
+  if ((m.resolvedWinRateEdge ?? -Infinity) < p.minResolvedWinRateEdge30d)
+    return "sports_edge_insufficient";
+  return "sports_pnl_insufficient";
+}
+
+export function missingSportsRecord(
+  c: HolderResearchCandidate,
+  p: HolderResearchPolicy,
+) {
+  return sportsRecordBlocker(c, p) !== null;
 }
 
 export function sportsSpecialistProof(
@@ -4012,6 +4037,27 @@ function holderBuyKey(holder: HolderResearchHolder) {
       change?.availableAt,
       change?.usd,
     ]),
+  );
+}
+
+// Only rotate a known BUY out of the first quote slots. A new leg, a
+// different size or a late arrival must still compete immediately.
+export function alreadyReviewedBuy(
+  c: HolderResearchCandidate,
+  cached: HolderResearchCachedDecision | null,
+) {
+  if (
+    !cached?.observedBuyKeys ||
+    cached.candidateKey !== c.thesisKey ||
+    !c.side
+  )
+    return false;
+  const buys = c.market.holders.filter(
+    (h) => h.side === c.side && h.discoveryActivity?.action === "BUY",
+  );
+  return (
+    buys.length > 0 &&
+    buys.every((h) => cached.observedBuyKeys?.includes(holderBuyKey(h)))
   );
 }
 
