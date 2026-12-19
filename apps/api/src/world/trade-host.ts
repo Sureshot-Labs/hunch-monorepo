@@ -36,6 +36,7 @@ export function pinnedWorldPolicy(config: unknown): SigningPolicy {
       minOut,
       quotedOut,
       cashLeg,
+      readAccount,
     }) => {
       const wallet = new PublicKey(terms.wallet);
       const accounts = (mint: string) =>
@@ -91,7 +92,15 @@ export function pinnedWorldPolicy(config: unknown): SigningPolicy {
           continue;
         }
         if (
-          !verifyWorldSwap(ix, terms, pins.lander, quotedOut, minOut, cashLeg)
+          !(await verifyWorldSwap(
+            ix,
+            terms,
+            pins.lander,
+            quotedOut,
+            minOut,
+            cashLeg,
+            readAccount,
+          ))
         )
           return false;
         routed = true;

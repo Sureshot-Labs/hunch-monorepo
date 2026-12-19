@@ -12,7 +12,7 @@ import {
 } from "@solana/spl-token";
 import { CASH } from "./catalog.js";
 import { USDC, type Terms } from "./trade-contract.js";
-import { program } from "./trade-signing.js";
+import { authority, program, type AccountReader } from "./trade-signing.js";
 
 const router = "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH";
 const eventAuthority = PublicKey.findProgramAddressSync(
@@ -23,15 +23,61 @@ const janus = "JanusXpm3gsW3c9ErNoUgHppL8dGLvZKB7uekkJEYFP";
 const manifest = "MNFSTqtC93rEfYHB6hF82sKdZpUDFWkViLByLd1k1Ms";
 const whirlpool = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
 
+// Anchor Group: authority, collateral mint, vault, id, bump, then the
+// market vector at byte 119. Each member is (market ledger, u32).
+const groupHeaderBytes = 123;
+const memberBytes = 36;
+const groupTag = Buffer.from("d1f9d03fb659bafe", "hex");
+
+async function matchesMarketGroup(
+  ix: TransactionInstruction,
+  index: number,
+  ledger: string,
+  vault: PublicKey,
+  read?: AccountReader,
+) {
+  const meta = ix.keys[index];
+  if (!read || !meta || meta.isWritable || meta.isSigner) return false;
+  const raw = await read(meta.pubkey.toBase58());
+  if (!raw || raw.owner !== program.toBase58()) return false;
+  const data = raw.data;
+  const cash = new PublicKey(CASH);
+  if (
+    data.length < groupHeaderBytes ||
+    !data.subarray(0, 8).equals(groupTag) ||
+    !data.subarray(8, 40).equals(authority.toBuffer()) ||
+    !data.subarray(40, 72).equals(cash.toBuffer()) ||
+    !data.subarray(72, 104).equals(vault.toBuffer()) ||
+    data.length !== groupHeaderBytes + memberBytes * data.readUInt32LE(119)
+  )
+    return false;
+  const [address, bump] = PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("group"),
+      authority.toBuffer(),
+      cash.toBuffer(),
+      data.subarray(104, 112),
+    ],
+    program,
+  );
+  if (!address.equals(meta.pubkey) || data[112] !== bump) return false;
+  const market = new PublicKey(ledger).toBuffer();
+  for (let i = groupHeaderBytes; i < data.length; i += memberBytes) {
+    if (market.equals(data.subarray(i, i + 32))) return true;
+  }
+  return false;
+}
+
 // DFlow v4 Borsh SwapParams. Allow only the reviewed World and stable legs,
 // not arbitrary action vectors with a plausible amount near the end.
-export function verifyWorldSwap(
+export async function verifyWorldSwap(
   ix: TransactionInstruction,
   t: Readonly<Terms>,
   lander: string,
   out: string,
   min: string,
   cashLeg?: string,
+  readAccount?: AccountReader,
 ) {
   const b = ix.data;
   const buy = t.side === "BUY",
@@ -99,10 +145,19 @@ export function verifyWorldSwap(
   const count = b.readUInt32LE(pos);
   pos += 4;
   if (count < 1 || count > 2) return false;
-  for (let i = 0; i < count; i++) if (!take("0100")) return false;
+  // JanusFi flags=1 includes a read-only World group after the pool.
+  // Only the single grouped candidate layout has been verified.
+  const grouped = count === 1 && b[pos + 1] === 1;
+  for (let i = 0; i < count; i++)
+    if (!take(grouped ? "0101" : "0100")) return false;
   const flags = (buy ? 0xa0 : 0) | (t.outcome === "YES" ? 0x40 : 0) | 0x11;
-  if (!legAmount(!bridged || !buy) || b[pos++] !== flags || !take("00000a00"))
+  if (!legAmount(!bridged || !buy) || b[pos++] !== flags || pos + 4 > b.length)
     return false;
+  const platformFeeScale = b.readUInt16LE(pos);
+  const dflowFeeScale = b.readUInt16LE(pos + 2);
+  if (platformFeeScale !== 0 || dflowFeeScale !== (grouped ? 50 : 10))
+    return false;
+  pos += 4;
   if (bridged && !buy && !stable()) return false;
   if (pos + 12 !== b.length) return false;
   const quoted = b.readBigUInt64LE(pos);
@@ -118,9 +173,9 @@ export function verifyWorldSwap(
   const matches = (offset: number, values: (string | PublicKey)[]) =>
     values.every((v, i) => key(offset + i) === v.toString());
   const world = bridged && buy ? 36 : 12;
-  const stableIndex = buy ? 12 : 32 + 8 * (count - 1);
-  if (ix.keys.length !== 32 + 8 * (count - 1) + (bridged ? 24 : 0))
-    return false;
+  const worldEnd = 24 + 8 * count + (grouped ? 1 : 0);
+  const stableIndex = buy ? 12 : worldEnd;
+  if (ix.keys.length !== worldEnd + (bridged ? 24 : 0)) return false;
   if (
     !matches(0, [
       TOKEN_PROGRAM_ID,
@@ -201,6 +256,13 @@ export function verifyWorldSwap(
       ])
     )
       return false;
+  }
+  if (grouped) {
+    const vault = ix.keys[world + 7]?.pubkey;
+    return (
+      !!vault &&
+      matchesMarketGroup(ix, world + 20, t.marketLedger, vault, readAccount)
+    );
   }
   return true;
 }
