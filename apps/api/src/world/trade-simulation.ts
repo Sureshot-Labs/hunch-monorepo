@@ -1,4 +1,4 @@
-import { PublicKey } from "@solana/web3.js";
+import { PublicKey, SystemProgram } from "@solana/web3.js";
 import {
   getAssociatedTokenAddressSync,
   TOKEN_PROGRAM_ID,
@@ -43,8 +43,24 @@ export function checkTokenChanges(
   const owner = new PublicKey(t.wallet);
   let spendableRaw = 0n;
   const changes = accounts.map(({ mint, program }, i) => {
-    const read = (account: unknown) => {
+    const read = (account: unknown, simulated = false) => {
       if (account === null) return null;
+      // The router can open and close a temporary CASH ATA within one
+      // swap. RPC may encode the absent post-account as a zero-lamport shell.
+      if (
+        simulated &&
+        i === 2 &&
+        before[i + 1] === null &&
+        isRecord(account) &&
+        account.owner === SystemProgram.programId.toBase58() &&
+        account.executable === false &&
+        account.lamports === 0 &&
+        Array.isArray(account.data) &&
+        account.data.length === 2 &&
+        account.data[0] === "" &&
+        account.data[1] === "base64"
+      )
+        return null;
       ensure(
         isRecord(account) &&
           account.owner === program &&
@@ -64,15 +80,28 @@ export function checkTokenChanges(
       return bytes;
     };
     const prev = read(before[i + 1]),
-      next = read(after[i + 1]);
+      next = read(after[i + 1], true);
     if (i === 0) spendableRaw = prev?.readBigUInt64LE(64) ?? 0n;
-    // Never allow a new approval/close authority as a side effect.
+    // A first BUY may initialize the new outcome ATA with the market
+    // ledger as close authority. No delegate or existing authority may change.
+    const newOutcome =
+      !prev &&
+      i === 1 &&
+      t.side === "BUY" &&
+      !t.cashConversion &&
+      t.tokenId === "world:" + mint.toBase58() &&
+      next?.readUInt32LE(129) === 1;
+    const expected = prev ?? Buffer.alloc(165);
+    if (newOutcome) {
+      expected.writeUInt32LE(1, 129);
+      new PublicKey(t.marketLedger).toBuffer().copy(expected, 133);
+    }
     if (next)
       for (const [start, end] of [
         [72, 108],
         [121, 165],
       ] as const) {
-        const prior = prev?.subarray(start, end) ?? Buffer.alloc(end - start);
+        const prior = expected.subarray(start, end);
         ensure(
           prior.equals(next.subarray(start, end)),
           "simulation_authority_changed",

@@ -9,6 +9,7 @@ import { worldRelayQuote } from "../funding-providers/relay/world-quote-v3.js";
 import quotes from "./world-relay.live.json" with { type: "json" };
 import assert from "node:assert/strict";
 import test from "node:test";
+import { authority, program } from "./trade-signing.js";
 import { pinnedWorldPolicy } from "./trade-host.js";
 import orders from "./world-orders.live.json" with { type: "json" };
 import { CASH } from "./catalog.js";
@@ -79,13 +80,72 @@ test("World v0 direct and multi-hop BUY/SELL: captured unsigned DFlow messages b
       quotedOut: o.out,
       cashLeg: o.cashLeg,
     };
-    const verify = (p: Partial<typeof input> = {}) =>
-      policy.verifyRoute({ ...input, ...p });
+    const verify = (
+      p: Partial<Parameters<typeof policy.verifyRoute>[0]> = {},
+    ) => policy.verifyRoute({ ...input, ...p });
     assert.equal(
       await verify(),
       true,
       terms.side + terms.currency + terms.outcome,
     );
+    if (o.keys.split(" ").length === (o.cashLeg ? 56 : 32)) {
+      // Model the extra JanusFi group in both direct and USDC routes.
+      const worldStart = o.cashLeg && terms.side === "BUY" ? 36 : 12;
+      const group = Buffer.alloc(123 + 36 * 3);
+      Buffer.from("d1f9d03fb659bafe", "hex").copy(group);
+      authority.toBuffer().copy(group, 8);
+      new PublicKey(CASH).toBuffer().copy(group, 40);
+      required(route.keys[worldStart + 7])
+        .pubkey.toBuffer()
+        .copy(group, 72);
+      group.writeBigUInt64LE(1234n, 104);
+      group.writeUInt32LE(3, 119);
+      new PublicKey(terms.marketLedger).toBuffer().copy(group, 123 + 36);
+      const [pubkey, bump] = PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("group"),
+          authority.toBuffer(),
+          new PublicKey(CASH).toBuffer(),
+          group.subarray(104, 112),
+        ],
+        program,
+      );
+      group[112] = bump;
+      const meta = { pubkey, isWritable: false, isSigner: false };
+      const keys = [...route.keys];
+      keys.splice(worldStart + 20, 0, meta);
+      const data = Buffer.from(route.data);
+      const candidate = data.indexOf(Buffer.from("39010000000100", "hex"), 89);
+      assert.ok(candidate >= 89);
+      data[candidate + 6] = 1;
+      data.writeUInt16LE(50, candidate + 18);
+      const groupedRoute = new TransactionInstruction({ ...route, data, keys });
+      const groupedInput = {
+        instructions: [...budget, groupedRoute],
+        readAccount: async (key: string) =>
+          key === pubkey.toBase58()
+            ? { owner: program.toBase58(), data: group }
+            : null,
+      };
+      assert.equal(await verify(groupedInput), true);
+      assert.equal(
+        await verify({ ...groupedInput, readAccount: async () => null }),
+        false,
+      );
+      for (const offset of [0, 8, 40, 72, 104, 112, 119, 123 + 36]) {
+        group[offset] = required(group[offset]) ^ 1;
+        assert.equal(await verify(groupedInput), false);
+        group[offset] = required(group[offset]) ^ 1;
+      }
+      meta.isWritable = true;
+      assert.equal(await verify(groupedInput), false);
+      meta.isWritable = false;
+      for (const field of [6, 16, 18]) {
+        data[candidate + field] = required(data[candidate + field]) ^ 1;
+        assert.equal(await verify(groupedInput), false);
+        data[candidate + field] = required(data[candidate + field]) ^ 1;
+      }
+    }
     assert.equal(await verify({ minOut: "1" }), false);
     if (o.cashLeg) {
       assert.equal(await verify({ cashLeg: "1" }), false);
@@ -480,6 +540,48 @@ test("World simulation accepts exact token deltas and rejects any extra debit of
     ];
     const before = snapshot([BigInt(terms.amountRaw), 0n, 99n]);
     checkTokenChanges(terms, o.min, before, snapshot([0n, BigInt(o.out), 99n]));
+    if (terms.side === "BUY" && o.cashLeg) {
+      const pre: unknown[] = [...before];
+      pre[2] = null;
+      pre[3] = null;
+      const after = snapshot([0n, BigInt(o.out), 0n]);
+      const dest = required(after[2]);
+      assert.ok("data" in dest && Array.isArray(dest.data));
+      const bytes = Buffer.from(required(dest.data[0]), "base64");
+      bytes.writeUInt32LE(1, 129);
+      new PublicKey(terms.marketLedger).toBuffer().copy(bytes, 133);
+      const shell = {
+        owner: "11111111111111111111111111111111",
+        lamports: 0,
+        executable: false,
+        data: ["", "base64"],
+      };
+      const post = () => [
+        ...after.slice(0, 2),
+        { ...dest, data: [bytes.toString("base64"), "base64"] },
+        shell,
+      ];
+      checkTokenChanges(terms, o.min, pre, post());
+      const changedShell = [...post().slice(0, 3), { ...shell, lamports: 1 }];
+      assert.throws(
+        () => checkTokenChanges(terms, o.min, pre, changedShell),
+        /simulation_failed/,
+      );
+      const existing = [...pre];
+      existing[2] = before[2];
+      assert.throws(
+        () => checkTokenChanges(terms, o.min, existing, post()),
+        /simulation_authority_changed/,
+      );
+      for (const field of [72, 121, 129, 133]) {
+        bytes[field] = required(bytes[field]) ^ 1;
+        assert.throws(
+          () => checkTokenChanges(terms, o.min, pre, post()),
+          /simulation_authority_changed/,
+        );
+        bytes[field] = required(bytes[field]) ^ 1;
+      }
+    }
     assert.throws(
       () => checkTokenChanges(terms, o.min, before, snapshot([0n, 1n, 99n])),
       /simulation_amount_mismatch/,

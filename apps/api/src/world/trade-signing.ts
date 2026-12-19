@@ -81,6 +81,7 @@ export type SigningPolicy = {
     cashLeg?: string;
     messageHash: string;
     feePayer: string;
+    readAccount?: AccountReader;
   }) => Promise<boolean>;
 };
 
@@ -191,6 +192,7 @@ export async function inspectOrder(
     cashLeg,
     messageHash,
     feePayer: payer,
+    readAccount: read,
   });
   ensure(valid === true, "unapproved_route");
   return {
