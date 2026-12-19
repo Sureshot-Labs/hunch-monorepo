@@ -24,13 +24,22 @@ const identity = z.object({
   event_slug: slug,
   slug,
 });
-export function parseFlowPrint(row: unknown) {
+export function parseFlowPrint(
+  row: unknown,
+  rejected?: (reason: string) => void,
+) {
   const parsed = identity.safeParse(row);
-  if (!parsed.success) return null;
+  if (!parsed.success) {
+    rejected?.("identity_" + String(parsed.error.issues[0]?.path[0] ?? "row"));
+    return null;
+  }
   const meta = parsed.data;
   try {
     const trade = parsePolymarketDataApiV2Trade(row);
-    if (!(trade.size > 0 && trade.price > 0 && trade.price < 1)) return null;
+    if (!(trade.size > 0 && trade.price > 0 && trade.price < 1)) {
+      rejected?.("price_or_size");
+      return null;
+    }
     return {
       ...trade,
       hash: meta.transaction_hash,
@@ -42,6 +51,7 @@ export function parseFlowPrint(row: unknown) {
         "https://polymarket.com/event/" + meta.event_slug + "/" + meta.slug,
     };
   } catch {
+    rejected?.("trade_shape");
     return null;
   }
 }

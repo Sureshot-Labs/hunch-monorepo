@@ -2370,6 +2370,26 @@ function qualifyingSportsRecord(
     : null;
 }
 
+// A refreshed size or quote cannot create a missing league record. A
+// cluster is independent of the single-holder exception and stays eligible.
+export function missingSportsRecord(
+  c: HolderResearchCandidate,
+  p: HolderResearchPolicy,
+) {
+  if (
+    !p.singleGameSportsClusterOnly ||
+    !c.side ||
+    c.bucket !== "sharp_side" ||
+    classifyHolderResearchMarketType(c.market) !== "single_game_sports" ||
+    c.market.sides[c.side].sharpHolders !== 1
+  )
+    return false;
+  const sources = c.market.holders.filter(
+    (h) => h.side === c.side && isSharpHolder(h, p),
+  );
+  return sources.length === 1 && !qualifyingSportsRecord(sources[0]!, c, p);
+}
+
 export function sportsSpecialistProof(
   candidate: HolderResearchCandidate,
   policy: HolderResearchPolicy,

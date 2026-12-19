@@ -42,7 +42,7 @@ try {
     "set local statement_timeout='15s'; set local lock_timeout='2s'",
   );
   await client.query(`
- create temp table unified_markets(id text primary key,venue text,condition_id text,clob_token_ids text,outcomes text,metadata jsonb,token_yes text,token_no text,last_price numeric,resolved_outcome text,resolved_outcome_pct numeric,status text);
+ create temp table unified_markets(id text primary key,venue text,condition_id text,clob_token_ids text,outcomes text,metadata jsonb,token_yes text,token_no text,last_price numeric,resolved_outcome text,resolved_outcome_pct numeric,status text,market_type text);
  create temp table unified_tokens(token_id text primary key,market_id text,venue text,side text);
  create temp table unified_market_tokens(market_id text,outcome_side text,token_id text,venue text,primary key(market_id,outcome_side));
  create index on unified_market_tokens(token_id);
@@ -394,6 +394,23 @@ try {
     },
   });
   await loadWalletIntelPolymarketMarks(capture, holdings.slice(0, 1000));
+  const sampleHoldings = holdings.slice(0, 1);
+  const sample = [
+    ...(await loadWalletIntelPolymarketMarks(client, sampleHoldings)).values(),
+  ][0]!;
+  assert.ok(sample.top_ts);
+  await client.query("savepoint terminal_mark_fixture");
+  await client.query(
+    "update pg_temp.unified_markets set status='SETTLED',resolved_outcome='NO' where id=$1",
+    [sample.market_id],
+  );
+  const terminal = [
+    ...(await loadWalletIntelPolymarketMarks(client, sampleHoldings)).values(),
+  ][0]!;
+  assert.equal(terminal.top_ts, null);
+  assert.equal(terminal.resolved_outcome, "NO");
+  assert.equal(terminal.current_token_id, sample.current_token_id);
+  await client.query("rollback to savepoint terminal_mark_fixture");
   const refs = await loadWalletIntelRefreshRefs(
     capture,
     holdings.slice(0, 2000),

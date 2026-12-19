@@ -109,7 +109,10 @@ import {
   type PrefetchedPolymarketOwnerBalances,
 } from "./services/positions-sync.js";
 import type { WalletTokenBalance } from "./repos/positions-repo.js";
-import { withFollowedPortfolioDeadline } from "./services/followed-portfolio-deadline.js";
+import {
+  catalogRecoverySlot,
+  withFollowedPortfolioDeadline,
+} from "./services/followed-portfolio-deadline.js";
 import {
   positionAssetKey,
   positionStorageContract,
@@ -2422,6 +2425,7 @@ async function collectFollowedWalletSnapshotRows(
   let activityRows = 0;
 
   const followedPass = createFollowedMarkPass(inputs.poolClient);
+  const recoverCatalog = catalogRecoverySlot();
   const publicLimitlessRead = createFollowedLimitlessReader();
   const syncPolygon = async (followed: FollowedWalletRow) => {
     const normalizedFollowedAddress = normalizeAddress(
@@ -2459,9 +2463,8 @@ async function collectFollowedWalletSnapshotRows(
       stageSince = now;
     };
     try {
-      const sync = await runWithTelemetry(
-        inputs.telemetry.followedPositionsPolymarket,
-        () =>
+      const runSync = () =>
+        runWithTelemetry(inputs.telemetry.followedPositionsPolymarket, () =>
           withFollowedPortfolioDeadline(
             {
               portfolioMs: env.walletIntelFollowedWalletTimeoutMs,
@@ -2495,7 +2498,19 @@ async function collectFollowedWalletSnapshotRows(
                 },
               ),
           ),
-      );
+        );
+      const sync = await runSync().catch((error) => {
+        if (
+          !isWalletIntelStageTimeoutError(error) ||
+          !recoverCatalog(stage, error.stage)
+        )
+          throw error;
+        console.warn(
+          "[wallets:intel:refresh] retrying pre-write catalog verification",
+        );
+        enterStage("start");
+        return runSync();
+      });
       observedBalances = sync.observedBalances ?? [];
       if ((sync.timings?.totalMs ?? 0) >= 5000 || sync.heldTokens >= 10000)
         console.info("[wallets:intel:refresh] followed portfolio timings", {

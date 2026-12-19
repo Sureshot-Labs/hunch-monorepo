@@ -12,6 +12,7 @@ import {
   sportsReviewBlockedAfterRefresh,
   sportsSpecialistProof,
   recheckSportsSpecialist,
+  missingSportsRecord,
   holderChangeBrief,
   holderDirectionalEvidence,
 } from "./services/holder-research.js";
@@ -1881,6 +1882,23 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       });
       assert.equal(new Set(reserves.map((c) => c.market.marketId)).size, 5);
       assert.equal(reserves.length, 10);
+      const narrowPool = {
+        candidates: many,
+        baseline: [],
+        policy: { ...p, maxCandidatesPerRun: 1 },
+        lookahead: true,
+        reserveSides: true,
+      };
+      assert.equal(selectHolderResearchJevShortlist(narrowPool).length, 8);
+      const expanded = selectHolderResearchJevShortlist({
+        ...narrowPool,
+        bookLookahead: 6,
+      });
+      assert.equal(expanded.length, 10);
+      assert.ok(
+        planHolderResearchBallot([], expanded, narrowPool.policy).shortlist
+          .length <= 4,
+      );
     },
   },
   {
@@ -8677,6 +8695,23 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         (entry) => entry.id === `holder:${holder("NO").walletId}:NO`,
       );
       assert.ok(citedSpecialist);
+      assert.equal(missingSportsRecord(candidate, p), false);
+      assert.equal(
+        missingSportsRecord(
+          {
+            ...candidate,
+            market: {
+              ...candidate.market,
+              holders: candidate.market.holders.map((h) => ({
+                ...h,
+                marketSegmentMetrics30d: null,
+              })),
+            },
+          },
+          p,
+        ),
+        true,
+      );
       const lead: typeof candidate = {
         ...candidate,
         researchOnly: "sports_lead",

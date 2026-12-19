@@ -2,10 +2,20 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   withFollowedPortfolioDeadline,
+  catalogRecoverySlot,
   type FollowedPhase,
 } from "./services/followed-portfolio-deadline.js";
 
 let clock = 0;
+const recover = catalogRecoverySlot();
+const budget = "followedPolymarketPositions:catalog:budget";
+assert.equal(recover("portfolio_commit", budget), false);
+assert.equal(
+  recover("catalog_verify", "followedPolymarketPositions:catalog:stall"),
+  false,
+);
+assert.equal(recover("catalog_verify", budget), true);
+assert.equal(recover("catalog_verify", budget), false);
 const run = <T>(fn: (checkpoint: (stage: string) => void) => Promise<T>) =>
   withFollowedPortfolioDeadline(
     { portfolioMs: 60000, catalogMs: 120000 },
