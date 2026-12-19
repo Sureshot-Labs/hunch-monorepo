@@ -1,3 +1,4 @@
+import { catalogValue } from "../world/metrics.js";
 import { parseMarketOutcomes } from "./wallet-intel-helpers.js";
 import { tx, type Pool } from "@hunch/infra";
 import type { DbQuery } from "../db.js";
@@ -84,6 +85,9 @@ const projection = (admin: boolean) => `jsonb_build_object(
   'closeTime',market_row.close_time,'expirationTime',market_row.expiration_time,
   'eventStatus',event_row.status,'eventEndTime',event_row.end_date,
   'resolvedOutcome',market_row.resolved_outcome,'resolvedOutcomePct',market_row.resolved_outcome_pct,
+  'world',case when market_row.venue='world' then jsonb_build_object(
+    'initialized',market_row.is_initialized,'openTime',market_row.open_time,
+    'metadata',jsonb_build_object('status',market_row.metadata->'status','closedAt',market_row.metadata->'closedAt')) end,
   'pmAcceptingOrders',polymarket_row.accepting_orders,
   'dflowAcceptingOrders',case when market_row.venue='kalshi' then market_row.metadata->'dflowNativeAcceptingOrders' end)`;
 
@@ -119,7 +123,7 @@ function adminMarket(row: LiveMarket) {
     venue: row.venue,
     eventTitle: row.eventTitle,
     question: row.question,
-    volume: row.volume,
+    volume: row.volume == null ? null : catalogValue(row.venue, row.volume),
     deadline: row.closeTime ?? row.expirationTime ?? row.eventEndTime ?? null,
     rules: row.rules,
     outcomes,

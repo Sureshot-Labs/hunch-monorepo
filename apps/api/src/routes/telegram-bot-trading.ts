@@ -562,6 +562,7 @@ async function buildKalshiEligibilityForRequest(input: {
 }
 
 export type TelegramBotTradingRouteDependencies = {
+  worldQuote?: import("../world/telegram-market.js").WorldTelegramQuote;
   inspectOnboarding?: typeof inspectTelegramOnboardingReadiness;
   authPreHandler?: ReturnType<typeof createAuthMiddleware>;
   internalPreHandler?: preHandlerHookHandler;
@@ -1174,6 +1175,7 @@ async function registerTelegramBotTradingRoutes(
         ) {
           return reply.send(
             await buildTelegramBotTradingMarketMessage({
+              worldQuote: dependencies.worldQuote,
               appBaseUrl: request.body.appBaseUrl,
               chatId: String(request.body.chatId),
               context: {
@@ -1214,6 +1216,7 @@ async function registerTelegramBotTradingRoutes(
         }
         return reply.send(
           await buildTelegramBotTradingMarketMessage({
+            worldQuote: dependencies.worldQuote,
             appBaseUrl: request.body.appBaseUrl,
             chatId: String(request.body.chatId),
             context: {
@@ -1599,6 +1602,7 @@ async function registerTelegramBotTradingRoutes(
           ? null
           : telegramPositionStatusLabel(position.redemptionStatus);
       return buildTelegramBotTradingMarketMessage({
+        worldQuote: dependencies.worldQuote,
         appBaseUrl: request.body.appBaseUrl,
         chatId: String(request.body.telegramUserId),
         context: {
@@ -1761,6 +1765,20 @@ async function registerTelegramBotTradingRoutes(
                 marketId: market.market_id,
               })
             : null;
+        if (
+          startParam &&
+          reconciliationEnabled &&
+          !request.body.isAdminTest &&
+          !request.body.publicBrowseOnly &&
+          request.body.telegramMiniAppEnabled
+        ) {
+          const card = await buildTelegramBotTradingMarketMessage({
+            worldQuote: dependencies.worldQuote,
+            ...request.body,
+            db,
+          });
+          if ((card.reply_markup?.inline_keyboard.length ?? 0) > 1) return card;
+        }
         const button =
           startParam &&
           buildHunchMiniAppWebButton({
@@ -1779,6 +1797,7 @@ async function registerTelegramBotTradingRoutes(
       }
       if (reconciliationEnabled) {
         return buildTelegramBotTradingMarketMessage({
+          worldQuote: dependencies.worldQuote,
           appBaseUrl: request.body.appBaseUrl,
           chatId: request.body.chatId,
           context: request.body.context,
@@ -2035,6 +2054,7 @@ async function registerTelegramBotTradingRoutes(
     }
     return reply.send(
       await buildTelegramBotTradingMarketMessage({
+        worldQuote: dependencies.worldQuote,
         appBaseUrl: request.body.appBaseUrl,
         chatId,
         context:

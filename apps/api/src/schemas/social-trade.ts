@@ -30,7 +30,7 @@ export const socialBuySnapshotSchema = z
         outcome: z.enum(["YES", "NO"]),
         generation: z.string().min(1),
         expiry: z.string().nullable(),
-        venue: z.enum(["polymarket", "limitless", "kalshi"]),
+        venue: z.enum(["polymarket", "limitless", "kalshi", "world"]),
       })
       .strict(),
     grossNotionalUsd: decimal,
@@ -57,7 +57,7 @@ export const filledOrderThesisSnapshotSchema = socialBuySnapshotSchema
   .extend({
     basis: z.literal("filled_order"),
     instrument: socialBuySnapshotSchema.shape.instrument.extend({
-      venue: z.enum(["polymarket", "limitless"]),
+      venue: z.enum(["polymarket", "limitless", "world"]),
     }),
     hasReportedFill: z.boolean(),
   })

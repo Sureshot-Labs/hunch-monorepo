@@ -1354,21 +1354,28 @@ export class WalletPreparationRuntimeService {
       wallet,
       accountRef,
     });
-    const { fetchSolanaTokenBalanceByOwnerAndMint } =
-      await import("../../services/solana-rpc.js");
+    const {
+      fetchSolanaTokenBalanceByOwnerAndMint,
+      SOLANA_SPL_TOKEN_PROGRAM_ID,
+    } = await import("../../services/solana-rpc.js");
     const [observed, reservedRaw] = await Promise.all([
       fetchSolanaTokenBalanceByOwnerAndMint({
         rpcUrls: [...fundingSidecarRuntimeConfig.solanaRpcUrls],
         timeoutMs: fundingSidecarRuntimeConfig.solanaRpcTimeoutMs,
         owner: accountRef,
+        associatedProgram: SOLANA_SPL_TOKEN_PROGRAM_ID,
         mint: asset.assetId,
       }),
-      reservedRawForLocation({
-        db: this.db,
-        userId: accountId,
-        locationId: binding.settlementLocation.locationId,
-        asset,
-      }),
+      import("../../world/trade-store.js").then(
+        async ({ worldReservedBalances }) => {
+          const held = await worldReservedBalances(
+            { userId: accountId, wallet: accountRef },
+            [asset.assetId],
+            this.db,
+          );
+          return held(asset.assetId).toString();
+        },
+      ),
     ]);
     if (observed && observed.decimals !== 6)
       throw new PreparationContractError(
@@ -2387,7 +2394,8 @@ export class WalletPreparationRuntimeService {
     if (
       worldBuy &&
       (!input.controllerWalletRef ||
-        !(await findWorldFundingMarket(this.db, input.marketContextId!)))
+        !input.marketContextId ||
+        !(await findWorldFundingMarket(this.db, input.marketContextId)))
     )
       throw new PreparationContractError(
         "unsupported_market_class",

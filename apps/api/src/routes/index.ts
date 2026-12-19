@@ -43,7 +43,7 @@ import { sharesRoutes } from "./shares.js";
 import { solanaRoutes } from "./solana.js";
 import { specialRoutes } from "./special.js";
 import { telegramRoutes } from "./telegram.js";
-import { telegramBotTradingRoutes } from "./telegram-bot-trading.js";
+import { createTelegramBotTradingRoutes } from "./telegram-bot-trading.js";
 import { tradePolicyRoutes } from "./trade-policies.js";
 import { walletsRoutes } from "./wallets.js";
 import { walletIntelRoutes } from "./wallet-intel.js";
@@ -89,12 +89,16 @@ export async function registerRoutes(
   await app.register(feesRoutes);
   await app.register(bridgeRoutes);
   await app.register(authRoutes, { worldConfigured: !!world });
-  await app.register(socialRoutes);
+  await app.register(socialRoutes, { worldConfigured: !!world });
   await app.register(socialAssetsRoutes);
   await app.register(onboardingRoutes);
   await app.register(telegramRoutes);
-  await app.register(telegramBotTradingRoutes);
-  await app.register(embeddedWalletRoutes);
+  await app.register(
+    createTelegramBotTradingRoutes({ worldQuote: world?.quote }),
+  );
+  await app.register(embeddedWalletRoutes, {
+    authorizeNetworkPayment: world?.authorizeNetworkPayment,
+  });
   await app.register(polymarketPrivateRoutes, { prefix: "/trade/polymarket" });
   await app.register(limitlessPrivateRoutes, { prefix: "/trade/limitless" });
   if (world) {

@@ -1,3 +1,4 @@
+import { cashWithdrawalQuote, solanaSolverDeadline } from "./world-quote-v3.js";
 import { CASH } from "../../world/cash.js";
 import type {
   ProviderQuoteCandidate,
@@ -294,7 +295,19 @@ export class RelayWalletQuoteAdapter {
         ? { forceSolverExecution: true, explicitDeposit: true }
         : {}),
     };
-    const quote = await this.client.quote(request);
+    const withdrawal =
+      input.route.routeId === "solana-cash-to-solana-usdc"
+        ? await this.client.solanaConversion({
+            ...request,
+            refundTo: userAddress,
+            forceSolverExecution: true,
+            explicitDeposit: true,
+          })
+        : null;
+    const quote =
+      withdrawal === null
+        ? await this.client.quote(request)
+        : cashWithdrawalQuote(withdrawal);
     const completedAt = this.clock();
     if (input.deadline <= completedAt) {
       throw new Error("Relay quote expired before validation completed");
@@ -382,7 +395,7 @@ export class RelayWalletQuoteAdapter {
           destination,
           expectedOutputTargetRaw: BigInt(expectedOutputTargetRaw),
           minimumOutputFloorRaw: BigInt(input.minimumOutput.raw),
-          quote,
+          quote: withdrawal ?? quote,
           recipient: recipientAddress,
           sourceCurrency,
           user: userAddress,
@@ -447,8 +460,19 @@ export class RelayWalletQuoteAdapter {
       quoteCorrelationId,
       requestId,
     });
+    const quoteDeadline =
+      withdrawal == null
+        ? input.deadline
+        : new Date(
+            Math.min(
+              input.deadline.getTime(),
+              solanaSolverDeadline(withdrawal) * 1000,
+            ),
+          );
+    if (quoteDeadline <= completedAt)
+      throw new Error("Relay solver deadline expired");
     const expiresAt = quoteExpiry(
-      input.deadline,
+      quoteDeadline,
       completedAt,
       input.maximumQuoteTtlMs,
     );

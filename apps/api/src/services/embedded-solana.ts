@@ -519,20 +519,46 @@ function createPrivyWalletRpcRequest(args: {
   };
 }
 
+type SingleSolanaDispatch = Readonly<{
+  beforeDispatch: () => Promise<void>;
+  authorizationRefused: () => Promise<void>;
+}>;
+
 async function executePreparedPrivyAuthorizationRequest(
   request: EmbeddedPrivyAuthorizationRequest,
   authorizationSignature: string,
+  dispatch?: SingleSolanaDispatch,
 ): Promise<Record<string, unknown>> {
-  const response = await fetch(request.input.url, {
+  const init = {
     method: request.input.method,
     headers: buildPrivyWalletHeaders(request.input, authorizationSignature),
     body: JSON.stringify(request.input.body),
-  });
+  };
+  // Resolve local validation and serialization before claiming a debit.
+  const call = dispatch ? new Request(request.input.url, init) : null;
+  if (dispatch) await dispatch.beforeDispatch();
+  const response = call
+    ? await fetch(call)
+    : await fetch(request.input.url, init);
+  // Only definite authorization denials. Never release a reservation on
+  // a timeout, upstream error, unparseable response or missing signature.
   const payload = (await response.json().catch(() => null)) as Record<
     string,
     unknown
   > | null;
   if (!response.ok) {
+    if (
+      dispatch &&
+      (response.status === 401 || response.status === 403) &&
+      payload &&
+      Object.keys(payload).every((k) =>
+        ["message", "error", "code"].includes(k),
+      ) &&
+      [payload.error, payload.message].some(
+        (v) => typeof v === "string" && v.trim(),
+      )
+    )
+      await dispatch.authorizationRefused();
     const rawMessage =
       (payload &&
         typeof payload.error === "string" &&
@@ -622,6 +648,7 @@ export async function resolveEmbeddedSolanaWalletContext(inputs: {
 export function buildEmbeddedSolanaSignAndSendRequest(inputs: {
   context: EmbeddedSolanaWalletContext;
   transaction: EmbeddedSolanaTransactionSpec;
+  referenceId?: string;
   executionKey?: string | null;
   embeddedSolanaSponsorshipEnabled?: boolean;
   sponsorBalanceLamports?: bigint | null;
@@ -660,6 +687,7 @@ export function buildEmbeddedSolanaSignAndSendRequest(inputs: {
     body: {
       chain_type: "solana",
       method: "signAndSendTransaction",
+      ...(inputs.referenceId ? { reference_id: inputs.referenceId } : {}),
       sponsor: payment
         ? payment.binding.payer === "privy_sponsor"
         : resolveEmbeddedSolanaSponsor({
@@ -869,7 +897,10 @@ export async function prepareEmbeddedSolanaTransactionRequests(inputs: {
 export async function executeEmbeddedSolanaTransactionRequests(inputs: {
   requests: EmbeddedPrivyAuthorizationRequest[];
   signatures: EmbeddedPrivyAuthorizationSignature[];
+  dispatch?: SingleSolanaDispatch;
 }): Promise<string[]> {
+  if (inputs.dispatch && inputs.requests.length !== 1)
+    throw Error("Expected one Solana deposit");
   const transactionSignatures: string[] = [];
   for (const request of inputs.requests) {
     const authorizationSignature = findAuthorizationSignature(
@@ -879,6 +910,7 @@ export async function executeEmbeddedSolanaTransactionRequests(inputs: {
     const payload = await executePreparedPrivyAuthorizationRequest(
       request,
       authorizationSignature,
+      inputs.dispatch,
     );
     transactionSignatures.push(parsePrivySolanaSignatureResponse(payload));
   }

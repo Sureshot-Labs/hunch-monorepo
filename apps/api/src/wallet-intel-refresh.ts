@@ -131,6 +131,7 @@ import {
 import {
   buildSnapshotDeltaTrackableActivitySql,
   buildWalletIntelTrackableMarketSql,
+  WALLET_INTEL_TOP_MARKETS_SQL,
 } from "./services/wallet-intel-market-eligibility.js";
 import {
   loadWalletOpenPositionStatsMap,
@@ -156,6 +157,7 @@ import {
 } from "./services/runtime-policies.js";
 import {
   resolveLiveIntelVenueScope,
+  worldHolderScope,
   type LiveIntelVenue,
   type LiveIntelVenueScope,
 } from "./services/venue-lifecycle.js";
@@ -268,6 +270,7 @@ const VENUE_CHAIN: Record<string, Chain | null> = {
   polymarket: "polygon",
   limitless: "base",
   kalshi: "solana",
+  world: "solana",
 };
 
 const SYSTEM_TAGS = [
@@ -5722,6 +5725,7 @@ export async function applySnapshotDeltas(
         select 1
         from wallet_position_snapshots ws
         where ws.wallet_id = wallet_set.wallet_id
+          and ws.venue <> 'world'
           and ws.snapshot_at < $2
       )
     `,
@@ -5847,7 +5851,17 @@ export async function applySnapshotDeltas(
         continue;
       const walletId = current?.wallet_id ?? previous?.wallet_id;
       if (!walletId) continue;
-      if (!prevWallets.has(walletId)) continue;
+      // World holder snapshots are top-N samples. Entering or leaving
+      // the sample does not establish a purchase or a sale.
+      if ((current?.venue ?? previous?.venue) === "world") {
+        if (
+          !current ||
+          !previous ||
+          !(Number(current.shares) > 0) ||
+          !(Number(previous.shares) > 0)
+        )
+          continue;
+      } else if (!prevWallets.has(walletId)) continue;
 
       const currShares = current?.shares ? Number(current.shares) : 0;
       const prevShares = previous?.shares ? Number(previous.shares) : 0;
@@ -8453,33 +8467,26 @@ async function runSnapshot(
     await client.query("SET statement_timeout = '300s'");
     const tagIds = await ensureSystemTags(client);
 
-    const markets = await client.query<{
-      id: string;
-      venue: string;
-      volume_24h: number | null;
-    }>(
-      `
-        select m.id, m.venue, m.volume_24h
-        from unified_markets m
-        left join unified_events e on e.id = m.event_id
-        where ${buildWalletIntelTrackableMarketSql({
-          marketAlias: "m",
-          eventAlias: "e",
-          asOfSql: "$3::timestamptz",
-        })}
-          and m.venue = any($4::text[])
-          and (m.venue != 'kalshi' or m.is_initialized is true)
-          and coalesce(m.volume_24h, 0) >= $1
-        order by m.volume_24h desc nulls last
-        limit $2
-      `,
-      [
+    const topMarkets = (venues: readonly string[], maxMarkets: number) =>
+      client.query<{
+        id: string;
+        venue: string;
+        volume_24h: number | null;
+      }>(WALLET_INTEL_TOP_MARKETS_SQL, [
         walletIntelRefreshPolicy.minVolume24h,
-        marketLimit,
+        maxMarkets,
         snapshotAt,
-        liveVenues,
-      ],
-    );
+        venues,
+      ]);
+    const markets = await topMarkets(liveVenues, marketLimit);
+    // Holder-only coverage uses the existing per-venue budget. No fabricated
+    // history from current balances, and no indexing World with DFlow clients.
+    const worldMarkets =
+      marketLimitPerVenue > 0 &&
+      !parseBackfillSnapshots() &&
+      (await worldHolderScope(client)).enabled
+        ? (await topMarkets(["world"], marketLimitPerVenue)).rows
+        : [];
 
     const marketsPerVenueRows =
       marketLimitPerVenueMax > 0
@@ -8615,11 +8622,14 @@ async function runSnapshot(
     const recentTopHolderTrackingCandidates: RecentTopHolderTrackingCandidate[] =
       [];
 
-    const marketResults = (
-      await fetchMarketHolderDataBatch({
-        markets: marketRows,
+    const holderBatch = (
+      markets: typeof marketRows,
+      venues: readonly (Venue | "world")[],
+    ) =>
+      fetchMarketHolderDataBatch({
+        markets,
         limit: holderLimit,
-        liveVenues,
+        liveVenues: venues,
         client,
         marketFetchConcurrency,
         telemetry: {
@@ -8632,18 +8642,27 @@ async function runSnapshot(
           holdersSolanaLargestAccounts: telemetry.holdersSolanaLargestAccounts,
           holdersSolanaOwnerLookup: telemetry.holdersSolanaOwnerLookup,
         },
-      })
-    ).map((result) => ({
-      market: result.market,
-      chain: VENUE_CHAIN[result.market.venue] ?? null,
-      data: result.data,
-      error: result.error,
-    }));
+      });
+    const marketResults = await holderBatch(marketRows, liveVenues);
+    // Keep an incomplete Solana owner lookup out of other venues' results.
+    if (worldMarkets.length) {
+      const worldResults = await holderBatch(worldMarkets, ["world"]).catch(
+        () => {
+          holderOtherErrors += worldMarkets.length;
+          return [];
+        },
+      );
+      marketResults.push(...worldResults);
+    }
 
     for (const result of marketResults) {
       const market = result.market;
-      const venue = market.venue as Venue;
-      const chain = result.chain;
+      const venue =
+        market.venue === "world"
+          ? "world"
+          : liveVenues.find((v) => v === market.venue);
+      if (!venue) continue;
+      const chain = VENUE_CHAIN[market.venue];
       if (!chain) continue;
 
       if (result.error) {
@@ -8668,7 +8687,16 @@ async function runSnapshot(
       const data = result.data;
       if (!data) continue;
 
+      if (venue === "world") {
+        if (data.source !== "solana") continue;
+        await clearSelectedMarketHolderSnapshots(client, {
+          markets: [market],
+          snapshotAt,
+        });
+        selectedMarketIds.push(market.id);
+      }
       const maybeAddToken = (tokenId: string | null, side: "YES" | "NO") => {
+        if (venue === "world") return;
         addTokenIndexEntry(tokenIndexByVenue, tokenIdsByVenue, {
           marketId: market.id,
           price: data.priceBySide[side],
@@ -8717,6 +8745,7 @@ async function runSnapshot(
           const sizeUsd =
             price != null ? Number((shares * price).toFixed(6)) : null;
           if (
+            venue !== "world" &&
             walletIntelRefreshPolicy.autoTrackedWalletEnabled &&
             sizeUsd != null &&
             Number.isFinite(sizeUsd) &&
@@ -8783,9 +8812,10 @@ async function runSnapshot(
         await upsertHolderSide("YES", agg.yesShares);
         await upsertHolderSide("NO", agg.noShares);
 
-        snapshottedWalletVenueKeys.add(
-          walletVenueSnapshotKey(walletId, market.venue as Venue),
-        );
+        if (venue !== "world")
+          snapshottedWalletVenueKeys.add(
+            walletVenueSnapshotKey(walletId, venue),
+          );
         touchedWalletIds.add(walletId);
         activityRows += 1;
       }

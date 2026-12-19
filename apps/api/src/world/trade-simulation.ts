@@ -41,6 +41,7 @@ export function checkTokenChanges(
     "simulation_failed",
   );
   const owner = new PublicKey(t.wallet);
+  let spendableRaw = 0n;
   const changes = accounts.map(({ mint, program }, i) => {
     const read = (account: unknown) => {
       if (account === null) return null;
@@ -64,6 +65,7 @@ export function checkTokenChanges(
     };
     const prev = read(before[i + 1]),
       next = read(after[i + 1]);
+    if (i === 0) spendableRaw = prev?.readBigUInt64LE(64) ?? 0n;
     // Never allow a new approval/close authority as a side effect.
     if (next)
       for (const [start, end] of [
@@ -86,4 +88,5 @@ export function checkTokenChanges(
       (changes[2] ?? 0n) === 0n,
     "simulation_amount_mismatch",
   );
+  return spendableRaw;
 }

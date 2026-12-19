@@ -1,4 +1,5 @@
 import bs58 from "bs58";
+import { socialSourceRefSchema } from "../schemas/social-trade.js";
 import { z } from "zod";
 import { CASH, worldId, type WorldMarket } from "./catalog.js";
 import { RELAY_PINNED_ASSETS } from "../funding-providers/relay/mappings.js";
@@ -32,6 +33,12 @@ export const tradeIntent = z.strictObject({
   outcome: z.enum(["YES", "NO"]),
   side: z.enum(["BUY", "SELL"]),
   cashConversion: z.literal(true).optional(),
+  sourceRef: socialSourceRefSchema.optional(),
+  handoffId: z.uuid().optional(),
+  planFingerprint: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   fundingOperationId: z.uuid().optional(),
   fundingReservationId: z.uuid().optional(),
   currency: z.enum(["USDC", "CASH"]),
@@ -43,6 +50,7 @@ export type Terms = Intent & {
   inputMint: string;
   outputMint: string;
   marketLedger: string;
+  copyExpiry?: string | null;
 };
 
 export class WorldError extends Error {
@@ -68,6 +76,10 @@ export function termsFor(
         !intent.cashConversion),
     "invalid_funding",
   );
+  ensure(
+    !intent.sourceRef || (intent.side === "BUY" && !intent.cashConversion),
+    "invalid_copy",
+  );
   const account = market.accounts[CASH];
   ensure(
     market.status === "active" &&
@@ -77,6 +89,14 @@ export function termsFor(
       now < market.closeTime &&
       (market.expirationTime == null || now < market.expirationTime),
     "market_closed",
+  );
+  ensure(
+    Boolean(intent.handoffId) === Boolean(intent.planFingerprint) &&
+      (!intent.handoffId ||
+        (!intent.sourceRef &&
+          !intent.cashConversion &&
+          !intent.fundingOperationId)),
+    "invalid_handoff",
   );
   const mint = intent.outcome === "YES" ? account.yesMint : account.noMint;
   ensure(
@@ -101,6 +121,14 @@ export function termsFor(
     intent.side === "BUY" ? [currency, mint] : [mint, currency];
   return {
     ...intent,
+    ...(intent.sourceRef
+      ? {
+          copyExpiry:
+            market.expirationTime == null
+              ? null
+              : new Date(market.expirationTime * 1000).toISOString(),
+        }
+      : {}),
     inputMint,
     outputMint,
     marketLedger: account.marketLedger,

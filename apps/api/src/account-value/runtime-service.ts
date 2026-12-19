@@ -1,4 +1,6 @@
 import type { Pool } from "@hunch/infra";
+import { fundingReservationHoldSql } from "../funding/persistence/source-reservation-hold.js";
+import { SOLANA_NATIVE_ASSET } from "../funding/domain/network-fees.js";
 import { deriveExecutionGas } from "./execution-gas.js";
 
 import { AuthService } from "../auth.js";
@@ -670,12 +672,62 @@ export async function buildAccountValueReadModel(inputs: {
     inTransit: [],
     sourceDebits: [],
   };
+  const worldHolds = new Map<string, bigint>();
+  const worldCredits = new Map<string, bigint>();
   const fundingFactErrors: CollectorError[] = [];
   try {
     fundingFacts = await loadFundingAccountValueFacts(
       inputs.pool,
       inputs.userId,
     );
+    // Match the physical wallet+mint rather than a venue-specific component.
+    // Once settled, the next RPC balance is authoritative.
+    if (includeWorld) {
+      const { rows } = await inputs.pool.query<{
+        wallet_address: string;
+        mint_id: string;
+        held_raw: string;
+      }>(
+        `select wallet_address,source_mint as mint_id,source_raw::text as held_raw
+           from world_network_payments where user_id=$1 and payment_state='pending'
+         union all
+         select wallet_address,$2::text,fee_lamports::text
+           from world_network_payments where user_id=$1 and payment_state='pending' and fee_lamports>0
+         union all
+         select wallet_address,attempt_data->'terms'->>'inputMint',attempt_data->'terms'->>'amountRaw'
+           from world_trade_attempts where user_id=$1 and trade_state='submitted'
+         union all
+         select wallet_address,$2::text,attempt_data->>'heldLamports'
+           from world_trade_attempts where user_id=$1 and trade_state='submitted'
+             and attempt_data->>'heldLamports' is not null`,
+        [inputs.userId, SOLANA_NATIVE_ASSET.assetId],
+      );
+      // A settled BUY credit uses an operation-specific component id until
+      // consumed. Project that fence once, on its physical wallet and mint.
+      const credits = await inputs.pool.query<{
+        location_id: string;
+        asset_id: string;
+        held_raw: string;
+      }>(
+        `
+        select location_id,asset_id,sum(raw_amount::numeric)::text as held_raw
+        from balance_reservations
+        where user_id=$1 and network_id='solana:mainnet' and mode='settled_for_consumer'
+          and component_id='funding-destination:'||operation_id::text and state='active'
+          and ${fundingReservationHoldSql("balance_reservations")}
+        group by location_id,asset_id`,
+        [inputs.userId],
+      );
+      for (const row of credits.rows)
+        worldCredits.set(
+          row.location_id + ":" + row.asset_id,
+          BigInt(row.held_raw),
+        );
+      for (const row of rows) {
+        const key = row.wallet_address + ":" + row.mint_id;
+        worldHolds.set(key, (worldHolds.get(key) ?? 0n) + BigInt(row.held_raw));
+      }
+    }
   } catch {
     fundingFactErrors.push({
       collectorId: "funding-account-value-facts",
@@ -839,7 +891,18 @@ export async function buildAccountValueReadModel(inputs: {
               )
             : null,
         lockedRaw,
-        reservedRaw: fundingAvailability?.reservedRaw ?? "0",
+        reservedRaw: (
+          BigInt(fundingAvailability?.reservedRaw ?? "0") +
+          (worldCredits.get(
+            component.location.locationId +
+              ":" +
+              component.amount.asset.assetId,
+          ) ?? 0n) +
+          (component.amount.asset.networkId === "solana:mainnet"
+            ? (worldHolds.get(address + ":" + component.amount.asset.assetId) ??
+              0n)
+            : 0n)
+        ).toString(),
         submittedDebitRaw,
         availabilityKnown:
           fundingFactErrors.length === 0 &&

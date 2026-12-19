@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { zVenue } from "./common.js";
+import { zCatalogVenue } from "./common.js";
 
 const zChain = z.enum(["polygon", "base", "solana"]);
 const filterModeSchema = z.enum(["any", "all"]).default("any");
@@ -163,7 +163,7 @@ export const walletProfileQuerySchema = z.object({
 export const walletActivityQuerySchema = z.object({
   walletId: z.string().uuid().optional(),
   q: z.string().trim().min(1).max(160).optional(),
-  venue: zVenue.optional(),
+  venue: zCatalogVenue.optional(),
   marketId: z.string().trim().min(1).optional(),
   eventId: z.string().trim().min(1).optional(),
   category: z.string().trim().min(1).optional(),
@@ -249,7 +249,7 @@ export const walletActivitySignalsQuerySchema = z.object({
 export const walletPositionsQuerySchema = z.object({
   walletId: z.string().uuid().optional(),
   q: z.string().trim().min(1).max(160).optional(),
-  venue: zVenue.optional(),
+  venue: zCatalogVenue.optional(),
   marketId: z.string().trim().min(1).optional(),
   eventId: z.string().trim().min(1).optional(),
   category: z.string().trim().min(1).optional(),
@@ -269,7 +269,7 @@ export const walletPositionsQuerySchema = z.object({
 export const walletPositionHistoryQuerySchema = z.object({
   walletId: z.string().uuid(),
   q: z.string().trim().min(1).max(160).optional(),
-  venue: zVenue.optional(),
+  venue: zCatalogVenue.optional(),
   marketId: z.string().trim().min(1).optional(),
   eventId: z.string().trim().min(1).optional(),
   category: z.string().trim().min(1).optional(),
@@ -343,7 +343,7 @@ export const walletPositioningQuerySchema = z.object({
     )
     .optional()
     .transform((value) => (value && value.length ? value : undefined)),
-  venue: zVenue.optional(),
+  venue: zCatalogVenue.optional(),
   category: z.string().trim().min(1).optional(),
   marketStatus: walletMarketStatusSchema.default("ACTIVE"),
   acceptingOrders: queryBooleanSchema.optional(),

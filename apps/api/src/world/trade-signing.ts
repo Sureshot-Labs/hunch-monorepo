@@ -1,3 +1,4 @@
+import { ASSOCIATED_TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { cashSwapMessage } from "./cash-swap.js";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import {
@@ -135,6 +136,7 @@ export async function inspectOrder(
       "invalid_conversion",
     );
     return {
+      walletAtaCreations: undefined,
       messageHash: sha(msg.serialize()),
       userIndex: 0,
       transaction: quote.transaction,
@@ -193,7 +195,14 @@ export async function inspectOrder(
   ensure(valid === true, "unapproved_route");
   return {
     messageHash,
-
+    // Preserve instruction indexes only in memory to interpret a failed simulation.
+    walletAtaCreations: instructions.map((ix) =>
+      ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID) &&
+      ix.keys[0]?.pubkey.toBase58() === terms.wallet &&
+      ix.keys[2]?.pubkey.toBase58() === terms.wallet
+        ? ix.keys[1]?.pubkey.toBase58()
+        : undefined,
+    ),
     ...(cashLeg ? { cashLeg } : {}),
     userIndex: signers.indexOf(terms.wallet),
     transaction: quote.transaction,

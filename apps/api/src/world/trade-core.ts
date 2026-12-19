@@ -1,3 +1,14 @@
+import { PublicKey } from "@solana/web3.js";
+import { tradeAccounts } from "./trade-simulation.js";
+import {
+  combineWorldFunds,
+  planWorldBuy,
+  type WorldTopUp,
+  type SwapInput,
+} from "../funding/planner/world-capacity.js";
+import { CASH } from "./catalog.js";
+import { USDC } from "./trade-contract.js";
+import { SOLANA_NATIVE } from "../funding-providers/relay/rehearsal.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
@@ -30,6 +41,7 @@ import {
 import type { Attempt, Store, Scope } from "./trade-store.js";
 
 export type Chain = {
+  existingAccountCost?: (transaction: string) => Promise<bigint | null>;
   account: AccountReader;
   holdings: (wallet: string) => Promise<Holding[]>;
   height: () => Promise<number>;
@@ -38,6 +50,12 @@ export type Chain = {
 };
 export type CoreOptions = {
   provider: Provider;
+  sources?: (
+    s: Scope,
+    connected: string[],
+    missing?: bigint,
+    maximum?: bigint,
+  ) => Promise<WorldTopUp[]>;
   conversion?: { quote: Provider["order"]; dispatch: Provider["land"] };
   store: Store;
   chain: Chain;
@@ -53,6 +71,7 @@ export type CoreOptions = {
     transaction: string,
     minOut: string,
     minContextSlot?: number,
+    walletAtaCreations?: readonly (string | undefined)[],
   ) => Promise<WalletBudget>;
   now?: () => number;
 };
@@ -77,8 +96,21 @@ function result(a: Attempt) {
       : {}),
   };
 }
+const RECEIPT_PARALLELISM = 4;
+const ACTIVITY_PAGE_SIZE = 50;
+const RECEIPT_REFRESH_BUDGET_MS = 5000;
+
 // Bulk refresh is best effort. A targeted lookup must reach every matching
 // receipt on the provider's 50-row page, without unbounded RPC fan-out.
+function redemptionCounts(
+  items: readonly { signature: string; kind: string }[],
+) {
+  const counts = new Map<string, number>();
+  for (const row of items)
+    if (row.kind === "redeem")
+      counts.set(row.signature, (counts.get(row.signature) ?? 0) + 1);
+  return counts;
+}
 export async function verifyRedemptions(
   items: Pick<
     ReturnType<typeof activityRows>["items"][number],
@@ -91,22 +123,26 @@ export async function verifyRedemptions(
   const own = items.filter(
     (item) => item.kind === "redeem" && item.receiver === wallet,
   );
-  const counts = new Map<string, number>();
-  for (const row of own)
-    counts.set(row.signature, (counts.get(row.signature) ?? 0) + 1);
+  const counts = redemptionCounts(items);
   const payable = outcomeMint
     ? own.filter((item) => item.tokenId === "world:" + outcomeMint)
     : own;
-  const deadline = Date.now() + 5000;
-  const limit = Math.min(payable.length, outcomeMint ? 50 : 4);
-  for (let offset = 0; offset < limit; offset += 4) {
+  const missing = payable.filter((item) => item.creditedRaw == null);
+  const deadline = Date.now() + RECEIPT_REFRESH_BUDGET_MS;
+  const limit = Math.min(
+    missing.length,
+    outcomeMint ? ACTIVITY_PAGE_SIZE : RECEIPT_PARALLELISM,
+  );
+  for (let offset = 0; offset < limit; offset += RECEIPT_PARALLELISM) {
     if (Date.now() >= deadline) break;
     await Promise.all(
-      payable.slice(offset, Math.min(offset + 4, limit)).map(async (item) => {
-        if (counts.get(item.signature) !== 1 || !receipt) return;
-        const proof = await receipt(item.signature).catch(() => null);
-        item.creditedRaw = redemptionCredit(wallet, item, proof);
-      }),
+      missing
+        .slice(offset, Math.min(offset + RECEIPT_PARALLELISM, limit))
+        .map(async (item) => {
+          if (counts.get(item.signature) !== 1 || !receipt) return;
+          const proof = await receipt(item.signature).catch(() => null);
+          item.creditedRaw = redemptionCredit(wallet, item, proof);
+        }),
     );
   }
   return (
@@ -122,6 +158,7 @@ export async function verifyRedemptions(
 
 export function worldCore({
   provider,
+  sources,
   conversion,
   store,
   chain,
@@ -159,10 +196,11 @@ export function worldCore({
     transaction: string,
     minOut: string,
     minContextSlot?: number,
+    walletAtaCreations?: readonly (string | undefined)[],
   ) {
     const [assets, limits] = await Promise.all([
       chain.holdings(s.wallet),
-      budget(s, t, transaction, minOut, minContextSlot),
+      budget(s, t, transaction, minOut, minContextSlot, walletAtaCreations),
     ]);
     const raw = balance(assets, t.inputMint);
     verifyBudget(t, limits);
@@ -190,14 +228,28 @@ export function worldCore({
     const terms = await resolve(intent);
     const quote = await order(terms, true);
     validateOrder(terms, quote);
-    const checked = await inspectOrder(terms, quote, chain.account, policy);
-    const estimated = await funds(
-      s,
+    const { walletAtaCreations, ...checked } = await inspectOrder(
       terms,
-      checked.transaction,
-      quote.minOutAmount,
-      quote.contextSlot,
+      quote,
+      chain.account,
+      policy,
     );
+    const [estimated, reserved] = await Promise.all([
+      funds(
+        s,
+        terms,
+        checked.transaction,
+        quote.minOutAmount,
+        quote.contextSlot,
+        walletAtaCreations,
+      ),
+      store.held(s, [terms.inputMint, SOLANA_NATIVE], undefined, terms),
+    ]);
+    verifyBudget(terms, {
+      ...estimated,
+      spendableRaw: estimated.spendableRaw - reserved(terms.inputMint),
+      availableLamports: estimated.availableLamports - reserved(SOLANA_NATIVE),
+    });
     ensure(
       (await chain.height()) <= checked.lastValidBlockHeight,
       "quote_expired",
@@ -262,87 +314,84 @@ export function worldCore({
     await scope(s, "RECOVERY");
     const a = await get(s, id);
     if (a.state !== "prepared") return reconcile(s, id);
-    const { terms, transaction, messageHash, lastValidBlockHeight } = a.ticket;
-    await scope(s, terms.side);
-    if ((await chain.height()) > lastValidBlockHeight) return reconcile(s, id);
-    const freshMarket = await provider.market(terms.marketId);
-    const freshMarketClose =
-      Date.now() +
-      Math.max(
-        0,
-        Math.min(
-          freshMarket.closeTime,
-          freshMarket.expirationTime ?? Infinity,
-        ) *
-          1000 -
-          now(),
-      );
-    const fresh = termsFor(
-      tradeIntent.strip().parse(terms),
-      freshMarket,
-      Math.floor(now() / 1000),
-    );
-    await assertMarket(freshMarket, chain.account);
-    ensure(isDeepStrictEqual(terms, fresh), "market_changed");
-    const checked = await inspectOrder(terms, a.ticket, chain.account, policy);
-    ensure(checked.messageHash === messageHash, "message_changed");
-    const payload = await assemble(
-      transaction,
-      s.wallet,
-      messageHash,
-      signature.parse(detached),
-      policy,
-      terms.cashConversion ? { terms, out: a.ticket.outAmount } : undefined,
-    );
-    if (terms.cashConversion) ensure(conversion, "not_allowed");
-    // At most one refresh of the unsigned budget. No repeat signing or Lander call.
-    async function claim() {
-      const revision = await store.revision(s);
-      const available = await funds(
-        s,
-        terms,
-        transaction,
-        a.ticket.minOutAmount,
-        a.ticket.contextSlot,
-      );
-      if (a.ticket.requiredLamports)
-        ensure(
-          available.requiredLamports <= BigInt(a.ticket.requiredLamports),
-          "fee_changed",
-        );
+    const ticket = a.ticket;
+    async function prepareDispatch() {
+      const { terms, transaction, messageHash, lastValidBlockHeight } = ticket;
       await scope(s, terms.side);
-      if ((await chain.height()) > lastValidBlockHeight) {
-        await store.expire(s, id);
-        return false;
+      if ((await chain.height()) > lastValidBlockHeight) return null;
+      const freshMarket = await provider.market(terms.marketId);
+      const freshMarketClose =
+        Date.now() +
+        Math.max(
+          0,
+          Math.min(
+            freshMarket.closeTime,
+            freshMarket.expirationTime ?? Infinity,
+          ) *
+            1000 -
+            now(),
+        );
+      const fresh = termsFor(
+        tradeIntent.strip().parse(terms),
+        freshMarket,
+        Math.floor(now() / 1000),
+      );
+      await assertMarket(freshMarket, chain.account);
+      ensure(isDeepStrictEqual(terms, fresh), "market_changed");
+      const checked = await inspectOrder(terms, ticket, chain.account, policy);
+      ensure(checked.messageHash === messageHash, "message_changed");
+      const payload = await assemble(
+        transaction,
+        s.wallet,
+        messageHash,
+        signature.parse(detached),
+        policy,
+        terms.cashConversion ? { terms, out: ticket.outAmount } : undefined,
+      );
+      if (terms.cashConversion) ensure(conversion, "not_allowed");
+      // At most one refresh of the unsigned budget. No repeat signing or Lander call.
+      async function claim() {
+        const revision = await store.revision(s);
+        const available = await funds(
+          s,
+          terms,
+          transaction,
+          ticket.minOutAmount,
+          ticket.contextSlot,
+          checked.walletAtaCreations,
+        );
+        if (ticket.requiredLamports)
+          ensure(
+            available.requiredLamports <= BigInt(ticket.requiredLamports),
+            "fee_changed",
+          );
+        await scope(s, terms.side);
+        if ((await chain.height()) > lastValidBlockHeight) {
+          await store.expire(s, id);
+          return false;
+        }
+        return store.claim(s, id, payload.signature, messageHash, terms, {
+          ...available,
+          revision,
+          approvedUntil: freshMarketClose,
+        });
       }
-      return store.claim(s, id, payload.signature, messageHash, terms, {
-        ...available,
-        revision,
-        approvedUntil: freshMarketClose,
-      });
-    }
-    const claimed = await claim()
-      .catch(async (e) => {
+      const claimed = await claim().catch(async (e) => {
         if (!(e instanceof WorldError) || e.code !== "world_budget_changed")
           throw e;
         return claim();
-      })
-      .catch(async (e) => {
-        // A stale local budget is not a lost Lander acknowledgement. Retire only
-        // a still-unsigned-on-server ticket. A concurrent submit wins the DB guard.
-        if (
-          e instanceof WorldError &&
-          [
-            "fee_changed",
-            "insufficient_gas",
-            "simulation_amount_mismatch",
-          ].includes(e.code)
-        ) {
-          await store.expire(s, id);
-        }
-        throw e;
       });
-    if (claimed) {
+      return claimed ? payload : null;
+    }
+    const payload = await prepareDispatch().catch(async (error) => {
+      // Before dispatch only: the guarded UPDATE never retires a concurrent
+      // claimant's signature, including an uncertain database commit.
+      await store.expire(s, id);
+      if ((await get(s, id)).state !== "expired") return null;
+      throw error;
+    });
+    const terms = ticket.terms;
+    if (payload) {
       try {
         if (terms.cashConversion && conversion)
           await conversion.dispatch(payload.encoded, payload.signature);
@@ -351,13 +400,39 @@ export function worldCore({
         /* Even a lost response must be reconciled by the original signature. */
       }
     } else {
-      ensure((await get(s, id)).state !== "prepared", "new_review_required");
+      await store.expire(s, id);
     }
     return reconcile(s, id);
+  }
+  async function activityWithCredits(
+    s: Scope,
+    activity: Parameters<typeof activityRows>[0],
+  ) {
+    const page = activityRows(activity);
+    const recorded = await store.priorCredits(
+      s,
+      page.items
+        .filter((item) => item.kind === "redeem" && item.receiver === s.wallet)
+        .map((item) => item.id),
+    );
+    const counts = redemptionCounts(page.items);
+    for (const row of page.items) {
+      if (counts.get(row.signature) !== 1) continue;
+      const match = recorded.find(
+        (item) =>
+          item.id === row.id &&
+          item.tokenId === row.tokenId &&
+          item.sharesRaw === row.sharesRaw,
+      );
+      if (match && row.kind === "redeem" && row.receiver === s.wallet)
+        row.creditedRaw = match.creditedRaw;
+    }
+    return page;
   }
   return {
     prepare,
     submit,
+    authorizeNetworkPayment: (s: Scope, side: "BUY" | "SELL") => scope(s, side),
     async pending(s: Scope, mint: string) {
       await scope(s, "RECOVERY");
       const id = await store.pending(s, address.parse(mint));
@@ -379,13 +454,151 @@ export function worldCore({
       await store.acknowledge(s, id);
       return { ...result(await get(s, id)), fundsRaw };
     },
-    async quote(s: Scope, input: Intent) {
+    async quote(s: Scope, input: Intent, estimateNetwork = false) {
       const intent = tradeIntent.parse(input);
       ensure(intent.wallet === s.wallet, "wallet_mismatch");
       await scope(s, intent.side);
       const t = await resolve(intent);
-      const { outAmount, minOutAmount, priceImpactPct } = await order(t, false);
-      return { terms: t, outAmount, minOutAmount, priceImpactPct };
+      const quote = await order(t, estimateNetwork);
+      const { outAmount, minOutAmount, priceImpactPct } = quote;
+      const preview = { terms: t, outAmount, minOutAmount, priceImpactPct };
+      if (!estimateNetwork) return preview;
+      ensure(
+        t.side === "BUY" && !t.cashConversion && chain.existingAccountCost,
+        "bad_request",
+      );
+      validateOrder(t, quote);
+      const checked = await inspectOrder(t, quote, chain.account, policy);
+      // A bridge preview is underfunded by definition. Only use the message
+      // fee if every token account is already initialized. Actual execution
+      // still requires full simulation after credit, including rent and holds.
+      const owner = tradeAccounts(t);
+      const existing = await Promise.all(
+        owner.accounts.map(async ({ ata, mint, program }) => {
+          const info = await chain.account(ata);
+          return (
+            info?.owner === program &&
+            info.data.length >= 165 &&
+            info.data[108] === 1 &&
+            info.data.subarray(0, 32).equals(mint.toBuffer()) &&
+            info.data
+              .subarray(32, 64)
+              .equals(new PublicKey(t.wallet).toBuffer())
+          );
+        }),
+      );
+      if (!existing.every(Boolean)) return preview;
+      const cost = await chain.existingAccountCost(checked.transaction);
+      return { ...preview, minimumWalletLamports: cost?.toString() };
+    },
+    async capacity(
+      s: Scope,
+      input: Intent,
+      mode: "max" | "half" | "amount",
+      connected: string[],
+    ) {
+      const intent = tradeIntent.parse(input);
+      ensure(
+        intent.side === "BUY" &&
+          intent.wallet === s.wallet &&
+          !intent.fundingOperationId &&
+          !intent.cashConversion &&
+          intent.slippageBps === 100,
+        "bad_request",
+      );
+      await scope(s, "BUY");
+      const [market, account] = await Promise.all([
+        provider.market(intent.marketId),
+        this.account(s),
+      ]);
+      await assertMarket(market, chain.account);
+      const terms = (i: Intent) =>
+        termsFor(i, market, Math.floor(now() / 1000));
+      terms(intent);
+      ensure(
+        account.availableCashRaw !== null && account.availableUsdcRaw !== null,
+        "portfolio_unavailable",
+      );
+      const cash = BigInt(account.availableCashRaw),
+        usdc = BigInt(account.availableUsdcRaw);
+      const convert = async (amount: bigint, currency: SwapInput) => {
+        const conversion = terms({
+          ...intent,
+          sourceRef: undefined,
+          cashConversion: true,
+          currency,
+          amountRaw: amount.toString(),
+        });
+        return BigInt((await order(conversion, false)).minOutAmount);
+      };
+      const topUp = async (missing?: bigint, maximum?: bigint) =>
+        sources ? sources(s, connected, missing, maximum) : [];
+      // A provider outage must not remove local buying power. Re-plan the
+      // rounded target: quoting Max itself for Half can fail on thin books.
+      const preset = mode !== "amount";
+      const cap = preset
+        ? await combineWorldFunds(
+            cash,
+            usdc,
+            await topUp().catch(() => []),
+            convert,
+            true,
+          )
+        : null;
+      const cents = 10_000n;
+      const amount = cap
+        ? (cap.total / (mode === "half" ? 2n : 1n) / cents) * cents
+        : BigInt(intent.amountRaw);
+      if (amount <= 0n) return { plan: null };
+      const direct = amount <= cash || amount <= usdc;
+      const plan = direct
+        ? {
+            initialUsdc: usdc,
+            total: amount,
+            routes: [],
+            swapRaw: 0n,
+            swapInput: undefined,
+          }
+        : mode === "max"
+          ? cap
+          : await planWorldBuy(amount, cash, usdc, convert, topUp);
+      // A USDC-only shortfall is quoted by the normal trade_shortfall path.
+      const checked =
+        plan ??
+        (mode === "half" &&
+        cap &&
+        cap.routes.reduce((sum, row) => sum + row.minimum, usdc) >= amount
+          ? {
+              initialUsdc: usdc,
+              total: amount,
+              routes: [],
+              swapRaw: 0n,
+              swapInput: undefined,
+            }
+          : null);
+      if (!checked) return { plan: null };
+      const currency =
+        checked.swapRaw > 0n
+          ? checked.swapInput === "CASH"
+            ? "USDC"
+            : "CASH"
+          : amount <= cash
+            ? "CASH"
+            : "USDC";
+      const buy = terms({ ...intent, amountRaw: amount.toString(), currency });
+      validateOrder(buy, await order(buy, false));
+      return {
+        plan: {
+          ...checked,
+          total: amount.toString(),
+          initialUsdc: checked.initialUsdc.toString(),
+          swapRaw: checked.swapRaw.toString(),
+          routes: checked.routes.map((route) => ({
+            ...route,
+            minimum: route.minimum.toString(),
+          })),
+        },
+      };
     },
     async status(s: Scope, id: string) {
       await scope(s, "RECOVERY");
@@ -394,15 +607,36 @@ export function worldCore({
     async account(s: Scope) {
       await scope(s, "ACCOUNT");
       const recent = await store.recent(s);
-      const balances = await portfolio(
-        provider,
-        s.wallet,
-        () => chain.holdings(s.wallet),
-        recent.map((r) => r.ticket.terms),
-        store.markets,
+      const assets = chain.holdings(s.wallet);
+      const [balances, reserved] = await Promise.all([
+        portfolio(
+          provider,
+          s.wallet,
+          () => assets,
+          recent.map((r) => r.ticket.terms),
+          store.markets,
+        ),
+        store.held(s, [CASH, USDC, SOLANA_NATIVE]),
+      ]);
+      const associated = new Map(
+        (await assets.catch(() => [])).map((asset) => [
+          asset.mint,
+          asset.associatedRaw,
+        ]),
       );
+      const net = (raw: string | null, mint: string) => {
+        if (raw === null || balances.usdcRaw === null) return null;
+        const remaining = BigInt(associated.get(mint) ?? raw) - reserved(mint);
+        return (remaining > 0n ? remaining : 0n).toString();
+      };
       return {
         ...balances,
+        availableCashRaw: net(balances.cashRaw, CASH),
+        availableUsdcRaw: net(balances.usdcRaw, USDC),
+        positions: balances.positions.map((p) => ({
+          ...p,
+          availableRaw: net(p.sizeRaw, p.tokenId.slice(6)),
+        })),
         attempts: recent.slice(0, 100).map(result),
         moreAttempts: recent.length > 100,
       };
@@ -417,8 +651,8 @@ export function worldCore({
         provider.activity(s.wallet, cursor),
         chain.holdings(s.wallet),
       ]);
-      const page = activityRows(activity);
-      const payoutIncomplete = await verifyRedemptions(
+      const page = await activityWithCredits(s, activity);
+      const missingReceipt = await verifyRedemptions(
         page.items,
         s.wallet,
         outcomeMint,
@@ -437,6 +671,23 @@ export function worldCore({
         true,
       );
       await store.sync(s, version, snapshot.positions, page.items);
+      // A stale event or a sibling can invalidate a proposed credit. Reflect
+      // the committed ledger, never the transient observation.
+      const persisted = await activityWithCredits(s, activity);
+      for (const row of page.items)
+        if (row.kind === "redeem")
+          row.creditedRaw =
+            persisted.items.find((saved) => saved.id === row.id)?.creditedRaw ??
+            null;
+      const payoutIncomplete =
+        missingReceipt ||
+        page.items.some(
+          (item) =>
+            item.kind === "redeem" &&
+            item.receiver === s.wallet &&
+            item.creditedRaw == null &&
+            (!outcomeMint || item.tokenId === "world:" + outcomeMint),
+        );
       return {
         ...page,
         cashRaw: snapshot.cashRaw,
@@ -447,7 +698,7 @@ export function worldCore({
     },
     async history(s: Scope, cursor?: string) {
       await scope(s, "ACCOUNT");
-      return activityRows(await provider.activity(s.wallet, cursor));
+      return activityWithCredits(s, await provider.activity(s.wallet, cursor));
     },
     // Bounded background read repair. There is deliberately no route back to submit.
     async recover() {
@@ -459,6 +710,59 @@ export function worldCore({
         } catch {
           errors++;
         }
+      }
+      for (const row of await store.dueFillTimes()) {
+        try {
+          const owner = { userId: row.userId, wallet: row.wallet };
+          const attempt = await get(owner, row.id);
+          if (attempt.signature !== row.signature || attempt.state !== "filled")
+            continue;
+          const proof = outcome(attempt, await chain.receipt(row.signature));
+          if (proof?.state === "filled" && proof.blockTime != null)
+            await store.saveFillTime(owner, row.signature, proof.blockTime);
+        } catch {
+          errors++;
+        }
+      }
+      for (const row of await store.dueCopies()) {
+        try {
+          const owner = { userId: row.userId, wallet: row.wallet };
+          const attempt = await get(owner, row.id);
+          if (attempt.signature !== row.signature) continue;
+          if (attempt.state === "reviewed" && row.expired) {
+            await store.repairCopy(owner, row.signature, null);
+          } else if (attempt.state === "filled") {
+            const evidence = outcome(
+              attempt,
+              await chain.receipt(row.signature),
+            );
+            if (evidence?.state === "filled" && evidence.blockTime != null)
+              await store.repairCopy(owner, row.signature, evidence);
+          }
+        } catch {
+          errors++;
+        }
+      }
+      const receipt = chain.settlementReceipt;
+      if (receipt) {
+        const batch = await store.duePayouts();
+        await Promise.all(
+          batch.map(async (item) => {
+            try {
+              const owner = { userId: item.userId, wallet: item.wallet };
+              await scope(owner, "SETTLE");
+              const credit = redemptionCredit(
+                owner.wallet,
+                item,
+                await receipt(signature.parse(item.signature)),
+              );
+              if (credit !== null)
+                await store.saveCredit(owner, { ...item, creditedRaw: credit });
+            } catch {
+              errors++;
+            }
+          }),
+        );
       }
       return { checked: due.length, errors };
     },

@@ -13,6 +13,7 @@ const token = z.object({
   uiTokenAmount: z.object({ amount: atoms, decimals: z.int().nonnegative() }),
 });
 const receipt = z.object({
+  blockTime: z.int().nonnegative().nullish(),
   transaction: z.tuple([z.string().max(1644), z.literal("base64")]),
   meta: z.object({
     err: z.union([z.null(), z.string(), z.object({}).passthrough()]),
@@ -27,7 +28,7 @@ const receipt = z.object({
 // never a quote, a market-wide activity match or an intermediate CASH leg.
 export function outcome(row: Attempt, value: unknown): Outcome | null {
   if (value == null) return null;
-  const { meta, transaction } = receipt.parse(value);
+  const { meta, transaction, blockTime } = receipt.parse(value);
   const tx = VersionedTransaction.deserialize(
     Buffer.from(transaction[0], "base64"),
   );
@@ -78,7 +79,11 @@ export function outcome(row: Attempt, value: unknown): Outcome | null {
     )
   )
     return { state: "review" };
-  return { state: "filled", amount: actual.toString() };
+  return {
+    state: "filled",
+    amount: actual.toString(),
+    ...(blockTime ? { blockTime } : {}),
+  };
 }
 
 // An activity USD mark is not a wallet receipt. Credit only the same signature,

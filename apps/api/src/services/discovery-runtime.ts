@@ -72,13 +72,14 @@ export const discoveryService = new DiscoveryService(
         const lifecycle = await resolveVenueLifecyclePolicy(client),
           refresh = await resolveWalletIntelRefreshPolicy(client);
         return {
-          venues: ["polymarket", "limitless", "kalshi"].filter(
+          venues: ["polymarket", "limitless", "kalshi", "world"].filter(
             (venue) =>
-              venueHasLifecycleCapability(
-                lifecycle.effective,
-                venue,
-                "increaseExposure",
-              ) &&
+              (venue === "world" ||
+                venueHasLifecycleCapability(
+                  lifecycle.effective,
+                  venue,
+                  "increaseExposure",
+                )) &&
               venueHasLifecycleCapability(
                 lifecycle.effective,
                 venue,

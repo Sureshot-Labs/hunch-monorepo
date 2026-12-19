@@ -141,6 +141,7 @@ export type FundingLifecycleActionFact = Readonly<{
 
 export type FundingLifecycleTransferEvidence = Readonly<{
   transferId: string;
+  partialRefund?: boolean;
   routeLegId: string | null;
   kind:
     | "source_debit"
@@ -684,7 +685,8 @@ function routeLegsRefunded(
       (transfer) =>
         isCanonicalFinal(transfer) &&
         transfer.routeLegId === leg.routeLegId &&
-        transfer.kind === "refund_credit",
+        transfer.kind === "refund_credit" &&
+        !transfer.partialRefund,
     ),
   );
 }
@@ -922,7 +924,9 @@ function deriveSegmentProjections(
     );
     const refunded = transfers.some(
       (transfer) =>
-        isCanonicalFinal(transfer) && transfer.kind === "refund_credit",
+        isCanonicalFinal(transfer) &&
+        transfer.kind === "refund_credit" &&
+        !transfer.partialRefund,
     );
     const intermediate = transfers.some(
       (transfer) =>
@@ -1504,6 +1508,13 @@ export function deriveFundingLifecycle(
     status = "reconcile_required";
     progressStage = "source_action";
     requiresWorker = true;
+  } else if (
+    facts.transfers.some((t) => t.partialRefund && isCanonicalFinal(t))
+  ) {
+    // A real partial return is not a full refund and cannot be retried.
+    status = "recovery_required";
+    progressStage = "routing";
+    requiresManualRecovery = true;
   } else if (evidence.partialRefundEvidence) {
     // One composite leg has been refunded while another remains unsettled.
     // This is neither a completed refund nor a fresh route: the remaining

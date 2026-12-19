@@ -319,6 +319,9 @@ function transferFromObservation(
 ): FundingLifecycleTransferEvidence {
   return {
     transferId: observation.id,
+    partialRefund:
+      observation.kind === "refund_credit" &&
+      observation.metadata.partialRefund === true,
     routeLegId: observation.segmentId,
     kind: observation.kind,
     money: {

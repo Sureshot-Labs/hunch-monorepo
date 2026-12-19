@@ -83,15 +83,28 @@ type ParsedTokenAccount = {
 // CASH transfers debit only the canonical Token-2022 account. An auxiliary
 // account cannot be combined with the ATA in a single Relay instruction.
 export function spendableCashAccount(entry: unknown, owner: string) {
+  return spendableAssociatedToken(
+    entry,
+    owner,
+    CASH,
+    TOKEN_2022_PROGRAM_ID.toBase58(),
+  );
+}
+export function spendableAssociatedToken(
+  entry: unknown,
+  owner: string,
+  mint: string,
+  program: string,
+) {
   const row = parseTokenAccount(entry);
   if (
     !row ||
-    row.mint !== CASH ||
+    row.mint !== mint ||
     row.owner !== owner ||
     row.decimals !== 6 ||
     !isRecord(entry) ||
     !isRecord(entry.account) ||
-    entry.account.owner !== TOKEN_2022_PROGRAM_ID.toBase58()
+    entry.account.owner !== program
   )
     return false;
   const d = entry.account.data;
@@ -102,10 +115,10 @@ export function spendableCashAccount(entry: unknown, owner: string) {
     d.parsed.info.state === "initialized" &&
     row.pubkey ===
       getAssociatedTokenAddressSync(
-        new PublicKey(CASH),
+        new PublicKey(mint),
         new PublicKey(owner),
         true,
-        TOKEN_2022_PROGRAM_ID,
+        new PublicKey(program),
       ).toBase58()
   );
 }
@@ -520,12 +533,12 @@ export async function fetchSolanaAddressSignatures(inputs: {
 }
 
 /** Keep the signed message and net token balances in the same finalized RPC read. */
-export function fetchSolanaExecutionReceipt(inputs: {
+export async function fetchSolanaExecutionReceipt(inputs: {
   rpcUrls: string[];
   timeoutMs: number;
   signature: string;
 }): Promise<unknown> {
-  return solanaRpcRequest<unknown>({
+  const receipt = await solanaRpcRequest<unknown>({
     rpcUrls: inputs.rpcUrls,
     timeoutMs: inputs.timeoutMs,
     totalTimeoutMs: inputs.timeoutMs,
@@ -539,6 +552,29 @@ export function fetchSolanaExecutionReceipt(inputs: {
       },
     ],
   });
+  if (
+    !isRecord(receipt) ||
+    receipt.blockTime != null ||
+    typeof receipt.slot !== "number" ||
+    !Number.isSafeInteger(receipt.slot) ||
+    receipt.slot < 0
+  )
+    return receipt;
+  // Only for a finalized receipt whose RPC omitted the time. Never use the
+  // worker's local clock for rewards, copy attribution or public history.
+  const blockTime = await solanaRpcRequest<unknown>({
+    rpcUrls: inputs.rpcUrls,
+    timeoutMs: inputs.timeoutMs,
+    maxAttempts: 1,
+    totalTimeoutMs: inputs.timeoutMs,
+    method: "getBlockTime",
+    params: [receipt.slot],
+  }).catch(() => null);
+  return typeof blockTime === "number" &&
+    Number.isSafeInteger(blockTime) &&
+    blockTime > 0
+    ? { ...receipt, blockTime }
+    : receipt;
 }
 
 export async function fetchSolanaParsedTransaction(inputs: {
@@ -948,6 +984,7 @@ export async function fetchSolanaBlockhash(inputs: {
 }
 
 export type SolanaTokenBalance = {
+  associatedRaw?: string;
   mint: string;
   amount: string;
   decimals: number;
@@ -991,12 +1028,49 @@ export async function simulateSelfPaidPrefund(input: {
   return BigInt(fee.value);
 }
 
+// Distinguish a System CPI rent shortfall while creating a verified ATA
+// from Custom(1) inside the swap (which can mean insufficient token funds).
+export function walletAtaRentShortfall(
+  err: unknown,
+  logs: unknown,
+  addresses: readonly string[],
+  before: readonly unknown[],
+  walletAtaCreations?: readonly (string | undefined)[],
+) {
+  if (
+    !walletAtaCreations ||
+    !isRecord(err) ||
+    !Array.isArray(err.InstructionError) ||
+    !Array.isArray(logs)
+  )
+    return false;
+  const [index, detail] = err.InstructionError;
+  if (!Number.isSafeInteger(index) || !isRecord(detail) || detail.Custom !== 1)
+    return false;
+  const target = walletAtaCreations[index];
+  if (!target || before[addresses.indexOf(target)] !== null) return false;
+  const system = "Program 11111111111111111111111111111111";
+  return logs.some((line, i) => {
+    if (
+      typeof line !== "string" ||
+      logs[i - 1] !== system + " invoke [2]" ||
+      !String(logs[i + 1]).startsWith(system + " failed:")
+    )
+      return false;
+    const match = /^Transfer: insufficient lamports (\d+), need (\d+)/.exec(
+      line,
+    );
+    return !!match?.[1] && !!match[2] && BigInt(match[1]) < BigInt(match[2]);
+  });
+}
+
 // Compare the simulated effects against a single bank snapshot. Never broadcast.
 async function simulatePayerAtSlot(input: {
   rpcUrls: string[];
   timeoutMs: number;
   transaction: string;
   addresses: string[];
+  walletAtaCreations?: readonly (string | undefined)[];
   minContextSlot?: number;
 }) {
   const rpc = {
@@ -1050,6 +1124,13 @@ async function simulatePayerAtSlot(input: {
   if (
     initial === null ||
     err === "InsufficientFundsForFee" ||
+    walletAtaRentShortfall(
+      err,
+      post.value.logs,
+      input.addresses,
+      pre.value,
+      input.walletAtaCreations,
+    ) ||
     err === "AccountNotFound" ||
     (isRecord(err) && "InsufficientFundsForRent" in err)
   )
@@ -1099,6 +1180,37 @@ export async function simulateSolanaPayer(
   return null;
 }
 
+export async function solanaMessageFee(input: {
+  rpcUrls: string[];
+  timeoutMs: number;
+  message: string;
+}) {
+  const result = await solanaRpcRequest<{ value: number | null }>({
+    rpcUrls: input.rpcUrls,
+    timeoutMs: input.timeoutMs,
+    method: "getFeeForMessage",
+    params: [input.message, { commitment: "confirmed" }],
+  });
+  const fee = result?.value;
+  return fee != null && Number.isSafeInteger(fee) && fee > 0
+    ? BigInt(fee)
+    : null;
+}
+
+export async function fetchSolanaPayerRent(inputs: {
+  rpcUrls: string[];
+  timeoutMs: number;
+}) {
+  const rent = await solanaRpcRequest<number>({
+    ...inputs,
+    method: "getMinimumBalanceForRentExemption",
+    params: [0, { commitment: "confirmed" }],
+  });
+  if (!Number.isSafeInteger(rent) || rent < 0)
+    throw Error("Solana RPC: invalid wallet rent");
+  return BigInt(rent);
+}
+
 export async function fetchSolanaBalanceLamports(inputs: {
   rpcUrls: string[];
   owner: string;
@@ -1119,6 +1231,7 @@ export async function fetchSolanaBalanceLamports(inputs: {
 }
 
 export async function fetchSolanaTokenBalanceByOwnerAndMint(inputs: {
+  associatedProgram?: string;
   rpcUrls: string[];
   owner: string;
   mint: string;
@@ -1149,6 +1262,16 @@ export async function fetchSolanaTokenBalanceByOwnerAndMint(inputs: {
     const parsed = parseTokenAccount(entry);
     if (!parsed) continue;
     if (parsed.amount <= 0n) continue;
+    if (
+      inputs.associatedProgram &&
+      !spendableAssociatedToken(
+        entry,
+        inputs.owner,
+        inputs.mint,
+        inputs.associatedProgram,
+      )
+    )
+      continue;
     if (inputs.mint === CASH && !spendableCashAccount(entry, inputs.owner))
       continue;
     total += parsed.amount;
@@ -1335,10 +1458,12 @@ export async function fetchSolanaTokenBalancesByOwner(inputs: {
   timeoutMs: number;
   includeToken2022?: boolean;
   spendableCashOnly?: boolean;
+  worldSettlementUsdc?: string;
 }): Promise<SolanaTokenBalance[]> {
   const programIds: string[] = [SOLANA_SPL_TOKEN_PROGRAM_ID];
   if (inputs.includeToken2022) programIds.push(SOLANA_TOKEN_2022_PROGRAM_ID);
 
+  const associated = new Map<string, string>();
   const balancesByMint = new Map<
     string,
     { amount: bigint; decimals: number }
@@ -1370,6 +1495,19 @@ export async function fetchSolanaTokenBalancesByOwner(inputs: {
         !spendableCashAccount(entry, inputs.owner)
       )
         continue;
+      if (
+        inputs.worldSettlementUsdc &&
+        parsed.decimals === 6 &&
+        spendableAssociatedToken(
+          entry,
+          inputs.owner,
+          parsed.mint,
+          parsed.mint === inputs.worldSettlementUsdc
+            ? SOLANA_SPL_TOKEN_PROGRAM_ID
+            : SOLANA_TOKEN_2022_PROGRAM_ID,
+        )
+      )
+        associated.set(parsed.mint, parsed.amount.toString());
       const existing = balancesByMint.get(parsed.mint);
       if (existing) {
         balancesByMint.set(parsed.mint, {
@@ -1387,6 +1525,9 @@ export async function fetchSolanaTokenBalancesByOwner(inputs: {
   }
 
   return Array.from(balancesByMint.entries()).map(([mint, value]) => ({
+    ...(inputs.worldSettlementUsdc
+      ? { associatedRaw: associated.get(mint) ?? "0" }
+      : {}),
     mint,
     amount: value.amount.toString(),
     decimals: value.decimals,

@@ -61,9 +61,27 @@ export function registerWorldRoutes(
     ensure(value.success, "bad_request");
     return value.data;
   }
-  route("POST", "quote", (s, r) =>
-    service.quote(s, parse(tradeIntent, r.body)),
-  );
+  const capacityRequest = tradeIntent.extend({
+    capacity: z.enum(["max", "half", "amount"]),
+    connectedExternalWalletRefs: z.array(z.string().min(1).max(128)).max(64),
+  });
+  route("POST", "quote", (s, r) => {
+    if (r.body && typeof r.body === "object" && "capacity" in r.body) {
+      const { capacity, connectedExternalWalletRefs, ...intent } = parse(
+        capacityRequest,
+        r.body,
+      );
+      return service.capacity(s, intent, capacity, connectedExternalWalletRefs);
+    }
+    if (r.body && typeof r.body === "object" && "estimateNetwork" in r.body) {
+      const { estimateNetwork, ...intent } = parse(
+        tradeIntent.extend({ estimateNetwork: z.literal(true) }),
+        r.body,
+      );
+      return service.quote(s, intent, estimateNetwork);
+    }
+    return service.quote(s, parse(tradeIntent, r.body));
+  });
   route("POST", "prepare", (s, r) =>
     service.prepare(s, parse(tradeIntent, r.body)),
   );

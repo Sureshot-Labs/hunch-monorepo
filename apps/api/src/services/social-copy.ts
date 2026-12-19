@@ -110,7 +110,7 @@ export async function retainClientCopyBeforeSubmission(
     sourceRef: SocialSourceRef;
     userId: string;
     walletAddress: string;
-    venue: Instrument["venue"];
+    venue: Exclude<Instrument["venue"], "world">;
     marketId: string;
     tokenId: string;
     outcome: "YES" | "NO";
@@ -482,24 +482,18 @@ export function requireSameInstrument(
   }
 }
 
-export async function authorizeCopySource(
+export async function resolveCopySource(
   db: Db,
-  prepared: PreparedTrade,
-  config: CurrentInstrumentConfig = {},
-): Promise<{
-  sourceRef: SocialSourceRef;
-  instrument: Instrument;
-  snapshot: unknown;
-}> {
-  const sourceRef = prepared.intent.sourceRef;
-  if (!sourceRef) throw new SocialError("copy_source_required");
+  userId: string,
+  sourceRef: SocialSourceRef,
+) {
   const resolved = await resolveSocialPolicy(db);
   if (!resolved.policy.enabled || !resolved.policy.copyEnabled)
     throw new SocialError("copy_disabled", 409);
   const account = await db.query<{ allowed: boolean }>(
     `select is_active and social_suspended_at is null as allowed
     from users where id=$1`,
-    [prepared.intent.actor.userId],
+    [userId],
   );
   if (!account.rows[0]?.allowed)
     throw new SocialError("social_account_unavailable", 403);
@@ -509,11 +503,7 @@ export async function authorizeCopySource(
     `select id from ${sourceRef.kind === "thesis" ? "user_theses" : "ai_notes"} where id=$1 for share`,
     [sourceRef.id],
   );
-  const source = await readVisibleSocialSource(
-    db,
-    prepared.intent.actor.userId,
-    sourceRef,
-  );
+  const source = await readVisibleSocialSource(db, userId, sourceRef);
   let instrument: Instrument;
   if (source.kind === "thesis") instrument = source.facts.instrument;
   else {
@@ -528,7 +518,7 @@ export async function authorizeCopySource(
       throw new SocialError("source_instrument_unavailable", 409);
     instrument = parsed.data;
   }
-  requireSameInstrument(prepared, instrument, config);
+
   const market = await db.query<{ expiration_time: Date | null }>(
     `select expiration_time from unified_markets where id=$1`,
     [instrument.marketId],
@@ -539,6 +529,26 @@ export async function authorizeCopySource(
       instrument.expiry
   )
     throw new SocialError("copy_expiry_mismatch", 409);
+  return { instrument, revision: resolved.revision };
+}
+export async function authorizeCopySource(
+  db: Db,
+  prepared: PreparedTrade,
+  config: CurrentInstrumentConfig = {},
+): Promise<{
+  sourceRef: SocialSourceRef;
+  instrument: Instrument;
+  snapshot: unknown;
+}> {
+  const sourceRef = prepared.intent.sourceRef;
+  if (!sourceRef) throw new SocialError("copy_source_required");
+  const resolved = await resolveCopySource(
+    db,
+    prepared.intent.actor.userId,
+    sourceRef,
+  );
+  const { instrument } = resolved;
+  requireSameInstrument(prepared, instrument, config);
   const payload = isRecord(prepared.venuePayload) ? prepared.venuePayload : {};
   const limitlessClob =
     instrument.venue === "limitless" && payload.submissionContext !== undefined
@@ -964,6 +974,7 @@ export async function recoverCopyPurchaseLinks(
     `
     select id,copier_user_id,provider_reference,instrument from copy_attributions
     where copier_user_id is not null and state='pending' and order_id is null and execution_id is null
+      and instrument->>'venue' is distinct from 'world'
       and not coalesce(source_snapshot #>> '{submission,orderType}'='FOK' and
         (source_snapshot #> '{submission,limitlessClob,context}') ? 'collateralFeeModule',false)
     order by updated_at,id limit $1`,

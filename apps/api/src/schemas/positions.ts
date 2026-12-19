@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { zCsvString, zVenue, zCatalogVenue } from "./common.js";
+import { zCsvString, zCatalogVenue } from "./common.js";
 
 const zVenueOptional = z.preprocess(
   (v) => (typeof v === "string" ? v.toLowerCase() : v),
@@ -112,7 +112,7 @@ export const positionsPnlSummaryQuerySchema = positionsQuerySchema.pick({
 });
 
 export const positionVisibilitySchema = z.object({
-  venue: zVenue,
+  venue: zCatalogVenue,
   walletAddress: z.string().min(1),
   tokenId: z.string().min(1),
   hidden: zBoolish,

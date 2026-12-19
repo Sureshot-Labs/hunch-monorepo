@@ -1,5 +1,6 @@
 import {
   filterVenuesByIndexerMode,
+  venueHasIndexerMode,
   filterVenuesByLifecycleCapability,
   getVenuesWithLifecycleCapability,
   isCatalogVenue,
@@ -34,6 +35,19 @@ export type LiveIntelVenueScope = {
   source: "db" | "default";
   venues: LiveIntelVenue[];
 };
+
+// Public on-demand holders and the background trader index have separate
+// data sources. Do not send World mints to the legacy refresh adapters.
+export async function worldHolderScope(db: DbQuery) {
+  const cfg = await resolveVenueLifecyclePolicy(db);
+  return {
+    revision: cfg.revision,
+    enabled:
+      !cfg.invalidOverride &&
+      venueHasIndexerMode(cfg.effective, "world", "full") &&
+      venueHasLifecycleCapability(cfg.effective, "world", "discovery"),
+  };
+}
 
 export async function resolveLiveIntelVenueScope(
   db: DbQuery,

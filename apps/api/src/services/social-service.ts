@@ -71,6 +71,8 @@ type Row = {
   venue: string;
   status: string;
   close_time: Date | null;
+  open_time?: Date | null;
+  is_initialized?: boolean;
   expiration_time: Date | null;
   event_end_time: Date | null;
   event_status: string | null;
@@ -199,6 +201,11 @@ export function socialMarketAccepting(row: Row | null): boolean {
     row !== null &&
     publicHunchAcceptingOrders({
       venue: row.venue,
+      world: {
+        openTime: row.open_time,
+        initialized: row.is_initialized,
+        metadata: row.metadata,
+      },
       status: row.status,
       closeTime: row.close_time,
       expirationTime: row.expiration_time,
@@ -261,8 +268,23 @@ export class SocialService {
     private readonly options: {
       limitlessPositionContract?: string;
       feedCursorSecret?: string;
+      worldConfigured?: boolean;
     } = {},
   ) {}
+
+  private async worldCopyAccess(
+    viewerId: string | null,
+    rows: readonly { venue: string }[],
+  ) {
+    if (
+      !viewerId ||
+      !this.options.worldConfigured ||
+      !rows.some((r) => r.venue === "world")
+    )
+      return false;
+    const { canBuyWorld } = await import("./venue-lifecycle.js");
+    return canBuyWorld(this.db, viewerId).catch(() => false);
+  }
 
   private instrumentMatches(
     instrument: VerifiedBuyFacts["instrument"],
@@ -1054,7 +1076,7 @@ export class SocialService {
     }
     const { rows } = await this.db.query(
       `select t.*,t.id as thesis_id,t.published_at::text as published_at,${profileColumns},
-      m.title,m.outcomes,coalesce(m.image,e.image) as image,m.status,m.venue,m.resolved_outcome,m.resolved_outcome_pct::text,m.close_time,m.expiration_time,m.metadata,
+      m.title,m.outcomes,coalesce(m.image,e.image) as image,m.status,m.venue,m.resolved_outcome,m.resolved_outcome_pct::text,m.open_time,m.is_initialized,m.close_time,m.expiration_time,m.metadata,
       e.status as event_status,e.end_date as event_end_time,pm.accepting_orders as pm_accepting_orders,
       current_token.token_id as current_token_id,${likeColumns("thesis", "t.id")},
       (select prior.id from user_theses prior
@@ -1081,6 +1103,7 @@ export class SocialService {
       where t.id=any($2::uuid[]) and ((${publicThesis}) or ($3 and t.author_id=$1::uuid))`,
       [viewerId, ids, includeOwnHidden, policy?.markMaxAgeSeconds ?? null],
     );
+    const worldCopy = await this.worldCopyAccess(viewerId, rows);
     return rows.map((row) => {
       const filledOrder =
         row.buy_snapshot?.basis === "filled_order"
@@ -1155,6 +1178,7 @@ export class SocialService {
         canCopy:
           Boolean(policy?.enabled && policy.copyEnabled) &&
           canTrade &&
+          (row.venue !== "world" || worldCopy) &&
           visibility === "public" &&
           viewerId !== row.author_id,
         visibility,
@@ -1397,7 +1421,7 @@ export class SocialService {
     }
     const { rows } = await this.db.query(
       `select n.id,n.note_type,n.title,n.description,n.created_at::text as published_at,n.source_id,m.event_id,n.lineage->>'side' as side,n.metrics #>> '{hunchStrengthV1,grade}' as strength,
-      n.metrics->'socialInstrumentV1' as instrument_snapshot,m.venue,m.status,m.metadata,m.expiration_time,m.close_time,m.resolved_outcome,
+      n.metrics->'socialInstrumentV1' as instrument_snapshot,m.venue,m.status,m.metadata,m.open_time,m.is_initialized,m.expiration_time,m.close_time,m.resolved_outcome,
       e.status as event_status,e.end_date as event_end_time,pm.accepting_orders as pm_accepting_orders,current_token.token_id as current_token_id,${likeColumns("hunch", "n.id")},
       (select count(distinct ca.copier_user_id)::int from copy_attributions ca where ca.source_ai_note_id=n.id and ca.state='confirmed') as copy_count,
       (select count(*)::int from social_comments c join users u on u.id=c.author_id where c.ai_note_id=coalesce(valid_root.id,n.id)
@@ -1419,6 +1443,7 @@ export class SocialService {
           console.warn("[intel-tags] enrichment unavailable", { stage }),
       },
     );
+    const worldCopy = await this.worldCopyAccess(viewerId, rows);
     return rows.map((row) => {
       const instrument = verifiedBuyFactsSchema.shape.instrument.safeParse(
         row.instrument_snapshot,
@@ -1446,6 +1471,7 @@ export class SocialService {
         copyCount: row.copy_count,
         canCopy:
           copyEnabled &&
+          (row.venue !== "world" || worldCopy) &&
           row.note_type === "signal" &&
           instrument.success &&
           this.instrumentMatches(instrument.data, row) &&

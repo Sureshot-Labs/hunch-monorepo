@@ -10,6 +10,7 @@ export const discoveryVenueSchema = z.enum([
   "polymarket",
   "limitless",
   "kalshi",
+  "world",
 ]);
 export const discoverySideSchema = z.enum(["YES", "NO"]);
 const decimal = z.string().regex(/^-?\d+(?:\.\d+)?$/);

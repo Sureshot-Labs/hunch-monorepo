@@ -154,11 +154,19 @@ export function configuredWorld(input: {
         "not_allowed",
       );
     },
-    budget: async (_s, terms, transaction, min, minContextSlot) => {
+    budget: async (
+      _s,
+      terms,
+      transaction,
+      min,
+      minContextSlot,
+      walletAtaCreations,
+    ) => {
       const estimate = await simulateSolanaPayer({
         ...rpc,
         addresses: tradeAccounts(terms).addresses,
         minContextSlot,
+        walletAtaCreations,
         transaction,
       });
       ensure(estimate !== "insufficient_gas", "insufficient_gas");
@@ -166,11 +174,16 @@ export function configuredWorld(input: {
         estimate !== null && estimate.cost <= BigInt(pins.maxLamports),
         "simulation_failed",
       );
-      checkTokenChanges(terms, min, estimate.pre, estimate.post);
+      const spendableRaw = checkTokenChanges(
+        terms,
+        min,
+        estimate.pre,
+        estimate.post,
+      );
       // Core caps this by the live mint holding, then the atomic claim deducts
       // World attempts and shared balance reservations under the source lock.
       return {
-        spendableRaw: (1n << 64n) - 1n,
+        spendableRaw,
         availableLamports: estimate.before,
         requiredLamports: estimate.cost,
       };

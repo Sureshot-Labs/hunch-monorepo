@@ -176,7 +176,7 @@ export const telegramAppHandoffProjectionSchema = z.object({
   status: z.string(),
   terminal: z.boolean(),
   tradeIntentId: z.string().uuid(),
-  venue: z.enum(["kalshi", "limitless", "polymarket"]),
+  venue: z.enum(["kalshi", "limitless", "polymarket", "world"]),
 });
 
 export const telegramAppHandoffProjectionResponseSchema = z.object({

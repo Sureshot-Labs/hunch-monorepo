@@ -5,7 +5,10 @@ import { env } from "../env.js";
 import { getRedis } from "../redis.js";
 import { holdersQuerySchema } from "../schemas/holders.js";
 import { fetchMarketHolderData } from "../services/holders-core.js";
-import { resolveLiveIntelVenueScope } from "../services/venue-lifecycle.js";
+import {
+  resolveLiveIntelVenueScope,
+  worldHolderScope,
+} from "../services/venue-lifecycle.js";
 
 type HolderRow = {
   rank: number;
@@ -34,7 +37,16 @@ export const holdersRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const isPolymarket = marketId.startsWith("polymarket:");
-      const cacheKey = `holders:v1:${marketId}:${limit}`;
+      const world = marketId.startsWith("world:")
+        ? await worldHolderScope(pool)
+        : null;
+      if (world && !world.enabled) {
+        reply.code(404);
+        return { error: "Market not found" };
+      }
+      const cacheKey = world
+        ? `holders:world:${world.revision}:${marketId}:${limit}`
+        : `holders:v1:${marketId}:${limit}`;
       const cacheTtl = isPolymarket
         ? env.holdersTtlSecPolymarket > 0
           ? env.holdersTtlSecPolymarket
@@ -57,12 +69,14 @@ export const holdersRoutes: FastifyPluginAsync = async (app) => {
         }
       }
 
-      let liveVenues: Awaited<
-        ReturnType<typeof resolveLiveIntelVenueScope>
-      >["venues"] = [];
+      let liveVenues: Parameters<
+        typeof fetchMarketHolderData
+      >[0]["liveVenues"] = [];
       let lifecycleResolved = false;
       try {
-        liveVenues = (await resolveLiveIntelVenueScope(pool)).venues;
+        liveVenues = world
+          ? ["world"]
+          : (await resolveLiveIntelVenueScope(pool)).venues;
         lifecycleResolved = true;
       } catch (error) {
         request.log.error(

@@ -33,7 +33,9 @@ function requireUserId(request: FastifyRequest): string {
   return request.user.id;
 }
 
-export const socialRoutes: FastifyPluginAsync = async (app) => {
+export const socialRoutes: FastifyPluginAsync<{
+  worldConfigured?: boolean;
+}> = async (app, options) => {
   const typed = app.withTypeProvider<ZodTypeProvider>();
   const service = new SocialService(
     pool,
@@ -59,6 +61,7 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
     {
       limitlessPositionContract: env.limitlessConditionalTokensAddress,
       feedCursorSecret: env.jwtSecret,
+      worldConfigured: !!options.worldConfigured,
     },
   );
   const optional = createAuthMiddleware({ optional: true });

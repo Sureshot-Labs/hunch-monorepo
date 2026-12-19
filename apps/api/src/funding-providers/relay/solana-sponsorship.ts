@@ -33,6 +33,9 @@ export type RelaySolanaFeeOnlyFailure =
   | "fee_only_simulation_failed"
   | "fee_only_unexpected_cpi";
 
+// Network fee only. This ceiling never authorizes rent or a native transfer.
+export const RELAY_SOLANA_MAX_FEE_LAMPORTS = 15_000;
+
 /** Narrow server-validated capability; independent kill switch, not Kalshi's. */
 export function relaySolanaSponsorshipEnabled(): boolean {
   const setting = process.env.FUNDING_RELAY_SOLANA_SPONSORSHIP_ENABLED;
@@ -231,7 +234,8 @@ export async function proveRelaySolanaFeeOnly(input: {
     }),
   ]);
   if (!fee.value) return reject("fee_only_fee_unavailable");
-  if (fee.value > 15_000) return reject("fee_only_fee_out_of_policy");
+  if (fee.value > RELAY_SOLANA_MAX_FEE_LAMPORTS)
+    return reject("fee_only_fee_out_of_policy");
   if (simulation.value.err) return reject("fee_only_simulation_failed");
   const calls = simulation.value.innerInstructions?.flatMap(
     (group) => group.instructions,
