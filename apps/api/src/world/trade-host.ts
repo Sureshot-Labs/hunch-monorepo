@@ -178,6 +178,7 @@ export function configuredWorld(input: {
         walletAtaCreations,
         transaction,
       });
+      ensure(estimate !== "simulation_not_ready", "simulation_not_ready");
       ensure(estimate !== "insufficient_gas", "insufficient_gas");
       ensure(
         estimate !== null && estimate.cost <= BigInt(pins.maxLamports),

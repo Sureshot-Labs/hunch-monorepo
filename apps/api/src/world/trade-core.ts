@@ -226,14 +226,25 @@ export function worldCore({
     const existing = await store.find(s, intent.requestId);
     if (existing) return same(existing);
     const terms = await resolve(intent);
-    const quote = await order(terms, true);
-    validateOrder(terms, quote);
-    const { walletAtaCreations, ...checked } = await inspectOrder(
-      terms,
-      quote,
-      chain.account,
-      policy,
-    );
+    // A provider quote can contain inconsistent intermediate CASH amounts.
+    // Discard it and revalidate one fresh unsigned quote against the same
+    // intent. Never retry a save, signature, submission or balance movement.
+    async function inspectFreshQuote() {
+      const quote = await order(terms, true);
+      validateOrder(terms, quote);
+      const inspected = await inspectOrder(terms, quote, chain.account, policy);
+      return { quote, inspected };
+    }
+    const { quote, inspected } = await inspectFreshQuote().catch((error) => {
+      if (
+        terms.cashConversion ||
+        !(error instanceof WorldError) ||
+        error.code !== "quote_mismatch"
+      )
+        throw error;
+      return inspectFreshQuote();
+    });
+    const { walletAtaCreations, ...checked } = inspected;
     const [estimated, reserved] = await Promise.all([
       funds(
         s,

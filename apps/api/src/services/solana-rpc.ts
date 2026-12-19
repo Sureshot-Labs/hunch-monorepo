@@ -1113,6 +1113,10 @@ async function simulatePayerAtSlot(input: {
     !Array.isArray(pre.value)
   )
     return null;
+  // Even a pair straddling a slot boundary may need the next bank for
+  // a fresh provider blockhash. Neither half of that pair is reusable.
+  if (post.value.err === "BlockhashNotFound")
+    return "blockhash_pending" as const;
   if (
     !Number.isSafeInteger(post.context.slot) ||
     post.context.slot !== pre.context?.slot ||
@@ -1170,14 +1174,42 @@ async function simulatePayerAtSlot(input: {
   };
 }
 
+// Bound retries to the original RPC budget. Refresh both sides of the
+// comparison; never lower minContextSlot or replace the reviewed blockhash.
+const SOLANA_SLOT_MS = 400;
+const MIN_CONTEXT_SLOT_NOT_REACHED = -32016;
+const MAX_SIMULATION_READS = 3;
+
 export async function simulateSolanaPayer(
   input: Parameters<typeof simulatePayerAtSlot>[0],
 ) {
-  for (let i = 0; i < 2; i++) {
-    const result = await simulatePayerAtSlot(input);
-    if (result !== "slot_changed") return result;
+  const deadline = performance.now() + input.timeoutMs;
+  for (let attempt = 0; attempt < MAX_SIMULATION_READS; attempt++) {
+    const timeoutMs = Math.ceil(deadline - performance.now());
+    if (timeoutMs <= 0) break;
+    const result = await simulatePayerAtSlot({ ...input, timeoutMs }).catch(
+      (error: unknown) => {
+        if (
+          input.minContextSlot !== undefined &&
+          isRecord(error) &&
+          error.rpcCode === MIN_CONTEXT_SLOT_NOT_REACHED
+        )
+          return "node_behind" as const;
+        throw error;
+      },
+    );
+    // A crossed slot boundary needs a new pair, not a wait.
+    if (result === "slot_changed") continue;
+    if (result !== "node_behind" && result !== "blockhash_pending")
+      return result;
+    if (
+      attempt + 1 === MAX_SIMULATION_READS ||
+      performance.now() + SOLANA_SLOT_MS >= deadline
+    )
+      break;
+    await sleep(SOLANA_SLOT_MS);
   }
-  return null;
+  return "simulation_not_ready" as const;
 }
 
 export async function solanaMessageFee(input: {
