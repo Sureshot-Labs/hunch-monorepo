@@ -470,6 +470,19 @@ function sourceFactsForComponent(input: {
       sameAsset(route.destinationAsset, input.requiredAmount.asset),
   );
   if (exactRoutes.length !== 1) return [];
+  // A generic shortfall supplies a cap, not permission to swap the cap.
+  // World sizes SOL in planWorldSources and only requotes that exact debit.
+  if (
+    exactRoutes[0]?.routeId === "solana-sol-to-solana-usdc" &&
+    (input.purpose !== "convert_asset" ||
+      input.quoteAvailableSourceCapacity ||
+      !input.confirmedSourceAmount ||
+      !sameAsset(
+        input.confirmedSourceAmount.asset,
+        input.component.amount.asset,
+      ))
+  )
+    return [];
   return input.policy.locations
     .filter(
       (location) =>
@@ -1820,7 +1833,10 @@ export class ProductionFundingSourcePlanner {
     if (input.signal.aborted) return null;
     if (
       input.destination.venueId === "world" &&
-      quote.routeShape !== "relay-depository-v2-erc20"
+      quote.routeShape !==
+        (relayRoute.routeId === "solana-sol-to-solana-usdc"
+          ? "relay-solana-native-direct-depository-v1"
+          : "relay-depository-v2-erc20")
     ) {
       return { kind: "rejected", reasonCode: "provider_quote_invalid" };
     }

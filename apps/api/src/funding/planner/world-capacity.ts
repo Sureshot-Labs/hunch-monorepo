@@ -1,19 +1,53 @@
-import { formatUnits } from "ethers";
+import { formatUnits, parseUnits } from "ethers";
 
 const SOURCE_CONCURRENCY = 3;
 const MAX_QUOTE_CORRECTIONS = 3;
 const worldUi = (raw: bigint) => formatUnits(raw, 6).replace(/\.0$/, "");
+// Sizing is in micro-dollars for every source. Only Relay's validated
+// minimum is credit; the spot valuation never authorizes or credits a debit.
+export function solBudget(
+  spendableLamports: bigint,
+  balance: bigint,
+  estimatedUsd: string,
+) {
+  if (
+    spendableLamports <= 0n ||
+    balance < spendableLamports ||
+    !/^\d{1,24}(?:\.\d{1,18})?$/.test(estimatedUsd)
+  )
+    return null;
+  const microUsd =
+    (parseUnits(estimatedUsd, 18) * spendableLamports) / (balance * 10n ** 12n);
+  if (!microUsd) return null;
+  const debit = (budget: bigint) => {
+    if (budget <= 0n || budget > microUsd) throw Error("invalid_sol_budget");
+    return (budget * spendableLamports + microUsd - 1n) / microUsd;
+  };
+  return { microUsd, debit };
+}
+
+type SizingSource = {
+  componentId: string;
+  availableRaw: string;
+  sol?: NonNullable<ReturnType<typeof solBudget>>;
+};
+const budgetCap = (source: SizingSource) =>
+  source.sol?.microUsd ?? BigInt(source.availableRaw);
+const debitUi = (source: SizingSource, amount: bigint) =>
+  source.sol
+    ? formatUnits(source.sol.debit(amount), 9).replace(/\.0$/, "")
+    : worldUi(amount);
+
 export type WorldTopUp = {
   componentId: string;
   amountUi: string;
+  sourceDecimals?: 9;
   minimum: bigint;
 };
 
 // Indicative values below the policy floor may size a new quote, never a route.
 export type WorldProbe = WorldTopUp & { belowFloor?: true };
-export async function quoteWorldSources<
-  T extends { componentId: string; availableRaw: string },
->(
+export async function quoteWorldSources<T extends SizingSource>(
   shortfall: bigint,
   candidates: T[],
   quote: (candidate: T, amount: bigint) => Promise<WorldProbe | null>,
@@ -26,12 +60,14 @@ export async function quoteWorldSources<
   for (const candidate of candidates) {
     if (selected.has(candidate.componentId)) continue;
     selected.add(candidate.componentId);
-    const available = BigInt(candidate.availableRaw);
+    const available = budgetCap(candidate);
     let atCap: Promise<WorldProbe | null> | undefined;
-    const fetchQuote = (amount: bigint) =>
-      amount === available
-        ? (atCap ??= quote(candidate, amount))
-        : quote(candidate, amount);
+    const fetchQuote = (amount: bigint) => {
+      const debit = candidate.sol?.debit(amount) ?? amount;
+      return amount === available
+        ? (atCap ??= quote(candidate, debit))
+        : quote(candidate, debit);
+    };
     try {
       // Greedy allocation can leave an unusable last leg. Requote the
       // previous source and this one together, never infer a transfer amount.
@@ -43,7 +79,17 @@ export async function quoteWorldSources<
         if (!previous || available < minimumDestination) continue;
         const pairTotal = last.minimum + remaining;
         const half = pairTotal / 2n;
+        // A later wallet can cover a small pair alone even when neither
+        // split would clear the floor. Drop the earlier leg in that case.
         if (half < minimumDestination) {
+          const single = await quoteWorldShortfall(
+            pairTotal,
+            available,
+            fetchQuote,
+            minimumDestination,
+            (amount) => debitUi(candidate, amount),
+          );
+          if (single) return [...parts.slice(0, -1), single];
           const rebalanced = await rebalanceTransferTail(
             parts,
             candidate,
@@ -62,6 +108,7 @@ export async function quoteWorldSources<
           available,
           fetchQuote,
           minimumDestination,
+          (amount) => debitUi(candidate, amount),
         );
         const rightPart = right ?? (await fetchQuote(available));
         if (
@@ -73,9 +120,10 @@ export async function quoteWorldSources<
           continue;
         const left = await quoteWorldShortfall(
           pairTotal - rightPart.minimum,
-          BigInt(previous.availableRaw),
-          (amount) => quote(previous, amount),
+          budgetCap(previous),
+          (amount) => quote(previous, previous.sol?.debit(amount) ?? amount),
           minimumDestination,
+          (amount) => debitUi(previous, amount),
         );
         if (left) return [...parts.slice(0, -1), left, rightPart];
         continue;
@@ -85,18 +133,40 @@ export async function quoteWorldSources<
         available,
         fetchQuote,
         minimumDestination,
+        (amount) => debitUi(candidate, amount),
       );
       if (match) return [...parts, match];
       // Only spend a full source if the verified quote at its cap was
       // actually short (including fees). Never escalate after an error.
       const part =
         available < remaining ? await fetchQuote(available) : await atCap;
+      // A spot estimate can be below the executable credit. Re-size and
+      // verify a smaller debit instead of treating a preview as approval.
+      if (
+        candidate.sol &&
+        part &&
+        !part.belowFloor &&
+        part.minimum >= remaining &&
+        part.amountUi === debitUi(candidate, available)
+      ) {
+        const sized =
+          (remaining * available + part.minimum - 1n) / part.minimum;
+        const corrected = await quoteWorldShortfall(
+          remaining,
+          available,
+          fetchQuote,
+          minimumDestination,
+          (amount) => debitUi(candidate, amount),
+          sized,
+        );
+        if (corrected) return [...parts, corrected];
+      }
       if (
         part &&
         !part.belowFloor &&
         part.minimum > BigInt(0) &&
         part.minimum < remaining &&
-        part.amountUi === worldUi(available)
+        part.amountUi === debitUi(candidate, available)
       ) {
         parts.push(part);
         remaining -= part.minimum;
@@ -110,9 +180,7 @@ export async function quoteWorldSources<
 }
 
 // A sub-minimum tail can require reducing more than one earlier bridge.
-async function rebalanceTransferTail<
-  T extends { componentId: string; availableRaw: string },
->(
+async function rebalanceTransferTail<T extends SizingSource>(
   parts: WorldTopUp[],
   tail: T,
   remaining: bigint,
@@ -126,9 +194,10 @@ async function rebalanceTransferTail<
   const result = [...parts];
   const final = await quoteWorldShortfall(
     floor,
-    BigInt(tail.availableRaw),
-    (amount) => quote(tail, amount),
+    budgetCap(tail),
+    (amount) => quote(tail, tail.sol?.debit(amount) ?? amount),
     floor,
+    (amount) => debitUi(tail, amount),
   );
   if (!final) return null;
   for (let i = parts.length - 1; i >= 0 && deficit > 0n; i--) {
@@ -142,9 +211,10 @@ async function rebalanceTransferTail<
       part.minimum - floor < deficit ? part.minimum - floor : deficit;
     const updated = await quoteWorldShortfall(
       part.minimum - reduceBy,
-      BigInt(candidate.availableRaw),
-      (amount) => quote(candidate, amount),
+      budgetCap(candidate),
+      (amount) => quote(candidate, candidate.sol?.debit(amount) ?? amount),
       floor,
+      (amount) => debitUi(candidate, amount),
     );
     if (!updated) return null;
     result[i] = updated;
@@ -160,9 +230,12 @@ export async function quoteWorldShortfall(
   available: bigint,
   quote: (amount: bigint) => Promise<WorldProbe | null>,
   destinationFloor = 0n,
+  formatDebit = worldUi,
+  initialBudget = needed,
 ) {
-  if (needed <= BigInt(0) || available < needed) return null;
-  let amount = needed;
+  if (needed <= 0n || initialBudget <= 0n || available < initialBudget)
+    return null;
+  let amount = initialBudget;
   for (let attempt = 0; attempt < MAX_QUOTE_CORRECTIONS; attempt++) {
     const offer = await quote(amount);
     if (
@@ -177,7 +250,7 @@ export async function quoteWorldShortfall(
         !cap ||
         cap.belowFloor ||
         cap.minimum < needed ||
-        cap.amountUi !== worldUi(available)
+        cap.amountUi !== formatDebit(available)
       )
         return null;
       amount = (needed * available + cap.minimum - 1n) / cap.minimum;
@@ -187,7 +260,7 @@ export async function quoteWorldShortfall(
     if (
       !offer ||
       offer.minimum <= BigInt(0) ||
-      offer.amountUi !== worldUi(amount)
+      offer.amountUi !== formatDebit(amount)
     )
       return null;
     if (offer.minimum >= needed)

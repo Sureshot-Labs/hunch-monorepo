@@ -13,6 +13,7 @@ import type {
 } from "../../funding/domain/types.js";
 import {
   canonicalAssetId,
+  sameAsset,
   sameAccountAddress,
 } from "../../funding/domain/asset-identity.js";
 import { operationPurposeForExternalRecipient } from "../../funding/domain/withdrawal-binding.js";
@@ -28,7 +29,12 @@ import type { FundingCommitStep } from "../../funding/persistence/funding-operat
 import { resolveActionSponsorship } from "../../funding/execution/sponsorship-policy.js";
 import { withRelayClientSourceDebitPostcondition } from "../../funding/execution/relay-client-source-debit.js";
 import { RelayPinnedActionValidator } from "./action-validator.js";
-import { isRelayPinnedStableAsset, RELAY_PINNED_ASSETS } from "./mappings.js";
+import { RELAY_SOLANA_DEPOSITORY } from "./solana-rehearsal.js";
+import {
+  isRelayPinnedStableAsset,
+  RELAY_PINNED_ASSETS,
+  RELAY_ROUTE_SPECS,
+} from "./mappings.js";
 import {
   RELAY_DEPOSITORY_V2,
   canonicalizeRelayDepositoryV2SelfBoundAction,
@@ -169,8 +175,25 @@ async function validatedSteps(input: {
       routeId: input.route.routeId,
       sourceAmount: input.sourceAmount,
     });
+    // The SVM reconciler compares the signer and full instruction against
+    // this pinned action. ERC-20 transfer logs only exist on the EVM path.
+    const native = RELAY_ROUTE_SPECS["solana-sol-to-solana-usdc"];
+    const nativeDeposit =
+      native &&
+      input.route.routeId === native.routeId &&
+      input.actions.length === 1 &&
+      relayStepKind === "deposit" &&
+      action.kind === "svm_transaction" &&
+      action.instructions.length === 1 &&
+      action.instructions[0]?.programId === RELAY_SOLANA_DEPOSITORY &&
+      action.networkId === native.source.networkId &&
+      sameAsset(input.sourceAmount.asset, native.source) &&
+      sameAsset(input.minimumOutput.asset, native.destination) &&
+      input.route.networkExecutorId === "wallet_profile_svm_v1" &&
+      sponsorship.payerRequirement === "user";
     if (
       input.worldDestination &&
+      !nativeDeposit &&
       relayStepKind !== "approve" &&
       actionValidationResult.postconditionEvidenceKind !==
         "exact_erc20_source_debit_v1"

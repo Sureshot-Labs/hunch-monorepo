@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { formatUnits } from "ethers";
 import {
   combineWorldFunds,
   planWorldBuy,
   quoteWorldShortfall,
+  solBudget,
   quoteWorldSources,
   verifiedQuotes,
 } from "./world-capacity.js";
@@ -102,6 +104,111 @@ test("World manual and Half spend only the gap, in either direction; no conversi
   assert.equal(
     await planWorldBuy(target, b(1500000), b(1500000), convert),
     null,
+  );
+});
+
+test("SOL Max remains manually quotable across a fixed fee with a conservative spot estimate", async () => {
+  const sol = solBudget(1000000000n, 1000000000n, "59");
+  assert.ok(sol);
+  const routes = await quoteWorldSources(
+    59260000n,
+    [{ sol, componentId: "so", availableRaw: "1000000000" }],
+    async (c, raw) => ({
+      componentId: c.componentId,
+      sourceDecimals: 9 as const,
+      amountUi: formatUnits(raw, 9).replace(/\.0$/, ""),
+      minimum: (((raw * 59943000n) / 1000000000n - 76000n) * 99n) / 100n,
+    }),
+    500000n,
+  );
+  assert.equal(routes[0]?.minimum, 59260000n);
+  assert.notEqual(routes[0]?.amountUi, "1");
+});
+
+test("SOL can replace a sub-minimum split or outperform the indicative price", async () => {
+  const sol = solBudget(20000000n, 20000000n, "1.2");
+  assert.ok(sol);
+  const native = { componentId: "sol", availableRaw: "20000000", sol };
+  const quote = async (c: { componentId: string }, amount: bigint) =>
+    c.componentId === "sol"
+      ? {
+          componentId: "sol",
+          amountUi: formatUnits(amount, 9),
+          minimum: (amount * 60n) / 1000n - 80000n,
+          sourceDecimals: 9 as const,
+        }
+      : {
+          componentId: c.componentId,
+          amountUi: formatUnits(amount, 6),
+          minimum: amount - 50000n,
+        };
+  const parts = await quoteWorldSources(
+    900000n,
+    [{ componentId: "other", availableRaw: "650000" }, native],
+    quote,
+    500000n,
+  );
+  assert.equal(parts.length, 1);
+  assert.equal(parts[0]?.componentId, "sol");
+  assert.equal(parts[0]?.minimum, 900000n);
+  const cheap = solBudget(20000000n, 20000000n, "1.09");
+  assert.ok(cheap);
+  const close = await quoteWorldSources(
+    1110000n,
+    [{ ...native, sol: cheap }],
+    async (c, x) => ({ ...(await quote(c, x)), minimum: (x * 56n) / 1000n }),
+    500000n,
+  );
+  assert.equal(close[0]?.minimum, 1110000n);
+  assert.notEqual(close[0]?.amountUi, "0.02");
+});
+
+test("SOL budgets keep lamports out of dollar arithmetic and never debit the fee reserve", async () => {
+  assert.equal(solBudget(-5000n, 2995000n, "0.18"), null);
+  const sol = solBudget(20000000n, 23000000n, "1.38");
+  assert.ok(sol);
+  assert.equal(sol.microUsd, 1200000n);
+  assert.equal(sol.debit(sol.microUsd), 20000000n);
+  assert.throws(() => sol.debit(sol.microUsd + 1n));
+  const sources = [
+    { componentId: "base", availableRaw: "1200000" },
+    { componentId: "sol", availableRaw: "20000000", sol },
+  ];
+  const quote = async (c: (typeof sources)[number], raw: bigint) => {
+    if (!c.sol)
+      return {
+        componentId: c.componentId,
+        amountUi: formatUnits(raw, 6),
+        minimum: raw - 50000n,
+      };
+    assert.ok(raw <= 20000000n);
+    return {
+      componentId: c.componentId,
+      amountUi: formatUnits(raw, 9),
+      minimum: (raw * 60n) / 1000n - 80000n,
+      sourceDecimals: 9 as const,
+    };
+  };
+  const funding = await quoteWorldSources(2200000n, sources, quote, 1000000n);
+  assert.deepEqual(
+    funding.map((r) => r.minimum),
+    [1150000n, 1050000n],
+  );
+  assert.equal(funding[1]?.amountUi, "0.018833334");
+  const single = await quoteWorldSources(
+    1000000n,
+    sources.slice(1),
+    quote,
+    1000000n,
+  );
+  assert.equal(single[0]?.amountUi, "0.018");
+  assert.equal(single[0]?.minimum, 1000000n);
+  assert.deepEqual(
+    await quoteWorldSources(1000000n, sources.slice(1), async (c) => ({
+      ...(await quote(c, 20000000n)),
+      amountUi: "0.019999999",
+    })),
+    [],
   );
 });
 

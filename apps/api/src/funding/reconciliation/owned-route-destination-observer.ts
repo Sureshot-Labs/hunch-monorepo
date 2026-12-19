@@ -237,6 +237,8 @@ export async function classifyOwnedRouteCanonicalDestinationEvents(
         join funding_operations operation
          on operation.user_id = $1::uuid
          and operation.plan_kind in ('wallet_route', 'composite_route')
+         -- The dedicated same-wallet branch below binds both possible refunds.
+         and operation.support_metadata->>'routeId' is distinct from 'solana-sol-to-solana-usdc'
          and operation.destination_target_snapshot #>>
                '{location,asset,networkId}' =
                candidate.event ->> 'networkId'
@@ -287,19 +289,19 @@ export async function classifyOwnedRouteCanonicalDestinationEvents(
         from candidate_event candidate
         join funding_operations cash_operation
           on cash_operation.user_id=$1::uuid
-         and cash_operation.purpose='withdrawal'
          and cash_operation.plan_kind='wallet_route'
-         and cash_operation.support_metadata->>'routeId' in ('solana-cash-to-solana-usdc','solana-cash-to-base-usdc','solana-cash-to-polygon-pusd')
+         and ((cash_operation.purpose='withdrawal'
+           and cash_operation.support_metadata->>'routeId' in ('solana-cash-to-solana-usdc','solana-cash-to-base-usdc','solana-cash-to-polygon-pusd'))
+          or (cash_operation.purpose='convert_asset' and cash_operation.venue_id='world'
+           and cash_operation.support_metadata->>'routeId'='solana-sol-to-solana-usdc'))
          and cash_operation.source_snapshot #>> '{source,location,details,address}'=candidate.event->>'destinationAddress'
         join funding_operation_segments cash_segment
           on cash_segment.operation_id=cash_operation.id and cash_segment.provider_id='relay'
          and cash_segment.refund_location_snapshot #>> '{details,address}'=candidate.event->>'destinationAddress'
          and candidate.event->>'networkId'='solana:mainnet'
-         and candidate.event->>'assetDecimals'='6'
-         and candidate.event->>'assetId' in (
-           $4::text,
-           cash_segment.quoted_input #>> '{asset,assetId}'
-         )
+         and ((candidate.event->>'assetDecimals'='6' and candidate.event->>'assetId'=$4::text)
+           or (candidate.event->>'assetDecimals'=cash_segment.quoted_input #>> '{asset,decimals}'
+             and candidate.event->>'assetId'=cash_segment.quoted_input #>> '{asset,assetId}'))
         union all
         -- A network payment is independent of the order and has its own receipt
         -- verifier. Defer allocation while its destination is unknown, then

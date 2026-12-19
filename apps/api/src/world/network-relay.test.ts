@@ -8,7 +8,7 @@ import {
 } from "./network-payments.js";
 import { findWithdrawalOwner } from "../funding/reconciliation/relay-destination-receipts.js";
 import bs58 from "bs58";
-import { cashWithdrawalQuote } from "../funding-providers/relay/world-quote-v3.js";
+import { solanaConversionQuote } from "../funding-providers/relay/world-quote-v3.js";
 import { validateRelaySolanaDirectQuote } from "../funding-providers/relay/solana-rehearsal.js";
 import {
   RELAY_ROUTE_SPECS,
@@ -108,6 +108,57 @@ for (const currency of ["USDC", "CASH"] as const) {
   );
 }
 
+test("World native SOL funding pins signer, vault, gross debit, USDC floor and refund", () => {
+  const raw = JSON.parse(
+    readFileSync(
+      new URL("./fixtures/relay-sol-usdc.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  const route = RELAY_ROUTE_SPECS["solana-sol-to-solana-usdc"];
+  assert.ok(route?.worldFundingOnly);
+  const sol = "11111111111111111111111111111111";
+  const request = {
+    quote: raw,
+    user: raw.details.sender,
+    recipient: raw.details.recipient,
+    destination: resolveRelaySolanaDirectDestinationContract(route),
+    sourceCurrency: sol,
+    authorizedSourceAmountRaw: 20000000n,
+    minimumOutputFloorRaw: 1000000n,
+    expectedOutputTargetRaw: 1000000n,
+    amountMode: "exact_input",
+  } as const;
+  const parsed = validateRelaySolanaDirectQuote(request);
+  assert.equal(parsed.minimumOutputRaw, 1111832n);
+  const quote = solanaConversionQuote(raw, sol);
+  assert.equal(quote.fees?.relayer?.amount, "1266984");
+  assert.equal(quote.fees?.relayer?.amountUsd, "0.075948");
+  const missingFees = structuredClone(raw);
+  for (const name of ["execution", "platform", "swap"])
+    missingFees.fees[name].amount = "0";
+  assert.throws(() => solanaConversionQuote(missingFees, sol));
+  assert.throws(() => solanaConversionQuote(raw, CASH));
+  assert.throws(() =>
+    validateRelaySolanaDirectQuote({ ...request, recipient: CASH }),
+  );
+  assert.throws(() =>
+    validateRelaySolanaDirectQuote({
+      ...request,
+      authorizedSourceAmountRaw: 19999999n,
+    }),
+  );
+  for (const index of [0, 3]) {
+    const changed = structuredClone(raw);
+    changed.steps[0].data.instructions[0].keys[index].pubkey = CASH;
+    assert.throws(() =>
+      validateRelaySolanaDirectQuote({ ...request, quote: changed }),
+    );
+  }
+  raw.protocol.v2.orderData.inputs[0].refunds[0].recipient = CASH;
+  assert.throws(() => validateRelaySolanaDirectQuote(request));
+});
+
 test("Relay withdrawal pins exact CASH, destination USDC and both controlled refunds", () => {
   const raw = JSON.parse(
     readFileSync(
@@ -117,7 +168,7 @@ test("Relay withdrawal pins exact CASH, destination USDC and both controlled ref
   );
   const route = RELAY_ROUTE_SPECS["solana-cash-to-solana-usdc"];
   assert.ok(route);
-  const quote = cashWithdrawalQuote(raw);
+  const quote = solanaConversionQuote(raw, CASH);
   const request = {
     quote: raw,
     user: raw.details.sender,
@@ -141,7 +192,7 @@ test("Relay withdrawal pins exact CASH, destination USDC and both controlled ref
   for (const fee of ["execution", "swap", "platform"])
     misleading.fees[fee].usd = "0";
   assert.equal(
-    cashWithdrawalQuote(misleading).fees?.relayer?.amountUsd,
+    solanaConversionQuote(misleading, CASH).fees?.relayer?.amountUsd,
     "0.076866",
   );
   assert.throws(() =>

@@ -303,11 +303,20 @@ export function solanaSolverDeadline(raw: unknown) {
 
 // Convert only fee presentation for the shared planner. The original signed
 // protocol data and deposit instruction are checked by the SVM validator.
-export function cashWithdrawalQuote(value: unknown) {
+export function solanaConversionQuote(value: unknown, sourceMint: string) {
+  const native = sourceMint === SOLANA_NATIVE;
+  if (!native && sourceMint !== CASH)
+    throw Error("Unsupported conversion source");
+  const decimals = native ? 9 : 6;
   rejectDisabledRelayCapabilities(value);
   const input = v3
-    .pick({ requestId: true, fees: true, details: true })
+    .pick({ requestId: true, details: true })
     .extend({
+      fees: v3.shape.fees.extend({
+        currency: v3.shape.fees.shape.currency.extend({
+          decimals: z.literal(decimals),
+        }),
+      }),
       originGas: z.object({
         currency: z.object({
           address: z.literal(SOLANA_NATIVE),
@@ -323,17 +332,22 @@ export function cashWithdrawalQuote(value: unknown) {
   const src = details.currencyIn,
     dst = details.currencyOut;
   if (
-    fees.currency.address !== CASH ||
+    fees.currency.address !== sourceMint ||
     fees.currency.chainId !== RELAY_SOLANA_CHAIN_ID ||
-    src.currency.address !== CASH ||
+    src.currency.address !== sourceMint ||
+    src.currency.decimals !== decimals ||
+    src.currency.chainId !== RELAY_SOLANA_CHAIN_ID ||
+    dst.currency.chainId !== RELAY_SOLANA_CHAIN_ID ||
+    dst.currency.decimals !== 6 ||
     dst.currency.address !== SOLANA_USDC ||
     fees.app.amount !== "0" ||
     fees.sponsored.amount !== "0"
   )
-    throw Error("Unexpected CASH withdrawal assets or fees");
+    throw Error("Unexpected conversion assets or fees");
   const costs = [fees.swap, fees.execution, fees.platform];
   const feeRaw = costs.reduce((sum, c) => sum + BigInt(c.amount), 0n);
-  const priceLoss = BigInt(src.amount) - BigInt(dst.amount);
+  // Native SOL is not a dollar asset: never subtract micro-USDC from lamports.
+  const priceLoss = native ? 0n : BigInt(src.amount) - BigInt(dst.amount);
   const cost = feeRaw > priceLoss ? feeRaw : priceLoss;
   if (
     !src.amountUsd ||
@@ -341,13 +355,20 @@ export function cashWithdrawalQuote(value: unknown) {
     cost >= BigInt(src.amount) ||
     costs.some((c) => parseUnits(c.usd, 18) > 0n)
   )
-    throw Error("Invalid CASH withdrawal economics");
+    throw Error("Invalid conversion economics");
   // Include conversion spread even if the provider fee breakdown omits it.
   const quoted = costs.reduce((sum, c) => sum - parseUnits(c.usd, 18), 0n);
   const loss = parseUnits(src.amountUsd, 18) - parseUnits(dst.amountUsd, 18);
   // CASH and USDC are both six-decimal dollar assets. Round the policy cost
   // up to at least the token loss even when the provider marks both sides at par.
-  const nominalLoss = parseUnits(formatUnits(cost, 6), 18);
+  const inputUsd = parseUnits(src.amountUsd, 18);
+  if (inputUsd <= 0n || parseUnits(dst.amountUsd, 18) <= 0n)
+    throw Error("Invalid conversion value");
+  const nominalLoss = native
+    ? (cost * inputUsd + BigInt(src.amount) - 1n) / BigInt(src.amount)
+    : parseUnits(formatUnits(cost, 6), 18);
+  if (native && cost === 0n && (quoted > 0n || loss > 0n))
+    throw Error("Missing SOL conversion cost");
   const amountUsd = formatUnits(
     [quoted, loss, nominalLoss].reduce((a, b) => (a > b ? a : b)),
     18,

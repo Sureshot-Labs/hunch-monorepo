@@ -1,0 +1,210 @@
+{
+  "requestId": "0xabababababababababababababababababababababababababababababababab",
+  "steps": [
+    {
+      "id": "deposit",
+      "action": "Confirm transaction in your wallet",
+      "description": "Depositing funds to the relayer to execute the swap for USDC",
+      "kind": "transaction",
+      "status": "incomplete",
+      "data": {
+        "instructions": [
+          {
+            "keys": [
+              {
+                "pubkey": "Dodg2HifwU8rmaVVyMyUZDGTRbqAJTyVYxXPwcbNpBKc",
+                "isSigner": false,
+                "isWritable": false
+              },
+              {
+                "pubkey": "AyX2mLMiQsUaf5DNZk5RRrWpqzH4CPzLYvpM8cY1qUxD",
+                "isSigner": true,
+                "isWritable": true
+              },
+              {
+                "pubkey": "AyX2mLMiQsUaf5DNZk5RRrWpqzH4CPzLYvpM8cY1qUxD",
+                "isSigner": false,
+                "isWritable": false
+              },
+              {
+                "pubkey": "7uTT8Xi5RWXzy7h9XL244GRgEycDYDhLjr3ZyNdXi8pZ",
+                "isSigner": false,
+                "isWritable": true
+              },
+              {
+                "pubkey": "11111111111111111111111111111111",
+                "isSigner": false,
+                "isWritable": false
+              }
+            ],
+            "programId": "99vQwtBwYtrqqD9YSXbdum3KBdxPAVxYTaQ3cfnJSrN2",
+            "data": "0d9e0ddf5fd51c06002d31010000000042ccb52129bb506106cf759b3afc73089565dc487505e357310537922c2de13a"
+          }
+        ],
+        "addressLookupTableAddresses": [
+          "Hm9fUgcn7qwDaiNTFiGh6pNtVATgnaRcmK6Bbx6EMZfP"
+        ]
+      },
+      "depositAddress": null,
+      "check": {
+        "endpoint": "/intents/status/v3?requestId=0xabababababababababababababababababababababababababababababababab",
+        "method": "GET"
+      }
+    }
+  ],
+  "fees": {
+    "swap": {
+      "usd": "-0.000592",
+      "amount": "9876",
+      "amountFormatted": "0.000009876"
+    },
+    "execution": {
+      "usd": "-0.074636",
+      "amount": "1245103",
+      "amountFormatted": "0.001245103"
+    },
+    "platform": {
+      "usd": "-0.000720",
+      "amount": "12005",
+      "amountFormatted": "0.000012005"
+    },
+    "app": {
+      "usd": "0",
+      "amount": "0",
+      "amountFormatted": "0"
+    },
+    "sponsored": {
+      "usd": "0",
+      "amount": "0",
+      "amountFormatted": "0"
+    },
+    "currency": {
+      "chainId": 792703809,
+      "address": "11111111111111111111111111111111",
+      "symbol": "SOL",
+      "name": "Solana",
+      "decimals": 9,
+      "metadata": {
+        "logoURI": "https://upload.wikimedia.org/wikipedia/en/b/b9/Solana_logo.png",
+        "verified": true
+      }
+    }
+  },
+  "details": {
+    "sender": "AyX2mLMiQsUaf5DNZk5RRrWpqzH4CPzLYvpM8cY1qUxD",
+    "recipient": "AyX2mLMiQsUaf5DNZk5RRrWpqzH4CPzLYvpM8cY1qUxD",
+    "currencyIn": {
+      "currency": {
+        "chainId": 792703809,
+        "address": "11111111111111111111111111111111",
+        "symbol": "SOL",
+        "name": "Solana",
+        "decimals": 9,
+        "metadata": {
+          "logoURI": "https://upload.wikimedia.org/wikipedia/en/b/b9/Solana_logo.png",
+          "verified": true
+        }
+      },
+      "amount": "20000000",
+      "amountFormatted": "0.02",
+      "amountUsd": "1.198860",
+      "minimumAmount": "20000000"
+    },
+    "currencyOut": {
+      "currency": {
+        "chainId": 792703809,
+        "address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+        "symbol": "USDC",
+        "name": "USD Coin",
+        "decimals": 6,
+        "metadata": {
+          "logoURI": "https://coin-images.coingecko.com/coins/images/6319/large/usdc.png?1696506694",
+          "verified": true
+        }
+      },
+      "amount": "1123062",
+      "amountFormatted": "1.123062",
+      "amountUsd": "1.122912",
+      "minimumAmount": "1111832"
+    },
+    "timeEstimate": 1
+  },
+  "originGas": {
+    "currency": {
+      "chainId": 792703809,
+      "address": "11111111111111111111111111111111",
+      "symbol": "SOL",
+      "name": "Solana",
+      "decimals": 9,
+      "metadata": {
+        "logoURI": "https://upload.wikimedia.org/wikipedia/en/b/b9/Solana_logo.png",
+        "verified": true
+      }
+    },
+    "amount": "20000",
+    "amountFormatted": "0.00002",
+    "amountUsd": "0.001199",
+    "minimumAmount": "20000"
+  },
+  "protocol": {
+    "v2": {
+      "orderId": "0x42ccb52129bb506106cf759b3afc73089565dc487505e357310537922c2de13a",
+      "hubType": "onchain",
+      "orderData": {
+        "version": "v1",
+        "solverChainId": "base",
+        "solver": "0xf70da97812cb96acdf810712aa562db8dfa3dbef",
+        "salt": "0x2c83eacbc84c1790356cde82f79ce2179cf2ada04a6438e20b601bb43119f911",
+        "inputs": [
+          {
+            "payment": {
+              "chainId": "solana",
+              "currency": "11111111111111111111111111111111",
+              "amount": "20000000",
+              "weight": "1"
+            },
+            "refunds": [
+              {
+                "chainId": "solana",
+                "recipient": "AyX2mLMiQsUaf5DNZk5RRrWpqzH4CPzLYvpM8cY1qUxD",
+                "currency": "11111111111111111111111111111111",
+                "minimumAmount": "0",
+                "deadline": 1798305145,
+                "extraData": "0x"
+              },
+              {
+                "chainId": "solana",
+                "recipient": "AyX2mLMiQsUaf5DNZk5RRrWpqzH4CPzLYvpM8cY1qUxD",
+                "currency": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                "minimumAmount": "0",
+                "deadline": 1798305145,
+                "extraData": "0x"
+              }
+            ]
+          }
+        ],
+        "output": {
+          "chainId": "solana",
+          "payments": [
+            {
+              "recipient": "AyX2mLMiQsUaf5DNZk5RRrWpqzH4CPzLYvpM8cY1qUxD",
+              "currency": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+              "minimumAmount": "1111832",
+              "expectedAmount": "1123062"
+            }
+          ],
+          "calls": [],
+          "deadline": 1798305145,
+          "extraData": "0x"
+        },
+        "fees": []
+      },
+      "paymentDetails": {
+        "chainId": "solana",
+        "depository": "99vQwtBwYtrqqD9YSXbdum3KBdxPAVxYTaQ3cfnJSrN2",
+        "currency": "11111111111111111111111111111111",
+        "amount": "20000000"
+      }
+    }
+  }
+}
