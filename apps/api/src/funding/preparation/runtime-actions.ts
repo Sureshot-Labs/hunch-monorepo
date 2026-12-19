@@ -14,10 +14,11 @@ import {
 import type { JsonObject } from "../domain/types.js";
 import { canonicalJsonHash } from "../persistence/canonical.js";
 import { fundingSidecarRuntimeConfig } from "../runtime/sidecar-runtime-config.js";
-import type {
-  PreparationActionMaterializer,
-  PreparationActionTemplate,
-  VenuePreparationFacts,
+import {
+  type PreparationActionMaterializer,
+  type PreparationActionTemplate,
+  PreparationContractError,
+  type VenuePreparationFacts,
 } from "./core-adapter.js";
 import type { LimitlessFeeApproval } from "./limitless-fee-approval.js";
 
@@ -169,16 +170,25 @@ function spenderForPolymarketCheck(
 function approvalCalldata(input: {
   kind: "erc20" | "erc1155";
   spender: string;
+  amount?: bigint;
 }): string {
   return input.kind === "erc20"
-    ? ERC20.encodeFunctionData("approve", [input.spender, MAX_APPROVAL_RAW])
+    ? ERC20.encodeFunctionData("approve", [
+        input.spender,
+        input.amount ?? MAX_APPROVAL_RAW,
+      ])
     : ERC1155.encodeFunctionData("setApprovalForAll", [input.spender, true]);
 }
 
 function evmApprovalRequirement(
   source: PreparationActionTemplate,
   binding: VenuePreparationFacts["binding"],
-  approval: { token: string; spender: string; kind: "erc20" | "erc1155" },
+  approval: {
+    token: string;
+    spender: string;
+    kind: "erc20" | "erc1155";
+    amount?: bigint;
+  },
 ): PreparationActionTemplate {
   return requirement(source, {
     kind: "evm_transaction",
@@ -397,7 +407,7 @@ export function createLimitlessRuntimeActionMaterializer(input: {
   feeApproval?: LimitlessFeeApproval;
   fetchSigningMessage?: () => Promise<string>;
 }): PreparationActionMaterializer {
-  return async ({ facts, requiredActions }) => {
+  return async ({ facts, request, requiredActions }) => {
     let signingMessage: string | null = null;
     if (
       requiredActions.some((action) =>
@@ -491,6 +501,18 @@ export function createLimitlessRuntimeActionMaterializer(input: {
         throw new Error(
           `Limitless action ${source.actionKey} has no exact allowlisted target`,
         );
+      }
+      if (checkId === "amm_usdc_allowance") {
+        if (!request.limitlessMarketBuyRaw || request.purpose !== "buy") {
+          throw new PreparationContractError(
+            "preparation_unavailable",
+            "Limitless AMM approval requires the reviewed buy amount",
+          );
+        }
+        return evmApprovalRequirement(source, facts.binding, {
+          ...approval,
+          amount: BigInt(request.limitlessMarketBuyRaw),
+        });
       }
       return evmApprovalRequirement(source, facts.binding, approval);
     });

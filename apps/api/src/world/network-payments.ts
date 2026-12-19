@@ -338,6 +338,21 @@ export function findPrivySource(
   return record.safeParse(records[0]).data ?? null;
 }
 
+/** Relay can deliver the SOL credit in a v1 transaction even for a v0 deposit.
+ * This version ceiling applies only to finalized receipt reads. */
+export function readNetworkReceipt(
+  rpc: { rpcUrls: string[]; timeoutMs: number },
+  signature: string,
+  fetchReceipt = fetchSolanaParsedTransaction,
+) {
+  return fetchReceipt({
+    ...rpc,
+    signature,
+    totalTimeoutMs: 3000,
+    maxSupportedTransactionVersion: 1,
+  });
+}
+
 export async function recoverNetworkPayments(
   db: Pool,
   rpc: { rpcUrls: string[]; timeoutMs: number },
@@ -351,12 +366,7 @@ export async function recoverNetworkPayments(
       from candidates where wp.payment_key=candidates.payment_key returning wp.*`);
   if (!page.rowCount) return 0;
   const client = new RelayClient({ apiKey: process.env.RELAY_API_KEY ?? "" });
-  const read = (id: string) =>
-    fetchSolanaParsedTransaction({
-      ...rpc,
-      signature: id,
-      totalTimeoutMs: 3000,
-    });
+  const read = (id: string) => readNetworkReceipt(rpc, id);
   const results = await Promise.allSettled(
     page.rows.map(async (row) => {
       const ref = decryptCredentialsString(

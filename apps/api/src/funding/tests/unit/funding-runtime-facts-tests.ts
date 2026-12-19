@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { Interface } from "ethers";
+import { canReinspectCompletedAmmBuy } from "../../persistence/funding-preparation-run-repository.js";
 
 import type { PreparationInspectionInput } from "../../domain/contracts.js";
 import type { VenueAccountBinding } from "../../domain/types.js";
@@ -411,7 +412,7 @@ function limitlessEvidence(
     cashLockedRaw: "0",
     clobAllowance: 1_000_000n,
     negRiskClobAllowance: 1_000_000n,
-    ammAllowance: true,
+    ammAllowance: 1_000_000n,
     clobApproval: true,
     negRiskClobApproval: true,
     ammApproval: true,
@@ -755,7 +756,7 @@ await test("Limitless fund readiness does not imply CLOB or AMM readiness", asyn
       stale: false,
     },
     clobAllowance: 0n,
-    ammAllowance: false,
+    ammAllowance: 0n,
   });
   const adapter = new LimitlessWalletPreparationAdapter(
     async (request) => buildLimitlessRuntimeFacts(request, evidence),
@@ -777,7 +778,7 @@ await test("Limitless CLOB and AMM approval evidence is not interchangeable", as
   const evidence = limitlessEvidence({
     binding: exactBinding,
     clobAllowance: 1n,
-    ammAllowance: false,
+    ammAllowance: 0n,
   });
   const adapter = new LimitlessWalletPreparationAdapter(
     async (request) => buildLimitlessRuntimeFacts(request, evidence),
@@ -916,7 +917,7 @@ await test("zero Limitless cash exposes only the required automatic approval", a
           binding: exactBinding,
           cashRaw: "0",
           cashLockedRaw: "0",
-          ammAllowance: false,
+          ammAllowance: 0n,
         }),
       ),
     () => NOW,
@@ -946,10 +947,47 @@ await test("unknown venue cash still fails closed", async () => {
   assert.ok(result.reasonCodes.includes("cash_availability_unknown"));
 });
 
-await test("Limitless CLOB BUY prepares the exact exchange again when previous trades consumed its allowance", async () => {
+await test("only a terminal, same-controller AMM buy can recheck an identical spent approval", async () => {
+  const request = {
+    venueBindingOptionId: "binding",
+    purpose: "buy" as const,
+    marketClass: "amm",
+    marketContextId: "limitless:332625",
+    positionActionRef: null,
+    controllerWalletRef: "controller",
+    expectedInspectionRevision: "same-revision",
+    limitlessMarketBuyRaw: "2000000",
+  };
+  const run = {
+    status: "succeeded",
+    controllerWalletRef: "controller",
+    resolvedAt: NOW,
+    actions: [{ state: "succeeded" }],
+  } as const;
+  assert.ok(canReinspectCompletedAmmBuy(request, run));
+  for (const status of ["submitted", "ambiguous", "action_required"] as const) {
+    assert.ok(!canReinspectCompletedAmmBuy(request, { ...run, status }));
+    assert.ok(
+      !canReinspectCompletedAmmBuy(request, {
+        ...run,
+        actions: [{ state: status }],
+      }),
+    );
+  }
+  for (const changed of [
+    { controllerWalletRef: "different" },
+    { marketClass: "clob" },
+    { limitlessMarketBuyRaw: undefined },
+  ]) {
+    assert.ok(!canReinspectCompletedAmmBuy({ ...request, ...changed }, run));
+  }
+});
+
+await test("Limitless BUY prepares only the selected spender when previous trades consumed its allowance", async () => {
   const exactBinding = binding("limitless");
   const clobAddress = "0x0000000000000000000000000000000000000011";
   const negRiskAddress = "0x0000000000000000000000000000000000000012";
+  const ammAddress = "0x0000000000000000000000000000000000000013";
   const erc20 = new Interface([
     "function approve(address spender,uint256 amount)",
   ]);
@@ -970,13 +1008,15 @@ await test("Limitless CLOB BUY prepares the exact exchange again when previous t
       updatedAt: NOW,
     },
     adapterAddress: null,
-    ammAddress: null,
+    ammAddress,
     clobAddress,
     negRiskAddress,
   });
-  for (const [marketClass, expected] of [
-    ["clob", "clob_usdc_allowance"],
-    ["clob_neg_risk", "clob_neg_risk_usdc_allowance"],
+  for (const [marketClass, expected, target] of [
+    ["clob", "clob_usdc_allowance", clobAddress],
+    ["clob_neg_risk", "clob_neg_risk_usdc_allowance", negRiskAddress],
+    ["amm", "amm_usdc_allowance", ammAddress],
+    ["amm_neg_risk", "amm_usdc_allowance", ammAddress],
   ] as const) {
     const request = {
       ...input(exactBinding, "buy", marketClass),
@@ -992,7 +1032,9 @@ await test("Limitless CLOB BUY prepares the exact exchange again when previous t
             clobAllowance: marketClass === "clob" ? remaining : 99_000_000n,
             negRiskClobAllowance:
               marketClass === "clob_neg_risk" ? remaining : 99_000_000n,
-            feeModuleAllowance: { state: "ready" },
+            ammAllowance: target === ammAddress ? remaining : 99_000_000n,
+            feeModuleAllowance:
+              target === ammAddress ? undefined : { state: "ready" },
           }),
         ),
       () => NOW,
@@ -1041,14 +1083,11 @@ await test("Limitless CLOB BUY prepares the exact exchange again when previous t
       "approve",
       approve.data,
     );
-    assert.equal(
-      spender,
-      marketClass === "clob" ? clobAddress : negRiskAddress,
-    );
+    assert.equal(spender, target);
     assert.equal(
       allowance,
-      (1n << 256n) - 1n,
-      "reuse the existing exchange approval policy",
+      target === ammAddress ? 1_000_000n : (1n << 256n) - 1n,
+      "AMM approval is scoped to the buy; CLOB keeps its exchange policy",
     );
     assert.equal(
       (await adapter.inspect(input(exactBinding, "buy", marketClass))).status,
@@ -1060,6 +1099,20 @@ await test("Limitless CLOB BUY prepares the exact exchange again when previous t
     assert.notEqual(ready.inspectionRevision, needsApproval.inspectionRevision);
     remaining = 999_999n;
     assert.equal((await adapter.inspect(request)).status, "setup_required");
+    remaining = 0n;
+    assert.equal((await adapter.inspect(request)).status, "setup_required");
+    if (target === ammAddress) {
+      const discovery = input(exactBinding, "buy", marketClass);
+      const unscoped = await adapter.inspect(discovery);
+      await assert.rejects(
+        adapter.prepare({
+          ...discovery,
+          expectedInspectionRevision: unscoped.inspectionRevision,
+          operationId: "operation_unscoped_amm",
+        }),
+        /reviewed buy amount/,
+      );
+    }
     remaining = null;
     const unavailable = await adapter.inspect(request);
     assert.equal(unavailable.status, "unavailable");

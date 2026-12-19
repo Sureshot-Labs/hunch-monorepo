@@ -280,7 +280,7 @@ export async function fetchLimitlessOnchainSnapshot(inputs: {
           ammAddress,
         ]),
         decode: (data) => decodeBigInt(erc20Iface, "allowance", data),
-        fallback: 0n,
+        fallback: null,
       });
     }
 
@@ -338,7 +338,9 @@ export async function fetchLimitlessOnchainSnapshot(inputs: {
     const allowanceNegRisk = negRiskAddress
       ? (decoded[cursor++] as bigint | null)
       : null;
-    const allowanceAmm = ammAddress ? (decoded[cursor++] as bigint) : null;
+    const allowanceAmm = ammAddress
+      ? (decoded[cursor++] as bigint | null)
+      : null;
     const approvedClob =
       conditionalTokensAddress && clobAddress
         ? (decoded[cursor++] as boolean)

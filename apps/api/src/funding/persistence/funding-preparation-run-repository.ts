@@ -239,6 +239,28 @@ function preparationScopeFingerprint(
   })}`;
 }
 
+// A fully spent AMM approval can return to the identical zero balance and
+// allowance. A new review must re-inspect under the same business scope lock.
+export function canReinspectCompletedAmmBuy(
+  request: FundingPreparationRunRequest,
+  run: Pick<
+    FundingPreparationRun,
+    "status" | "controllerWalletRef" | "resolvedAt"
+  > & { actions: readonly Pick<FundingPreparationActionAttempt, "state">[] },
+) {
+  return (
+    run.status === "succeeded" &&
+    run.resolvedAt !== null &&
+    request.purpose === "buy" &&
+    (request.marketClass === "amm" || request.marketClass === "amm_neg_risk") &&
+    request.limitlessMarketBuyRaw !== undefined &&
+    request.controllerWalletRef !== null &&
+    request.controllerWalletRef === run.controllerWalletRef &&
+    run.actions.length > 0 &&
+    run.actions.every((action) => action.state === "succeeded")
+  );
+}
+
 export async function createOrReplayFundingPreparationRun(
   pool: Pool,
   input: Readonly<{
@@ -421,7 +443,8 @@ export async function createOrReplayFundingPreparationRun(
             completedOrUntouched)) ||
           (["cancelled", "failed"].includes(mapped.status) &&
             explicitlyNotStarted) ||
-          (mapped.status === "succeeded" && evidenceChanged));
+          (mapped.status === "succeeded" && evidenceChanged) ||
+          canReinspectCompletedAmmBuy(input.request, mapped));
       if (
         !canRetire &&
         !originalApproval &&

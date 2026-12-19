@@ -142,7 +142,7 @@ export type LimitlessRuntimeEvidence = Readonly<{
   clobAllowance: bigint | null;
   negRiskClobAllowance: bigint | null;
   feeModuleAllowance?: LimitlessFeeApprovalEvidence;
-  ammAllowance: boolean;
+  ammAllowance: bigint | null;
   clobApproval: boolean;
   negRiskClobApproval: boolean;
   ammApproval: boolean;
@@ -1004,12 +1004,11 @@ export function buildLimitlessRuntimeFacts(
               }),
         ]
       : []),
-    approvalCheck({
-      checkId: "amm_usdc_allowance",
-      approved: evidence.ammAllowance,
-      internal,
-      safeLabel: "Approve USDC for the canonical Limitless AMM",
-    }),
+    exchangeAllowanceCheck(
+      "amm_usdc_allowance",
+      evidence.ammAllowance,
+      "Approve USDC for the canonical Limitless AMM",
+    ),
     evidence.market.quoteGuardAvailable
       ? satisfied("clob_quote_guard", "Limitless CLOB quote guard is available")
       : unavailable(
