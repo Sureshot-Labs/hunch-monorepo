@@ -40,11 +40,39 @@ export function registerWorldRoutes(
           const value = await handle(scope, req);
           return reply.send(value);
         } catch (e) {
+          // Keep the refusal diagnosable without logging request payloads,
+          // wallet addresses, RPC URLs or provider exception messages.
+          if (path === "prepare" || path === "submit" || path === "quote") {
+            const side = z
+              .object({ side: z.enum(["BUY", "SELL"]) })
+              .safeParse(req.body);
+            req.log.warn(
+              {
+                stage: path,
+                side: side.success ? side.data.side : undefined,
+                reason:
+                  e instanceof WorldError
+                    ? e.code
+                    : e instanceof z.ZodError
+                      ? "invalid_response"
+                      : "world_unavailable",
+                rpcCode:
+                  e &&
+                  typeof e === "object" &&
+                  "rpcCode" in e &&
+                  typeof e.rpcCode === "number"
+                    ? e.rpcCode
+                    : undefined,
+              },
+              "World trade request failed",
+            );
+          }
           if (e instanceof WorldError) {
             const status =
               e.code === "unknown_attempt"
                 ? 404
-                : e.code === "world_unavailable"
+                : e.code === "world_unavailable" ||
+                    e.code === "simulation_not_ready"
                   ? 503
                   : e.code === "not_allowed"
                     ? 403

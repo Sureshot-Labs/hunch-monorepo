@@ -25,7 +25,9 @@ import {
 import { worldProvider } from "./trade-provider.js";
 import { sample } from "./trade-fixtures.js";
 import { verifyBudget } from "./trade-policy.js";
-import { verifyRedemptions } from "./trade-core.js";
+import { simulateSolanaPayer } from "../services/solana-rpc.js";
+import type { Store, Ticket } from "./trade-store.js";
+import { verifyRedemptions, worldCore } from "./trade-core.js";
 import { outcome, redemptionCredit } from "./trade-receipt.js";
 
 test("SELL uses actual CASH/USDC credit, not quote; failure and missing data remain distinct", async () => {
@@ -437,4 +439,200 @@ test("redemption credit never assigns a combined CASH delta to two different out
     entry(2, Keypair.generate().publicKey.toBase58(), "12"),
   );
   assert.equal(redemptionCredit(wallet, item, tx), null);
+});
+
+test("confirmed simulation waits out RPC lag or a fresh blockhash without changing the quote", async (t) => {
+  const calls: string[] = [];
+  let reason:
+    | "lag"
+    | "blockhash"
+    | "crossedBlockhash"
+    | "crossed"
+    | "failed"
+    | "other"
+    | "stale" = "lag";
+  const input = {
+    rpcUrls: ["https://example.invalid"],
+    timeoutMs: 2000,
+    addresses: ["payer"],
+    transaction: "unsigned",
+    minContextSlot: 100,
+  };
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (_url: string, init: RequestInit) => {
+      const { method, params } = JSON.parse(String(init.body));
+      const first = calls.length < 2;
+      calls.push(method);
+      assert.equal(params[1].commitment, "confirmed");
+      assert.equal(params[1].minContextSlot, 100);
+      const pre = method === "getMultipleAccounts";
+      if (!pre) {
+        assert.equal(method, "simulateTransaction");
+        assert.equal(params[0], input.transaction);
+        assert.equal(params[1].sigVerify, false);
+        assert.equal(params[1].replaceRecentBlockhash, undefined);
+      }
+      if (
+        (first && reason === "lag") ||
+        reason === "other" ||
+        reason === "stale"
+      ) {
+        return Response.json({
+          error: {
+            code: reason === "other" ? -32602 : -32016,
+            message: "provider error",
+          },
+        });
+      }
+      const slot =
+        first &&
+        ((pre && reason === "crossed") ||
+          (!pre && reason === "crossedBlockhash"))
+          ? 101
+          : 102;
+      return Response.json({
+        result: {
+          context: { slot },
+          value: pre
+            ? [{ lamports: 50000 }]
+            : {
+                err:
+                  reason === "failed"
+                    ? { InstructionError: [0, "InvalidArgument"] }
+                    : first &&
+                        (reason === "blockhash" ||
+                          reason === "crossedBlockhash")
+                      ? "BlockhashNotFound"
+                      : null,
+                fee: 10000,
+                accounts: [{ lamports: 40000 }],
+              },
+        },
+      });
+    },
+  );
+  for (reason of ["lag", "blockhash", "crossedBlockhash", "crossed"] as const) {
+    calls.length = 0;
+    const value = await simulateSolanaPayer(input);
+    assert.ok(value && typeof value === "object" && value.cost === 10000n);
+    assert.deepEqual(calls, [
+      "getMultipleAccounts",
+      "simulateTransaction",
+      "getMultipleAccounts",
+      "simulateTransaction",
+    ]);
+  }
+  reason = "failed";
+  calls.length = 0;
+  assert.equal(await simulateSolanaPayer(input), null);
+  assert.equal(calls.length, 2);
+  reason = "other";
+  calls.length = 0;
+  await assert.rejects(simulateSolanaPayer(input), /provider error/);
+  assert.equal(calls.length, 2);
+  reason = "stale";
+  calls.length = 0;
+  assert.equal(await simulateSolanaPayer(input), "simulation_not_ready");
+  assert.equal(calls.length, 6);
+  calls.length = 0;
+  assert.equal(
+    await simulateSolanaPayer({ ...input, timeoutMs: 100 }),
+    "simulation_not_ready",
+  );
+  assert.equal(calls.length, 2);
+});
+
+test("prepare refreshes an inconsistent CASH leg once, never a save or a dispatch", async () => {
+  for (const side of ["BUY", "SELL"] as const) {
+    const f = sample(false, { side });
+    const invalid = {
+      ...f.order,
+      routePlan: [
+        {
+          inputMint: f.terms.inputMint,
+          outputMint: CASH,
+          inAmount: f.intent.amountRaw,
+          outAmount: "1000000",
+        },
+        {
+          inputMint: CASH,
+          outputMint: f.terms.outputMint,
+          inAmount: "1000003",
+          outAmount: f.order.outAmount,
+        },
+      ],
+    };
+    let quotes = 0,
+      saves = 0,
+      dispatches = 0;
+    let saved: Ticket | undefined;
+    const store = {
+      find: async () =>
+        saved
+          ? {
+              ticket: saved,
+              state: "prepared",
+              actualOutput: null,
+              signature: null,
+            }
+          : null,
+      held: async () => () => 0n,
+      save: async (_scope: unknown, ticket: Ticket) => {
+        saves++;
+        saved = ticket;
+        return {
+          ticket,
+          state: "prepared",
+          actualOutput: null,
+          signature: null,
+        };
+      },
+    } as unknown as Store;
+    const core = worldCore({
+      store,
+      policy: f.policy,
+      admit: async () => {},
+      now: () => fixtureTime * 1000,
+      provider: {
+        ...worldProvider("fixture"),
+        market: async () => f.market,
+        order: async (t) => {
+          assert.deepEqual(t, f.terms);
+          return ++quotes === 4
+            ? {
+                ...f.order,
+                contextSlot: 125,
+                routePlan: invalid.routePlan.map((leg, i) =>
+                  i === 0 ? leg : { ...leg, inAmount: "1000000" },
+                ),
+              }
+            : invalid;
+        },
+        land: async () => {
+          dispatches++;
+        },
+      },
+      chain: {
+        account: f.account,
+        holdings: async () => [
+          { mint: f.terms.inputMint, amount: 2000000n, decimals: 6 },
+        ],
+        height: async () => 499,
+        receipt: async () => null,
+      },
+      budget: async () => ({
+        spendableRaw: 2000000n,
+        availableLamports: 10000n,
+        requiredLamports: 10000n,
+      }),
+    });
+    await assert.rejects(core.prepare(f.scope, f.intent), /quote_mismatch/);
+    assert.deepEqual([quotes, saves, dispatches], [2, 0, 0]);
+    assert.equal((await core.prepare(f.scope, f.intent)).state, "prepared");
+    assert.deepEqual([quotes, saves, dispatches], [4, 1, 0]);
+    assert.equal(saved?.cashLeg, "1000000");
+    assert.equal(saved?.contextSlot, 125);
+  }
 });
