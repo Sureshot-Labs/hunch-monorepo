@@ -7,6 +7,7 @@ import {
 } from "./services/editorial-flows.js";
 import {
   collectEditorialFlows,
+  flowPageRow,
   readEditorialFlows,
 } from "./services/editorial-flows-runtime.js";
 
@@ -107,6 +108,43 @@ const input = {
   },
 };
 const initial = await collectEditorialFlows(input);
+const unknown = {
+  outcome_index: 999,
+  condition_id: "0x03" + "a".repeat(60),
+  outcome: "",
+  slug: "",
+};
+assert.equal(flowPageRow(unknown, false, assert.fail), "unsupported");
+assert.equal(
+  flowPageRow(unknown, true, () => {}),
+  null,
+);
+assert.equal(
+  flowPageRow({ ...unknown, condition_id: condition }, false, () => {}),
+  null,
+);
+const discovery = await collectEditorialFlows({
+  ...input,
+  read: async (p) => ({
+    ...(await input.read(p)),
+    unsupported: p.condition ? 0 : 3,
+  }),
+});
+assert.equal(discovery.diagnostics.sampled, 5);
+assert.equal(discovery.diagnostics.invalid, 0);
+assert.equal(discovery.status, "ok");
+assert.equal(
+  (
+    await collectEditorialFlows({
+      ...input,
+      read: async (p) =>
+        p.condition
+          ? { data: [...scope, null], nextCursor: null }
+          : input.read(p),
+    })
+  ).status,
+  "partial",
+);
 const extended = await collectEditorialFlows({
   ...input,
   read: async (p, cursor) => {

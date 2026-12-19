@@ -28,6 +28,18 @@ export function parseFlowPrint(
   row: unknown,
   rejected?: (reason: string) => void,
 ) {
+  // Unknown outcome prints cannot establish a binary leg even if all the
+  // display fields happen to be populated.
+  if (
+    row &&
+    typeof row === "object" &&
+    "outcome_index" in row &&
+    row.outcome_index !== 0 &&
+    row.outcome_index !== 1
+  ) {
+    rejected?.(row.outcome_index === 999 ? "unknown_outcome" : "outcome_index");
+    return null;
+  }
   const parsed = identity.safeParse(row);
   if (!parsed.success) {
     rejected?.("identity_" + String(parsed.error.issues[0]?.path[0] ?? "row"));

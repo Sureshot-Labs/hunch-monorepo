@@ -24,6 +24,9 @@ import {
 export const WALLET_INTEL_ENRICHMENT_BATCH = 1000;
 type Db = Pick<Pool, "query">;
 type Holding = Parameters<typeof loadPolymarketHoldingMarkRows>[1][number];
+// Object identity, never a token ID or a flag from persisted JSON. The RPC
+// balance reader carries this exact frozen context from the catalog lookup.
+const verifiedContexts = new WeakSet<NonNullable<Holding["assetContext"]>>();
 type Ledger = Awaited<ReturnType<typeof loadPolymarketHoldingLedgers>>[number];
 type Diagnostic = {
   stage: "ledgers" | "marks";
@@ -118,6 +121,26 @@ export async function loadWalletIntelPolymarketLedgers(
           : await loadPolymarketHoldingLedgers(db, chunk, {
               boundedTokenLookups: true,
             });
+        if (verifiedBindings) {
+          for (const ledger of page)
+            for (const [id, context] of ledger.tokenContexts) {
+              if (
+                context &&
+                scoped
+                  .get(id)
+                  ?.some(
+                    (b) =>
+                      b.position_contract.toLowerCase() ===
+                        ledger.contractAddress &&
+                      b.market_id === context.marketId &&
+                      b.outcome_index === context.outcomeIndex &&
+                      b.chain_id === 137 &&
+                      b.asset_id === context.assetId,
+                  )
+              )
+                verifiedContexts.add(Object.freeze(context));
+            }
+        }
         failed = false;
         return page;
       } finally {
@@ -387,6 +410,7 @@ export async function loadWalletIntelPolymarketMarks(
           skipClosedCtfBook: options.verifyClosedV1 && !pass,
           // Intel always uses the binary payout here, never a book timestamp.
           terminalPayoutOnly: true,
+          verifiedContexts,
         });
         // A retry can reuse successful pages, never the missing/failed page.
         if (pass)

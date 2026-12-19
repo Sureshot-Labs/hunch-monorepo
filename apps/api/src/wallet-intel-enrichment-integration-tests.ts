@@ -233,6 +233,27 @@ try {
   }
   assert.equal(scopedLedgers.length, 2);
   const rows = await loadWalletIntelPolymarketMarks(client, holdings);
+  const verifiedHoldings = scopedLedgers.flatMap((l) =>
+    Array.from(l.tokenContexts, ([tokenId, assetContext]) => ({
+      tokenId,
+      assetContext,
+    })),
+  );
+  const proofFlags: boolean[] = [];
+  const observedReader = {
+    query: (sql: string, args: unknown[]) => {
+      proofFlags.push(...(args[6] as boolean[]));
+      return client.query(sql, args);
+    },
+  } as typeof client;
+  assert.deepEqual(
+    await loadWalletIntelPolymarketMarks(observedReader, verifiedHoldings),
+    rows,
+  );
+  assert.equal(proofFlags.filter(Boolean).length, 2400);
+  proofFlags.length = 0;
+  await loadWalletIntelPolymarketMarks(observedReader, holdings);
+  assert.ok(proofFlags.every((f) => !f));
   assert.equal(
     rows.size,
     2400,
@@ -674,6 +695,9 @@ try {
       metadataSource: source,
       prefetchedBalances: [{ ...ctf, size }],
     });
+  await assert.rejects(() => repeat("", "followed_wallet"), /Invalid followed/);
+  assert.equal(await repeat("0", "followed_wallet"), 0);
+  assert.equal(retryPass.queried, 0);
   assert.equal(await repeat("1", "followed_wallet"), 1);
   assert.equal(
     await physicalRow(),

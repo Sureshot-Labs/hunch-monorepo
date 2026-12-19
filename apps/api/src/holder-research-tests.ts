@@ -13,6 +13,8 @@ import {
   sportsSpecialistProof,
   recheckSportsSpecialist,
   missingSportsRecord,
+  sportsRecordBlocker,
+  alreadyReviewedBuy,
   holderChangeBrief,
   holderDirectionalEvidence,
 } from "./services/holder-research.js";
@@ -3067,6 +3069,25 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         output: { status: "SKIP", rationale: "seen" },
         now: new Date("2026-10-01T10:30Z"),
       });
+      assert.equal(alreadyReviewedBuy(late, seenCache), true);
+      assert.equal(
+        alreadyReviewedBuy(
+          {
+            ...late,
+            market: {
+              ...late.market,
+              holders: late.market.holders.map((h) => ({
+                ...h,
+                discoveryActivity: h.discoveryActivity
+                  ? { ...h.discoveryActivity, usd: 9000 }
+                  : undefined,
+              })),
+            },
+          },
+          seenCache,
+        ),
+        false,
+      );
       assert.equal(
         evaluateHolderResearchDecisionCache({
           candidate: late,
@@ -8696,6 +8717,25 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       assert.ok(citedSpecialist);
       assert.equal(missingSportsRecord(candidate, p), false);
+      assert.equal(sportsRecordBlocker(candidate, p), null);
+      assert.equal(
+        sportsRecordBlocker(
+          {
+            ...candidate,
+            market: {
+              ...candidate.market,
+              holders: candidate.market.holders.map((h) => ({
+                ...h,
+                marketSegmentMetrics30d: h.marketSegmentMetrics30d
+                  ? { ...h.marketSegmentMetrics30d, resolvedEdgeSampleCount: 0 }
+                  : null,
+              })),
+            },
+          },
+          p,
+        ),
+        "sports_sample_insufficient",
+      );
       assert.equal(
         missingSportsRecord(
           {

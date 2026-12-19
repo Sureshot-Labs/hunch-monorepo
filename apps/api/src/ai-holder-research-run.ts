@@ -140,6 +140,8 @@ import {
   sportsReviewBlockedAfterRefresh,
   recheckSportsSpecialist,
   missingSportsRecord,
+  sportsRecordBlocker,
+  alreadyReviewedBuy,
   buildHolderResearchTriageCandidatePromptJson,
   buildHolderResearchTriageCandidatePromptJsonV2,
   enrichHolderResearchHolderContext,
@@ -2877,13 +2879,19 @@ export function prioritizeHolderBooks(
   now: Date,
   recent: ReadonlySet<string>,
   jevAvailable = false,
+  cacheReads?: ReadonlyMap<string, string | null>,
 ) {
   const capacity = policy.livePriceCheckMaxCandidatesPerRun;
   const baseline = new Set(ordinary.map((c) => c.key));
-  const fresh = (c: HolderResearchCandidate) =>
-    c.discovery?.freshSupport === true ||
-    c.discovery?.freshFlow === true ||
-    c.hasMaterialActivitySincePublication === true;
+  const fresh = (c: HolderResearchCandidate) => {
+    if (c.hasMaterialActivitySincePublication) return true;
+    if (!c.discovery?.freshSupport && !c.discovery?.freshFlow) return false;
+    if (!recent.has(c.thesisKey) || !cacheReads) return true;
+    return !alreadyReviewedBuy(
+      c,
+      parseHolderResearchCachedDecision(cacheReads.get(c.thesisKey) ?? null),
+    );
+  };
   const priceRecovery = candidates
     .filter((c) => {
       if (
@@ -3434,6 +3442,7 @@ export async function runHolderResearch(
       observedAt,
       recent,
       !jevPreTriage.skippedReason,
+      cacheReads,
     );
     let observationPool: HolderResearchObservationCandidate[] = [];
     let priceCheckCandidates = quotePriority;
@@ -3931,9 +3940,30 @@ export async function runHolderResearch(
       jevPreTriage.deferredSides.push(miss);
       return false;
     });
+    // Check single sports leads before allocating Jev and Luna seats.
+    // Bound the extra taxonomy work to the already price-checked markets.
+    const sportsLeads = cacheEligibleCandidates.filter(
+      (c) =>
+        (ordinaryKeys.has(c.key) || activeReserves.includes(c)) &&
+        missingSportsRecord(c, policy),
+    );
+    const sportsChecks = new Map(
+      (await enrichHolderResearchMarketTypeMetrics(client, sportsLeads)).map(
+        (c) => [c.key, c],
+      ),
+    );
+    const qualify = (c: HolderResearchCandidate) => {
+      const current = sportsChecks.get(c.key) ?? c;
+      const blocker = sportsRecordBlocker(current, policy);
+      if (!blocker) return [current];
+      stops.set(c.key, blocker + "_before_ballot");
+      return [];
+    };
     const ballot = planHolderResearchBallot(
-      cacheEligibleCandidates.filter((c) => ordinaryKeys.has(c.key)),
-      activeReserves,
+      cacheEligibleCandidates
+        .filter((c) => ordinaryKeys.has(c.key))
+        .flatMap(qualify),
+      activeReserves.flatMap(qualify),
       policy,
       options.previousJevMisses?.filter((miss) =>
         mayRotateHolderJevSide(
