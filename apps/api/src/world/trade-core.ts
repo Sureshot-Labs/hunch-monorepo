@@ -77,6 +77,49 @@ function result(a: Attempt) {
       : {}),
   };
 }
+// Bulk refresh is best effort. A targeted lookup must reach every matching
+// receipt on the provider's 50-row page, without unbounded RPC fan-out.
+export async function verifyRedemptions(
+  items: Pick<
+    ReturnType<typeof activityRows>["items"][number],
+    "signature" | "receiver" | "tokenId" | "kind" | "creditedRaw" | "sharesRaw"
+  >[],
+  wallet: string,
+  outcomeMint: string | undefined,
+  receipt: Chain["settlementReceipt"],
+) {
+  const own = items.filter(
+    (item) => item.kind === "redeem" && item.receiver === wallet,
+  );
+  const counts = new Map<string, number>();
+  for (const row of own)
+    counts.set(row.signature, (counts.get(row.signature) ?? 0) + 1);
+  const payable = outcomeMint
+    ? own.filter((item) => item.tokenId === "world:" + outcomeMint)
+    : own;
+  const deadline = Date.now() + 5000;
+  const limit = Math.min(payable.length, outcomeMint ? 50 : 4);
+  for (let offset = 0; offset < limit; offset += 4) {
+    if (Date.now() >= deadline) break;
+    await Promise.all(
+      payable.slice(offset, Math.min(offset + 4, limit)).map(async (item) => {
+        if (counts.get(item.signature) !== 1 || !receipt) return;
+        const proof = await receipt(item.signature).catch(() => null);
+        item.creditedRaw = redemptionCredit(wallet, item, proof);
+      }),
+    );
+  }
+  return (
+    payable.some((item) => item.creditedRaw == null) ||
+    items.some(
+      (item) =>
+        item.kind === "redeem" &&
+        !item.receiver &&
+        (!outcomeMint || item.tokenId === "world:" + outcomeMint),
+    )
+  );
+}
+
 export function worldCore({
   provider,
   conversion,
@@ -375,30 +418,11 @@ export function worldCore({
         chain.holdings(s.wallet),
       ]);
       const page = activityRows(activity);
-      const payable = page.items.filter(
-        (item) =>
-          item.kind === "redeem" &&
-          item.receiver === s.wallet &&
-          (!outcomeMint || item.tokenId === "world:" + outcomeMint),
-      );
-      // Bound bulk refresh work; the market's targeted read always gets priority.
-      await Promise.all(
-        payable.slice(0, 4).map(async (item) => {
-          if (
-            page.items.some(
-              (other) =>
-                other !== item &&
-                other.kind === "redeem" &&
-                other.signature === item.signature &&
-                other.receiver === s.wallet,
-            )
-          )
-            return;
-          const proof = await chain
-            .settlementReceipt?.(item.signature)
-            .catch(() => null);
-          item.creditedRaw = redemptionCredit(s.wallet, item, proof);
-        }),
+      const payoutIncomplete = await verifyRedemptions(
+        page.items,
+        s.wallet,
+        outcomeMint,
+        chain.settlementReceipt,
       );
       const candidates = [
         ...recent.map((r) => r.ticket.terms),
@@ -416,7 +440,8 @@ export function worldCore({
       return {
         ...page,
         cashRaw: snapshot.cashRaw,
-        partial: snapshot.partial,
+        partial: snapshot.partial || payoutIncomplete,
+        payoutIncomplete,
         positions: snapshot.positions.filter((p) => p.sizeRaw !== "0"),
       };
     },
