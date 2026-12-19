@@ -33,7 +33,7 @@ export async function loadPolymarketHoldingMarkRows(
     positionContract?: string;
     assetContext?: PolymarketAssetContext | null;
   }[],
-  options: { skipClosedCtfBook?: boolean } = {},
+  options: { skipClosedCtfBook?: boolean; terminalPayoutOnly?: boolean } = {},
 ): Promise<Map<string, PolymarketHoldingMarkRow>> {
   const unique = new Map(
     holdings.map((holding) => {
@@ -89,6 +89,7 @@ export async function loadPolymarketHoldingMarkRows(
        on canonical_token.market_id = resolved_asset.market_id
       and canonical_token.outcome_side = resolved_asset.outcome_side
      left join unified_token_top_latest top_row on top_row.token_id = case
+       when $6::boolean and market_row.status='SETTLED' and market_row.resolved_outcome in ('YES','NO') then null
        when $5::boolean and market_row.status = 'CLOSED' and resolved_asset.position_contract = '' then null else coalesce(canonical_token.token_id,
        market_row.clob_token_ids::jsonb->>(case resolved_asset.outcome_side when 'YES' then 0 else 1 end),
        case resolved_asset.outcome_side when 'YES' then market_row.token_yes else market_row.token_no end) end
@@ -105,6 +106,7 @@ export async function loadPolymarketHoldingMarkRows(
           : null,
       ),
       options.skipClosedCtfBook === true,
+      options.terminalPayoutOnly === true,
     ],
   );
   return new Map(

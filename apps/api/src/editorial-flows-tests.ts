@@ -89,6 +89,12 @@ for (const miss of [
 assert.deepEqual(detectEditorialFlows([...scope, sell], now), []);
 assert.deepEqual(detectEditorialFlows(scope, now + 901), []);
 assert.equal(parseFlowPrint({}), null);
+const failures: string[] = [];
+assert.equal(
+  parseFlowPrint({}, (reason) => failures.push(reason)),
+  null,
+);
+assert.deepEqual(failures, ["identity_condition_id"]);
 const input = {
   prior: null,
   now,
@@ -101,6 +107,17 @@ const input = {
   },
 };
 const initial = await collectEditorialFlows(input);
+const extended = await collectEditorialFlows({
+  ...input,
+  read: async (p, cursor) => {
+    if (!p.condition) return input.read(p);
+    return cursor
+      ? { data: scope.slice(1), nextCursor: null }
+      : { data: scope.slice(0, 1), nextCursor: "second" };
+  },
+});
+assert.equal(extended.diagnostics.extraPages, 1);
+assert.deepEqual(extended.items, initial.items);
 const clockOnly = await collectEditorialFlows({
   ...input,
   read: async () => ({
@@ -149,6 +166,7 @@ const partial = await collectEditorialFlows({
   read: async (p) => ({ ...(await input.read(p)), nextCursor: "more" }),
 });
 assert.equal(partial.status, "partial");
+assert.equal(partial.diagnostics.overlappingPages, 2);
 assert.equal(partial.items.length, 0);
 const failed = await collectEditorialFlows({
   ...input,

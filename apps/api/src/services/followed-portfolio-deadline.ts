@@ -1,6 +1,22 @@
 // Charge public inventory work and private projection work to their existing
 // budgets. A completed page resets only the stall timer, never either budget.
 export type FollowedPhase = "catalog" | "portfolio";
+
+// At most one replay per collection, only before the private portfolio
+// transaction. Never replay a timeout in persistence or ambiguous commit.
+export function catalogRecoverySlot() {
+  let used = false;
+  return (stage: string, deadline: string) => {
+    if (
+      used ||
+      stage !== "catalog_verify" ||
+      deadline !== "followedPolymarketPositions:catalog:budget"
+    )
+      return false;
+    used = true;
+    return true;
+  };
+}
 export async function withFollowedPortfolioDeadline<T>(
   limits: { portfolioMs: number; catalogMs: number },
   run: (

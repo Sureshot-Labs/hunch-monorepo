@@ -71,6 +71,9 @@ export async function runWalletIntelDiscoveryQueue<T>(input: {
                 !result.retryAfterMs &&
                 result.rateLimitSource !== "shared_limiter" &&
                 (result.reason === "upstream_timeout" ||
+                  (result.reason === "time_budget" &&
+                    result.timeoutCause === "slice_budget" &&
+                    result.pagesThisSlice === 0) ||
                   (result.reason === "upstream_error" &&
                     (result.httpStatus ?? 0) >= 500)) &&
                 (result.pages === 0 || result.checkpointAvailable)

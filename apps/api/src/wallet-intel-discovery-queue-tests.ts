@@ -34,6 +34,30 @@ const result = (
   ...extra,
 });
 const order: string[] = [];
+{
+  const attempts: string[] = [];
+  const run = await queue({
+    targets: ["slow", "normal"],
+    concurrency: 1,
+    sliceBudgetMs: 15000,
+    repairTransient: true,
+    discover: async (target) => {
+      attempts.push(target);
+      return target === "slow"
+        ? result({
+            status: "deferred",
+            reason: "time_budget",
+            timeoutCause: "slice_budget",
+            pages: 0,
+            pagesThisSlice: 0,
+            checkpointAvailable: false,
+          })
+        : result();
+    },
+  });
+  assert.deepEqual(attempts, ["slow", "normal", "slow"]);
+  assert.equal(run.results.get("slow")?.status, "deferred");
+}
 const burn = "0xa5ef39c3d3e10d0b270233af41cac69796b12966";
 const reads: string[] = [];
 const pass = await followedDiscoveryPass({

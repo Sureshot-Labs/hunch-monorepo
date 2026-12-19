@@ -207,6 +207,7 @@ export function selectHolderResearchJevShortlist(input: {
   lookahead?: boolean;
   /** Keep alternate sides until we know which ones pass price and cache. */
   reserveSides?: boolean;
+  bookLookahead?: number;
   beforeComparison?: boolean;
 }): HolderResearchCandidate[] {
   const nowMs = (input.now ?? new Date()).getTime();
@@ -340,7 +341,10 @@ export function selectHolderResearchJevShortlist(input: {
     if (!candidate.researchOnly && !input.reserveSides)
       usedMarkets.add(candidate.market.marketId);
   }
-  const limit = input.policy.maxCandidatesPerRun * 4;
+  const limit = Math.max(
+    input.policy.maxCandidatesPerRun * 4,
+    input.lookahead && input.reserveSides ? (input.bookLookahead ?? 0) : 0,
+  );
   const ballots = capHolderResearchJevEvents(
     shortlist,
     input.baseline,

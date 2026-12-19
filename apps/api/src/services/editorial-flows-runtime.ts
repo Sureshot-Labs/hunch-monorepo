@@ -52,7 +52,7 @@ async function loadHeadlines(redis: Reader) {
 export async function collectEditorialFlows(input: {
   prior: Snapshot | null;
   now: number;
-  read: (params: Record<string, string>) => Promise<Page>;
+  read: (params: Record<string, string>, cursor?: string) => Promise<Page>;
   headlines: () => Promise<unknown[]>;
 }): Promise<Snapshot> {
   const { prior, now } = input;
@@ -61,6 +61,8 @@ export async function collectEditorialFlows(input: {
   );
   const diagnostics = {
     sampled: 0,
+    extraPages: 0,
+    overlappingPages: 0,
     rollingPriceRounds: 0,
     invalid: 0,
     triggered: 0,
@@ -71,9 +73,40 @@ export async function collectEditorialFlows(input: {
     withdrawn: 0,
     newsFailed: 0,
   };
+  // Two extra reads across the entire scan, within the original time limit.
+  // Never sum a boundary transaction twice. An overlap is ambiguous because
+  // several legitimate maker fills may share one transaction hash.
+  const windowPage = async (params: Record<string, string>) => {
+    const first = await input.read(params);
+    if (
+      !first.nextCursor ||
+      diagnostics.extraPages >= 2 ||
+      first.data.some((t) => t && t.timestamp < now - FLOW_WINDOW_SECONDS)
+    )
+      return first;
+    diagnostics.extraPages++;
+    try {
+      const second = await input.read(params, first.nextCursor);
+      const seen = new Set(first.data.map((t) => t?.hash));
+      if (
+        second.nextCursor === first.nextCursor ||
+        second.data.some((t) => t && seen.has(t.hash))
+      ) {
+        diagnostics.overlappingPages++;
+        return first;
+      }
+      return {
+        data: first.data.concat(second.data),
+        nextCursor: second.nextCursor,
+      };
+    } catch {
+      diagnostics.failed++;
+      return first;
+    }
+  };
   let page: Page;
   try {
-    page = await input.read({
+    page = await windowPage({
       taker_only: "true",
       filter_type: "CASH",
       filter_amount: String(FLOW_TRIGGER_USD),
@@ -105,7 +138,7 @@ export async function collectEditorialFlows(input: {
   const order = [...triggers.filter((id) => !checked.includes(id)), ...checked];
   for (const id of order.slice(0, TRIGGER_LIMIT)) {
     try {
-      const scoped = await input.read({
+      const scoped = await windowPage({
         taker_only: "false",
         condition: id,
         limit: "500",
@@ -232,21 +265,28 @@ export function startEditorialFlows(baseUrl: string, log: FastifyBaseLogger) {
         controller.signal,
         AbortSignal.timeout(25000),
       ]);
+      const rejected: Record<string, number> = {};
       const result = await collectEditorialFlows({
         now: Math.floor(Date.now() / 1000),
         prior: await loadSnapshot(redis),
-        read: (params) =>
+        read: (params, cursor) =>
           fetchPolymarketDataApiV2Page({
             baseUrl,
+            cursor,
             params,
             endpoint: "trades",
-            parseRow: parseFlowPrint,
+            parseRow: (row) =>
+              parseFlowPrint(row, (reason) => {
+                const key = "invalid_" + reason;
+                rejected[key] = (rejected[key] ?? 0) + 1;
+              }),
             timeoutMs: 4000,
             signal,
             lane: "background",
           }),
         headlines: () => loadHeadlines(redis),
       });
+      Object.assign(result.diagnostics, rejected);
       if (controller.signal.aborted) return;
       const stored = await redis.eval(
         "if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end redis.call('SET',KEYS[2],ARGV[2],'EX',ARGV[3]) return 1",

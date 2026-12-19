@@ -139,6 +139,7 @@ import {
   holderPaidResearchBlocked,
   sportsReviewBlockedAfterRefresh,
   recheckSportsSpecialist,
+  missingSportsRecord,
   buildHolderResearchTriageCandidatePromptJson,
   buildHolderResearchTriageCandidatePromptJsonV2,
   enrichHolderResearchHolderContext,
@@ -2954,10 +2955,21 @@ export function prioritizeHolderBooks(
   const first = ready.filter(
     (c) => !spareHolderLead(c) && (baseline.has(c.key) || fresh(c)),
   );
+  // A far-dated story can still reopen on new evidence. Don't let a
+  // standing holder on such a market take the last book from a new lead.
+  const idleHorizon = (c: HolderResearchCandidate) =>
+    !fresh(c) &&
+    !c.discovery?.unseen24h &&
+    !baseline.has(c.key) &&
+    buildHolderResearchCandidateActionability(
+      c,
+      policy,
+    ).likelyFinalGateBlockers.includes("publish_horizon_too_long");
+  const active = ready.filter((c) => !idleHorizon(c));
   const order = [
     ...diverseFirst(first, policy.selectionEventDiversityEnabled),
     ...recovery.filter(fresh),
-    ...ready.filter((c) => !first.includes(c) && !spareHolderLead(c)),
+    ...active.filter((c) => !first.includes(c) && !spareHolderLead(c)),
     ...probe.slice(0, Math.max(1, Math.floor(capacity / 4))),
     // A repeat may reopen on price or news. Keep it in lookahead, but
     // first sample an independent, materially changed sports or crypto side.
@@ -2968,8 +2980,9 @@ export function prioritizeHolderBooks(
       ),
       policy.selectionEventDiversityEnabled,
     ),
-    ...ready.filter((c) => c.researchOnly !== "watch_move"),
+    ...active.filter((c) => c.researchOnly !== "watch_move"),
     ...probe,
+    ...ready.filter((c) => c.researchOnly !== "watch_move" && idleHorizon(c)),
     ...delayed.filter((c) => baseline.has(c.key)),
     ...delayed.filter((c) => c.researchOnly !== "watch_move"),
     ...rotated.filter(repeats),
@@ -3363,7 +3376,10 @@ export async function runHolderResearch(
         : selectHolderResearchJevShortlist({
             candidates: poolCandidates,
             baseline: [],
+            // Look beyond the paid ballot before price/cache exclusions.
+            // planHolderResearchBallot reapplies the real model limits.
             policy,
+            bookLookahead: policy.livePriceCheckMaxCandidatesPerRun * 2,
             now: beforeComparison ? new Date() : observedAt,
             beforeComparison,
             lookahead: true,
@@ -4006,30 +4022,41 @@ export async function runHolderResearch(
       extraCandidates,
       protectedKeys,
     );
-    const reserve =
+    const qualified = (c: HolderResearchCandidate) => {
+      if (!missingSportsRecord(c, policy)) return true;
+      stops.set(c.key, "sports_record_missing_before_triage");
+      return false;
+    };
+    const eligibleSeats = (
+      await enrichHolderResearchMarketTypeMetrics(client, seated)
+    ).filter(qualified);
+    const proposedReserve =
       decisionCache.errors || ballot.offer
         ? undefined
         : holderInvestigationReserve(
-            reservePoolChecked,
-            seated,
+            reservePoolChecked.filter(
+              (c) => !seated.some((s) => s.key === c.key),
+            ),
+            eligibleSeats,
             jevPreTriage.votes,
             policy,
             new Date(),
           );
+    const backup = proposedReserve
+      ? (
+          await enrichHolderResearchMarketTypeMetrics(client, [
+            { ...proposedReserve, investigationReserve: true },
+          ])
+        ).filter(qualified)
+      : [];
+    const reserve = backup[0];
     if (reserve) {
       jevPreTriage.reserveKey = reserve.key;
       jevPreTriage.rejectedSides = jevPreTriage.rejectedSides.filter(
         (m) => m.key !== reserve.key,
       );
     }
-    const triageInputCandidates = await enrichHolderResearchMarketTypeMetrics(
-      client,
-      earlyPriceLast(
-        reserve
-          ? [...seated, { ...reserve, investigationReserve: true }]
-          : [...seated],
-      ),
-    );
+    const triageInputCandidates = earlyPriceLast([...eligibleSeats, ...backup]);
     const selectedWithFreshPrices = [
       ...ordinary,
       ...extraCandidates,

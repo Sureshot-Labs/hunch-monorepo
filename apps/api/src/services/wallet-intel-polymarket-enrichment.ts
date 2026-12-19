@@ -385,6 +385,8 @@ export async function loadWalletIntelPolymarketMarks(
         if (pass) pass.queried += chunk.length;
         const batch = await loadPolymarketHoldingMarkRows(client, chunk, {
           skipClosedCtfBook: options.verifyClosedV1 && !pass,
+          // Intel always uses the binary payout here, never a book timestamp.
+          terminalPayoutOnly: true,
         });
         // A retry can reuse successful pages, never the missing/failed page.
         if (pass)
