@@ -4,6 +4,7 @@ import { findPrivySource } from "./network-payments.js";
 import {
   instructionHash,
   inspectNetworkSettlement,
+  readNetworkReceipt,
   type Payment,
 } from "./network-payments.js";
 import { findWithdrawalOwner } from "../funding/reconciliation/relay-destination-receipts.js";
@@ -257,6 +258,7 @@ test("Relay credits require matched source, system transfer and exact recipient;
   };
   const info = { destination: owner, source: solver, lamports: 3500000 };
   const credit = {
+    version: 1,
     slot: 2,
     transaction: {
       signatures: [destination],
@@ -280,9 +282,31 @@ test("Relay credits require matched source, system transfer and exact recipient;
       row,
       expected,
       { status, inTxHashes: [source], txHashes: [destination] },
-      async (id) => (id === source ? deposit : receipt),
+      (id) =>
+        readNetworkReceipt(
+          { rpcUrls: [], timeoutMs: 1500 },
+          id,
+          async (request) => {
+            if (request.signature === source) return deposit;
+            assert.equal(request.signature, destination);
+            assert.equal(request.maxSupportedTransactionVersion, 1);
+            return receipt;
+          },
+        ),
     );
   assert.equal((await inspect(credit))?.state, "confirmed");
+  assert.equal(
+    await inspect({ ...credit, meta: { ...credit.meta, err: "failed" } }),
+    null,
+  );
+  assert.equal(
+    await inspect({
+      ...credit,
+      meta: { ...credit.meta, postBalances: [3500001, 0] },
+    }),
+    null,
+  );
+  assert.equal(await inspect(null), null);
   row.source_signature = null;
   instruction.data = "unrelated";
   assert.equal(await inspect(credit), null);

@@ -16,6 +16,8 @@ import {
   type VenueCredentials,
 } from "../../auth.js";
 import { isRecord } from "../../lib/type-guards.js";
+import { readLimitlessAmmMarketAddress } from "../../services/limitless-amm-address.js";
+import { isLimitlessAmmMarketMetadata } from "../../services/limitless-market-mode.js";
 import {
   findTradeMarketByRef,
   findWorldFundingMarket,
@@ -545,45 +547,6 @@ function metadataBoolean(
   return null;
 }
 
-function metadataString(
-  metadata: unknown,
-  ...keys: readonly string[]
-): string | null {
-  if (!isRecord(metadata)) return null;
-  for (const key of keys) {
-    if (typeof metadata[key] === "string" && metadata[key].trim()) {
-      return metadata[key].trim();
-    }
-  }
-  return null;
-}
-
-function isLimitlessAmm(metadata: unknown): boolean {
-  if (
-    metadataBoolean(
-      metadata,
-      "isAmm",
-      "is_amm",
-      "amm",
-      "ammOnly",
-      "amm_only",
-    ) === true
-  ) {
-    return true;
-  }
-  return (
-    metadataString(
-      metadata,
-      "executionMode",
-      "execution_mode",
-      "tradingMode",
-      "trading_mode",
-      "marketType",
-      "market_type",
-    )?.toLowerCase() === "amm"
-  );
-}
-
 function isNegRisk(market: ApiTradeMarket): boolean {
   return (
     market.neg_risk === true ||
@@ -601,7 +564,7 @@ function classForMarket(venue: RuntimeVenue, market: ApiTradeMarket): string {
       return "protocol_v2";
     return isNegRisk(market) ? "neg_risk" : "standard";
   }
-  const prefix = isLimitlessAmm(market.metadata) ? "amm" : "clob";
+  const prefix = isLimitlessAmmMarketMetadata(market.metadata) ? "amm" : "clob";
   return isNegRisk(market) ? `${prefix}_neg_risk` : prefix;
 }
 
@@ -661,14 +624,7 @@ function runtimeMarketContextFromMarket(input: {
     input.requestedMarketClass === marketClass;
   const ammAddress =
     input.venue === "limitless" && marketClass.startsWith("amm")
-      ? metadataString(
-          input.market.metadata,
-          "address",
-          "marketAddress",
-          "market_address",
-          "ammAddress",
-          "amm_address",
-        )
+      ? readLimitlessAmmMarketAddress(input.market.metadata)
       : null;
   const limitlessAdapter =
     input.venue === "limitless"
@@ -1538,7 +1494,14 @@ export class WalletPreparationRuntimeService {
     const inflightKey = input.forceFresh ? `fresh:${key}` : key;
     const now = this.clock().getTime();
     const reuseCompleted =
-      input.driver.venueId !== "polymarket" || input.request.purpose !== "sell";
+      !(
+        input.driver.venueId === "polymarket" &&
+        input.request.purpose === "sell"
+      ) &&
+      !(
+        input.resolvedMarketContext?.marketClass?.startsWith("amm") &&
+        input.request.limitlessMarketBuyRaw !== undefined
+      );
     if (!input.forceFresh) {
       const authoritativePending = this.destinationInspectionInflight.get(
         `fresh:${key}`,
@@ -2137,7 +2100,10 @@ export class WalletPreparationRuntimeService {
       ammAddress: marketContext.ammAddress,
       conditionalTokensAddress:
         fundingSidecarRuntimeConfig.limitlessConditionalTokensAddress,
-      forceFresh: input.forceFresh === true || feeApprovalAmount !== undefined,
+      forceFresh:
+        input.forceFresh === true ||
+        input.limitlessMarketBuyRaw !== undefined ||
+        feeApprovalAmount !== undefined,
     }).catch(() => null);
     const venueLockedCollateralPromise = effectiveMarketClass?.startsWith(
       "clob",
@@ -2242,10 +2208,7 @@ export class WalletPreparationRuntimeService {
       clobAllowance: snapshot?.allowanceClob ?? null,
       negRiskClobAllowance: snapshot?.allowanceNegRisk ?? null,
       feeModuleAllowance,
-      ammAllowance:
-        snapshot != null && snapshot.allowanceAmm != null
-          ? snapshot.allowanceAmm > 0n
-          : false,
+      ammAllowance: snapshot?.allowanceAmm ?? null,
       clobApproval: snapshot?.approvedClob === true,
       negRiskClobApproval: snapshot?.approvedNegRisk === true,
       ammApproval: snapshot?.approvedAmm === true,
@@ -2266,12 +2229,17 @@ export class WalletPreparationRuntimeService {
         reservedRaw,
         marketRef: marketContext.evidence.safeMarketRef,
         marketExchangeAddress: marketContext.exchangeAddress,
+        ...(marketContext.ammAddress
+          ? { marketAmmAddress: marketContext.ammAddress }
+          : {}),
         marketAdapterAddress: marketContext.adapterAddress,
         marketAdapterRequired: Boolean(marketContext.adapterAddress),
         directCollateralAllowanceRaw:
-          (effectiveMarketClass === "clob_neg_risk"
-            ? snapshot?.allowanceNegRisk
-            : snapshot?.allowanceClob
+          (effectiveMarketClass?.startsWith("amm")
+            ? snapshot?.allowanceAmm
+            : effectiveMarketClass === "clob_neg_risk"
+              ? snapshot?.allowanceNegRisk
+              : snapshot?.allowanceClob
           )?.toString() ?? null,
         ...(feeModuleAllowance?.state === "required"
           ? { limitlessFeeApproval: { ...feeModuleAllowance.approval } }
@@ -2410,11 +2378,12 @@ export class WalletPreparationRuntimeService {
       (input.purpose !== "buy" ||
         targetRuntimeVenue !== "limitless" ||
         !targetMarket ||
-        !classForMarket("limitless", targetMarket).startsWith("clob"))
+        (input.marketClass != null &&
+          input.marketClass !== classForMarket("limitless", targetMarket)))
     ) {
       throw new PreparationContractError(
         "unsupported_market_class",
-        "Limitless fee preparation requires an exact CLOB market buy",
+        "Limitless allowance preparation requires an exact market buy",
       );
     }
     if (

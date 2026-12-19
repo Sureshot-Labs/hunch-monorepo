@@ -640,6 +640,41 @@ await test("Polymarket inspection preserves an exact signer-held position owner"
   );
 });
 
+await test("Limitless preparation resolves the same AMM spender as execution for a single market", () => {
+  const address = "0x11a22e5c83572ded6c9db17f633d766713578b14";
+  const resolve = (metadata: Record<string, unknown>, negRisk = false) =>
+    walletPreparationRuntimeTestHooks.runtimeMarketContextFromMarket({
+      venue: "limitless",
+      market: {
+        ...market,
+        id: "limitless:332625",
+        venue: "limitless",
+        neg_risk: negRisk,
+        metadata: { marketType: "single", address, ...metadata },
+      },
+      requestedMarketClass: null,
+    });
+  const amm = resolve({ tradeType: "amm" });
+  assert.equal(amm.marketClass, "amm");
+  assert.equal(amm.ammAddress?.toLowerCase(), address);
+  assert.equal(amm.exchangeAddress, null);
+  assert.equal(amm.evidence.resolved, true);
+  assert.equal(
+    resolve({ trade_type: " AMM " }, true).marketClass,
+    "amm_neg_risk",
+  );
+  const clob = resolve({ tradeType: "clob" });
+  assert.equal(clob.marketClass, "clob");
+  assert.equal(clob.ammAddress, null);
+  const malformed = resolve({
+    tradeType: "amm",
+    address: "bad",
+    ammAddress: address,
+  });
+  assert.equal(malformed.ammAddress, null);
+  assert.equal(malformed.evidence.resolved, false);
+});
+
 await test("Limitless readiness selects the explicit market exchange over the legacy default", () => {
   const marketExchange = "0x00000000000000000000000000000000000000a1";
   const context =

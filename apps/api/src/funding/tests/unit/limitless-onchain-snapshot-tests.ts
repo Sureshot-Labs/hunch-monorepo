@@ -51,7 +51,7 @@ try {
     ];
     const result = multicallInterface.encodeFunctionResult("aggregate3", [
       returnData.map((data, index) =>
-        partialFailure && index === 1
+        partialFailure && (index === 1 || index === 3)
           ? { success: false, returnData: "0x" }
           : { success: true, returnData: data },
       ),
@@ -90,6 +90,11 @@ try {
     forceFresh: true,
   });
   assert.equal(rpcRequests, 2);
+  assert.equal(
+    partial.allowanceAmm,
+    null,
+    "an unreadable pool allowance is not zero",
+  );
   assert.equal(
     partial.allowanceClob,
     null,
