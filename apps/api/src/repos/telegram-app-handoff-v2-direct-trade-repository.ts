@@ -576,7 +576,10 @@ function validateSubmission(
   }
 }
 
-function hasExecutionMarker(result: unknown, handoffId: string): boolean {
+export function hasExecutionMarker(
+  result: unknown,
+  handoffId: string,
+): boolean {
   if (!isRecord(result) || !isRecord(result.appHandoffExecution)) return false;
   const marker = result.appHandoffExecution;
   // Early v2 Buy markers predate `kind`; retain their compatibility while a
@@ -622,7 +625,7 @@ function hasSameOrderMarker(input: {
   );
 }
 
-async function lockDirectTrade(
+export async function lockDirectTrade(
   client: PoolClient,
   input: Readonly<{ handoffId: string; userId: string }>,
 ): Promise<LockedDirectTrade> {

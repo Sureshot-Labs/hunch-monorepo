@@ -75,7 +75,12 @@ export const activityPage = z.object({
       ),
   ),
 });
-export type Holding = { mint: string; amount: bigint; decimals: number };
+export type Holding = {
+  mint: string;
+  amount: bigint;
+  decimals: number;
+  associatedRaw?: string;
+};
 export function balance(holdings: Holding[], mint: string) {
   return holdings
     .filter((h) => h.mint === mint)
@@ -204,7 +209,8 @@ export async function portfolio(
       tokenId: p.tokenId,
       outcome: p.outcome,
       sizeRaw: current,
-      accountingPending: true,
+      // Chain-confirmed flat and absent from the position book is a normal exit.
+      accountingPending: current !== "0",
       averagePrice: null,
       costRaw: null,
       mark: null,

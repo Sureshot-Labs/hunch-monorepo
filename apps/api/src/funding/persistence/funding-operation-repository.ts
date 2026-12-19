@@ -1032,23 +1032,42 @@ async function checkSourceReservationCapacity(
         [["funding-source-reservation", key].join(":")],
       );
     }
+    let networkHeld = 0n;
     if (reservation.networkId === "solana:mainnet") {
-      const world = await client.query(
-        `select 1 from world_trade_attempts where user_id=$1 and trade_state='submitted' and (attempt_data->'heldLocations') ? $2::text limit 1`,
-        [userId, reservation.locationId],
+      const world = await client.query<{ held_raw: string | null }>(
+        `select null::text as held_raw from world_trade_attempts
+         where user_id=$1 and trade_state='submitted' and (attempt_data->'heldLocations') ? $2::text
+         union all
+         select case when source_mint=$3 then source_raw::text else fee_lamports::text end
+         from world_network_payments where user_id=$1 and payment_state='pending'
+           and ((source_location_id=$2 and source_mint=$3)
+             or (native_location_id=$2 and $3=$4::text and fee_lamports>0))`,
+        [
+          userId,
+          reservation.locationId,
+          source.assetId,
+          SOLANA_NATIVE_ASSET.assetId,
+        ],
       );
-      if (world.rowCount)
-        throw new FundingPersistenceError(
-          "quote_invalidated",
-          "Solana wallet has a pending World settlement; refresh after confirmation",
-        );
+      // Submitted trades still own an exclusive settlement fence. Relay network
+      // payments have an exact debit and fee, so only hold those amounts.
+      for (const payment of world.rows) {
+        if (payment.held_raw == null)
+          throw new FundingPersistenceError(
+            "quote_invalidated",
+            "Solana wallet has a pending World settlement; refresh after confirmation",
+          );
+        networkHeld += BigInt(payment.held_raw);
+      }
     }
     const conflict = await client.query<{
       raw_amount: string;
       component_id: string;
+      physical_credit: boolean;
     }>(
       `
-        select raw_amount, component_id
+        select raw_amount, component_id,
+          (network_id='solana:mainnet' and mode='settled_for_consumer' and component_id='funding-destination:'||operation_id::text) as physical_credit
         from balance_reservations
         where user_id = $1
           and location_id = $2
@@ -1071,7 +1090,11 @@ async function checkSourceReservationCapacity(
       `,
       [userId, reservation.locationId, reservation.networkId, source.assetId],
     );
-    if (conflict.rows[0] || source.reservations.length > 1) {
+    if (
+      networkHeld > 0n ||
+      conflict.rows[0] ||
+      source.reservations.length > 1
+    ) {
       // Future credits are not present inventory. Preserve exclusive admission
       // for these fences, including a source input combined with a later credit.
       if (
@@ -1094,11 +1117,15 @@ async function checkSourceReservationCapacity(
       sharedSources.push({
         reservation: { ...reservation, rawAmount: requestedRaw.toString() },
         heldRaw: conflict.rows
-          .reduce((sum, row) => sum + BigInt(row.raw_amount), 0n)
+          .reduce((sum, row) => sum + BigInt(row.raw_amount), networkHeld)
           .toString(),
         projectedHeldRaw: conflict.rows
-          .filter((row) => row.component_id === reservation.componentId)
-          .reduce((sum, row) => sum + BigInt(row.raw_amount), 0n)
+          .filter(
+            (row) =>
+              row.component_id === reservation.componentId ||
+              row.physical_credit,
+          )
+          .reduce((sum, row) => sum + BigInt(row.raw_amount), networkHeld)
           .toString(),
       });
     }

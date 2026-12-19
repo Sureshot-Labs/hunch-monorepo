@@ -247,6 +247,7 @@ type CatalogRoute = Readonly<{
 
 const FUNDING_ROUTE_CATALOG: readonly CatalogRoute[] = deepFreeze([
   ...Object.values(RELAY_ROUTE_SPECS).flatMap((spec): CatalogRoute[] => {
+    if (spec.withdrawalOnly) return [];
     const sourceAsset = FUNDING_RECEIVE_ASSET_IDS.find((alias) =>
       sameAsset(FUNDING_ASSET_CATALOG[alias].asset, spec.source),
     );

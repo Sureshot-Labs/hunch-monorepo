@@ -243,6 +243,8 @@ export class RelayReconciliationDriver {
         operationId: string;
         segmentId: string;
         transactionHashes: readonly string[];
+        sourceHashes?: readonly string[];
+        refund?: boolean;
         now: Date;
       },
     ) => Promise<void>,
@@ -431,6 +433,8 @@ export class RelayReconciliationDriver {
       operationId: string;
       segmentId: string;
       transactionHashes: readonly string[];
+      sourceHashes?: readonly string[];
+      refund?: boolean;
       now: Date;
     }> = [];
     for (const { requestId, request, status } of statusResults) {
@@ -449,8 +453,10 @@ export class RelayReconciliationDriver {
         referenceCodec: this.referenceCodec,
         now,
       });
-      if (status.status === "success") {
+      if (status.status === "success" || status.status === "refund") {
         destinationReceiptTargets.push({
+          sourceHashes: status.inTxHashes ?? [],
+          refund: status.status === "refund",
           operationId,
           segmentId: request.segment_id,
           transactionHashes: status.txHashes ?? [],

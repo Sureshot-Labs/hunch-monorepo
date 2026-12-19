@@ -1,7 +1,10 @@
+import { VersionedTransaction } from "@solana/web3.js";
 import { cashSwapQuote } from "./cash-swap.js";
-import { ensure } from "./trade-contract.js";
+import { ensure, USDC } from "./trade-contract.js";
 import {
   fetchSolanaLatestBlockhash,
+  fetchSolanaPayerRent,
+  solanaMessageFee,
   sendSolanaRawTransaction,
 } from "../services/solana-rpc.js";
 import type { Pool } from "@hunch/infra";
@@ -29,6 +32,11 @@ export function worldRuntime(
   const rpc = { rpcUrls: input.rpcUrls, timeoutMs: input.timeoutMs };
   return worldCore({
     provider: worldProvider(input.apiKey),
+    sources: async (s, connected, missing, maximum) => {
+      const { planWorldSources } =
+        await import("../funding/planner/world-buy.js");
+      return planWorldSources(input.pool, s, connected, missing, maximum);
+    },
     conversion: {
       quote: async (t, build) => {
         if (!build) return cashSwapQuote(t);
@@ -52,6 +60,17 @@ export function worldRuntime(
     budget: input.budget,
     policy: input.policy,
     chain: {
+      async existingAccountCost(transaction) {
+        const tx = VersionedTransaction.deserialize(
+          Buffer.from(transaction, "base64"),
+        );
+        const message = Buffer.from(tx.message.serialize()).toString("base64");
+        const [fee, rent] = await Promise.all([
+          solanaMessageFee({ ...rpc, message }),
+          fetchSolanaPayerRent(rpc),
+        ]);
+        return fee === null ? null : fee + rent;
+      },
       account: (address) => fetchSolanaRawAccountInfo({ ...rpc, address }),
       holdings: async (owner) =>
         (
@@ -60,6 +79,7 @@ export function worldRuntime(
             owner,
             includeToken2022: true,
             spendableCashOnly: true,
+            worldSettlementUsdc: USDC,
           })
         ).map((row) => ({ ...row, amount: BigInt(row.amount) })),
       height: async () => Number(await fetchSolanaFinalizedBlockHeight(rpc)),

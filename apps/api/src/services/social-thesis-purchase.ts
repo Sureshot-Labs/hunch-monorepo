@@ -75,7 +75,14 @@ export async function readFilledOrderThesisSnapshot(
      join unified_tokens token_row on token_row.token_id=purchase_row.token_id and token_row.venue=purchase_row.venue
      join unified_markets market_row on market_row.id=token_row.market_id and market_row.venue=purchase_row.venue
      where purchase_row.id=$1 and purchase_row.user_id=$2 and purchase_row.side='BUY'
-       and purchase_row.venue in ('limitless','polymarket')
+       and (purchase_row.venue in ('limitless','polymarket') or (purchase_row.venue='world' and exists (
+         select 1 from world_trade_attempts wa
+         where purchase_row.filled_at is not null and wa.tx_signature=purchase_row.venue_order_id and wa.trade_state='filled'
+           and wa.user_id=purchase_row.user_id and wa.wallet_address=purchase_row.wallet_address
+           and wa.market_id=market_row.id and 'world:'||wa.outcome_mint=token_row.token_id
+           and wa.attempt_data->'terms'->>'side'='BUY'
+           and not (wa.attempt_data->'terms' ? 'cashConversion')
+       )))
        and lower(btrim(purchase_row.status)) in ('filled','matched')
      ${input.lock ? "for update of purchase_row" : ""}`,
     [input.orderId, input.userId],
@@ -93,7 +100,14 @@ export async function readFilledOrderThesisSnapshot(
   });
   if (!instrument) return null;
   let canonicalPurchaseKey: string;
-  if (row.venue === "polymarket") {
+  if (row.venue === "world") {
+    if (
+      !row.provider_order_id ||
+      !parseReportedFill(row.filled_size, row.average_fill_price)
+    )
+      return null;
+    canonicalPurchaseKey = "world:solana:mainnet:" + row.provider_order_id;
+  } else if (row.venue === "polymarket") {
     const frozen = parsePolymarketAssetContext(row.asset_context);
     const indexed = parsePolymarketMarketAssets(
       isRecord(row.metadata) ? row.metadata.polymarketProtocol : null,

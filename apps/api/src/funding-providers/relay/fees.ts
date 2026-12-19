@@ -16,7 +16,7 @@ const RELAY_FEE_KINDS = new Set([
 ]);
 
 export function normalizeRelayFees(
-  quote: RelayQuoteResponse,
+  quote: Pick<RelayQuoteResponse, "fees">,
 ): readonly ProviderFee[] {
   const fees = quote.fees ?? {};
   for (const kind of Object.keys(fees)) {
@@ -86,7 +86,7 @@ export function normalizeRelayFees(
 }
 
 export function normalizeRelayFeeUsd(
-  quote: RelayQuoteResponse,
+  quote: Pick<RelayQuoteResponse, "fees">,
   normalizedFees: readonly ProviderFee[],
 ): readonly (string | null)[] {
   return normalizedFees.map(

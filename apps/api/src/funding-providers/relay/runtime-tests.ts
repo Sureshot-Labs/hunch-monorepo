@@ -1252,6 +1252,7 @@ for (const maximumQuoteTtlMs of [undefined, 6 * 60_000]) {
     [
       ...Object.keys(relayRehearsalScenarios),
       "solana-cash-to-base-usdc",
+      "solana-cash-to-solana-usdc",
       "solana-cash-to-polygon-pusd",
       "solana-sol-to-base-usdc",
       "solana-sol-to-polygon-pusd",

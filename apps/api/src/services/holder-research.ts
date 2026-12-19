@@ -1,3 +1,4 @@
+import { catalogValue } from "../world/metrics.js";
 import { createHash } from "node:crypto";
 import {
   diverseFirst,
@@ -2877,14 +2878,15 @@ export function holderPaidResearchBlocked(
     policy,
   ).likelyFinalGateBlockers;
   if (!blockers.length) return false;
+  const side = c.side;
   return !(
     c.jevPreTriage &&
-    c.side &&
+    side &&
     blockers.length === 1 &&
     blockers[0] === "publish_horizon_too_long" &&
     c.market.livePriceCheck?.fresh &&
     c.market.holders.some((h) =>
-      isConfirmedSharpSideHolder(h, c.side!, policy, +now),
+      isConfirmedSharpSideHolder(h, side, policy, +now),
     )
   );
 }
@@ -5758,6 +5760,11 @@ function parseHolderRows(row: HolderResearchMarketRow): HolderResearchHolder[] {
     .filter((holder): holder is HolderResearchHolder => holder != null);
 }
 
+function holderMarketVolume(row: HolderResearchMarketRow) {
+  const value = toNumber(row.volume_24h);
+  return value == null ? null : catalogValue(row.venue, value);
+}
+
 function buildMarketMovementContext(
   row: HolderResearchMarketRow,
   yesProbability: number | null,
@@ -5766,7 +5773,7 @@ function buildMarketMovementContext(
     yesProbabilityNow: yesProbability,
     // Global market_change_24h is a relative return, never a probability delta.
     yesDeltaProbability24h: null,
-    volume24h: toNumber(row.volume_24h),
+    volume24h: holderMarketVolume(row),
     volumeChange24h: toNumber(row.volume_last_24h_change),
     volumeChangePct24h: toNumber(row.volume_last_24h_change_pct),
     liquidity: toNumber(row.liquidity),
@@ -5808,7 +5815,7 @@ function rowToMarket(row: HolderResearchMarketRow): HolderResearchMarketInput {
     closeTime: toIso(row.close_time),
     expirationTime: toIso(row.expiration_time),
     yesProbability,
-    volume24h: toNumber(row.volume_24h),
+    volume24h: holderMarketVolume(row),
     liquidity: toNumber(row.liquidity),
     marketMovementContext: buildMarketMovementContext(row, yesProbability),
     livePriceCheck: null,

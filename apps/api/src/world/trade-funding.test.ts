@@ -242,7 +242,7 @@ test("World funding is opt-in and permits no delegation", () => {
   });
   assert.equal(
     start,
-    "m_" + Buffer.from("w:BTC|BTC-5|N").toString("base64url"),
+    "b_" + Buffer.from("w:BTC|BTC-5|N|5").toString("base64url"),
   );
 });
 test("Relay credits only matched finalized Solana receipt, correct owner, signature, mint and delta", async () => {

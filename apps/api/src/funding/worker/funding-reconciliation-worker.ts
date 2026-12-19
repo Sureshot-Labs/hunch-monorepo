@@ -1,3 +1,4 @@
+import { createWithdrawalDestinationCodec } from "../execution/withdrawal-destination-codec.js";
 import type { Pool } from "@hunch/infra";
 
 import { RelayClient } from "../../funding-providers/relay/client.js";
@@ -671,6 +672,7 @@ export async function runFundingReconciliationJob(
       (db, input) =>
         reconcileRelayDestinationReceipts(db, {
           ...input,
+          withdrawalCodec: createWithdrawalDestinationCodec(codecConfig),
           referenceCodec: createRelayReferenceCodec(codecConfig),
         }),
     );

@@ -285,8 +285,9 @@ export function resolveTelegramBuyExecutionCapability(
 }
 
 export function isTelegramSealedAppHandoffVenue(
-  venue: TelegramBotTradingVenue,
-): boolean {
+  venue: TelegramBotTradingVenue | "world",
+): venue is TelegramBotTradingVenue {
+  if (venue === "world") return false;
   return resolveTelegramBuyExecutionCapability({
     venue,
     walletChain: "ethereum",
@@ -1249,7 +1250,10 @@ function normalizeTelegramUserId(value: string | number): string {
 function normalizeMarketRef(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
-  if (SAFE_VENUES.some((venue) => trimmed.startsWith(`${venue}:`))) {
+  if (
+    trimmed.startsWith("world:") ||
+    SAFE_VENUES.some((venue) => trimmed.startsWith(`${venue}:`))
+  ) {
     return trimmed;
   }
   try {
@@ -6159,6 +6163,7 @@ export async function buildTelegramBotTradingStatusMessage(
 }
 
 export async function buildTelegramBotTradingMarketMessage(input: {
+  worldQuote?: import("../world/telegram-market.js").WorldTelegramQuote;
   appBaseUrl: string;
   chatId: string | number;
   context?: TelegramMarketCardContext;
@@ -6177,6 +6182,17 @@ export async function buildTelegramBotTradingMarketMessage(input: {
   ) => Promise<boolean>;
 }): Promise<TelegramBotTradingMessage> {
   const telegramUserId = normalizeTelegramUserId(input.telegramUserId);
+  const worldRef = normalizeMarketRef(input.marketRef);
+  if (worldRef?.startsWith("world:")) {
+    const { worldTelegramMarket } = await import("../world/telegram-market.js");
+    return worldTelegramMarket({
+      ...input,
+      telegramUserId,
+      marketId: worldRef,
+      miniAppLinkBase: env.telegramMiniAppLinkBase,
+      tokenSecret: env.telegramBotToken || undefined,
+    });
+  }
   const [policy, status, market] = await Promise.all([
     resolveTelegramBotTradingPolicy(input.db),
     getTelegramBotTradingStatus(
@@ -7892,9 +7908,19 @@ export async function resolveTelegramAppHandoffCurrentScope(input: {
   action?: "buy" | "sell";
   db: DbQuery;
   telegramUserId: string;
-  venue: TelegramBotTradingVenue;
+  venue: TelegramBotTradingVenue | "world";
   executionContractVersion?: 1 | 2;
 }): Promise<{ authorityFingerprint: string; policyRevision: string } | null> {
+  if (input.venue === "world") {
+    const { worldTelegramScope } = await import("../world/telegram-scope.js");
+    return input.executionContractVersion === 2
+      ? worldTelegramScope(
+          input.db,
+          input.telegramUserId,
+          input.action ?? "buy",
+        )
+      : null;
+  }
   const supported =
     input.executionContractVersion === 2
       ? isTelegramAppHandoffV2TradeVenue(input.venue)
@@ -7960,6 +7986,11 @@ export async function matchesTelegramAppHandoffV2CurrentScope(input: {
     venue: TelegramAppHandoffV2TradeVenue;
   }>;
 }): Promise<boolean> {
+  if (input.sealed.venue === "world") {
+    const { currentWorldTelegramIntent } =
+      await import("../world/telegram-scope.js");
+    return currentWorldTelegramIntent(input.db, input.sealed);
+  }
   const intent = await loadIntent(input.db, input.sealed.tradeIntentId);
   const plan = intent ? readTelegramAppHandoffV2Plan(intent) : null;
   const trade = plan && isRecord(plan.trade) ? plan.trade : null;
@@ -8038,7 +8069,7 @@ export async function matchesTelegramAppHandoffV2CurrentScope(input: {
 
 export function telegramVenueFromSealedHandoffSnapshot(
   snapshot: Record<string, unknown>,
-): TelegramBotTradingVenue | null {
+): TelegramBotTradingVenue | "world" | null {
   // V1 stores trade fields at the snapshot root. V2 seals the same fields
   // beneath `trade` with the funding scope, so read the immutable venue from
   // its versioned location rather than treating a valid v2 handoff as broken.
@@ -8046,6 +8077,12 @@ export function telegramVenueFromSealedHandoffSnapshot(
     snapshot.version === 2 && isRecord(snapshot.trade)
       ? snapshot.trade.venue
       : snapshot.venue;
+  if (
+    snapshot.version === 2 &&
+    snapshot.kind === "direct_trade" &&
+    venue === "world"
+  )
+    return venue;
   return venue === "polymarket" || venue === "limitless" || venue === "kalshi"
     ? venue
     : null;
@@ -15574,7 +15611,7 @@ export type TelegramAppHandoffProjection = Readonly<{
   status: string;
   terminal: boolean;
   tradeIntentId: string;
-  venue: TelegramBotTradingVenue;
+  venue: TelegramBotTradingVenue | "world";
 }>;
 
 export async function loadTelegramAppHandoffProjection(
@@ -15603,7 +15640,7 @@ export async function loadTelegramAppHandoffProjection(
     status: string;
     tx_signature: string | null;
     updated_at: Date;
-    venue: TelegramBotTradingVenue;
+    venue: TelegramBotTradingVenue | "world";
     venue_order_id: string | null;
   }>(
     `select intent.action,

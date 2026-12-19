@@ -1,3 +1,4 @@
+import bs58 from "bs58";
 import {
   isAbortError,
   isRpcRateLimit,
@@ -174,7 +175,71 @@ function normalizeTokenId(value: string | null | undefined): string | null {
   return parts[parts.length - 1] ?? null;
 }
 
-function normalizeSolanaMint(value: string | null | undefined): string | null {
+function solanaMarket(venue: string) {
+  return venue === "kalshi" || venue === "world";
+}
+
+export function fillMissingHolderPrices(
+  market: Pick<
+    MarketRow,
+    "venue" | "metadata" | "best_bid" | "best_ask" | "last_price"
+  >,
+  priceBySide: Record<"YES" | "NO", number | null>,
+) {
+  // World has independent books. A missing side has no implied quote.
+  if (market.venue === "world") {
+    priceBySide.YES ??= clampProb(
+      resolveMidPrice(market.best_bid, market.best_ask),
+    );
+    const bid = market.metadata?.noBid,
+      ask = market.metadata?.noAsk;
+    priceBySide.NO ??= clampProb(
+      resolveMidPrice(
+        bid == null ? null : String(bid),
+        ask == null ? null : String(ask),
+      ),
+    );
+    return;
+  }
+  if (priceBySide.YES == null || priceBySide.NO == null) {
+    const marketYes = clampProb(
+      resolveMidPrice(market.best_bid, market.best_ask) ??
+        (market.last_price != null ? Number(market.last_price) : null),
+    );
+    if (priceBySide.YES == null && marketYes != null) {
+      priceBySide.YES = marketYes;
+    }
+    if (priceBySide.NO == null && marketYes != null) {
+      priceBySide.NO = clampProb(1 - marketYes);
+    }
+  }
+
+  if (priceBySide.YES == null && priceBySide.NO != null) {
+    priceBySide.YES = clampProb(1 - priceBySide.NO);
+  }
+  if (priceBySide.NO == null && priceBySide.YES != null) {
+    priceBySide.NO = clampProb(1 - priceBySide.YES);
+  }
+}
+
+export function holderMint(
+  market: Pick<MarketRow, "venue" | "metadata">,
+  side: "YES" | "NO",
+  value: string | null | undefined,
+): string | null {
+  if (market.venue === "world") {
+    const meta = market.metadata;
+    const mint = side === "YES" ? meta?.yesMint : meta?.noMint;
+    if (
+      typeof mint !== "string" ||
+      !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint) ||
+      bs58.decode(mint).length !== 32 ||
+      "world:" + mint !== value ||
+      meta?.yesMint === meta?.noMint
+    )
+      return null;
+    return mint;
+  }
   if (!value) return null;
   const trimmed = value.trim();
   if (!trimmed.length) return null;
@@ -586,25 +651,7 @@ async function loadMarketHolderContexts(
         : null,
     };
 
-    if (priceBySide.YES == null || priceBySide.NO == null) {
-      const marketYes = clampProb(
-        resolveMidPrice(market.best_bid, market.best_ask) ??
-          (market.last_price != null ? Number(market.last_price) : null),
-      );
-      if (priceBySide.YES == null && marketYes != null) {
-        priceBySide.YES = marketYes;
-      }
-      if (priceBySide.NO == null && marketYes != null) {
-        priceBySide.NO = clampProb(1 - marketYes);
-      }
-    }
-
-    if (priceBySide.YES == null && priceBySide.NO != null) {
-      priceBySide.YES = clampProb(1 - priceBySide.NO);
-    }
-    if (priceBySide.NO == null && priceBySide.YES != null) {
-      priceBySide.NO = clampProb(1 - priceBySide.YES);
-    }
+    fillMissingHolderPrices(market, priceBySide);
 
     const outcomes = parseOutcomes(market.outcomes);
     contexts.set(market.id, {
@@ -810,25 +857,7 @@ export async function fetchMarketHolderData(inputs: {
     }
   }
 
-  if (priceBySide.YES == null || priceBySide.NO == null) {
-    const marketYes = clampProb(
-      resolveMidPrice(market.best_bid, market.best_ask) ??
-        (market.last_price != null ? Number(market.last_price) : null),
-    );
-    if (priceBySide.YES == null && marketYes != null) {
-      priceBySide.YES = marketYes;
-    }
-    if (priceBySide.NO == null && marketYes != null) {
-      priceBySide.NO = clampProb(1 - marketYes);
-    }
-  }
-
-  if (priceBySide.YES == null && priceBySide.NO != null) {
-    priceBySide.YES = clampProb(1 - priceBySide.NO);
-  }
-  if (priceBySide.NO == null && priceBySide.YES != null) {
-    priceBySide.NO = clampProb(1 - priceBySide.YES);
-  }
+  fillMissingHolderPrices(market, priceBySide);
 
   const outcomes = parseOutcomes(market.outcomes);
   const outcomeLabels: Record<"YES" | "NO", string> = {
@@ -973,12 +1002,12 @@ export async function fetchMarketHolderData(inputs: {
   if (
     liveCollectionAllowed &&
     holderEntries.length === 0 &&
-    market.venue === "kalshi"
+    solanaMarket(market.venue)
   ) {
-    const yesMint = normalizeSolanaMint(yesToken);
-    const noMint = normalizeSolanaMint(noToken);
+    const yesMint = holderMint(market, "YES", yesToken);
+    const noMint = holderMint(market, "NO", noToken);
     source = "solana";
-    let solanaFailed = false;
+    let solanaFailed = market.venue === "world" && (!yesMint || !noMint);
     const safeFetch = async (mint: string | null) => {
       if (!mint) return [];
       const telemetry = inputs.telemetry?.holdersSolana ?? null;
@@ -1094,8 +1123,8 @@ export async function fetchMarketHolderDataBatch(inputs: {
   const limitlessContexts = liveContexts.filter(
     (context) => context.market.venue === "limitless",
   );
-  const kalshiContexts = liveContexts.filter(
-    (context) => context.market.venue === "kalshi",
+  const solanaContexts = liveContexts.filter((context) =>
+    solanaMarket(context.market.venue),
   );
 
   await mapWithConcurrency(polymarketContexts, concurrency, async (context) => {
@@ -1240,16 +1269,24 @@ export async function fetchMarketHolderDataBatch(inputs: {
     mint: string;
   };
   const solanaMintCandidates: SolanaMintCandidate[] = [];
-  for (const context of kalshiContexts) {
-    const yesMint = normalizeSolanaMint(context.tokenIdsBySide.YES);
-    const noMint = normalizeSolanaMint(context.tokenIdsBySide.NO);
+  const solanaFailedMarkets = new Set<string>();
+  for (const context of solanaContexts) {
+    const yesMint = holderMint(
+      context.market,
+      "YES",
+      context.tokenIdsBySide.YES,
+    );
+    const noMint = holderMint(context.market, "NO", context.tokenIdsBySide.NO);
+    if (context.market.venue === "world" && (!yesMint || !noMint)) {
+      solanaFailedMarkets.add(context.market.id);
+      continue;
+    }
     if (yesMint)
       solanaMintCandidates.push({ context, side: "YES", mint: yesMint });
     if (noMint)
       solanaMintCandidates.push({ context, side: "NO", mint: noMint });
   }
 
-  const solanaFailedMarkets = new Set<string>();
   const solanaLargestByMint = new Map<
     string,
     Awaited<ReturnType<typeof fetchSolanaTokenLargestAccounts>>
@@ -1325,14 +1362,14 @@ export async function fetchMarketHolderDataBatch(inputs: {
     }
   }
 
-  for (const context of kalshiContexts) {
+  for (const context of solanaContexts) {
     const holderEntries: HolderEntry[] = [];
     if (
       !solanaFailedMarkets.has(context.market.id) &&
       !solanaOwnerLookupFailed
     ) {
       const appendSide = (side: "YES" | "NO", tokenId: string | null) => {
-        const mint = normalizeSolanaMint(tokenId);
+        const mint = holderMint(context.market, side, tokenId);
         if (!mint) return;
         const accounts = solanaLargestByMint.get(mint) ?? [];
         for (const account of accounts) {

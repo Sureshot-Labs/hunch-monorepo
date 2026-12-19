@@ -1,3 +1,4 @@
+import { recoverNetworkPayments } from "./world/network-payments.js";
 import Fastify from "fastify";
 import swagger from "@fastify/swagger";
 import swaggerUi from "@fastify/swagger-ui";
@@ -18,6 +19,8 @@ import { isRecord } from "./lib/type-guards.js";
 import { resolveTrustedProxy } from "./lib/trusted-proxy.js";
 import { env } from "./env.js";
 import { pool } from "./db.js";
+import { deliverWorldFills } from "./world/fill-delivery.js";
+import { publishNotification } from "./services/notifications.js";
 import { createApiTradingApplicationService } from "./services/api-trading-service.js";
 import { reconcileTelegramVenueIntents } from "./services/telegram-bot-trading-venue-reconcile.js";
 import { closeApiContentPools } from "./content-runtime.js";
@@ -47,6 +50,7 @@ function sanitizeErrorEnvelope(
 
 export async function buildApp(
   world?: import("./world/trade-core.js").WorldCore,
+  { runRecovery = false }: { runRecovery?: boolean } = {},
 ) {
   const trustProxy = resolveTrustedProxy(env.trustProxy, env.trustProxyHops);
   const app = Fastify({
@@ -188,28 +192,44 @@ export async function buildApp(
   }
 
   await registerRoutes(app, world);
-  if (world) {
-    let repair: Promise<void> | undefined;
-    const timer = setInterval(() => {
-      if (repair) return;
-      repair = world
-        .recover()
-        .then(({ errors }) => {
-          if (errors)
-            app.log.warn({ errors }, "World status repair incomplete");
-        })
-        .catch(() => {
-          app.log.warn("World status repair unavailable");
-        })
-        .finally(() => {
-          repair = undefined;
-        });
-    }, 5000);
-    timer.unref();
-    app.addHook("onClose", async () => {
-      clearInterval(timer);
-      await repair;
-    });
+  if (world || runRecovery) {
+    // Independent single-flight loops: delayed rewards can never stall a receipt.
+    function scheduleWorldJob(label: string, work: () => Promise<number>) {
+      let active: Promise<void> | undefined;
+      const timer = setInterval(() => {
+        if (active) return;
+        active = work()
+          .then((errors) => {
+            if (errors)
+              app.log.warn(
+                { errors, label },
+                "World background work incomplete",
+              );
+          })
+          .catch(() =>
+            app.log.warn({ label }, "World background work unavailable"),
+          )
+          .finally(() => {
+            active = undefined;
+          });
+      }, 5000);
+      timer.unref();
+      app.addHook("onClose", async () => {
+        clearInterval(timer);
+        await active;
+      });
+    }
+    if (world)
+      scheduleWorldJob("receipts", async () => (await world.recover()).errors);
+    scheduleWorldJob("network", () =>
+      recoverNetworkPayments(pool, {
+        rpcUrls: env.solanaRpcUrls,
+        timeoutMs: env.solanaRpcTimeoutMs,
+      }),
+    );
+    scheduleWorldJob("fills", () =>
+      deliverWorldFills(pool, publishNotification),
+    );
   }
 
   return app;

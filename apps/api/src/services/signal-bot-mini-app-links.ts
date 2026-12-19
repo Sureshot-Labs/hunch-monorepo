@@ -73,12 +73,9 @@ export function buildSignalBotBuyStartParam(input: {
   if (!isSignalBotRouteId(eventId) || !isSignalBotRouteId(marketId)) {
     return null;
   }
-  // A World deep link is navigation, never an authorization or server order.
-  if (eventId.startsWith("world:") || marketId.startsWith("world:")) {
-    if (!eventId.startsWith("world:") || !marketId.startsWith("world:"))
-      return null;
-    return buildSignalBotMarketStartParam(input);
-  }
+  // Navigation only. Keep the amount and side; the app checks access and requests a fresh review.
+  if (eventId.startsWith("world:") !== marketId.startsWith("world:"))
+    return null;
   const amount = (() => {
     if (
       input.amountUsd == null ||

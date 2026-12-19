@@ -1,3 +1,8 @@
+import { catalogValue } from "../world/metrics.js";
+function catalogCounter(venue: unknown, raw: unknown) {
+  const count = nullableNumber(raw);
+  return count == null ? null : catalogValue(venue, count);
+}
 import { buildWalletOwnerResolutionJoinSql } from "../services/wallet-owner-resolution-sql.js";
 import {
   withWalletRecentCloses,
@@ -1335,6 +1340,7 @@ function inferVenueFromMarketId(
   if (
     prefix === "polymarket" ||
     prefix === "kalshi" ||
+    prefix === "world" ||
     prefix === "limitless"
   ) {
     return prefix;
@@ -2619,7 +2625,7 @@ async function loadTrackedWalletPositioning(input: {
 
   const venueFilter = query.venue ?? inferVenueFromMarketId(input.marketId);
   let candidateVenuesSql =
-    "values ('polymarket'::text), ('limitless'::text), ('kalshi'::text)";
+    "values ('polymarket'::text), ('limitless'::text), ('kalshi'::text), ('world'::text)";
   if (venueFilter) {
     candidateVenuesSql = `select ${addParam(venueFilter)}::text`;
   }
@@ -3352,9 +3358,9 @@ async function loadTrackedWalletPositioning(input: {
           bestAsk: nullableNumber(row.best_ask),
           lastPrice: nullableNumber(row.last_price),
           marketLiquidityUsd: nullableNumber(row.liquidity),
-          volume24h: nullableNumber(row.volume_24h),
-          volumeTotal: nullableNumber(row.volume_total),
-          openInterest: nullableNumber(row.open_interest),
+          volume24h: catalogCounter(row.venue, row.volume_24h),
+          volumeTotal: catalogCounter(row.venue, row.volume_total),
+          openInterest: catalogCounter(row.venue, row.open_interest),
           trackedPositionUsd: 0,
           walletCount: 0,
           largestHolderUsd: null,
@@ -12032,7 +12038,7 @@ export const walletIntelRoutes: FastifyPluginAsync = async (app) => {
                 ${
                   venueParam != null
                     ? `select $${venueParam}::text`
-                    : "values ('polymarket'), ('limitless'), ('kalshi')"
+                    : "values ('polymarket'), ('limitless'), ('kalshi'), ('world')"
                 }
               ),
               latest_snapshots as (

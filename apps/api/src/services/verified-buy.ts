@@ -67,6 +67,14 @@ export async function requestVerifiedBuyRefresh(
     purchaseRef: PurchaseRef;
   },
 ): Promise<boolean> {
+  // A Solana receipt is recovered by the World journal, not the EVM proof worker.
+  if (input.purchaseRef.kind === "order") {
+    const world = await db.query(
+      "select venue from orders where id=$1 and user_id=$2 and venue='world'",
+      [input.purchaseRef.id, input.userId],
+    );
+    if (world.rows[0]?.venue === "world") return true;
+  }
   const result = await db.query(
     `update ${tableFor(input.purchaseRef)}
     set verified_buy_due_at = now(),

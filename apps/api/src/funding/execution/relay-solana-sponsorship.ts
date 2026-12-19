@@ -97,6 +97,30 @@ export const reserveRelaySponsorBudgetLua = `
   return 1
 `;
 
+export async function reserveSolanaFeeBudget(
+  redis: Pick<RelaySponsorRedis, "eval">,
+  userId: string,
+  idempotencyKey: string,
+) {
+  const prefix = SOLANA_SPONSOR_BUDGET_PREFIX;
+  const reserved = await redis.eval(reserveRelaySponsorBudgetLua, {
+    keys: [
+      prefix + "charged:" + idempotencyKey,
+      prefix + "user:" + userId,
+      prefix + "app",
+    ],
+    arguments: [
+      String(USER_SPONSORED_ACTIONS_PER_24H),
+      String(APP_SPONSORED_ACTIONS_PER_24H),
+    ],
+  });
+  if (reserved !== 1)
+    throw new SolanaFundingPaymentError(
+      "funding_sponsor_limit_reached",
+      "Funding sponsorship limit reached. Nothing was submitted.",
+    );
+}
+
 export function relaySponsorIdempotencyKey(
   userId: string,
   fingerprint: string,
@@ -541,22 +565,7 @@ export async function prepareFundingSolanaPayment(input: {
       throw new Error("Relay sponsorship authorization expired or changed.");
     if (input.execute && sponsored) {
       stage = "sponsor_budget";
-      const reserved = await input.redis.eval(reserveRelaySponsorBudgetLua, {
-        keys: [
-          `${prefix}charged:${idempotencyKey}`,
-          `${prefix}user:${input.userId}`,
-          `${prefix}app`,
-        ],
-        arguments: [
-          String(USER_SPONSORED_ACTIONS_PER_24H),
-          String(APP_SPONSORED_ACTIONS_PER_24H),
-        ],
-      });
-      if (reserved !== 1)
-        throw new SolanaFundingPaymentError(
-          "funding_sponsor_limit_reached",
-          "Funding sponsorship limit reached. Nothing was submitted.",
-        );
+      await reserveSolanaFeeBudget(input.redis, input.userId, idempotencyKey);
     }
     return {
       transaction: prepared,

@@ -2,7 +2,7 @@ import { TypedDataEncoder, hexlify } from "ethers";
 import { PublicKey } from "@solana/web3.js";
 
 // Wire fields and ordering: Relay settlement SDK v1 getOrderId (hashStruct,
-// not a domain-separated wallet signature). Only EVM -> Solana USDC.
+// not a domain-separated wallet signature). Solana destinations; encode SVM mints as raw bytes.
 const fields = (list: string) =>
   list.split(" ").map((f) => {
     const [name, type] = f.split(":");
@@ -38,13 +38,24 @@ const svm = (p: Payment) => ({
   currency: hexlify(new PublicKey(p.currency).toBytes()),
 });
 export function worldOrderId(order: {
-  inputs: { refunds: (Payment & { chainId: string })[] }[];
+  inputs: {
+    payment?: { chainId: string; currency: string };
+    refunds: (Payment & { chainId: string })[];
+  }[];
   output: { payments: Payment[] };
 }) {
   return TypedDataEncoder.hashStruct("Order", orderTypes, {
     ...order,
     inputs: order.inputs.map((i) => ({
       ...i,
+      ...(i.payment?.chainId === "solana"
+        ? {
+            payment: {
+              ...i.payment,
+              currency: hexlify(new PublicKey(i.payment.currency).toBytes()),
+            },
+          }
+        : {}),
       refunds: i.refunds.map((r) => (r.chainId === "solana" ? svm(r) : r)),
     })),
     output: { ...order.output, payments: order.output.payments.map(svm) },

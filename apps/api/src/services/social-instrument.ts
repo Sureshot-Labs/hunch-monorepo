@@ -32,6 +32,18 @@ export function buildSocialInstrument(input: {
       input.tokenId,
     );
     generation = `${context.chainId}:${context.positionContract.toLowerCase()}:${context.protocolVersion}`;
+  } else if (input.venue === "world") {
+    if (!input.marketId.startsWith("world:") || !isRecord(input.metadata))
+      return null;
+    const mint =
+      input.outcome === "YES" ? input.metadata.yesMint : input.metadata.noMint;
+    if (
+      typeof mint !== "string" ||
+      input.tokenId !== "world:" + mint ||
+      input.metadata.yesMint === input.metadata.noMint
+    )
+      return null;
+    generation = "solana:mainnet:" + input.tokenId;
   } else if (input.venue === "kalshi") {
     generation = `solana:mainnet:${input.tokenId}`;
   } else if (input.venue === "limitless" && input.limitlessPositionContract) {

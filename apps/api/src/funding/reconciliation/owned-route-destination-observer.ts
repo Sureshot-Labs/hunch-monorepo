@@ -1,3 +1,7 @@
+import {
+  SOLANA_NATIVE,
+  SOLANA_USDC,
+} from "../../funding-providers/relay/rehearsal.js";
 import { tx, type Pool, type PoolClient } from "@hunch/infra";
 import { assertFundingEvidenceRepairFence } from "./funding-evidence-repair-fence.js";
 
@@ -106,13 +110,14 @@ export type OwnedRouteCanonicalDestinationClassification =
   | Readonly<{
       kind: "recovery_required";
       reason:
+        | "internal_owned_route_destination_suppressed"
         | "owned_route_destination_ambiguous"
         | "owned_route_destination_correlation_pending";
     }>;
 
 type OwnedRouteCanonicalDestinationCandidateRow = {
   event_identity: string;
-  match_kind: "exact" | "possible";
+  match_kind: "exact" | "possible" | "self_conversion";
   operation_id: string;
   segment_id: string;
 };
@@ -144,6 +149,8 @@ export async function classifyOwnedRouteCanonicalDestinationEvents(
     assetDecimals: event.asset.decimals,
     destinationAddress: event.destinationAddress,
     rawAmount: event.rawAmount,
+    solanaSignature:
+      event.networkId === "solana:mainnet" ? event.transactionHash : null,
     transactionReferenceFingerprint: input.referenceCodec.fingerprint(
       event.transactionHash,
     ),
@@ -260,11 +267,63 @@ export async function classifyOwnedRouteCanonicalDestinationEvents(
                segment.quoted_min_output #>> '{asset,assetId}',
                candidate.event ->> 'assetId'
              )
+        union all
+        -- A CASH conversion to the owner's USDC account is a withdrawal plan,
+        -- not an Add Funds deposit. Only its dedicated receipt matcher may settle it.
+        select
+          candidate.event ->> 'identity',
+          cash_operation.id, cash_segment.id, cash_operation.status,
+          exists (
+            select 1 from funding_operation_steps cash_step
+            join funding_operation_step_attempts cash_attempt on cash_attempt.step_id=cash_step.id
+            where cash_step.segment_id=cash_segment.id
+              and (cash_attempt.broadcast_may_have_occurred or cash_attempt.outcome='started')
+          ),
+          (cash_segment.raw_status in ('success','refund')
+            and cash_segment.support_metadata->>'destinationTransactionReferenceCount' ~ '^[1-9][0-9]*$'),
+          case when cash_segment.support_metadata->'relayTransactionReferenceFingerprints'
+                ? (candidate.event->>'transactionReferenceFingerprint')
+            then 'self_conversion' else 'possible' end
+        from candidate_event candidate
+        join funding_operations cash_operation
+          on cash_operation.user_id=$1::uuid
+         and cash_operation.purpose='withdrawal'
+         and cash_operation.plan_kind='wallet_route'
+         and cash_operation.support_metadata->>'routeId' in ('solana-cash-to-solana-usdc','solana-cash-to-base-usdc','solana-cash-to-polygon-pusd')
+         and cash_operation.source_snapshot #>> '{source,location,details,address}'=candidate.event->>'destinationAddress'
+        join funding_operation_segments cash_segment
+          on cash_segment.operation_id=cash_operation.id and cash_segment.provider_id='relay'
+         and cash_segment.refund_location_snapshot #>> '{details,address}'=candidate.event->>'destinationAddress'
+         and candidate.event->>'networkId'='solana:mainnet'
+         and candidate.event->>'assetDecimals'='6'
+         and candidate.event->>'assetId' in (
+           $4::text,
+           cash_segment.quoted_input #>> '{asset,assetId}'
+         )
+        union all
+        -- A network payment is independent of the order and has its own receipt
+        -- verifier. Defer allocation while its destination is unknown, then
+        -- suppress only its exact settled signature on the credited asset.
+        select candidate.event->>'identity',null::uuid,null::uuid,network_payment.payment_state,
+          true,false,
+          case when network_payment.payment_state='pending' then 'possible' else 'self_conversion' end
+        from candidate_event candidate
+        join world_network_payments network_payment
+          on network_payment.user_id=$1::uuid
+         and candidate.event->>'networkId'='solana:mainnet'
+         and network_payment.wallet_address=candidate.event->>'destinationAddress'
+         and network_payment.dispatch_started_at is not null
+         and (
+           (network_payment.payment_state='pending' and candidate.event->>'assetId' in ($3,network_payment.source_mint))
+           or (network_payment.payment_state in ('confirmed','refunded','partial_refund')
+             and network_payment.destination_signature=candidate.event->>'solanaSignature'
+             and coalesce(network_payment.refund_mint,$3)=candidate.event->>'assetId')
+         )
       ),
       eligible_candidate as (
         select *
         from candidate_route
-        where match_kind = 'exact'
+        where match_kind in ('exact','self_conversion')
            or (
              not coalesce(destination_known, false)
              and source_may_be_moving
@@ -290,7 +349,7 @@ export async function classifyOwnedRouteCanonicalDestinationEvents(
       where candidate_rank <= 2
       order by event_identity, match_kind, candidate_rank
     `,
-    [input.userId, JSON.stringify(lookups)],
+    [input.userId, JSON.stringify(lookups), SOLANA_NATIVE, SOLANA_USDC],
   );
   const candidatesByEvent = new Map<
     string,
@@ -303,6 +362,13 @@ export async function classifyOwnedRouteCanonicalDestinationEvents(
   }
   for (const lookup of lookups) {
     const candidates = candidatesByEvent.get(lookup.identity) ?? [];
+    if (candidates.some((c) => c.match_kind === "self_conversion")) {
+      classifications.set(lookup.identity, {
+        kind: "recovery_required",
+        reason: "internal_owned_route_destination_suppressed",
+      });
+      continue;
+    }
     const exactCandidates = candidates.filter(
       (candidate) => candidate.match_kind === "exact",
     );
@@ -988,6 +1054,7 @@ async function loadTarget(
         ) as baseline_as_of
       ) destination_baseline
       where operation.id = $1
+        and operation.external_recipient_id is null
         and operation.plan_kind in ('wallet_route', 'composite_route')
         and exists (
           select 1

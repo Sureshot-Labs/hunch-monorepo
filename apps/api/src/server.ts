@@ -34,7 +34,7 @@ export async function start() {
     if (!world)
       console.warn("World trading disabled: missing or invalid runtime pins");
   }
-  const app = await buildApp(world);
+  const app = await buildApp(world, { runRecovery: true });
   app.addHook("onClose", async () => discoveryService.stop());
   app.addHook("onClose", stopTraderCollections);
   app.addHook("onClose", async () => stopMoonshots());

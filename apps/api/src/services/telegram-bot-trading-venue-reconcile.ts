@@ -1166,7 +1166,7 @@ async function loadCandidates(
      LEFT JOIN telegram_bot_trading_authorizations a
        ON a.id = ti.authorization_id
      JOIN unified_markets m ON m.id = ti.market_id
-     WHERE ti.status = ANY($1::text[])
+     WHERE ti.status = ANY($1::text[]) AND ti.venue <> 'world'
        AND ($2::text IS NULL OR ti.telegram_user_id = $2)
        AND ($4::uuid IS NULL OR ti.id = $4::uuid)
      ORDER BY ti.updated_at ASC, ti.id ASC

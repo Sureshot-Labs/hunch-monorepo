@@ -147,6 +147,7 @@ export async function repairUnrecordedCopies(
       `
     with due_copy as (
       select id from copy_attributions where copier_user_id is not null and order_id is null and execution_id is null
+        and instrument->>'venue' is distinct from 'world'
         and repair_due_at<=now() and (repair_lease_until is null or repair_lease_until<now())
         and not (id = any($3::uuid[]))
       order by repair_due_at,id limit $1 for update skip locked

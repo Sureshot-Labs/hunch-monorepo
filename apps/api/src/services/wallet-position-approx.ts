@@ -23,6 +23,7 @@ type WalletPositionApproxInput = {
   outcomeSide: string | null;
   shares: number | null;
   price: number | null;
+  worldNoMark?: number | null;
   bestBid: number | null;
   bestAsk: number | null;
   lastPrice: number | null;
@@ -69,10 +70,19 @@ function resolveMarkPrice(input: WalletPositionApproxInput): number | null {
   const side = normalizeOutcomeSideForStorage(input.outcomeSide);
   if (side !== "YES" && side !== "NO") return null;
 
+  // Ledger math expects a YES-coordinate mark. For World NO, start
+  // with the independent NO book, never the opposite outcome's quotes.
+  const independentNo = side === "NO" && input.marketId.startsWith("world:");
+  const noMark = input.worldNoMark;
+  const markPrice = independentNo
+    ? noMark != null && noMark >= 0 && noMark <= 1
+      ? 1 - noMark
+      : null
+    : (input.bestAsk ?? input.bestBid ?? input.lastPrice);
   return resolveApproxYesMarkPrice({
     resolvedOutcome: input.resolvedOutcome,
     resolvedOutcomePct: parseNumber(input.resolvedOutcomePct),
-    markPrice: input.bestAsk ?? input.bestBid ?? input.lastPrice,
+    markPrice,
   });
 }
 
@@ -269,6 +279,31 @@ export async function loadWalletPositionApproxMetrics(
   const metricsByKey = new Map<string, WalletPositionApproxMetrics>();
   if (inputs.length === 0) return metricsByKey;
 
+  const worldNoIds = [
+    ...new Set(
+      inputs
+        .filter(
+          (item) =>
+            item.marketId.startsWith("world:") &&
+            normalizeOutcomeSideForStorage(item.outcomeSide) === "NO",
+        )
+        .map((item) => item.marketId),
+    ),
+  ];
+  const noMarks = new Map<string, number | null>();
+  if (worldNoIds.length) {
+    const book = await client.query<{
+      id: string;
+      no_bid: string | null;
+      no_ask: string | null;
+    }>(
+      `select id, metadata->>'noBid' as no_bid, metadata->>'noAsk' as no_ask
+       from unified_markets where venue='world' and id=any($1::text[])`,
+      [worldNoIds],
+    );
+    for (const row of book.rows)
+      noMarks.set(row.id, parseNumber(row.no_ask) ?? parseNumber(row.no_bid));
+  }
   const ledgerByKey = await loadWalletPositionLedgerMap(
     client,
     inputs.map((input) => ({
@@ -285,7 +320,12 @@ export async function loadWalletPositionApproxMetrics(
       input.outcomeSide,
     );
     const ledger = ledgerByKey.get(key);
-    const metrics = calculateWalletPositionApproxMetrics(input, ledger);
+    const metrics = calculateWalletPositionApproxMetrics(
+      noMarks.has(input.marketId)
+        ? { ...input, worldNoMark: noMarks.get(input.marketId) }
+        : input,
+      ledger,
+    );
 
     metricsByKey.set(key, metrics);
   }

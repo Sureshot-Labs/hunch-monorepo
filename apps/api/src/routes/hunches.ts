@@ -66,6 +66,8 @@ type PublicHunchRow = {
   event_id: string | null;
   event_title: string | null;
   market_status: string | null;
+  is_initialized?: boolean | null;
+  open_time?: Date | string | null;
   close_time: Date | string | null;
   expiration_time: Date | string | null;
   event_status: string | null;
@@ -129,6 +131,11 @@ function toPublicHunch(
   const acceptingOrders = publicHunchAcceptingOrders({
     venue: row.market_venue,
     status: row.market_status,
+    world: {
+      openTime: row.open_time,
+      initialized: row.is_initialized,
+      metadata: row.market_metadata,
+    },
     closeTime: row.close_time,
     expirationTime: row.expiration_time,
     eventEndTime: row.event_end_time,
@@ -285,10 +292,11 @@ export function createHunchesRoutes(
   m.title as market_title, m.venue as market_venue,
   m.outcomes as market_outcomes, coalesce(m.image, e.image) as market_image,
   m.event_id, e.title as event_title, m.resolved_outcome,
-  m.status as market_status, m.close_time, m.expiration_time,
+  m.status as market_status,m.is_initialized,m.open_time, m.close_time, m.expiration_time,
   e.status as event_status, e.end_date as event_end_time,
   pm.accepting_orders as pm_accepting_orders,
   jsonb_build_object(
+    'status',m.metadata->'status','closedAt',m.metadata->'closedAt',
     'version', m.metadata->'version',
     'resolutionStatus', m.metadata->'resolutionStatus',
     'outcomePrices', m.metadata->'outcomePrices',

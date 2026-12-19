@@ -1,3 +1,5 @@
+import { CASH } from "../../world/cash.js";
+import { SOLANA_NATIVE } from "./rehearsal.js";
 import { worldOrderId } from "./world-order-id.js";
 import { formatUnits, parseUnits } from "ethers";
 import { z } from "zod";
@@ -269,4 +271,92 @@ export function worldRelayQuote(rawResponse: unknown) {
       items: [{ status, data, ...(check ? { check } : {}) }],
     })),
   };
+}
+
+// Both settlement and refund paths must still be executable at signing.
+export function solanaSolverDeadline(raw: unknown) {
+  const { orderData } = z
+    .object({
+      protocol: z.object({
+        v2: z.object({
+          orderData: z.object({
+            output: z.object({ deadline: z.number().int().positive() }),
+            inputs: z.array(
+              z.object({
+                refunds: z.array(
+                  z.object({ deadline: z.number().int().positive() }),
+                ),
+              }),
+            ),
+          }),
+        }),
+      }),
+    })
+    .parse(raw).protocol.v2;
+  return Math.min(
+    orderData.output.deadline,
+    ...orderData.inputs.flatMap((input) =>
+      input.refunds.map((r) => r.deadline),
+    ),
+  );
+}
+
+// Convert only fee presentation for the shared planner. The original signed
+// protocol data and deposit instruction are checked by the SVM validator.
+export function cashWithdrawalQuote(value: unknown) {
+  rejectDisabledRelayCapabilities(value);
+  const input = v3
+    .pick({ requestId: true, fees: true, details: true })
+    .extend({
+      originGas: z.object({
+        currency: z.object({
+          address: z.literal(SOLANA_NATIVE),
+          decimals: z.literal(9),
+          chainId: z.literal(RELAY_SOLANA_CHAIN_ID),
+        }),
+        amount: raw,
+        amountUsd: z.string(),
+      }),
+    })
+    .parse(value);
+  const { fees, details } = input;
+  const src = details.currencyIn,
+    dst = details.currencyOut;
+  if (
+    fees.currency.address !== CASH ||
+    fees.currency.chainId !== RELAY_SOLANA_CHAIN_ID ||
+    src.currency.address !== CASH ||
+    dst.currency.address !== SOLANA_USDC ||
+    fees.app.amount !== "0" ||
+    fees.sponsored.amount !== "0"
+  )
+    throw Error("Unexpected CASH withdrawal assets or fees");
+  const costs = [fees.swap, fees.execution, fees.platform];
+  const feeRaw = costs.reduce((sum, c) => sum + BigInt(c.amount), 0n);
+  const priceLoss = BigInt(src.amount) - BigInt(dst.amount);
+  const cost = feeRaw > priceLoss ? feeRaw : priceLoss;
+  if (
+    !src.amountUsd ||
+    !dst.amountUsd ||
+    cost >= BigInt(src.amount) ||
+    costs.some((c) => parseUnits(c.usd, 18) > 0n)
+  )
+    throw Error("Invalid CASH withdrawal economics");
+  // Include conversion spread even if the provider fee breakdown omits it.
+  const quoted = costs.reduce((sum, c) => sum - parseUnits(c.usd, 18), 0n);
+  const loss = parseUnits(src.amountUsd, 18) - parseUnits(dst.amountUsd, 18);
+  // CASH and USDC are both six-decimal dollar assets. Round the policy cost
+  // up to at least the token loss even when the provider marks both sides at par.
+  const nominalLoss = parseUnits(formatUnits(cost, 6), 18);
+  const amountUsd = formatUnits(
+    [quoted, loss, nominalLoss].reduce((a, b) => (a > b ? a : b)),
+    18,
+  );
+  return relayQuoteResponseSchema.pick({ details: true, fees: true }).parse({
+    details,
+    fees: {
+      gas: input.originGas,
+      relayer: { currency: fees.currency, amount: cost.toString(), amountUsd },
+    },
+  });
 }

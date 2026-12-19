@@ -371,6 +371,17 @@ async function expireIfNeeded(
  * opaque token again. This is a bounded, DB-only lifecycle sweep: committed
  * handoffs and intents that crossed the submit boundary are never selected.
  */
+// A committed direct World link is consent to review a quote, not an
+// order. Never exempt a funding marker, different link or other venue.
+function unsubmittedMarkerSql(handoff: "handoff_row" | "candidate_row") {
+  return `(jsonb_typeof(intent_row.result -> 'appHandoffExecution') is null or (
+     ${handoff}.state='committed' and intent_row.venue='world'
+     and intent_row.status='external_handoff'
+     and intent_row.result #>> '{appHandoffExecution,kind}'='direct_trade'
+     and intent_row.result #>> '{appHandoffExecution,version}'='2'
+     and intent_row.result #>> '{appHandoffExecution,handoffId}'=${handoff}.id::text))`;
+}
+
 export async function expireStaleTelegramAppHandoffs(
   client: Pick<PoolClient, "query">,
   input: Readonly<{
@@ -400,13 +411,17 @@ export async function expireStaleTelegramAppHandoffs(
           and intent_row.execution_id is null
           and intent_row.venue_order_id is null
           and intent_row.tx_signature is null
-          and jsonb_typeof(intent_row.result -> 'appHandoffExecution') is null
+          and ${unsubmittedMarkerSql("handoff_row")}
           and intent_row.status in (
             'draft', 'previewed', 'confirming', 'external_handoff',
             'failed', 'cancelled', 'expired'
           )
           and (
             handoff_row.state in ('issued', 'claimed')
+            -- Keep the committed consent record immutable. Only the unsigned
+            -- World intent can expire before claim, never a submitted order.
+            or (handoff_row.state='committed' and intent_row.venue='world'
+                and intent_row.status='external_handoff' and intent_row.expires_at <= $2::timestamptz)
             or (
               handoff_row.state = 'expired'
               and intent_row.status in (
@@ -450,7 +465,7 @@ export async function expireStaleTelegramAppHandoffs(
           and intent_row.execution_id is null
           and intent_row.venue_order_id is null
           and intent_row.tx_signature is null
-          and jsonb_typeof(intent_row.result -> 'appHandoffExecution') is null
+          and ${unsubmittedMarkerSql("candidate_row")}
           and intent_row.status in (
             'draft', 'previewed', 'confirming', 'external_handoff'
           )

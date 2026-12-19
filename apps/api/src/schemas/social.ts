@@ -101,7 +101,7 @@ export const socialProfileTradesResponse = z.object({
   items: z.array(
     z.object({
       id: z.guid(),
-      venue: z.enum(["polymarket", "limitless"]),
+      venue: z.enum(["polymarket", "limitless", "world"]),
       marketId: z.string(),
       eventId: z.string().nullable(),
       marketTitle: z.string(),

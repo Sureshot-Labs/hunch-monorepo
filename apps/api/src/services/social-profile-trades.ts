@@ -10,7 +10,7 @@ import { outcomeLabelOrSide } from "./wallet-intel-helpers.js";
 
 type TradeRow = {
   execution_id: string | null;
-  venue: "polymarket" | "limitless";
+  venue: "polymarket" | "limitless" | "world";
   market_id: string;
   event_id: string | null;
   market_title: string;
@@ -57,6 +57,21 @@ export const socialProfileTradesSql = `
       )
   ),
   detected_executions as (
+    -- Solana ownership is case-sensitive. Only a journalled venue fill is public:
+    -- never a balance delta, a conversion, or a submitted attempt.
+    select wo.id as execution_id,wo.venue,wo.token_id,wo.side as trade_side,
+      wo.average_fill_price as price,wo.filled_size as shares,wo.filled_at as executed_at,0 as precedence
+    from visible_profile vp join orders wo on wo.user_id=vp.id and wo.venue='world'
+    join world_trade_attempts wa on wa.tx_signature=wo.venue_order_id and wa.trade_state='filled'
+      and wa.user_id=wo.user_id and wa.wallet_address=wo.wallet_address
+      and 'world:'||wa.outcome_mint=wo.token_id and not (wa.attempt_data->'terms' ? 'cashConversion')
+    where wo.status='filled' and wo.filled_at is not null
+      and exists (select 1 from user_wallets sw where sw.user_id=vp.id and sw.is_verified
+        and sw.wallet_type='solana' and sw.wallet_address=wo.wallet_address)
+      and not exists (select 1 from positions hp where hp.user_id=vp.id and hp.position_scope='own'
+        and hp.venue='world' and hp.token_id=wo.token_id and hp.is_hidden and hp.hidden_reason is distinct from 'auto_lost'
+        and (nullif(hp.wallet_address,'') is null or hp.wallet_address=wo.wallet_address))
+    union all
     select f.id as execution_id, o.venue, o.token_id,
       f.fill_side as trade_side, f.fill_price as price, f.fill_size as shares,
       f.filled_at as executed_at, 0 as precedence

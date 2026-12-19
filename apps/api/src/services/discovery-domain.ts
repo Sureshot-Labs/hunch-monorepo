@@ -142,7 +142,9 @@ export function researchFromRow(
     typeof rawInstrument.generation === "string" &&
     rawInstrument.marketId === row.source_id &&
     rawInstrument.outcome === side &&
-    ["polymarket", "limitless", "kalshi"].includes(string(rawInstrument.venue))
+    ["polymarket", "limitless", "kalshi", "world"].includes(
+      string(rawInstrument.venue),
+    )
       ? {
           marketId: rawInstrument.marketId,
           venue: rawInstrument.venue as DiscoveryInstrument["venue"],
@@ -178,7 +180,7 @@ export function marketCard(
   const venue = string(row.venue),
     side = string(row.side);
   if (
-    !["polymarket", "limitless", "kalshi"].includes(venue) ||
+    !["polymarket", "limitless", "kalshi", "world"].includes(venue) ||
     !["YES", "NO"].includes(side)
   )
     return null;
@@ -186,6 +188,11 @@ export function marketCard(
   if (
     !publicHunchAcceptingOrders({
       venue,
+      world: {
+        openTime: row.open_time,
+        initialized: row.is_initialized,
+        metadata,
+      },
       status: string(row.status),
       eventStatus: string(row.event_status),
       resolvedOutcome:

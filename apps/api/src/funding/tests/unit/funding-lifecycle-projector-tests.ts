@@ -494,6 +494,18 @@ function facts(
 }
 
 {
+  const shortReturn = deriveFundingLifecycle(
+    facts({
+      actions: [],
+      transfers: [transfer("refund_credit", { partialRefund: true })],
+    }),
+  );
+  assert.equal(shortReturn.status, "recovery_required");
+  assert.equal(shortReturn.recoveryMode, "manual_review");
+  assert.equal(shortReturn.safety.reservationsMayRelease, false);
+}
+
+{
   const partialRefund = facts({
     actions: [],
     plan: {

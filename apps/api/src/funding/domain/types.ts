@@ -365,6 +365,8 @@ export type FundingIntent = Readonly<{
    * route capacity. Public request schemas intentionally omit this field.
    */
   serverQuoteAvailableSourceCapacity?: boolean;
+  /** Internal preview only. Never accepted from public discovery requests. */
+  serverSourceComponentId?: string;
   maxFeeUsd: string | null;
   maxSlippageBps: number | null;
   deadline: string | null;

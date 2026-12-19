@@ -17,6 +17,9 @@ export async function recordWithdrawalCompletionNotification(
   observations: readonly FundingObservationRow[],
 ): Promise<void> {
   if (operation.purpose !== "withdrawal") return;
+  // The self-conversion is not the separately confirmed external withdrawal.
+  if (operation.supportMetadata?.routeId === "solana-cash-to-solana-usdc")
+    return;
   const amount = parseMoneyJson(operation.actualDestinationAmount);
   if (!amount) return;
   const credit = observations.find(

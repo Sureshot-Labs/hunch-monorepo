@@ -1,8 +1,9 @@
 import { CASH } from "../../world/cash.js";
-import { matchesCashDeposit } from "./cash-validation.js";
+import { matchesRelayDeposit } from "./cash-validation.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { PublicKey } from "@solana/web3.js";
 import { getAddress } from "ethers";
+import { worldOrderId } from "./world-order-id.js";
 import type { RelaySolanaDirectDestinationContract } from "./mappings.js";
 import {
   RELAY_SOLANA_CHAIN_ID,
@@ -164,7 +165,7 @@ function currencyAmount(
 
 function validateProtocol(input: {
   amount: bigint;
-  destinationChain: "base" | "polygon";
+  destinationChain: "base" | "polygon" | "solana";
   destinationCurrency: string;
   destinationRefundCurrency: string;
   expectedOutputRaw: bigint;
@@ -227,12 +228,21 @@ function validateProtocol(input: {
   assertExact(orderPayment.weight, "1", "input.payment.weight");
   const refunds = array(orderInput.refunds, "orderData.inputs[0].refunds");
   if (refunds.length !== 2) throw new Error("refund policy count mismatch");
+  const local = input.destinationChain === "solana";
   const solanaRefund = refunds
     .map((value, index) => record(value, `refunds[${index}]`))
-    .find((refund) => refund.chainId === "solana");
+    .find(
+      (refund) =>
+        refund.chainId === "solana" &&
+        (!local || refund.currency === input.sourceCurrency),
+    );
   const destinationRefund = refunds
     .map((value, index) => record(value, `refunds[${index}]`))
-    .find((refund) => refund.chainId === input.destinationChain);
+    .find(
+      (refund) =>
+        refund.chainId === input.destinationChain &&
+        (!local || refund.currency === input.destinationRefundCurrency),
+    );
   if (!solanaRefund || !destinationRefund) {
     throw new Error("required controlled refund paths missing");
   }
@@ -246,23 +256,41 @@ function validateProtocol(input: {
     input.sourceCurrency,
     "solana refund currency",
   );
-  if (
-    !sameEvmAddress(
-      evmAddress(destinationRefund.recipient, "destination refund recipient"),
-      input.recipient,
+  if (local) {
+    if (
+      solanaRefund === destinationRefund ||
+      destinationRefund.recipient !== input.user ||
+      input.destinationRefundCurrency !== input.destinationCurrency
     )
-  ) {
-    throw new Error("destination refund recipient mismatch");
+      throw Error("Solana refund mismatch");
+    for (const refund of refunds) {
+      const path = record(refund, "refund");
+      if (path.extraData !== "0x" || path.minimumAmount !== "0")
+        throw Error("unexpected refund instructions");
+    }
+    const computed = worldOrderId(
+      orderData as Parameters<typeof worldOrderId>[0],
+    );
+    if (computed !== "0x" + orderId.toString("hex"))
+      throw Error("Solana order hash mismatch");
+  } else {
+    if (
+      !sameEvmAddress(
+        evmAddress(destinationRefund.recipient, "destination refund recipient"),
+        input.recipient,
+      )
+    ) {
+      throw new Error("destination refund recipient mismatch");
+    }
+    if (
+      !sameEvmAddress(
+        evmAddress(destinationRefund.currency, "destination refund currency"),
+        input.destinationRefundCurrency,
+      )
+    ) {
+      throw new Error("destination refund currency mismatch");
+    }
   }
-  if (
-    !sameEvmAddress(
-      evmAddress(destinationRefund.currency, "destination refund currency"),
-      input.destinationRefundCurrency,
-    )
-  ) {
-    throw new Error("destination refund currency mismatch");
-  }
-
   const output = record(orderData.output, "orderData.output");
   assertExact(output.chainId, input.destinationChain, "output.chainId");
   if (array(output.calls, "output.calls").length !== 0) {
@@ -271,21 +299,30 @@ function validateProtocol(input: {
   const payments = array(output.payments, "output.payments");
   if (payments.length !== 1) throw new Error("output payment count mismatch");
   const outputPayment = record(payments[0], "output.payments[0]");
-  if (
-    !sameEvmAddress(
-      evmAddress(outputPayment.recipient, "output recipient"),
-      input.recipient,
+  if (local) {
+    if (
+      outputPayment.recipient !== input.recipient ||
+      outputPayment.currency !== input.destinationCurrency ||
+      output.extraData !== "0x"
     )
-  ) {
-    throw new Error("output recipient mismatch");
-  }
-  if (
-    !sameEvmAddress(
-      evmAddress(outputPayment.currency, "output currency"),
-      input.destinationCurrency,
-    )
-  ) {
-    throw new Error("output currency mismatch");
+      throw Error("unexpected Solana recipient or currency");
+  } else {
+    if (
+      !sameEvmAddress(
+        evmAddress(outputPayment.recipient, "output recipient"),
+        input.recipient,
+      )
+    ) {
+      throw new Error("output recipient mismatch");
+    }
+    if (
+      !sameEvmAddress(
+        evmAddress(outputPayment.currency, "output currency"),
+        input.destinationCurrency,
+      )
+    ) {
+      throw new Error("output currency mismatch");
+    }
   }
   if (
     unsigned(outputPayment.minimumAmount, "output minimumAmount") !==
@@ -306,7 +343,15 @@ function validateProtocol(input: {
 export function validateRelaySolanaDirectQuote(input: {
   amountMode: "exact_input" | "expected_output";
   authorizedSourceAmountRaw: bigint;
-  destination: RelaySolanaDirectDestinationContract;
+  destination:
+    | RelaySolanaDirectDestinationContract
+    | {
+        destinationChain: "solana";
+        destinationChainId: typeof RELAY_SOLANA_CHAIN_ID;
+        destinationCurrency: typeof SOLANA_USDC | typeof SOLANA_NATIVE;
+        destinationRefundCurrency: typeof SOLANA_USDC | typeof SOLANA_NATIVE;
+        destinationDecimals: 6 | 9;
+      };
   expectedOutputTargetRaw: bigint;
   minimumOutputFloorRaw: bigint;
   quote: unknown;
@@ -322,7 +367,17 @@ export function validateRelaySolanaDirectQuote(input: {
     throw new Error("direct Solana quote amounts must be positive");
   }
   const user = publicKey(input.user, "user");
-  const recipient = evmAddress(input.recipient, "recipient");
+  const local = input.destination.destinationChain === "solana";
+  const recipient = local
+    ? publicKey(input.recipient, "recipient")
+    : evmAddress(input.recipient, "recipient");
+  if (
+    local &&
+    (recipient !== user ||
+      input.sourceCurrency === SOLANA_NATIVE ||
+      input.sourceCurrency === input.destination.destinationCurrency)
+  )
+    throw Error("invalid same-chain conversion");
   const quote = record(input.quote, "quote");
   if (
     quote.depositAddress !== undefined &&
@@ -337,7 +392,9 @@ export function validateRelaySolanaDirectQuote(input: {
     user,
     "details.sender",
   );
-  if (
+  if (local) {
+    assertExact(details.recipient, recipient, "details.recipient");
+  } else if (
     !sameEvmAddress(
       evmAddress(details.recipient, "details.recipient"),
       recipient,
@@ -368,7 +425,7 @@ export function validateRelaySolanaDirectQuote(input: {
     address: input.destination.destinationCurrency,
     chainId: input.destination.destinationChainId,
     decimals: input.destination.destinationDecimals,
-    vm: "evm",
+    vm: local ? "svm" : "evm",
   });
   if (
     output.amount <= 0n ||
@@ -397,13 +454,30 @@ export function validateRelaySolanaDirectQuote(input: {
   const step = record(steps[0], "steps[0]");
   assertExact(step.id, "deposit", "step.id");
   assertExact(step.kind, "transaction", "step.kind");
-  const requestId = string(step.requestId, "step.requestId");
-  const items = array(step.items, "step.items");
+  const requestId = string(
+    local ? quote.requestId : step.requestId,
+    "requestId",
+  );
+  if (
+    local &&
+    (step.depositAddress != null ||
+      step.items != null ||
+      step.requestId != null)
+  )
+    throw Error("unexpected V3 deposit capability");
+  const items = local ? [step] : array(step.items, "step.items");
   if (items.length !== 1) throw new Error("deposit item count mismatch");
   const item = record(items[0], "step.items[0]");
   assertExact(item.status, "incomplete", "deposit item status");
   const check = record(item.check, "deposit.check");
   assertExact(check.method, "GET", "deposit.check.method");
+  if (
+    local &&
+    (!/^0x[0-9a-f]{64}$/i.test(requestId) ||
+      /^0x0+$/i.test(requestId) ||
+      check.endpoint !== "/intents/status/v3?requestId=" + requestId)
+  )
+    throw Error("Invalid Relay V3 status reference");
   const correlatedRequestId = new URL(
     string(check.endpoint, "deposit.check.endpoint"),
     "https://api.relay.link",
@@ -499,14 +573,17 @@ export function validateRelaySolanaDirectQuote(input: {
       throw new Error("unexpected native SOL writable account set");
     }
   } else {
-    if (input.sourceCurrency === CASH) {
+    if (input.sourceCurrency === CASH || local) {
       if (
-        !matchesCashDeposit(
+        !matchesRelayDeposit(
           keys.map((k) => k.pubkey),
           user,
+          input.sourceCurrency,
         )
       )
-        throw new Error("CASH direct deposit account mismatch");
+        throw new Error(
+          input.sourceCurrency + " direct deposit account mismatch",
+        );
     } else {
       if (keys.length !== 10) {
         throw new Error("Solana USDC direct account layout mismatch");

@@ -37,16 +37,24 @@ type RelaySolanaDirectDestinationConfig = Readonly<{
 }>;
 
 export type RelaySolanaDirectDestinationContract =
-  RelaySolanaDirectDestinationConfig &
-    Readonly<{
-      destinationChainId: 137 | 8453;
-      destinationCurrency: string;
+  | (RelaySolanaDirectDestinationConfig &
+      Readonly<{
+        destinationChainId: 137 | 8453;
+        destinationCurrency: string;
+        destinationDecimals: 6;
+      }>)
+  | Readonly<{
+      destinationChain: "solana";
+      destinationChainId: typeof RELAY_SOLANA_CHAIN_ID;
+      destinationCurrency: typeof SOLANA_USDC;
+      destinationRefundCurrency: typeof SOLANA_USDC;
       destinationDecimals: 6;
     }>;
 
 export type RelayRouteSpec = Readonly<{
   routeId:
     | RelayRehearsalScenarioId
+    | "solana-cash-to-solana-usdc"
     | "solana-sol-to-base-usdc"
     | "solana-cash-to-base-usdc"
     | "solana-cash-to-polygon-pusd"
@@ -61,6 +69,7 @@ export type RelayRouteSpec = Readonly<{
   destinationVm: RelayVm;
   quoteMode: "exact_input" | "expected_output";
   worldFundingOnly?: true;
+  withdrawalOnly?: true;
   rehearsalScenario: RelayRehearsalScenario | null;
   solanaDirectDestination?: RelaySolanaDirectDestinationConfig;
 }>;
@@ -280,6 +289,20 @@ export const RELAY_ROUTE_SPECS: Readonly<Record<string, RelayRouteSpec>> = {
   "polygon-pusd-to-solana-usdc": route("polygon-pusd-to-solana-usdc", 6, 6),
   ...directSplRoutes("usdc"),
   ...directSplRoutes("cash"),
+  "solana-cash-to-solana-usdc": {
+    routeId: "solana-cash-to-solana-usdc",
+    withdrawalOnly: true,
+    source: { networkId: "solana:mainnet", assetId: CASH, decimals: 6 },
+    destination: {
+      networkId: "solana:mainnet",
+      assetId: SOLANA_USDC,
+      decimals: 6,
+    },
+    sourceVm: "svm",
+    destinationVm: "svm",
+    quoteMode: "exact_input",
+    rehearsalScenario: null,
+  },
   "solana-sol-to-polygon-pusd": {
     routeId: "solana-sol-to-polygon-pusd",
     source: {
@@ -354,6 +377,25 @@ export function resolveRelayRouteSpec(
 export function resolveRelaySolanaDirectDestinationContract(
   route: RelayRouteSpec,
 ): RelaySolanaDirectDestinationContract {
+  if (route.routeId === "solana-cash-to-solana-usdc") {
+    const pinned = RELAY_ROUTE_SPECS[route.routeId];
+    if (
+      !pinned ||
+      route.sourceVm !== "svm" ||
+      route.destinationVm !== "svm" ||
+      route.quoteMode !== "exact_input" ||
+      !sameAsset(route.source, pinned.source) ||
+      !sameAsset(route.destination, pinned.destination)
+    )
+      throw Error("Invalid CASH withdrawal");
+    return {
+      destinationChain: "solana",
+      destinationChainId: RELAY_SOLANA_CHAIN_ID,
+      destinationCurrency: SOLANA_USDC,
+      destinationRefundCurrency: SOLANA_USDC,
+      destinationDecimals: 6,
+    };
+  }
   const direct = route.solanaDirectDestination;
   if (route.sourceVm !== "svm" || route.destinationVm !== "evm" || !direct) {
     throw new Error(

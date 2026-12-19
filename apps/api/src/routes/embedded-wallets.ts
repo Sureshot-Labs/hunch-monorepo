@@ -1,3 +1,12 @@
+import {
+  beginNetworkPayment,
+  startNetworkDispatch,
+  paymentKey,
+  refuseNetworkPayment,
+  findNetworkPayment,
+  protectNetworkReference,
+  recordNetworkSignature,
+} from "../world/network-payments.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
@@ -95,14 +104,35 @@ import {
   validateKalshiLossCloseSponsoredTransaction,
 } from "../services/kalshi-loss-close.js";
 import { resolveAuthAccessPolicy } from "../services/runtime-policies.js";
-import { prepareFundingSolanaPayment } from "../funding/execution/relay-solana-sponsorship.js";
+import {
+  networkReview,
+  prepareNetworkPayment,
+  estimateNetworkPaymentAfterFunding,
+  type GasInput,
+} from "../world/network-relay.js";
+import { CASH } from "../world/cash.js";
+import { tradeStore, worldReservedBalances } from "../world/trade-store.js";
+import {
+  checkRelaySolanaFeeOnly,
+  matchesRelaySolanaSponsorTransaction,
+  relaySolanaSponsorshipEnabled,
+  RELAY_SOLANA_MAX_FEE_LAMPORTS,
+} from "../funding-providers/relay/solana-sponsorship.js";
+import { solanaSponsorBudgetAvailable } from "../funding/execution/solana-sponsor-budget.js";
+import { type SvmTransactionAction } from "../funding/domain/types.js";
+import {
+  prepareFundingSolanaPayment,
+  reserveSolanaFeeBudget,
+} from "../funding/execution/relay-solana-sponsorship.js";
 import {
   SolanaFundingPaymentError,
   type VerifiedSolanaFundingPayment,
 } from "../funding/execution/solana-funding-payment.js";
 import {
   simulateSelfPaidPrefund,
+  fetchSolanaPayerRent,
   fetchSolanaBalanceLamports,
+  fetchSolanaFinalizedBlockHeight,
   fetchSolanaTokenBalanceByOwnerAndMint,
   formatUiAmount,
 } from "../services/solana-rpc.js";
@@ -281,6 +311,7 @@ type EmbeddedSolanaPreparedCacheEntry = {
 
 type SolanaPrefundOperation =
   | "world_buy"
+  | "world_sell"
   | "dflow_buy"
   | "dflow_sell"
   | "dflow_redeem"
@@ -302,6 +333,8 @@ type SolanaPrefundPreparedCacheEntry = {
   transactionDigest: string;
   request: EmbeddedPrivyAuthorizationRequest;
   providerPayload: unknown;
+  relayAction?: SvmTransactionAction;
+  relayCiphertext?: string;
 };
 
 type RouteLogger = {
@@ -360,13 +393,21 @@ function resetMemoryPrefundRateLimits(): void {
   solanaPrefundLimitMemory.clear();
 }
 
+function worldPrefund(operation: SolanaPrefundOperation) {
+  return operation === "world_buy" || operation === "world_sell";
+}
+const WORLD_SOL_FLOOR = {
+  minSolLamports: 3_000_000n,
+  targetSolLamports: 3_500_000n,
+};
 const SOLANA_PREFUND_OPERATION_FLOORS: Record<
   SolanaPrefundOperation,
   { minSolLamports: bigint; targetSolLamports: bigint }
 > = {
-  // Only requested after a World simulation reports insufficient SOL.
-  // Leave room for the payer's reserve, two token accounts and network fees.
-  world_buy: { minSolLamports: 3_000_000n, targetSolLamports: 3_500_000n },
+  // World preflights before a transfer as well as after an order simulation.
+  // This is a target, not proof: the actual debit and rent are simulated again.
+  world_buy: WORLD_SOL_FLOOR,
+  world_sell: WORLD_SOL_FLOOR,
   dflow_buy: { minSolLamports: 5_000_000n, targetSolLamports: 30_000_000n },
   dflow_sell: { minSolLamports: 5_000_000n, targetSolLamports: 10_000_000n },
   dflow_redeem: { minSolLamports: 5_000_000n, targetSolLamports: 10_000_000n },
@@ -1189,10 +1230,12 @@ function validateDebridgeSolanaPrefundTransactionShape(inputs: {
   return { quotedOutLamports, decodedMinOutLamports, slippageBps };
 }
 
-function getAllowedSolanaPrefundInputMints(): Set<string> {
+function getAllowedSolanaPrefundInputMints(world = false): Set<string> {
   const configured = env.solanaPrefundAllowedInputMints.length
     ? env.solanaPrefundAllowedInputMints
-    : [env.solanaUsdcMint];
+    : world
+      ? [env.solanaUsdcMint, CASH]
+      : [env.solanaUsdcMint];
   return new Set(configured.map((mint) => mint.trim()).filter(Boolean));
 }
 
@@ -1279,19 +1322,19 @@ async function worldPrefundMarker(
   return state === "ready" ? "retired" : String(state);
 }
 
+type PrefundAccess = {
+  authorizeNetworkPayment?: import("../world/trade-core.js").WorldCore["authorizeNetworkPayment"];
+};
 async function checkWorldPrefundAccess(
-  userId: string,
+  inputs: PrefundAccess & { user: { id: string }; signer: string },
   operation: SolanaPrefundOperation,
 ) {
-  if (operation !== "world_buy") return;
-  if (
-    process.env.WORLD_TRADING_ENABLED !== "true" ||
-    !(await (
-      await import("../services/venue-lifecycle.js")
-    ).canBuyWorld(pool, userId))
-  ) {
-    throw new Error("World prefund unavailable");
-  }
+  if (!worldPrefund(operation)) return;
+  if (!inputs.authorizeNetworkPayment) throw Error("World prefund unavailable");
+  await inputs.authorizeNetworkPayment(
+    { userId: inputs.user.id, wallet: inputs.signer },
+    operation === "world_buy" ? "BUY" : "SELL",
+  );
 }
 
 async function resolveSolanaPrefundPolicyEnabled(): Promise<boolean> {
@@ -1300,6 +1343,7 @@ async function resolveSolanaPrefundPolicyEnabled(): Promise<boolean> {
 }
 
 async function getSolanaPrefundReadiness(inputs: {
+  userId: string;
   walletAddress: string;
   operation: SolanaPrefundOperation;
   marketId?: string | null;
@@ -1309,6 +1353,10 @@ async function getSolanaPrefundReadiness(inputs: {
   floor: { minSolLamports: bigint; targetSolLamports: bigint };
   solBalanceLamports: bigint;
   usdcAmount: bigint;
+  cashAmount: bigint;
+  observedInput: { CASH: bigint; USDC: bigint };
+  observedSol: bigint;
+  feeOnly: boolean;
   usdcDecimals: number;
   marketInitialized: boolean | null;
   needsPrefund: boolean;
@@ -1322,8 +1370,10 @@ async function getSolanaPrefundReadiness(inputs: {
 }> {
   const floor = SOLANA_PREFUND_OPERATION_FLOORS[inputs.operation];
   const [
-    solBalanceLamports,
+    observedSol,
     usdc,
+    cash,
+    held,
     marketInitialized,
     prefundPolicyEnabled,
     rateLimit,
@@ -1338,7 +1388,26 @@ async function getSolanaPrefundReadiness(inputs: {
       timeoutMs: env.solanaRpcTimeoutMs,
       owner: inputs.walletAddress,
       mint: env.solanaUsdcMint,
+      associatedProgram: worldPrefund(inputs.operation)
+        ? TOKEN_PROGRAM_ID.toBase58()
+        : undefined,
     }),
+    worldPrefund(inputs.operation)
+      ? fetchSolanaTokenBalanceByOwnerAndMint({
+          rpcUrls: env.solanaRpcUrls,
+          timeoutMs: env.solanaRpcTimeoutMs,
+          owner: inputs.walletAddress,
+          mint: CASH,
+          associatedProgram: TOKEN_2022_PROGRAM_ID,
+        })
+      : null,
+    worldPrefund(inputs.operation)
+      ? worldReservedBalances(
+          { userId: inputs.userId, wallet: inputs.walletAddress },
+          [env.solanaUsdcMint, CASH, SOLANA_NATIVE_ADDRESS],
+          pool,
+        )
+      : null,
     inputs.operation === "dflow_buy"
       ? isKalshiMarketInitialized(inputs.marketId)
       : Promise.resolve<boolean | null>(null),
@@ -1351,24 +1420,52 @@ async function getSolanaPrefundReadiness(inputs: {
     }),
   ]);
 
-  const usdcAmount = usdc?.amount ?? 0n;
+  const available = (amount: bigint, mint: string) => {
+    const reserved = held?.(mint) ?? 0n;
+    return amount > reserved ? amount - reserved : 0n;
+  };
+  const solBalanceLamports = available(observedSol, SOLANA_NATIVE_ADDRESS);
+  const mints = getAllowedSolanaPrefundInputMints(true);
+  const usdcAmount =
+    !held || mints.has(env.solanaUsdcMint)
+      ? available(usdc?.amount ?? 0n, env.solanaUsdcMint)
+      : 0n;
+  const cashAmount = mints.has(CASH) ? available(cash?.amount ?? 0n, CASH) : 0n;
+  // A nonzero remainder below rent exemption also prevents the first fee.
+  // This is the existing system account's minimum, never rent for a new ATA.
+  const ceiling = BigInt(RELAY_SOLANA_MAX_FEE_LAMPORTS);
+  const feeOnly =
+    worldPrefund(inputs.operation) &&
+    solBalanceLamports < floor.minSolLamports &&
+    relaySolanaSponsorshipEnabled() &&
+    prefundPolicyEnabled &&
+    (observedSol < ceiling ||
+      observedSol <
+        ceiling +
+          (await fetchSolanaPayerRent({
+            rpcUrls: env.solanaRpcUrls,
+            timeoutMs: env.solanaRpcTimeoutMs,
+          }).catch(() => 0n))) &&
+    (await solanaSponsorBudgetAvailable(await getRedis(), inputs.userId));
+  const canPay = solBalanceLamports > 0n || feeOnly;
+  const hasInput = usdcAmount > 0n || cashAmount > 0n;
   const marketBlocksOperation =
     inputs.operation === "dflow_buy" && marketInitialized !== true;
   const needsPrefund =
     !marketBlocksOperation && solBalanceLamports < floor.minSolLamports;
   const prefundAvailable =
     needsPrefund &&
-    solBalanceLamports > 0n &&
+    canPay &&
     prefundPolicyEnabled &&
-    usdcAmount > 0n &&
+    hasInput &&
     !rateLimit.limited;
   const blockingReason = marketBlocksOperation
     ? "market_not_initialized"
-    : needsPrefund && (!prefundPolicyEnabled || solBalanceLamports === 0n)
+    : needsPrefund && (!prefundPolicyEnabled || !canPay)
       ? "prefund_disabled"
       : needsPrefund && rateLimit.limited
         ? "prefund_rate_limited"
-        : needsPrefund && usdcAmount <= 0n
+        : needsPrefund && !hasInput
           ? "insufficient_usdc_for_prefund"
           : null;
 
@@ -1376,6 +1473,10 @@ async function getSolanaPrefundReadiness(inputs: {
     floor,
     solBalanceLamports,
     usdcAmount,
+    cashAmount,
+    observedSol,
+    observedInput: { CASH: cash?.amount ?? 0n, USDC: usdc?.amount ?? 0n },
+    feeOnly,
     usdcDecimals: usdc?.decimals ?? 6,
     marketInitialized,
     needsPrefund,
@@ -2155,31 +2256,45 @@ export async function validateEmbeddedSolanaSponsorshipAtExecute(inputs: {
   }
 }
 
-async function prepareSolanaPrefundRequest(inputs: {
-  user: NonNullable<FastifyRequest["user"]>;
-  signer: string;
-  operation: SolanaPrefundOperation;
-  marketId?: string | null;
-  amountInRaw: string;
-  executionKey: string;
-  log: RouteLogger;
-}): Promise<{
+async function prepareSolanaPrefundRequest(
+  inputs: PrefundAccess & {
+    user: NonNullable<FastifyRequest["user"]>;
+    signer: string;
+    operation: SolanaPrefundOperation;
+    marketId?: string | null;
+    amountInRaw: string;
+    worldCurrency?: GasInput;
+    executionKey: string;
+    log: RouteLogger;
+  },
+): Promise<{
   request: EmbeddedPrivyAuthorizationRequest;
   providerPayload: unknown;
+  relayAction?: SvmTransactionAction;
+  relayCiphertext?: string;
+  exactInput?: string;
   estimatedOutLamports: bigint;
   decodedMinOutLamports: bigint;
   minOutLamports: bigint;
   maxOutLamports: bigint;
   transactionDigest: string;
 }> {
-  await checkWorldPrefundAccess(inputs.user.id, inputs.operation);
+  await checkWorldPrefundAccess(inputs, inputs.operation);
   const prefundPolicyEnabled = await resolveSolanaPrefundPolicyEnabled();
   if (!prefundPolicyEnabled) {
     throw new Error("Solana prefund is disabled.");
   }
 
-  const allowedInputMints = getAllowedSolanaPrefundInputMints();
-  if (!allowedInputMints.has(env.solanaUsdcMint)) {
+  const allowedInputMints = getAllowedSolanaPrefundInputMints(
+    worldPrefund(inputs.operation),
+  );
+  if (
+    !allowedInputMints.has(
+      worldPrefund(inputs.operation) && inputs.worldCurrency === "CASH"
+        ? CASH
+        : env.solanaUsdcMint,
+    )
+  ) {
     throw new Error("Solana prefund is not configured for USDC input.");
   }
 
@@ -2192,6 +2307,7 @@ async function prepareSolanaPrefundRequest(inputs: {
   }
 
   const readiness = await getSolanaPrefundReadiness({
+    userId: inputs.user.id,
     walletAddress: inputs.signer,
     operation: inputs.operation,
     marketId: inputs.marketId,
@@ -2212,7 +2328,7 @@ async function prepareSolanaPrefundRequest(inputs: {
   if (!readiness.needsPrefund) {
     throw new Error("Solana wallet already has enough SOL for this operation.");
   }
-  if (readiness.usdcAmount < amountInRaw) {
+  if (!worldPrefund(inputs.operation) && readiness.usdcAmount < amountInRaw) {
     throw new Error("Insufficient Solana USDC for SOL prefund.");
   }
 
@@ -2226,6 +2342,80 @@ async function prepareSolanaPrefundRequest(inputs: {
     throw new Error("Solana wallet already has enough SOL for this operation.");
   }
 
+  if (worldPrefund(inputs.operation)) {
+    if (
+      await findNetworkPayment(pool, {
+        userId: inputs.user.id,
+        wallet: inputs.signer,
+      })
+    )
+      throw Error("Previous network transfer is still being verified.");
+    const currency = inputs.worldCurrency ?? "USDC";
+    const balance =
+      currency === "CASH" ? readiness.cashAmount : readiness.usdcAmount;
+    const target =
+      readiness.floor.targetSolLamports - readiness.solBalanceLamports;
+    if (balance <= 0n || target > topUpBounds.maxOutLamports)
+      throw Error("Network route unavailable.");
+    const context = await resolveEmbeddedSolanaWalletContext({
+      user: inputs.user,
+      signer: inputs.signer,
+    });
+    const payment = await prepareNetworkPayment(
+      {
+        wallet: inputs.signer,
+        currency,
+        spendCap: balance < amountInRaw ? balance : amountInRaw,
+        target,
+        floor: topUpBounds.minOutLamports,
+        maxOutput: topUpBounds.maxOutLamports,
+      },
+      { rpcUrls: env.solanaRpcUrls, timeoutMs: env.solanaRpcTimeoutMs },
+      readiness.feeOnly,
+    );
+    const request = buildEmbeddedSolanaSignAndSendRequest({
+      context,
+      executionKey: inputs.executionKey,
+      referenceId: paymentKey(
+        { userId: inputs.user.id, wallet: inputs.signer },
+        inputs.executionKey,
+      ),
+      transaction: {
+        id: "solana-prefund",
+        label: "Relay · " + currency + " → SOL",
+        transaction: payment.transaction,
+        encoding: "base64",
+        sponsor: readiness.feeOnly,
+      },
+      embeddedSolanaSponsorshipEnabled: readiness.feeOnly,
+    });
+    const userFee = readiness.feeOnly
+      ? 0n
+      : await assertSelfPaidPrefund(
+          request,
+          readiness.solBalanceLamports,
+          payment.quote.minimumOutputRaw,
+          readiness.floor.minSolLamports,
+        );
+    return {
+      request,
+      providerPayload: {
+        ...payment.review,
+        userFeeLamports: userFee.toString(),
+      },
+      relayAction: payment.action,
+      relayCiphertext: protectNetworkReference(
+        payment.quote.requestId,
+        payment.action,
+        context.walletId,
+      ),
+      exactInput: payment.quote.sourceAmountRaw.toString(),
+      estimatedOutLamports: payment.quote.expectedOutputRaw,
+      decodedMinOutLamports: payment.quote.minimumOutputRaw,
+      ...topUpBounds,
+      transactionDigest: digestSolanaTransactionPayload(payment.transaction),
+    };
+  }
   const baseUrl = await getDebridgeDlnBase();
   let lastRouteError: Error | null = null;
   const routeDebugAttempts: SolanaPrefundRouteAttemptDebug[] = [];
@@ -2375,6 +2565,7 @@ async function assertSelfPaidPrefund(
     throw new Error(
       "Network conversion cannot cover costs. Refresh the quote.",
     );
+  return fee;
 }
 
 function getPreparedSolanaTransactionDigest(
@@ -2388,17 +2579,19 @@ function getPreparedSolanaTransactionDigest(
     : null;
 }
 
-async function validateSolanaPrefundPreparedEntryForExecute(inputs: {
-  user: NonNullable<FastifyRequest["user"]>;
-  signer: string;
-  entry: SolanaPrefundPreparedCacheEntry;
-  signedRequestIds: string[];
-  log: RouteLogger;
-}): Promise<void> {
+async function validateSolanaPrefundPreparedEntryForExecute(
+  inputs: PrefundAccess & {
+    user: NonNullable<FastifyRequest["user"]>;
+    signer: string;
+    entry: SolanaPrefundPreparedCacheEntry;
+    signedRequestIds: string[];
+    log: RouteLogger;
+  },
+) {
   if (inputs.entry.expiresAt <= Date.now()) {
     throw new Error("Prepared Solana prefund expired. Refresh and try again.");
   }
-  await checkWorldPrefundAccess(inputs.user.id, inputs.entry.operation);
+  await checkWorldPrefundAccess(inputs, inputs.entry.operation);
   if (inputs.entry.userId !== inputs.user.id) {
     throw new Error(
       "Prepared Solana prefund does not match the authenticated user.",
@@ -2434,7 +2627,14 @@ async function validateSolanaPrefundPreparedEntryForExecute(inputs: {
   if (!prefundPolicyEnabled) {
     throw new Error("Solana prefund is disabled.");
   }
+  const revision = worldPrefund(inputs.entry.operation)
+    ? await tradeStore(pool).revision({
+        userId: inputs.user.id,
+        wallet: inputs.signer,
+      })
+    : "";
   const readiness = await getSolanaPrefundReadiness({
+    userId: inputs.user.id,
     walletAddress: inputs.signer,
     operation: inputs.entry.operation,
     marketId: inputs.entry.marketId,
@@ -2455,9 +2655,13 @@ async function validateSolanaPrefundPreparedEntryForExecute(inputs: {
   if (!readiness.needsPrefund) {
     throw new Error("Solana wallet already has enough SOL for this operation.");
   }
+  const relay = worldPrefund(inputs.entry.operation)
+    ? networkReview.parse(inputs.entry.providerPayload)
+    : null;
+  const spendable =
+    relay?.currency === "CASH" ? readiness.cashAmount : readiness.usdcAmount;
   if (
-    readiness.usdcAmount <
-    parsePreparedPrefundLamports(inputs.entry.amountInRaw, "input")
+    spendable < parsePreparedPrefundLamports(inputs.entry.amountInRaw, "input")
   ) {
     throw new Error("Insufficient Solana USDC for SOL prefund.");
   }
@@ -2489,15 +2693,75 @@ async function validateSolanaPrefundPreparedEntryForExecute(inputs: {
       "Prepared Solana prefund amount exceeds the required top-up.",
     );
   }
-  await assertSelfPaidPrefund(
+  if (relay) {
+    const action = inputs.entry.relayAction;
+    const transaction = readEmbeddedSolanaPreparedTransaction(
+      inputs.entry.request,
+    );
+    const body = inputs.entry.request.input.body;
+    if (
+      !inputs.entry.relayCiphertext ||
+      Date.now() >= relay.deadline * 1000 ||
+      !getAllowedSolanaPrefundInputMints(true).has(
+        relay.currency === "CASH" ? CASH : env.solanaUsdcMint,
+      ) ||
+      !action ||
+      !transaction ||
+      !isRecord(body) ||
+      body.sponsor !== relay.sponsored ||
+      (relay.sponsored && relay.userFeeLamports !== "0") ||
+      relay.minimum !== decodedMinOutLamports.toString() ||
+      !matchesRelaySolanaSponsorTransaction({
+        action,
+        signer: inputs.signer,
+        transaction: VersionedTransaction.deserialize(
+          Buffer.from(transaction, "base64"),
+        ),
+        lookupTables: [],
+      })
+    )
+      throw Error("Relay transfer changed. Refresh the quote.");
+    if (relay.sponsored) {
+      const redis = await getRedis();
+      if (
+        !redis ||
+        !readiness.feeOnly ||
+        !(await checkRelaySolanaFeeOnly({ action, signer: inputs.signer }))
+      )
+        throw Error("Network fee coverage changed. Refresh the quote.");
+      await reserveSolanaFeeBudget(
+        redis,
+        inputs.user.id,
+        "world:" + inputs.entry.transactionDigest,
+      );
+      return {
+        input: readiness.observedInput[relay.currency],
+        lamports: readiness.observedSol,
+        fee: 0n,
+        revision,
+      };
+    }
+  }
+  const fee = await assertSelfPaidPrefund(
     inputs.entry.request,
     readiness.solBalanceLamports,
     decodedMinOutLamports,
     readiness.floor.minSolLamports,
   );
+  if (relay && relay.userFeeLamports !== fee.toString())
+    throw Error("Network fee changed. Refresh the quote.");
+  return {
+    input: readiness.observedInput[relay?.currency ?? "USDC"],
+    lamports: readiness.observedSol,
+    fee,
+    revision,
+  };
 }
 
-export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
+export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
+  app,
+  { authorizeNetworkPayment },
+) => {
   const z = app.withTypeProvider<ZodTypeProvider>();
 
   z.post(
@@ -2540,9 +2804,25 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
         }
 
         const operation = request.body.operation;
-        await checkWorldPrefundAccess(user.id, operation);
-        const previous =
-          operation === "world_buy" && request.body.retireUnsentKey
+        // Status remains readable after a rollout is paused. It can never sign.
+        if (!request.body.retireUnsentKey)
+          await checkWorldPrefundAccess(
+            { user, signer, authorizeNetworkPayment },
+            operation,
+          );
+        const payment = worldPrefund(operation)
+          ? await findNetworkPayment(
+              pool,
+              { userId: user.id, wallet: signer },
+              request.body.retireUnsentKey,
+            )
+          : undefined;
+        let previous = payment
+          ? payment.payment_state === "refunded" &&
+            payment.refund_mint === SOLANA_NATIVE_ADDRESS
+            ? "native_refund"
+            : payment.payment_state
+          : worldPrefund(operation) && request.body.retireUnsentKey
             ? await worldPrefundMarker(
                 user.id,
                 signer,
@@ -2550,18 +2830,66 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
                 "retire",
               )
             : undefined;
+        // Only this generation always creates a durable payment before claiming Redis.
+        // A missing Redis marker also prevents any delayed claim from proceeding.
+        if (
+          previous === "unknown" &&
+          request.body.retireUnsentKey?.startsWith("solana-prefund:relay:")
+        ) {
+          const latest = await findNetworkPayment(
+            pool,
+            { userId: user.id, wallet: signer },
+            request.body.retireUnsentKey,
+          );
+          if (!latest) previous = "retired";
+        }
         const readiness = await getSolanaPrefundReadiness({
+          userId: user.id,
           walletAddress,
           operation,
           marketId: request.body.marketId,
           log: app.log,
         });
 
+        let estimatedNetworkUsdcRaw: string | undefined;
+        // A separate conversion can deliver the first spendable USDC. Never
+        // use funds reserved by a trade_shortfall order for the network debit.
+        if (
+          operation === "world_buy" &&
+          !request.body.retireUnsentKey &&
+          !payment &&
+          request.body.plannedUsdcRaw &&
+          readiness.needsPrefund &&
+          (readiness.prefundAvailable ||
+            readiness.blockingReason === "insufficient_usdc_for_prefund") &&
+          getAllowedSolanaPrefundInputMints(true).has(env.solanaUsdcMint)
+        ) {
+          const spendCap =
+            readiness.usdcAmount + BigInt(request.body.plannedUsdcRaw);
+          const bounds = resolveSolanaPrefundTopUpBounds({
+            currentSolLamports: readiness.solBalanceLamports,
+            ...readiness.floor,
+            maxTopUpLamports: env.solanaPrefundMaxTopUpLamports,
+          });
+          if (bounds && spendCap > 0n && spendCap < 1n << 64n) {
+            estimatedNetworkUsdcRaw = await estimateNetworkPaymentAfterFunding({
+              wallet: signer,
+              currency: "USDC",
+              spendCap,
+              target:
+                readiness.floor.targetSolLamports -
+                readiness.solBalanceLamports,
+              floor: bounds.minOutLamports,
+              maxOutput: bounds.maxOutLamports,
+            }).catch(() => undefined);
+          }
+        }
         reply.header("Content-Type", "application/json; charset=utf-8");
         return reply.send({
           ok: true,
           walletAddress,
           operation,
+          ...(estimatedNetworkUsdcRaw ? { estimatedNetworkUsdcRaw } : {}),
           ...(previous ? { previousPrefund: previous } : {}),
           solBalanceLamports: readiness.solBalanceLamports.toString(),
           solBalance: formatUiAmount(
@@ -2569,6 +2897,9 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
             SOL_DECIMALS,
           ),
           usdcBalanceRaw: readiness.usdcAmount.toString(),
+          ...(worldPrefund(operation)
+            ? { cashBalanceRaw: readiness.cashAmount.toString() }
+            : {}),
           usdcBalance: formatUiAmount(
             readiness.usdcAmount,
             readiness.usdcDecimals,
@@ -2577,7 +2908,8 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
           targetSolLamports: readiness.floor.targetSolLamports.toString(),
           maxTopUpLamports: env.solanaPrefundMaxTopUpLamports.toString(),
           needsPrefund: readiness.needsPrefund,
-          prefundAvailable: readiness.prefundAvailable,
+          prefundAvailable:
+            readiness.prefundAvailable && payment?.payment_state !== "pending",
           blockingReason: readiness.blockingReason,
         });
       } catch (error) {
@@ -2631,13 +2963,17 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
           });
         }
 
-        const executionKey = `solana-prefund:${randomUUID()}`;
+        const executionKey = worldPrefund(request.body.operation)
+          ? `solana-prefund:relay:${randomUUID()}`
+          : `solana-prefund:${randomUUID()}`;
         const prepared = await prepareSolanaPrefundRequest({
+          authorizeNetworkPayment,
           user,
           signer,
           operation: request.body.operation,
           marketId: request.body.marketId,
           amountInRaw: request.body.amountInRaw,
+          worldCurrency: request.body.worldCurrency,
           executionKey,
           log: app.log,
         });
@@ -2648,7 +2984,7 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
           signer,
           operation: request.body.operation,
           marketId: request.body.marketId ?? null,
-          amountInRaw: request.body.amountInRaw,
+          amountInRaw: prepared.exactInput ?? request.body.amountInRaw,
           estimatedOutLamports: prepared.estimatedOutLamports.toString(),
           decodedMinOutLamports: prepared.decodedMinOutLamports.toString(),
           minOutLamports: prepared.minOutLamports.toString(),
@@ -2656,8 +2992,10 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
           transactionDigest: prepared.transactionDigest,
           request: prepared.request,
           providerPayload: prepared.providerPayload,
+          relayAction: prepared.relayAction,
+          relayCiphertext: prepared.relayCiphertext,
         };
-        if (entry.operation === "world_buy")
+        if (worldPrefund(entry.operation))
           await worldPrefundMarker(user.id, signer, executionKey, "prepare");
         await cacheSolanaPrefundPreparedRequest({
           signer,
@@ -2672,7 +3010,7 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
           signer,
           executionKey,
           operation: request.body.operation,
-          amountInRaw: request.body.amountInRaw,
+          amountInRaw: prepared.exactInput ?? request.body.amountInRaw,
           estimatedOutLamports: prepared.estimatedOutLamports.toString(),
           transactionDigest: prepared.transactionDigest,
           quote: prepared.providerPayload,
@@ -2754,28 +3092,86 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
                 "Prepared Solana prefund expired. Refresh and try again.",
               );
             }
-            await validateSolanaPrefundPreparedEntryForExecute({
-              user,
-              signer,
-              entry,
-              signedRequestIds: request.body.signedRequests.map(
-                (signedRequest) => signedRequest.id,
-              ),
-              log: app.log,
-            });
+            const observedInput =
+              await validateSolanaPrefundPreparedEntryForExecute({
+                authorizeNetworkPayment,
+                user,
+                signer,
+                entry,
+                signedRequestIds: request.body.signedRequests.map(
+                  (signedRequest) => signedRequest.id,
+                ),
+                log: app.log,
+              });
             await recordSolanaPrefundAttempt({
               signer,
               log: app.log,
             });
-            if (entry.operation === "world_buy")
-              await worldPrefundMarker(
-                user.id,
-                signer,
+            const scope = { userId: user.id, wallet: signer };
+            const beforeDispatch = async () => {
+              const review = networkReview.parse(entry.providerPayload);
+              if (!entry.relayCiphertext)
+                throw Error("Missing network payment");
+              const height = await fetchSolanaFinalizedBlockHeight({
+                rpcUrls: env.solanaRpcUrls,
+                timeoutMs: env.solanaRpcTimeoutMs,
+              });
+              if (
+                height >= BigInt(review.lastValidBlockHeight) ||
+                Date.now() >= review.deadline * 1000 ||
+                Date.now() >= entry.expiresAt
+              )
+                throw Error("Network transfer expired. Refresh the quote.");
+              await beginNetworkPayment(
+                pool,
+                { userId: user.id, wallet: signer },
                 request.body.executionKey,
-                "claim",
+                entry.relayCiphertext,
+                review.currency === "CASH" ? CASH : env.solanaUsdcMint,
+                entry.amountInRaw,
+                review.minimum,
+                observedInput,
+                new Date(Math.min(review.deadline * 1000, entry.expiresAt)),
               );
+              // A budget conflict never moved the marker out of "ready".
+              // Conversely, if retirement won during the DB claim, no request
+              // has been sent yet: release only this exact reservation.
+              try {
+                await worldPrefundMarker(
+                  user.id,
+                  signer,
+                  request.body.executionKey,
+                  "claim",
+                );
+                await startNetworkDispatch(
+                  pool,
+                  scope,
+                  request.body.executionKey,
+                );
+              } catch (error) {
+                await refuseNetworkPayment(
+                  pool,
+                  scope,
+                  request.body.executionKey,
+                );
+                throw error;
+              }
+            };
             const signatures = await executeEmbeddedSolanaTransactionRequests({
               requests: [entry.request],
+              ...(worldPrefund(entry.operation)
+                ? {
+                    dispatch: {
+                      beforeDispatch,
+                      authorizationRefused: () =>
+                        refuseNetworkPayment(
+                          pool,
+                          scope,
+                          request.body.executionKey,
+                        ),
+                    },
+                  }
+                : {}),
               signatures: request.body.signedRequests,
             });
             if (!signatures[0]?.trim()) {
@@ -2783,13 +3179,13 @@ export const embeddedWalletRoutes: FastifyPluginAsync = async (app) => {
                 "Solana prefund did not return a transaction hash.",
               );
             }
-            if (entry.operation === "world_buy")
-              await worldPrefundMarker(
-                user.id,
-                signer,
+            if (worldPrefund(entry.operation))
+              await recordNetworkSignature(
+                pool,
+                { userId: user.id, wallet: signer },
                 request.body.executionKey,
-                { signature: signatures[0] },
-              ).catch(() => {});
+                signatures[0],
+              );
             await deleteCachedSolanaPrefundPreparedRequest({
               signer,
               executionKey: request.body.executionKey,

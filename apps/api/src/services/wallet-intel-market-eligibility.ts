@@ -1,3 +1,4 @@
+import { WORLD_SCALE } from "../world/metrics.js";
 type TrackableMarketSqlOptions = {
   marketAlias?: string;
   eventAlias?: string | null;
@@ -41,6 +42,24 @@ export function buildWalletIntelAcceptingOrdersSql({
     )
   `;
 }
+
+// Snapshot selection only. World is queried separately and cannot crowd out existing venues.
+export const WALLET_INTEL_TOP_MARKETS_SQL = `
+        select m.id, m.venue, m.volume_24h
+        from unified_markets m
+        left join unified_events e on e.id = m.event_id
+        where ${buildWalletIntelTrackableMarketSql({
+          marketAlias: "m",
+          eventAlias: "e",
+          asOfSql: "$3::timestamptz",
+        })}
+          and m.venue = any($4::text[])
+          and (m.venue != 'kalshi' or m.is_initialized is true)
+          and (m.venue <> 'world' or m.open_time is null or m.open_time <= $3::timestamptz)
+          and coalesce(m.volume_24h, 0) >= $1::numeric * (case when m.venue = 'world' then ${WORLD_SCALE} else 1 end)
+        order by m.volume_24h desc nulls last
+        limit $2
+      `;
 
 export function buildWalletIntelTrackableMarketSql({
   marketAlias = "m",

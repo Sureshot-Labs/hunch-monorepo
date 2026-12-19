@@ -663,6 +663,7 @@ export function deriveProductionRelayEligibleSourceFacts(input: {
   destinationLocationPatternId?: string;
   purpose?: FundingDiscoveryRequest["purpose"];
   withdrawalSourceComponentId?: string | null;
+  serverSourceComponentId?: string;
   maximumSlippageBps?: number;
 }): readonly RelayEligibleSourceFact[] {
   const availabilityByComponent = new Map(
@@ -673,6 +674,11 @@ export function deriveProductionRelayEligibleSourceFacts(input: {
   );
   const facts: RelayEligibleSourceFact[] = [];
   for (const component of input.account.projection.components) {
+    if (
+      input.serverSourceComponentId &&
+      component.componentId !== input.serverSourceComponentId
+    )
+      continue;
     if (
       input.purpose === "convert_asset" &&
       input.confirmedSourceAmount &&
@@ -1632,6 +1638,7 @@ export class ProductionFundingSourcePlanner {
           input.destination.destinationLocationPatternId,
         purpose: input.request.purpose,
         withdrawalSourceComponentId: input.request.withdrawalSourceComponentId,
+        serverSourceComponentId: input.request.serverSourceComponentId,
         maximumSlippageBps: Math.min(
           input.request.maxSlippageBps ?? policy.placement.maximumSlippageBps,
           policy.placement.maximumSlippageBps,

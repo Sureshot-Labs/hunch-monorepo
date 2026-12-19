@@ -7,10 +7,12 @@ import {
   getDefaultAccountState,
   unpackMint,
   TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
   getAccountLen,
 } from "@solana/spl-token";
 import { CASH } from "../../world/cash.js";
+import { SOLANA_USDC } from "./rehearsal.js";
 
 const mint = new PublicKey(CASH);
 const vault = new PublicKey("7uTT8Xi5RWXzy7h9XL244GRgEycDYDhLjr3ZyNdXi8pZ");
@@ -43,23 +45,27 @@ export function cashAccountSize(info: AccountInfo<Buffer> | null) {
   ]);
 }
 export function matchesCashDeposit(keys: readonly string[], signer: string) {
+  return matchesRelayDeposit(keys, signer, CASH);
+}
+export function matchesRelayDeposit(
+  keys: readonly string[],
+  signer: string,
+  currency: typeof CASH | typeof SOLANA_USDC,
+) {
+  const depositMint = new PublicKey(currency);
+  const program = currency === CASH ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID;
   const ata = (owner: PublicKey) =>
-    getAssociatedTokenAddressSync(
-      mint,
-      owner,
-      true,
-      TOKEN_2022_PROGRAM_ID,
-    ).toBase58();
+    getAssociatedTokenAddressSync(depositMint, owner, true, program).toBase58();
   return (
     keys.length === 10 &&
     keys[0] === "Dodg2HifwU8rmaVVyMyUZDGTRbqAJTyVYxXPwcbNpBKc" &&
     keys[1] === signer &&
     keys[2] === signer &&
     keys[3] === vault.toBase58() &&
-    keys[4] === CASH &&
+    keys[4] === currency &&
     keys[5] === ata(new PublicKey(signer)) &&
     keys[6] === ata(vault) &&
-    keys[7] === TOKEN_2022_PROGRAM_ID.toBase58() &&
+    keys[7] === program.toBase58() &&
     keys[8] === "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" &&
     keys[9] === PublicKey.default.toBase58()
   );

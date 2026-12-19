@@ -7,7 +7,10 @@ import {
   type VenueLifecyclePolicy,
 } from "@hunch/shared";
 import { clearVenueLifecyclePolicyCache } from "./services/runtime-policies.js";
-import { resolveLiveIntelVenueScope } from "./services/venue-lifecycle.js";
+import {
+  resolveLiveIntelVenueScope,
+  worldHolderScope,
+} from "./services/venue-lifecycle.js";
 
 const policy: VenueLifecyclePolicy = {
   ...DEFAULT_VENUE_LIFECYCLE_POLICY,
@@ -62,6 +65,18 @@ const invalidDb = runtimePolicyDb({ version: 1, venues: {} });
 const invalidScope = await resolveLiveIntelVenueScope(invalidDb as never);
 assert.deepEqual(invalidScope.venues, ["polymarket", "limitless"]);
 assert.equal(invalidScope.invalidOverride, true);
+assert.equal((await worldHolderScope(invalidDb as never)).enabled, false);
+const publicDb = runtimePolicyDb({
+  ...policy,
+  venues: {
+    ...policy.venues,
+    world: { lifecycle: "read-only", indexerMode: "full" },
+  },
+});
+assert.equal((await worldHolderScope(publicDb as never)).enabled, true);
+assert.deepEqual((await resolveLiveIntelVenueScope(publicDb as never)).venues, [
+  "polymarket",
+]);
 clearVenueLifecyclePolicyCache();
 
-console.log("[venue-indexer-mode-tests] passed 11/11");
+console.log("[venue-indexer-mode-tests] passed 14/14");

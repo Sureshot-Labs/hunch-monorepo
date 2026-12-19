@@ -1,3 +1,4 @@
+import { worldHandoffTrade } from "../world/telegram-contract.js";
 import { tx, type Pool, type PoolClient } from "@hunch/infra";
 import { parsePolymarketAssetContext } from "@hunch/shared";
 
@@ -539,7 +540,10 @@ function maximumSealedFundingFeeUsd(
 }
 
 function destinationScope(option: FundingDestinationOption): DestinationScope {
-  if (!isTelegramAppHandoffV2TradeVenue(option.venueId)) {
+  if (
+    String(option.venueId) === "world" ||
+    !isTelegramAppHandoffV2TradeVenue(option.venueId)
+  ) {
     throw new TelegramAppHandoffV2Error(
       "destination_changed",
       "sealed handoff destination venue is unsupported",
@@ -698,7 +702,10 @@ export function buildTelegramAppHandoffV2DirectTradePlan(input: {
   trade: JsonObject;
 }): TelegramAppHandoffV2DirectTradePlan {
   const controllerWalletAddress = input.controllerWalletAddress.trim();
-  if (!/^0x[0-9a-f]{40}$/iu.test(controllerWalletAddress)) {
+  if (
+    input.trade.venue !== "world" &&
+    !/^0x[0-9a-f]{40}$/iu.test(controllerWalletAddress)
+  ) {
     throw new TelegramAppHandoffV2Error(
       "plan_invalid",
       "sealed direct trade controller is malformed",
@@ -710,7 +717,10 @@ export function buildTelegramAppHandoffV2DirectTradePlan(input: {
     kind: "direct_trade",
     trade: {
       ...input.trade,
-      controllerWalletAddress: controllerWalletAddress.toLowerCase(),
+      controllerWalletAddress:
+        input.trade.venue === "world"
+          ? controllerWalletAddress
+          : controllerWalletAddress.toLowerCase(),
     },
     version: TELEGRAM_APP_HANDOFF_V2_PLAN_VERSION,
   });
@@ -793,7 +803,10 @@ function parseV2Plan(snapshot: JsonObject): TelegramAppHandoffV2Plan {
   // becoming less constrained than the other.
   if (
     typeof trade.controllerWalletAddress !== "string" ||
-    !/^0x[0-9a-f]{40}$/iu.test(trade.controllerWalletAddress)
+    (trade.venue === "world"
+      ? snapshot.kind !== "direct_trade" ||
+        !worldHandoffTrade.safeParse(trade).success
+      : !/^0x[0-9a-f]{40}$/iu.test(trade.controllerWalletAddress))
   ) {
     throw new TelegramAppHandoffV2Error(
       "plan_invalid",
@@ -1946,6 +1959,20 @@ export async function resolveTelegramAppHandoffV2Execution(input: {
           TELEGRAM_APP_HANDOFF_V2_EXECUTION_CONTRACT_VERSION,
         tradeIntentId: input.handoff.tradeIntentId,
         venueOrderId: directIntent.venue_order_id,
+      };
+    }
+    if (
+      plan.trade.venue === "world" &&
+      directIntent.status === "external_handoff" &&
+      Date.parse(input.handoff.expiresAt) <= Date.now()
+    ) {
+      return {
+        kind: "trade_terminal",
+        status: "expired",
+        handoffId: input.handoff.id,
+        tradeIntentId: input.handoff.tradeIntentId,
+        requiredContractVersion:
+          TELEGRAM_APP_HANDOFF_V2_EXECUTION_CONTRACT_VERSION,
       };
     }
     if (directIntent.status !== "external_handoff") {

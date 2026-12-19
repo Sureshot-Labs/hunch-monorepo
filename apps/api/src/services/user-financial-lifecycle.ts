@@ -63,6 +63,8 @@ export async function fetchUserFinancialLifecycleSummary(
         exists (
           select 1 from world_trade_attempts world_attempt
           where world_attempt.user_id = any($1::uuid[]) and world_attempt.trade_state = 'submitted'
+          union all
+          select 1 from world_network_payments where user_id=any($1::uuid[]) and payment_state='pending'
         ) as active_world_trade,
         (
           exists (
@@ -251,6 +253,8 @@ export async function fetchUserFinancialLifecycleSummary(
           select 1 from positions where user_id = any($1::uuid[])
           union all
           select 1 from executions where user_id = any($1::uuid[])
+          union all
+          select 1 from world_network_payments where user_id=any($1::uuid[])
           union all
           select 1 from world_trade_attempts world_attempt
           where world_attempt.user_id = any($1::uuid[]) and world_attempt.tx_signature is not null

@@ -43,7 +43,7 @@ export const DISCOVERY_QUICK_POOL_SQL = `WITH metric_page AS MATERIALIZED (
  ) market_row ON true ORDER BY metric.volume_last_24h DESC,metric.market_id DESC`;
 
 const marketColumns = `m.id,m.event_id,m.venue,m.title,m.category,m.status,m.resolved_outcome,m.resolved_outcome_pct,
- m.outcomes,m.expiration_time,m.close_time,m.updated_at,m.liquidity::text AS liquidity_usd,
+ m.outcomes,m.open_time,m.is_initialized,m.expiration_time,m.close_time,m.updated_at,m.liquidity::text AS liquidity_usd,
  e.title AS event_title,e.status AS event_status,e.end_date AS event_end_time,
  coalesce(m.image,e.image) AS image,pm.accepting_orders AS pm_accepting_orders,
  pm.active AS pm_active,pm.closed AS pm_closed,pm.archived AS pm_archived,
@@ -61,7 +61,9 @@ export const DISCOVERY_MARKET_CARDS_SQL = `SELECT ${marketColumns},m.description
  jsonb_build_object('polymarketProtocol',m.metadata->'polymarketProtocol',
  'dflowNativeAcceptingOrders',m.metadata->'dflowNativeAcceptingOrders','version',m.metadata->'version',
  'resolutionStatus',m.metadata->'resolutionStatus','umaResolutionStatus',m.metadata->'umaResolutionStatus',
- 'umaResolutionStatuses',m.metadata->'umaResolutionStatuses') AS metadata ${marketJoins}
+ 'umaResolutionStatuses',m.metadata->'umaResolutionStatuses',
+ 'yesMint',m.metadata->'yesMint','noMint',m.metadata->'noMint',
+ 'status',m.metadata->'status','closedAt',m.metadata->'closedAt') AS metadata ${marketJoins}
  LEFT JOIN unified_market_activity_metrics_24h activity_metric ON activity_metric.market_id=m.id`;
 
 export const DISCOVERY_WALLET_PAGE_SQL = `WITH wallet_page AS MATERIALIZED (

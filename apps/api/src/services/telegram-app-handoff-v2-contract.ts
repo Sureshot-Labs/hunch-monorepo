@@ -10,6 +10,7 @@
 export const TELEGRAM_APP_HANDOFF_V2_TRADE_VENUES = [
   "polymarket",
   "limitless",
+  "world",
 ] as const;
 
 export type TelegramAppHandoffV2TradeVenue =
@@ -53,6 +54,7 @@ export function isTelegramAppHandoffV2EnabledForVenue(input: {
 export const TELEGRAM_APP_HANDOFF_V2_DIRECT_TRADE_VENUES = [
   "polymarket",
   "limitless",
+  "world",
 ] as const;
 
 export type TelegramAppHandoffV2DirectTradeVenue =
