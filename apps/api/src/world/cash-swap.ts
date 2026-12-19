@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  createTransferCheckedInstruction,
   createTransferInstruction,
   getAssociatedTokenAddressSync,
   TOKEN_2022_PROGRAM_ID,
@@ -22,11 +23,13 @@ import {
 import { RELAY_SOLANA_CHAIN_ID } from "../funding-providers/relay/rehearsal.js";
 import { RelayClient } from "../funding-providers/relay/client.js";
 
-// Only one reviewed Jupiter v6 route (Orca Whirlpool, USDC -> CASH).
+// Only one reviewed Jupiter v6 route (Orca Whirlpool, USDC ↔ CASH).
 // Rebuild the business instructions locally. Never sign arbitrary Relay bytes.
 const jupiter = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
 const memo = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
-const feeAccount = "Q4UmPB9hKMw3ERqksavS9oEpNo2eWG4ffkWg7wHa9j6";
+const feeAccount = "EKU7y2YzswRA8NVLZScPRr8YocuR9MeknNR7Xuen9gS8";
+const cashFeeAccount = "FnU6azKphqPfSyXV6aFHtgWxkfCW39s6Yjv3k7G4qgjs";
+const reverseHeader = "e517cb977ae3ad2a010000002f0100640001";
 const header = "e517cb977ae3ad2a010000002f0000640001";
 const quoteSchema = z.object({
   details: z.object({
@@ -55,18 +58,18 @@ function le(n: bigint) {
   return b;
 }
 export function cashSwapInstructions(t: Terms, out: string) {
+  const reverse = t.currency === "CASH";
   ensure(
     t.cashConversion &&
-      t.currency === "USDC" &&
-      t.inputMint === USDC &&
-      t.outputMint === CASH &&
+      t.inputMint === (reverse ? CASH : USDC) &&
+      t.outputMint === (reverse ? USDC : CASH) &&
       t.side === "BUY" &&
       t.slippageBps === 100,
     "invalid_conversion",
   );
   const owner = new PublicKey(t.wallet);
-  const input = getAssociatedTokenAddressSync(new PublicKey(USDC), owner);
-  const output = getAssociatedTokenAddressSync(
+  const usdcAccount = getAssociatedTokenAddressSync(new PublicKey(USDC), owner);
+  const cashAccount = getAssociatedTokenAddressSync(
     new PublicKey(CASH),
     owner,
     false,
@@ -80,13 +83,15 @@ export function cashSwapInstructions(t: Terms, out: string) {
       BigInt(out) * 100n <= amount * 101n,
     "quote_mismatch",
   );
+  const input = reverse ? cashAccount : usdcAccount;
+  const output = reverse ? usdcAccount : cashAccount;
   const accounts = [
-    TOKEN_2022_PROGRAM_ID,
+    reverse ? TOKEN_PROGRAM_ID : TOKEN_2022_PROGRAM_ID,
     owner,
     input,
     output,
     output,
-    CASH,
+    t.outputMint,
     jupiter,
     "D8cy77BBepLMngZx6ZukaTff5hCt1HrWyKk3Hnd9oitf",
     jupiter,
@@ -98,17 +103,32 @@ export function cashSwapInstructions(t: Terms, out: string) {
     "3wijQvPKm6jHQrAkfPpok5o8WjCWPm1DGG17NmeW8q1w",
     CASH,
     USDC,
-    output,
+    cashAccount,
     "8MSJ32fi3d673ASnEUFU9pWZcjP2a3BPM5116VEmLEtz",
-    input,
+    usdcAccount,
     "Cu5gFQeLBHto2xHewZao834UkzFtJhpS7ZASHQZaUQuT",
     "TpCEkfA6CJYmkJSD8CRtx2BWYB9XxsYGaFGj11NjPHP",
-    "6rYkzYfL9xb2tey94Wn7aUJHQLQTonSwzwaxeeFxkUXJ",
-    "Goa5k7ULWxd3u1w5KbCDk7S9izM5HkzHhHqSVEe8ycQj",
+    reverse
+      ? "4j8LcpALdstyPiRuQsrJvV4kyFt9AB7TU9mJSVhftpr3"
+      : "6rYkzYfL9xb2tey94Wn7aUJHQLQTonSwzwaxeeFxkUXJ",
+    reverse
+      ? "GbCunwX2nVa4KguhnvJN5YhsjNNyrUYpno2F98rX1gAu"
+      : "Goa5k7ULWxd3u1w5KbCDk7S9izM5HkzHhHqSVEe8ycQj",
     "52deQMFrjFHBs9QxYqLFm6GHk9wCY8UhTRbKi51KBQBj",
   ];
   return [
-    createTransferInstruction(input, new PublicKey(feeAccount), owner, fee),
+    reverse
+      ? createTransferCheckedInstruction(
+          input,
+          new PublicKey(CASH),
+          new PublicKey(cashFeeAccount),
+          owner,
+          fee,
+          6,
+          [],
+          TOKEN_2022_PROGRAM_ID,
+        )
+      : createTransferInstruction(input, new PublicKey(feeAccount), owner, fee),
     new TransactionInstruction({
       programId: new PublicKey(jupiter),
       keys: accounts.map((p, i) => ({
@@ -117,7 +137,7 @@ export function cashSwapInstructions(t: Terms, out: string) {
         isSigner: i === 1,
       })),
       data: Buffer.concat([
-        Buffer.from(header, "hex"),
+        Buffer.from(reverse ? reverseHeader : header, "hex"),
         le(amount - fee),
         le(BigInt(out)),
         Buffer.from("640000", "hex"),
@@ -182,8 +202,8 @@ export async function cashSwapQuote(
     destinationChainId: RELAY_SOLANA_CHAIN_ID,
     user: t.wallet,
     recipient: t.wallet,
-    originCurrency: USDC,
-    destinationCurrency: CASH,
+    originCurrency: t.inputMint,
+    destinationCurrency: t.outputMint,
     tradeType: "EXACT_INPUT",
     amount: t.amountRaw,
     slippageTolerance: "100",
@@ -191,8 +211,8 @@ export async function cashSwapQuote(
   });
   const { out, minimum } = parseCashQuote(t, raw);
   return {
-    inputMint: USDC,
-    outputMint: CASH,
+    inputMint: t.inputMint,
+    outputMint: t.outputMint,
     inAmount: t.amountRaw,
     outAmount: out,
     minOutAmount: minimum,

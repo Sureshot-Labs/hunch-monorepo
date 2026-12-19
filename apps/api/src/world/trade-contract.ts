@@ -86,15 +86,13 @@ export function termsFor(
   );
   if (intent.cashConversion) {
     ensure(
-      intent.side === "BUY" &&
-        intent.currency === "USDC" &&
-        intent.slippageBps === 100,
+      intent.side === "BUY" && intent.slippageBps === 100,
       "invalid_conversion",
     );
     return {
       ...intent,
-      inputMint: USDC,
-      outputMint: CASH,
+      inputMint: intent.currency === "USDC" ? USDC : CASH,
+      outputMint: intent.currency === "USDC" ? CASH : USDC,
       marketLedger: account.marketLedger,
     };
   }

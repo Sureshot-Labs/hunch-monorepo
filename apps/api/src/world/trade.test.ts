@@ -25,6 +25,7 @@ import {
 import { worldProvider } from "./trade-provider.js";
 import { sample } from "./trade-fixtures.js";
 import { verifyBudget } from "./trade-policy.js";
+import { verifyRedemptions } from "./trade-core.js";
 import { outcome, redemptionCredit } from "./trade-receipt.js";
 
 test("SELL uses actual CASH/USDC credit, not quote; failure and missing data remain distinct", async () => {
@@ -330,7 +331,56 @@ test("real World fractional micro-USD marks don't invalidate positions; burns an
   assert.notEqual(rows[1]?.receiver, f.scope.wallet);
 });
 
-test("redemption credit never assigns a combined CASH delta to two different outcomes", () => {
+test("World settlement reaches later targeted receipts, limits parallelism and fails closed on gaps", async () => {
+  const items = Array.from({ length: 9 }, (_, i) => ({
+    kind: "redeem" as const,
+    receiver: "owner",
+    tokenId: "world:mint",
+    sharesRaw: "1",
+    signature: String(i),
+    creditedRaw: null,
+  }));
+  let active = 0,
+    peak = 0;
+  const seen: string[] = [];
+  const lookup = async (sig: string) => {
+    seen.push(sig);
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    if (sig === "1") throw Error("unavailable");
+    return null;
+  };
+  assert.equal(
+    await verifyRedemptions(items, "owner", undefined, lookup),
+    true,
+  );
+  assert.equal(seen.length, 4);
+  seen.length = 0;
+  assert.equal(
+    await verifyRedemptions(
+      [...items, { ...items[0]!, tokenId: "world:other" }],
+      "owner",
+      "mint",
+      lookup,
+    ),
+    true,
+  );
+  assert.deepEqual(seen, ["1", "2", "3", "4", "5", "6", "7", "8"]);
+  assert.equal(peak, 4);
+  const unidentified = { ...items[0]!, receiver: null };
+  assert.equal(
+    await verifyRedemptions([unidentified], "owner", "mint", lookup),
+    true,
+  );
+  assert.equal(
+    await verifyRedemptions([unidentified], "owner", "other", lookup),
+    false,
+  );
+  assert.equal(await verifyRedemptions(items, "other", "mint", lookup), false);
+});
+
+test("redemption credit never assigns a combined CASH delta to two different outcomes", async () => {
   const f = sample();
   const { wallet } = f.scope;
   const entry = (accountIndex: number, mint: string, amount: string) => ({
@@ -353,7 +403,7 @@ test("redemption credit never assigns a combined CASH delta to two different out
     },
   };
   const item = {
-    kind: "redeem",
+    kind: "redeem" as const,
     tokenId: f.terms.tokenId,
     sharesRaw: "11323178",
     receiver: wallet,
@@ -368,6 +418,21 @@ test("redemption credit never assigns a combined CASH delta to two different out
   );
   assert.equal(redemptionCredit(wallet, { ...item, receiver: USDC }, tx), null);
   tx.meta.preBalances[1] = 0;
+  const later = Array.from({ length: 5 }, (_, i) => ({
+    ...item,
+    signature: i === 4 ? item.signature : String(i),
+    creditedRaw: null as string | null,
+  }));
+  assert.equal(
+    await verifyRedemptions(
+      later,
+      wallet,
+      item.tokenId.slice(6),
+      async (sig) => (sig === item.signature ? tx : null),
+    ),
+    true,
+  );
+  assert.equal(later[4]?.creditedRaw, "11323178");
   tx.meta.preTokenBalances.push(
     entry(2, Keypair.generate().publicKey.toBase58(), "12"),
   );

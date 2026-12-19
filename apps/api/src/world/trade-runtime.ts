@@ -67,6 +67,7 @@ export function worldRuntime(
         fetchSolanaParsedTransaction({
           ...rpc,
           signature,
+          totalTimeoutMs: 2000,
           maxSupportedTransactionVersion: 1,
         }),
       receipt: (signature) =>
