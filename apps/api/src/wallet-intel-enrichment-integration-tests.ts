@@ -418,8 +418,8 @@ try {
   const sampleHoldings = holdings.slice(0, 1);
   const sample = [
     ...(await loadWalletIntelPolymarketMarks(client, sampleHoldings)).values(),
-  ][0]!;
-  assert.ok(sample.top_ts);
+  ][0];
+  assert.ok(sample?.top_ts);
   await client.query("savepoint terminal_mark_fixture");
   await client.query(
     "update pg_temp.unified_markets set status='SETTLED',resolved_outcome='NO' where id=$1",
@@ -427,7 +427,8 @@ try {
   );
   const terminal = [
     ...(await loadWalletIntelPolymarketMarks(client, sampleHoldings)).values(),
-  ][0]!;
+  ][0];
+  assert.ok(terminal);
   assert.equal(terminal.top_ts, null);
   assert.equal(terminal.resolved_outcome, "NO");
   assert.equal(terminal.current_token_id, sample.current_token_id);
