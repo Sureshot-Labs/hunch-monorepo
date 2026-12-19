@@ -97,6 +97,9 @@ export async function observeSolanaRelayCredit(
     const receipt = await rpc.transaction({
       ...network,
       signature: transactionHash,
+      // Relay can settle on Solana v1. This is a finalized, parsed receipt
+      // read only; version support for signing or submission is unchanged.
+      maxSupportedTransactionVersion: 1,
       maxAttempts: 1,
     });
     if (

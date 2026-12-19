@@ -295,7 +295,16 @@ test("Relay credits only matched finalized Solana receipt, correct owner, signat
     transactionHashes: [sig, sig],
     destinationAddress: wallet,
   };
-  const rpc = { transaction: async () => tx, blockhash: async () => "block" };
+  const rpc = {
+    transaction: async (request: {
+      maxSupportedTransactionVersion?: number;
+    }) => {
+      // Equivalent to getTransaction returning -32015 for the v1 payout.
+      assert.equal(request.maxSupportedTransactionVersion, 1);
+      return { ...tx, version: 1 };
+    },
+    blockhash: async () => "block",
+  };
   const events = await observeSolanaRelayCredit(input, rpc);
   assert.equal(events.length, 1);
   assert.equal(events[0].eventIndex, "inner:0:0");
@@ -306,6 +315,48 @@ test("Relay credits only matched finalized Solana receipt, correct owner, signat
     { ...input, asset: { ...input.asset, assetId: wallet } },
   ])
     assert.deepEqual(await observeSolanaRelayCredit(bad, rpc), []);
+  // A new USDC ATA followed by an outer transfer (Relay v1) is still
+  // subject to exact owner, delta, finalized block and transfer checks.
+  const source = tx.meta.innerInstructions[0].instructions[0];
+  const direct = {
+    ...tx,
+    version: 1,
+    transaction: {
+      ...tx.transaction,
+      message: {
+        ...tx.transaction.message,
+        instructions: [
+          {
+            program: "spl-associated-token-account",
+            parsed: { type: "create" },
+          },
+          source,
+        ],
+      },
+    },
+    meta: { ...tx.meta, innerInstructions: [] },
+  };
+  const directRpc = { ...rpc, transaction: async () => direct };
+  const [credit] = await observeSolanaRelayCredit(input, directRpc);
+  assert.equal(credit?.eventIndex, "outer:1");
+  assert.equal(credit?.rawAmount, "100");
+  assert.deepEqual(
+    await observeSolanaRelayCredit(input, {
+      ...directRpc,
+      blockhash: async () => null,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    await observeSolanaRelayCredit(input, {
+      ...directRpc,
+      transaction: async () => ({
+        ...direct,
+        meta: { ...direct.meta, err: "failed" },
+      }),
+    }),
+    [],
+  );
   tx.meta.postTokenBalances[0].uiTokenAmount.amount = "99";
   assert.deepEqual(await observeSolanaRelayCredit(input, rpc), []);
 });
