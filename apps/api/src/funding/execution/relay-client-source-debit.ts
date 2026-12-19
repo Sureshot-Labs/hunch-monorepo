@@ -57,6 +57,7 @@ export function withRelayClientSourceDebitPostcondition(
   const spec = input.routeId ? RELAY_ROUTE_SPECS[input.routeId] : undefined;
   const solanaRoute =
     input.worldDestination === true &&
+    spec?.sourceVm === "evm" &&
     (spec?.worldFundingOnly || spec?.routeId === "polygon-pusd-to-solana-usdc");
   const routeSourceAsset = solanaRoute
     ? spec.source

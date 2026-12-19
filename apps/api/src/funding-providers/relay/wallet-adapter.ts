@@ -1,4 +1,7 @@
-import { cashWithdrawalQuote, solanaSolverDeadline } from "./world-quote-v3.js";
+import {
+  solanaConversionQuote,
+  solanaSolverDeadline,
+} from "./world-quote-v3.js";
 import { CASH } from "../../world/cash.js";
 import type {
   ProviderQuoteCandidate,
@@ -295,8 +298,8 @@ export class RelayWalletQuoteAdapter {
         ? { forceSolverExecution: true, explicitDeposit: true }
         : {}),
     };
-    const withdrawal =
-      input.route.routeId === "solana-cash-to-solana-usdc"
+    const localConversion =
+      input.route.sourceVm === "svm" && input.route.destinationVm === "svm"
         ? await this.client.solanaConversion({
             ...request,
             refundTo: userAddress,
@@ -305,9 +308,9 @@ export class RelayWalletQuoteAdapter {
           })
         : null;
     const quote =
-      withdrawal === null
+      localConversion === null
         ? await this.client.quote(request)
-        : cashWithdrawalQuote(withdrawal);
+        : solanaConversionQuote(localConversion, input.route.source.assetId);
     const completedAt = this.clock();
     if (input.deadline <= completedAt) {
       throw new Error("Relay quote expired before validation completed");
@@ -395,7 +398,7 @@ export class RelayWalletQuoteAdapter {
           destination,
           expectedOutputTargetRaw: BigInt(expectedOutputTargetRaw),
           minimumOutputFloorRaw: BigInt(input.minimumOutput.raw),
-          quote: withdrawal ?? quote,
+          quote: localConversion ?? quote,
           recipient: recipientAddress,
           sourceCurrency,
           user: userAddress,
@@ -461,12 +464,12 @@ export class RelayWalletQuoteAdapter {
       requestId,
     });
     const quoteDeadline =
-      withdrawal == null
+      localConversion == null
         ? input.deadline
         : new Date(
             Math.min(
               input.deadline.getTime(),
-              solanaSolverDeadline(withdrawal) * 1000,
+              solanaSolverDeadline(localConversion) * 1000,
             ),
           );
     if (quoteDeadline <= completedAt)

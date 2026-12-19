@@ -1,5 +1,8 @@
 import { checkTokenChanges, tradeAccounts } from "./trade-simulation.js";
 import { worldCashLeg } from "./trade-contract.js";
+import { buildRelayPlanningQuote } from "../funding-providers/relay/operation-plan.js";
+import { createRelayReferenceCodec } from "../funding-providers/relay/reference-codec.js";
+import solUsdc from "./fixtures/relay-sol-usdc.json" with { type: "json" };
 import { RelayClient } from "../funding-providers/relay/client.js";
 import { RelayWalletQuoteAdapter } from "../funding-providers/relay/wallet-adapter.js";
 import { worldRelayQuote } from "../funding-providers/relay/world-quote-v3.js";
@@ -442,4 +445,132 @@ test("World simulation accepts exact token deltas and rejects any extra debit of
         /simulation_amount_mismatch/,
       );
   }
+});
+
+test("SOL-only World review freezes one exact, user-paid local conversion before Buy", async () => {
+  const policy = validateFundingIntentPolicy({
+    version: 2,
+    venues: ["world"],
+    receive: { assets: ["solana:sol", "solana:usdc"], privy: false },
+    paused: false,
+  });
+  assert.ok(policy.ok, JSON.stringify(policy.issues));
+  const spec = RELAY_ROUTE_SPECS["solana-sol-to-solana-usdc"];
+  const route = policy.runtimePolicy.routes.find(
+    (r) => r.routeId === spec?.routeId,
+  );
+  assert.ok(route && spec);
+  const client = new RelayClient({
+    apiKey: "offline",
+    quoteVersion: "world-v3",
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), "https://api.relay.link/quote/v3");
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.amount, "20000000");
+      assert.equal(body.refundTo, solUsdc.details.sender);
+      assert.equal(body.tradeType, "EXACT_INPUT");
+      return Response.json(solUsdc);
+    },
+  });
+  const clock = new Date(
+    (required(required(solUsdc.protocol.v2.orderData.inputs[0]).refunds[0])
+      .deadline -
+      120) *
+      1000,
+  );
+  const owner = solUsdc.details.sender;
+  const details = { walletId: "test", address: owner };
+  const source = {
+    kind: "owned_location" as const,
+    location: {
+      kind: "wallet",
+      accountId: "test",
+      locationId: "source",
+      asset: spec.source,
+      details,
+    },
+  };
+  const target = {
+    kind: "owned_location" as const,
+    location: {
+      kind: "venue_account",
+      accountId: "test",
+      locationId: "destination",
+      asset: spec.destination,
+      details: { ...details, venueId: "world" },
+    },
+  };
+  const sourceAmount = { asset: spec.source, raw: "20000000" };
+  const quoteCorrelationId = "world-native-test";
+  const quote = await new RelayWalletQuoteAdapter(client, () => clock).quote({
+    route: spec,
+    userAddress: owner,
+    recipientAddress: owner,
+    senderWalletId: "test",
+    source,
+    destination: target,
+    sourceAmount,
+    minimumOutput: { asset: spec.destination, raw: "1000000" },
+    quoteCorrelationId,
+    deadline: new Date(clock.getTime() + 30000),
+  });
+  const request: Parameters<typeof buildRelayPlanningQuote>[0] = {
+    destination: {
+      target,
+      venueId: "world",
+      destinationId: "dest",
+      externalRecipientId: null,
+      recipientAddress: null,
+      destinationLocationPatternId: route.destinationLocationPatternId,
+      requiredAsset: spec.destination,
+      spendability: null,
+      venueBindingOption: null,
+    },
+    policyRevision: "test",
+    profile: {
+      walletId: "test",
+      address: owner,
+      networkId: "solana:mainnet",
+      source: "embedded",
+      signingModes: ["privy_authorization"],
+      serverWalletRef: "test",
+      sponsorshipPolicyIds: [],
+    },
+    quote,
+    quoteCorrelationId,
+    route,
+    source: {
+      componentId: "sol",
+      sourceLocationPatternId: route.sourceLocationPatternId,
+      safeLabel: "SOL",
+      source,
+      quoteInputAmount: sourceAmount,
+      maximumSourceRaw: "21000000",
+      maximumSlippageBps: 100,
+      estimatedUsd: null,
+      transferable: true,
+      riskEligible: true,
+      walletExecutionReady: true,
+      nativeGasReady: true,
+      freshness: "fresh",
+    },
+    codec: createRelayReferenceCodec({
+      encryptionKey: Buffer.alloc(32, 1),
+      lookupHmacKey: "a".repeat(64),
+      keyVersion: 1,
+    }),
+  };
+  const { commitPlan } = await buildRelayPlanningQuote(request);
+  assert.equal(commitPlan.steps.length, 1);
+  assert.equal(commitPlan.steps[0]?.payerRequirement, "user");
+  assert.equal(commitPlan.steps[0]?.executorId, "wallet_profile_svm_v1");
+  assert.equal(commitPlan.reservations[0]?.rawAmount, sourceAmount.raw);
+  assert.equal(quote.candidate.minimumOutput.raw, "1111832");
+  await assert.rejects(
+    buildRelayPlanningQuote({
+      ...request,
+      route: { ...route, routeId: "other" },
+    }),
+    /Unsupported World Relay receipt/,
+  );
 });

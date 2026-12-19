@@ -44,6 +44,17 @@ export function cashAccountSize(info: AccountInfo<Buffer> | null) {
     ...(extensions.includes(E.TransferHook) ? [E.TransferHookAccount] : []),
   ]);
 }
+export function matchesRelayDepository(
+  keys: readonly string[],
+  signer: string,
+) {
+  return (
+    keys[0] === "Dodg2HifwU8rmaVVyMyUZDGTRbqAJTyVYxXPwcbNpBKc" &&
+    keys[1] === signer &&
+    keys[2] === signer &&
+    keys[3] === vault.toBase58()
+  );
+}
 export function matchesCashDeposit(keys: readonly string[], signer: string) {
   return matchesRelayDeposit(keys, signer, CASH);
 }
@@ -58,10 +69,7 @@ export function matchesRelayDeposit(
     getAssociatedTokenAddressSync(depositMint, owner, true, program).toBase58();
   return (
     keys.length === 10 &&
-    keys[0] === "Dodg2HifwU8rmaVVyMyUZDGTRbqAJTyVYxXPwcbNpBKc" &&
-    keys[1] === signer &&
-    keys[2] === signer &&
-    keys[3] === vault.toBase58() &&
+    matchesRelayDepository(keys, signer) &&
     keys[4] === currency &&
     keys[5] === ata(new PublicKey(signer)) &&
     keys[6] === ata(vault) &&

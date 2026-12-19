@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import bs58 from "bs58";
 import { catalogPool } from "./sync.js";
-import { CASH } from "./cash.js";
 import { USDC } from "./trade-contract.js";
 import { classifyOwnedRouteCanonicalDestinationEvents } from "../funding/reconciliation/owned-route-destination-observer.js";
 import { reconcileRelayDestinationReceipts } from "../funding/reconciliation/relay-destination-receipts.js";
@@ -13,7 +12,7 @@ const address = () => bs58.encode(randomBytes(32));
 const signature = () => bs58.encode(randomBytes(64));
 const fingerprint = (value: string) =>
   createHash("sha256").update(value).digest("hex");
-test("PG16: Relay CASH withdrawal matches the exact debit, withdrawal target and refunds once", async (t) => {
+test("PG16: World SOL conversion and Relay CASH withdrawal matches the exact debit, withdrawal target and refunds once", async (t) => {
   assert.ok(process.env.WORLD_CORE_TEST_DATABASE_URL);
   const url = new URL(process.env.WORLD_CORE_TEST_DATABASE_URL);
   assert.equal(url.hostname, "127.0.0.1");
@@ -22,12 +21,14 @@ test("PG16: Relay CASH withdrawal matches the exact debit, withdrawal target and
   const db = catalogPool(url.toString());
   t.after(() => db.end());
   for (const routeId of [
+    "solana-sol-to-solana-usdc",
     "solana-cash-to-solana-usdc",
     "solana-cash-to-base-usdc",
     "solana-cash-to-polygon-pusd",
   ]) {
     const route = RELAY_ROUTE_SPECS[routeId];
     assert.ok(route);
+    const native = routeId === "solana-sol-to-solana-usdc";
     const evm = route.destinationVm === "evm";
     const userId = randomUUID(),
       recipientId = randomUUID();
@@ -35,16 +36,24 @@ test("PG16: Relay CASH withdrawal matches the exact debit, withdrawal target and
       recipient = evm ? "0x" + randomBytes(20).toString("hex") : controller;
     const usdc = route.destination;
     const source = { location: { details: { address: controller } } };
-    const target = {
-      kind: "external_recipient",
-      recipient: {
-        accountId: userId,
-        recipientId,
-        addressFingerprint: fingerprint(recipient),
-        networkId: usdc.networkId,
-        asset: usdc,
-      },
-    };
+    const target = native
+      ? {
+          kind: "owned_location",
+          location: {
+            asset: usdc,
+            details: { address: controller, venueId: "world" },
+          },
+        }
+      : {
+          kind: "external_recipient",
+          recipient: {
+            accountId: userId,
+            recipientId,
+            addressFingerprint: fingerprint(recipient),
+            networkId: usdc.networkId,
+            asset: usdc,
+          },
+        };
     await db.query("insert into users(id) values($1)", [userId]);
     await db.query(
       `insert into funding_withdrawal_destinations(id,user_id,network_id,asset_id,asset_decimals,address_ciphertext,address_lookup_hmac,lookup_key_version,validation_evidence,policy_version,expires_at)
@@ -84,8 +93,8 @@ test("PG16: Relay CASH withdrawal matches the exact debit, withdrawal target and
       try {
         await c.query("begin");
         await c.query(
-          `insert into funding_operations(id,user_id,quote_id,purpose,status,progress_stage,experience_mode,plan_kind,idempotency_key,commit_request_hash,plan_hash,policy_version,policy_revision,source_snapshot,destination_target_snapshot,external_recipient_id,placement_snapshot,quote_snapshot,consent_snapshot,original_subject_lookup_hmac,subject_lookup_key_version,expires_at,support_metadata) values
-    ($1,$2,$3,'withdrawal','in_progress','committed','inline','wallet_route',$4,$4,$4,1,'test',$5,$6,$7,'{}','{}','{}',$4,1,now()+interval '1 hour',$8)`,
+          `insert into funding_operations(id,user_id,quote_id,purpose,status,progress_stage,experience_mode,plan_kind,idempotency_key,commit_request_hash,plan_hash,policy_version,policy_revision,source_snapshot,destination_target_snapshot,external_recipient_id,placement_snapshot,quote_snapshot,consent_snapshot,original_subject_lookup_hmac,subject_lookup_key_version,expires_at,support_metadata,venue_id) values
+    ($1,$2,$3,$9,'in_progress','committed','inline','wallet_route',$4,$4,$4,1,'test',$5,$6,$7,'{}','{}','{}',$4,1,now()+interval '1 hour',$8,$10)`,
           [
             operationId,
             userId,
@@ -93,8 +102,10 @@ test("PG16: Relay CASH withdrawal matches the exact debit, withdrawal target and
             hash,
             { source },
             target,
-            recipientId,
+            native ? null : recipientId,
             { routeId },
+            native ? "convert_asset" : "withdrawal",
+            native ? "world" : null,
           ],
         );
         await c.query(
@@ -135,8 +146,15 @@ test("PG16: Relay CASH withdrawal matches the exact debit, withdrawal target and
         );
         await c.query(
           `insert into balance_reservations(user_id,operation_id,segment_id,component_id,location_id,network_id,asset_id,asset_decimals,raw_amount,mode,expires_at)
-     values ($1,$2,$3,$4,$4,'solana:mainnet',$5,6,'2200000','subtract_available',now()+interval '1 hour')`,
-          [userId, operationId, segmentId, hash, CASH],
+     values ($1,$2,$3,$4,$4,'solana:mainnet',$5,$6,'2200000','subtract_available',now()+interval '1 hour')`,
+          [
+            userId,
+            operationId,
+            segmentId,
+            hash,
+            route.source.assetId,
+            route.source.decimals,
+          ],
         );
         await c.query("commit");
       } finally {
@@ -163,7 +181,7 @@ test("PG16: Relay CASH withdrawal matches the exact debit, withdrawal target and
             (kind === "destination_refund"
               ? route.solanaDirectDestination?.destinationRefundCurrency
               : kind === "refund"
-                ? CASH
+                ? route.source.assetId
                 : refund
                   ? USDC
                   : usdc.assetId)

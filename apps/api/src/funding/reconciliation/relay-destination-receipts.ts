@@ -1,7 +1,11 @@
 import { sameAsset } from "../domain/asset-identity.js";
 import { RELAY_ROUTE_SPECS } from "../../funding-providers/relay/mappings.js";
 import { CASH } from "../../world/cash.js";
-import { SOLANA_USDC } from "../../funding-providers/relay/rehearsal.js";
+import { networkCreditLamports } from "./solana-native-receipt.js";
+import {
+  SOLANA_NATIVE,
+  SOLANA_USDC,
+} from "../../funding-providers/relay/rehearsal.js";
 import {
   allocateFundingObservationInTransaction,
   wakeFundingReconciliationInTransaction,
@@ -72,10 +76,15 @@ export async function observeSolanaRelayCredit(
 ): Promise<OwnedRouteCanonicalDestinationEvent[]> {
   const { asset } = input;
   const config = fundingSidecarRuntimeConfig;
+  const native =
+    asset.assetId === SOLANA_NATIVE &&
+    asset.decimals === 9 &&
+    !input.withdrawal;
   if (
     asset.networkId !== "solana:mainnet" ||
-    (asset.assetId !== config.solanaUsdcMint && asset.assetId !== CASH) ||
-    asset.decimals !== 6
+    (!native &&
+      ((asset.assetId !== config.solanaUsdcMint && asset.assetId !== CASH) ||
+        asset.decimals !== 6))
   )
     return [];
   const network = {
@@ -101,11 +110,20 @@ export async function observeSolanaRelayCredit(
       ? findWithdrawalOwner(receipt.meta, asset.assetId, input.withdrawal)
       : input.destinationAddress;
     if (!destinationAddress) continue;
-    const delta = parseFinalizedSolanaOwnedTokenChange(receipt, {
-      owner: destinationAddress,
-      mint: asset.assetId,
-      decimals: asset.decimals,
-    });
+    const lamports =
+      native &&
+      networkCreditLamports(destinationAddress, transactionHash, receipt);
+    const delta = native
+      ? lamports &&
+        Number.isSafeInteger(receipt.slot) &&
+        Number(receipt.slot) > 0
+        ? { raw: lamports.toString(), slot: String(receipt.slot) }
+        : null
+      : parseFinalizedSolanaOwnedTokenChange(receipt, {
+          owner: destinationAddress,
+          mint: asset.assetId,
+          decimals: asset.decimals,
+        });
     if (!delta || BigInt(delta.raw) <= 0n) continue;
     const transfers = parseTransactionTransfers(receipt, {
       variant: { asset, destinationAddress },
@@ -258,9 +276,10 @@ export async function reconcileRelayDestinationReceipts(
   if (input.transactionHashes.length === 0) return;
   const { rows } = await pool.query<{
     user_id: string;
+    route_key: string | null;
     destination_target_snapshot: unknown;
   }>(
-    `select user_id, destination_target_snapshot from funding_operations
+    `select user_id, destination_target_snapshot, support_metadata->>'routeId' as route_key from funding_operations
       where id = $1::uuid and plan_kind in ('wallet_route', 'composite_route')`,
     [input.operationId],
   );
@@ -284,6 +303,26 @@ export async function reconcileRelayDestinationReceipts(
             codec.fingerprint(address) === fingerprint,
         }
       : undefined;
+  if (row.route_key === "solana-sol-to-solana-usdc") {
+    const route = RELAY_ROUTE_SPECS[row.route_key];
+    const location = isRecord(target.location) ? target.location : null;
+    const owner =
+      location && isRecord(location.details) ? location.details.address : null;
+    if (
+      route &&
+      target.kind === "owned_location" &&
+      typeof owner === "string" &&
+      owner
+    )
+      await reconcileSolanaConversion(
+        pool,
+        input,
+        { kind: "world", owner },
+        route,
+        observe,
+      );
+    return;
+  }
   if (input.refund && !withdrawal) return;
   if (withdrawal) {
     const route = Object.values(RELAY_ROUTE_SPECS).find(
@@ -300,7 +339,13 @@ export async function reconcileRelayDestinationReceipts(
         ),
     );
     if (route)
-      await reconcileCashWithdrawal(pool, input, withdrawal, route, observe);
+      await reconcileSolanaConversion(
+        pool,
+        input,
+        { kind: "withdrawal", proof: withdrawal },
+        route,
+        observe,
+      );
     return;
   }
   const location = isRecord(target.location) ? target.location : null;
@@ -352,12 +397,14 @@ export async function reconcileRelayDestinationReceipts(
   });
 }
 
-// A wallet withdrawal is not an owned destination. Bind one finalized Solana
-// source receipt to this exact Relay leg before accepting either outcome.
-export async function reconcileCashWithdrawal(
+// A provider's success and refund can both deliver USDC to the same address.
+// Bind either outcome to one finalized deposit and a distinct canonical credit.
+async function reconcileSolanaConversion(
   pool: Pool,
   input: Parameters<typeof reconcileRelayDestinationReceipts>[1],
-  withdrawal: WithdrawalProof,
+  targetBinding:
+    | { kind: "world"; owner: string }
+    | { kind: "withdrawal"; proof: WithdrawalProof },
   route: (typeof RELAY_ROUTE_SPECS)[string],
   observe = observeRelayErc20DestinationReceipts,
 ) {
@@ -372,18 +419,27 @@ export async function reconcileCashWithdrawal(
   )
     return;
   const status = input.refund ? "refund" : "success";
+  const withdrawal =
+    targetBinding.kind === "withdrawal" ? targetBinding.proof : undefined;
+  const targetMatches = (address: string) =>
+    targetBinding.kind === "world"
+      ? targetBinding.owner === address
+      : targetBinding.proof.matchesAddress(address);
   const values = [
     input.operationId,
     input.segmentId,
-    CASH,
+    route.source.assetId,
     route.destination.assetId,
     origin,
     status,
     input.referenceCodec.fingerprint(origin),
     input.referenceCodec.fingerprint(destination),
-    withdrawal.fingerprint,
+    targetBinding.kind === "world"
+      ? targetBinding.owner
+      : targetBinding.proof.fingerprint,
     route.routeId,
     route.destination.networkId,
+    route.source.decimals.toString(),
   ];
   const query = `select fs.refund_location_snapshot #>> '{details,address}' as refund_wallet,
     fs.quoted_input->>'raw' as input_raw,fs.quoted_min_output->>'raw' as minimum_raw
@@ -391,17 +447,24 @@ export async function reconcileCashWithdrawal(
     join funding_operation_segments fs on fs.operation_id=fo.id and fs.id=$2 and fs.provider_id='relay'
     join funding_operation_steps st on st.operation_id=fo.id and st.segment_id=fs.id and st.executor_id='wallet_profile_svm_v1'
     join funding_step_receipt_observations rc on rc.operation_id=fo.id and rc.step_id=st.id
-    where fo.id=$1 and fo.purpose='withdrawal' and fo.plan_kind='wallet_route'
+    where fo.id=$1 and fo.plan_kind='wallet_route'
       and fo.support_metadata->>'routeId'=$10
-      and fo.external_recipient_id::text=fo.destination_target_snapshot #>> '{recipient,recipientId}'
-      and fo.destination_target_snapshot #>> '{recipient,addressFingerprint}'=$9
+      and ((fo.purpose='withdrawal' and $12::text='6'
+        and fo.external_recipient_id::text=fo.destination_target_snapshot #>> '{recipient,recipientId}'
+        and fo.destination_target_snapshot #>> '{recipient,addressFingerprint}'=$9
+        and fo.destination_target_snapshot #>> '{recipient,networkId}'=$11
+        and funding_account_identifier_equal($11,fo.destination_target_snapshot #>> '{recipient,asset,assetId}',$4))
+       or (fo.purpose='convert_asset' and $12::text='9' and fo.venue_id='world'
+        and fo.external_recipient_id is null
+        and fo.destination_target_snapshot #>> '{location,details,address}'=$9
+        and fo.destination_target_snapshot #>> '{location,asset,assetId}'=$4
+        and fo.destination_target_snapshot #>> '{location,asset,networkId}'=$11
+        and fs.refund_location_snapshot #>> '{details,address}'=$9))
       and fs.quoted_input #>> '{asset,assetId}'=$3
       and funding_account_identifier_equal($11,fs.quoted_min_output #>> '{asset,assetId}',$4)
       and fs.quoted_input #>> '{asset,networkId}'='solana:mainnet'
       and fs.quoted_min_output #>> '{asset,networkId}'=$11
-      and fo.destination_target_snapshot #>> '{recipient,networkId}'=$11
-      and funding_account_identifier_equal($11,fo.destination_target_snapshot #>> '{recipient,asset,assetId}',$4)
-      and fs.quoted_input #>> '{asset,decimals}'='6' and fs.quoted_min_output #>> '{asset,decimals}'='6'
+      and fs.quoted_input #>> '{asset,decimals}'=$12 and fs.quoted_min_output #>> '{asset,decimals}'='6'
       and fs.refund_location_snapshot #>> '{details,address}'=fo.source_snapshot #>> '{source,location,details,address}'
       and fs.refund_location_snapshot #>> '{details,address}'=fs.source_snapshot #>> '{location,details,address}'
       and rc.canonical and rc.action_match and rc.status='finalized' and rc.finalized_at is not null
@@ -423,7 +486,7 @@ export async function reconcileCashWithdrawal(
     snapshot.rowCount !== 1 ||
     !target?.refund_wallet ||
     (route.destination.networkId === "solana:mainnet" &&
-      !withdrawal.matchesAddress(target.refund_wallet))
+      !targetMatches(target.refund_wallet))
   )
     return;
   // The committed Relay order allows a source-chain refund OR a
@@ -452,7 +515,8 @@ export async function reconcileCashWithdrawal(
       tokens.map((asset) =>
         observe({
           asset,
-          destinationAddress: sourceRefund ? target.refund_wallet : "",
+          destinationAddress:
+            sourceRefund || !withdrawal ? target.refund_wallet : "",
           withdrawal: sourceRefund ? undefined : withdrawal,
           transactionHashes: [destination],
           now: input.now,
@@ -478,7 +542,7 @@ export async function reconcileCashWithdrawal(
   if (
     sourceRefund
       ? event.destinationAddress !== target.refund_wallet
-      : !withdrawal.matchesAddress(event.destinationAddress)
+      : !targetMatches(event.destinationAddress)
   )
     return;
   const amount = BigInt(event.rawAmount);
@@ -495,7 +559,8 @@ export async function reconcileCashWithdrawal(
       return;
     const partialRefund =
       !!input.refund &&
-      (event.asset.assetId !== CASH || amount !== BigInt(target.input_raw));
+      (event.asset.assetId !== route.source.assetId ||
+        amount !== BigInt(target.input_raw));
     await allocateFundingObservationInTransaction(client, {
       operationId: input.operationId,
       segmentId: input.segmentId,
@@ -513,7 +578,12 @@ export async function reconcileCashWithdrawal(
       blockHash: event.blockHash,
       finalityStatus: "finalized",
       finalizedAt: input.now,
-      metadata: { observerId: "relay_solana_withdrawal_v1", partialRefund },
+      metadata: {
+        observerId: withdrawal
+          ? "relay_solana_withdrawal_v1"
+          : "relay_world_sol_v1",
+        partialRefund,
+      },
     });
     await wakeFundingReconciliationInTransaction(client, {
       operationId: input.operationId,

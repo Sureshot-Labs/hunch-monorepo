@@ -54,6 +54,7 @@ export type RelaySolanaDirectDestinationContract =
 export type RelayRouteSpec = Readonly<{
   routeId:
     | RelayRehearsalScenarioId
+    | "solana-sol-to-solana-usdc"
     | "solana-cash-to-solana-usdc"
     | "solana-sol-to-base-usdc"
     | "solana-cash-to-base-usdc"
@@ -289,6 +290,24 @@ export const RELAY_ROUTE_SPECS: Readonly<Record<string, RelayRouteSpec>> = {
   "polygon-pusd-to-solana-usdc": route("polygon-pusd-to-solana-usdc", 6, 6),
   ...directSplRoutes("usdc"),
   ...directSplRoutes("cash"),
+  "solana-sol-to-solana-usdc": {
+    routeId: "solana-sol-to-solana-usdc",
+    worldFundingOnly: true,
+    source: {
+      networkId: "solana:mainnet",
+      assetId: SOLANA_NATIVE,
+      decimals: 9,
+    },
+    destination: {
+      networkId: "solana:mainnet",
+      assetId: SOLANA_USDC,
+      decimals: 6,
+    },
+    sourceVm: "svm",
+    destinationVm: "svm",
+    quoteMode: "exact_input",
+    rehearsalScenario: null,
+  },
   "solana-cash-to-solana-usdc": {
     routeId: "solana-cash-to-solana-usdc",
     withdrawalOnly: true,
@@ -377,7 +396,10 @@ export function resolveRelayRouteSpec(
 export function resolveRelaySolanaDirectDestinationContract(
   route: RelayRouteSpec,
 ): RelaySolanaDirectDestinationContract {
-  if (route.routeId === "solana-cash-to-solana-usdc") {
+  if (
+    route.routeId === "solana-cash-to-solana-usdc" ||
+    route.routeId === "solana-sol-to-solana-usdc"
+  ) {
     const pinned = RELAY_ROUTE_SPECS[route.routeId];
     if (
       !pinned ||
@@ -387,7 +409,7 @@ export function resolveRelaySolanaDirectDestinationContract(
       !sameAsset(route.source, pinned.source) ||
       !sameAsset(route.destination, pinned.destination)
     )
-      throw Error("Invalid CASH withdrawal");
+      throw Error("Invalid Solana conversion");
     return {
       destinationChain: "solana",
       destinationChainId: RELAY_SOLANA_CHAIN_ID,

@@ -2495,6 +2495,47 @@ assert.equal(excludedByPreference.length, 0);
       ],
     },
   } as AccountValueReadModel;
+  const nativeRoute = splitWalletPolicy.routes.find(
+    (r) => r.routeId === "solana-sol-to-polygon-pusd",
+  );
+  assert.ok(nativeRoute);
+  const solWorldInput = {
+    accountId: ACCOUNT_ID,
+    account: splitWalletAccount,
+    policy: {
+      ...splitWalletPolicy,
+      routes: [
+        {
+          ...nativeRoute,
+          routeId: "solana-sol-to-solana-usdc",
+          destinationAsset: SOLANA_USDC,
+        },
+      ],
+    },
+    requiredAmount: { asset: SOLANA_USDC, raw: "1000000" },
+    serverSourceComponentId: externalNativeComponent.componentId,
+  };
+  assert.deepEqual(
+    deriveProductionRelayEligibleSourceFacts({
+      ...solWorldInput,
+      purpose: "trade_shortfall",
+    }),
+    [],
+  );
+  assert.deepEqual(
+    deriveProductionRelayEligibleSourceFacts({
+      ...solWorldInput,
+      purpose: "convert_asset",
+    }),
+    [],
+  );
+  const exactSol = deriveProductionRelayEligibleSourceFacts({
+    ...solWorldInput,
+    purpose: "convert_asset",
+    confirmedSourceAmount: { asset: SOLANA_NATIVE, raw: "19000001" },
+  });
+  assert.equal(exactSol[0]?.quoteInputAmount.raw, "19000001");
+  assert.equal(exactSol[0]?.quoteModeOverride, "exact_input");
   const splitWalletFacts = deriveProductionRelayEligibleSourceFacts({
     accountId: ACCOUNT_ID,
     account: splitWalletAccount,

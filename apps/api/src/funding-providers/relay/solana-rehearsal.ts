@@ -1,5 +1,8 @@
 import { CASH } from "../../world/cash.js";
-import { matchesRelayDeposit } from "./cash-validation.js";
+import {
+  matchesRelayDeposit,
+  matchesRelayDepository,
+} from "./cash-validation.js";
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { PublicKey } from "@solana/web3.js";
 import { getAddress } from "ethers";
@@ -374,7 +377,10 @@ export function validateRelaySolanaDirectQuote(input: {
   if (
     local &&
     (recipient !== user ||
-      input.sourceCurrency === SOLANA_NATIVE ||
+      (input.sourceCurrency === SOLANA_NATIVE &&
+        (input.destination.destinationCurrency !== SOLANA_USDC ||
+          input.destination.destinationRefundCurrency !== SOLANA_USDC ||
+          input.amountMode !== "exact_input")) ||
       input.sourceCurrency === input.destination.destinationCurrency)
   )
     throw Error("invalid same-chain conversion");
@@ -558,7 +564,14 @@ export function validateRelaySolanaDirectQuote(input: {
   );
 
   if (input.sourceCurrency === SOLANA_NATIVE) {
-    if (keys.length !== 5) {
+    if (
+      keys.length !== 5 ||
+      (local &&
+        !matchesRelayDepository(
+          keys.map((k) => k.pubkey),
+          user,
+        ))
+    ) {
       throw new Error("native SOL direct account layout mismatch");
     }
     assertExact(
