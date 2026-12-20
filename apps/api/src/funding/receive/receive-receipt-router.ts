@@ -14,7 +14,7 @@ import type {
 import { sameAccountAddress } from "../domain/asset-identity.js";
 import { delegatedFundingProfile } from "../execution/delegated-funding-profiles.js";
 import type { DelegatedFundingPreBroadcastDecision } from "../execution/delegated-funding-capability.js";
-import { lockFundingPolicyForTransaction } from "../policies/funding-policy-service.js";
+import { lockFundingPolicyForTransaction } from "../policies/funding-policy-sidecar.js";
 import { FundingPlannerError, sameAsset } from "../planner/money.js";
 import type { FundingPlanningRuntime } from "../planner/runtime-service.js";
 import { lockFundingAuthorizationReservationScope } from "../persistence/funding-authorization-reservation-lock.js";

@@ -5908,23 +5908,24 @@ export async function quoteLimitlessAmmRoute(input: {
   }
 }
 
-async function resolveLimitlessFundingMarketId(
-  pool: ApiTradingApplicationServiceInput["pool"],
+export async function resolveLimitlessFundingMarketId(
+  pool: Pick<ApiTradingApplicationServiceInput["pool"], "query">,
   input: Readonly<{ marketSlug?: string | null; tokenId: string }>,
 ): Promise<string | null> {
   const marketResult = await pool.query<{ id: string }>(
     `
-      select distinct market.id
-      from unified_markets market
-      left join unified_tokens token
-        on token.market_id = market.id
-       and token.venue = 'limitless'
-      where market.venue = 'limitless'
-        and (
-          ($1::text is not null and market.slug = $1)
-          or token.token_id = $2
-        )
-      order by market.id
+      -- Probe the slug index and token primary key independently. UNION
+      -- collapses a matching pair; two distinct IDs must still fail closed.
+      (select slug_market.id
+         from unified_markets slug_market
+        where slug_market.venue = 'limitless' and slug_market.slug = $1
+        limit 2)
+      union
+      select token_market.id
+        from unified_tokens outcome_token
+        join unified_markets token_market on token_market.id = outcome_token.market_id
+       where outcome_token.token_id = $2 and outcome_token.venue = 'limitless'
+         and token_market.venue = 'limitless'
       limit 2
     `,
     [

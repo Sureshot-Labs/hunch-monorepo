@@ -22,8 +22,9 @@ import { FundingPersistenceError } from "../persistence/funding-operation-reposi
 import { canonicalJsonHash } from "../persistence/canonical.js";
 import {
   lockFundingPolicyForTransaction,
-  resolveFundingPolicy,
-} from "../policies/funding-policy-service.js";
+  resolveStoredFundingPolicy,
+  type ResolvedFundingPolicy,
+} from "../policies/funding-policy-sidecar.js";
 import type { FundingTransactionReferenceCodec } from "./transaction-reference-codec.js";
 import type { PolymarketRouterExecutionConfiguration } from "./delegated-funding-config.js";
 import {
@@ -231,7 +232,6 @@ export type DelegatedFundingNetworkDriver = Readonly<{
   ) => Promise<DelegatedFundingProviderLookupResult>;
 }>;
 
-type ResolvedFundingPolicy = Awaited<ReturnType<typeof resolveFundingPolicy>>;
 type DelegatedFundingRuntimePreBroadcastDecision =
   | DelegatedFundingPreBroadcastDecision
   | Readonly<{ kind: "already_satisfied" }>;
@@ -1199,7 +1199,7 @@ async function polymarketRouterPreBroadcastDecisionInTransaction(
 ): Promise<DelegatedFundingPreBroadcastDecision> {
   await lockTelegramFundingLinkLifecycle(client, input.claim.userId);
   await lockFundingPolicyForTransaction(client);
-  const policy = await resolveFundingPolicy(client);
+  const policy = await resolveStoredFundingPolicy(client);
   const controlDecision = classifyPolymarketRouterControlPlane({
     configuration: input.configuration,
     policy,
@@ -1702,7 +1702,7 @@ export class DelegatedFundingExecutor {
           ? { kind: "recovery" as const, claim: recovery }
           : await tx(this.pool, async (client) => {
               await lockFundingPolicyForTransaction(client);
-              const currentPolicy = await resolveFundingPolicy(client);
+              const currentPolicy = await resolveStoredFundingPolicy(client);
               // Shortfall consent is durable. Repair only a root that still
               // has zero attempts before claiming, so an older deployment
               // cannot leave it indefinitely planned/requeued.
