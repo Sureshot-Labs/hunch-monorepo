@@ -17,6 +17,10 @@ export const embeddedEvmTransactionSchema = z.object({
   value: z.string().trim().min(1).max(120).optional(),
   gas: z.string().trim().min(1).max(120).optional(),
   sponsor: z.boolean().optional(),
+  limitlessMarketId: z
+    .string()
+    .regex(/^limitless:[0-9]{1,32}$/)
+    .optional(),
   limitlessFeeMarketSlug: z
     .string()
     .regex(/^[a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?$/i)

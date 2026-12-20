@@ -24,7 +24,10 @@ import {
   projectedFundingActionBeforeBroadcastInTransaction,
   startFundingStepAttemptForUserInTransaction,
 } from "../persistence/funding-evidence-repository.js";
-import { lockFundingPolicyForTransaction } from "../policies/funding-policy-service.js";
+import {
+  lockFundingPolicyForTransaction,
+  type ResolvedFundingPolicy as Policy,
+} from "../policies/funding-policy-sidecar.js";
 import { lockFundingControllerWallet } from "./funding-controller-wallet-lock.js";
 import {
   type DelegatedFundingExecutionClaim,
@@ -71,11 +74,6 @@ import { loadFundingLifecycleFactsForOperationInTransaction } from "../lifecycle
 
 type JsonRecord = Readonly<Record<string, JsonValue>>;
 export const RELAY_CLEANUP_CANONICAL_WATCH_MS = 60_000;
-type Policy = Awaited<
-  ReturnType<
-    typeof import("../policies/funding-policy-service.js").resolveFundingPolicy
-  >
->;
 
 function relayControlPlaneAllowed(
   configuration: RelayEvmExecutionConfiguration,

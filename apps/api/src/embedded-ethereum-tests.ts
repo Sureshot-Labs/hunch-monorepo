@@ -823,6 +823,65 @@ const tests: TestCase[] = [
     },
   },
   {
+    name: "Limitless BUY admission takes precedence over client locators, including at execute",
+    run: async () => {
+      const market = "0x3333333333333333333333333333333333333333";
+      const approve = new ethers.Interface([
+        "function approve(address,uint256)",
+      ]).encodeFunctionData("approve", [market, 1000000n]);
+      const tx = {
+        id: "usdc",
+        label: "Approve",
+        to: env.limitlessUsdcAddress,
+        data: approve,
+        limitlessMarketId: "limitless:99",
+      };
+      const seen: (string | undefined)[] = [];
+      const dependencies = {
+        ...denyDynamicDependencies,
+        isKnownLimitlessMarket: async (address: string, id?: string) => {
+          seen.push(id);
+          return address === market && id === "limitless:42";
+        },
+      };
+      const input = {
+        userId: TEST_USER_ID,
+        signer: walletContext.signer,
+        chainId: 8453,
+        transactions: [tx],
+        dependencies,
+      };
+      await assertEmbeddedEvmSponsorshipAllowed({
+        ...input,
+        admittedBuyMarketId: "limitless:42",
+      });
+      await assert.rejects(() => assertEmbeddedEvmSponsorshipAllowed(input));
+      const amm = new ethers.Interface([
+        "function buy(uint256,uint256,uint256)",
+        "function sell(uint256,uint256,uint256)",
+      ]);
+      for (const method of ["buy", "sell"]) {
+        await assertEmbeddedEvmSponsorshipAllowed({
+          ...input,
+          transactions: [
+            {
+              ...tx,
+              limitlessMarketId: "limitless:42",
+              to: market,
+              data: amm.encodeFunctionData(method, [1000000n, 1n, 900000n]),
+            },
+          ],
+        });
+      }
+      assert.deepEqual(seen, [
+        "limitless:42",
+        "limitless:99",
+        "limitless:42",
+        "limitless:42",
+      ]);
+    },
+  },
+  {
     name: "Limitless AMM call requires a Hunch-known market address",
     run: async () => {
       const market = "0x3333333333333333333333333333333333333333";

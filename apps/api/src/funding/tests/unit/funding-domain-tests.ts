@@ -994,10 +994,10 @@ await test("compiles full V2 intent to the reviewed runtime catalog", () => {
       recommendationOrder: policy.genericAddFundsRecommendationOrder,
     },
     {
-      assets: 6,
-      locations: 8,
+      assets: 7,
+      locations: 9,
       venues: 2,
-      routes: 9,
+      routes: 11,
       privy: 2,
       preparation: 4,
       positionActions: 0,
@@ -1008,6 +1008,13 @@ await test("compiles full V2 intent to the reviewed runtime catalog", () => {
   assert.equal(policy.gates.refunds, true);
   assert.equal(policy.gates.recovery, true);
   assert.deepEqual(policy.placement, DEFAULT_FUNDING_RUNTIME_POLICY.placement);
+  assert.deepEqual(
+    policy.routes
+      .map((route) => route.routeId)
+      .filter((id) => id.startsWith("solana-cash-"))
+      .sort(),
+    ["solana-cash-to-base-usdc", "solana-cash-to-polygon-pusd"],
+  );
   assert.ok(
     policy.routes.some((route) => route.routeId === "solana-usdc-to-base-usdc"),
   );
@@ -1157,7 +1164,10 @@ await test("previews, confirms, and append-publishes immutable policy", async ()
   const preview = await previewFundingPolicy(fixture.db, { candidate });
   assert.equal(preview.valid, true);
   if (!preview.valid) throw new Error("valid preview expected");
-  assert.equal(preview.diff.length, 10);
+  assert.equal(preview.diff.length, 11);
+  assert.ok(
+    preview.diff.some((entry) => entry.path === "receive.assets.solana:cash"),
+  );
   assert.ok(
     preview.diff.some((entry) => entry.path === "venues.enabled.polymarket"),
   );

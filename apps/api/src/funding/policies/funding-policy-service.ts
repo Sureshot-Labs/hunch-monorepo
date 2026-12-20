@@ -1,8 +1,5 @@
 import type { DbQuery } from "../../db.js";
-import {
-  fetchActiveRuntimePolicy,
-  insertRuntimePolicy,
-} from "../../repos/runtime-policies.js";
+import { insertRuntimePolicy } from "../../repos/runtime-policies.js";
 import {
   FUNDING_POLICY_KEY,
   diffFundingPolicies,
@@ -10,31 +7,23 @@ import {
   fundingPolicyRevision,
   type FundingPolicyDiffEntry,
   type FundingPolicyValidationIssue,
-  type FundingRuntimePolicy,
 } from "./funding-policy.js";
 import {
-  DEFAULT_FUNDING_INTENT_POLICY,
   applyFundingIntentPatch,
   compileFundingIntentPolicy,
   fundingIntentBehaviorSnapshot,
   validateFundingIntentPolicy,
   type FundingIntentPolicy,
 } from "./funding-policy-v2.js";
-import { lockFundingPolicyForTransaction } from "./funding-policy-sidecar.js";
+import {
+  lockFundingPolicyForTransaction,
+  resolveStoredFundingPolicy,
+  type ResolvedFundingPolicy,
+} from "./funding-policy-sidecar.js";
 
 export { lockFundingPolicyForTransaction } from "./funding-policy-sidecar.js";
 
-export type ResolvedFundingPolicy = Readonly<{
-  source: "default" | "db";
-  policy: FundingIntentPolicy;
-  runtime: FundingRuntimePolicy;
-  revision: string;
-  effectiveAt: Date | null;
-  createdAt: Date | null;
-  createdBy: string | null;
-  invalidStoredPolicy: boolean;
-  validationIssues: readonly FundingPolicyValidationIssue[];
-}>;
+export type { ResolvedFundingPolicy } from "./funding-policy-sidecar.js";
 
 export type PublicResolvedFundingPolicy = Readonly<{
   source: "default" | "db";
@@ -130,28 +119,6 @@ function publicResolvedPolicy(
   };
 }
 
-function defaultResolvedPolicy(
-  input: Readonly<{
-    effectiveAt: Date | null;
-    createdAt: Date | null;
-    createdBy: string | null;
-    invalidStoredPolicy: boolean;
-    validationIssues: readonly FundingPolicyValidationIssue[];
-  }>,
-): ResolvedFundingPolicy {
-  return {
-    source: "default",
-    policy: DEFAULT_FUNDING_INTENT_POLICY,
-    runtime: compileFundingIntentPolicy(DEFAULT_FUNDING_INTENT_POLICY),
-    revision: fundingPolicyRevision(DEFAULT_FUNDING_INTENT_POLICY),
-    effectiveAt: input.effectiveAt,
-    createdAt: input.createdAt,
-    createdBy: input.createdBy,
-    invalidStoredPolicy: input.invalidStoredPolicy,
-    validationIssues: input.validationIssues,
-  };
-}
-
 // Strip capabilities, retaining the stored revision used by workers and quotes.
 export function withoutWorld(policy: FundingIntentPolicy): FundingIntentPolicy {
   return {
@@ -168,33 +135,9 @@ export async function resolveFundingPolicy(
   db: DbQuery,
   accountId?: string,
 ): Promise<ResolvedFundingPolicy> {
-  const row = await fetchActiveRuntimePolicy(db, FUNDING_POLICY_KEY);
-  if (!row) {
-    return defaultResolvedPolicy({
-      effectiveAt: null,
-      createdAt: null,
-      createdBy: null,
-      invalidStoredPolicy: false,
-      validationIssues: [],
-    });
-  }
-
-  const metadata = {
-    effectiveAt:
-      row.effective_at instanceof Date ? row.effective_at : new Date(0),
-    createdAt: row.created_at instanceof Date ? row.created_at : new Date(0),
-    createdBy: row.created_by ?? row.created_by_admin_id,
-  };
-  const validated = validateFundingIntentPolicy(row.payload);
-  if (!validated.ok) {
-    return defaultResolvedPolicy({
-      ...metadata,
-      invalidStoredPolicy: true,
-      validationIssues: validated.issues,
-    });
-  }
+  const validated = await resolveStoredFundingPolicy(db);
+  if (validated.source !== "db" || accountId === undefined) return validated;
   const scoped =
-    accountId !== undefined &&
     (validated.policy.venues.includes("world") ||
       validated.policy.receive.assets.includes("solana:cash")) &&
     !(
@@ -203,18 +146,9 @@ export async function resolveFundingPolicy(
         .then((m) => m.canBuyWorld(db, accountId))
         .catch(() => false))
     );
-  const policy = scoped ? withoutWorld(validated.policy) : validated.policy;
-  return {
-    source: "db",
-    policy,
-    runtime: scoped
-      ? compileFundingIntentPolicy(policy)
-      : validated.runtimePolicy,
-    revision: fundingPolicyRevision(validated.policy),
-    ...metadata,
-    invalidStoredPolicy: false,
-    validationIssues: [],
-  };
+  if (!scoped) return validated;
+  const policy = withoutWorld(validated.policy);
+  return { ...validated, policy, runtime: compileFundingIntentPolicy(policy) };
 }
 
 export async function resolveFundingPolicyForAdmin(

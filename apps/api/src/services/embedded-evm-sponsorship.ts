@@ -68,7 +68,10 @@ type SponsoredTransaction = Readonly<{
 
 export type EmbeddedEvmSponsorshipDependencies = Readonly<{
   isAuthorizedDestination: (address: string) => Promise<boolean>;
-  isKnownLimitlessMarket: (address: string) => Promise<boolean>;
+  isKnownLimitlessMarket: (
+    address: string,
+    marketId?: string,
+  ) => Promise<boolean>;
   isLimitlessApprovalOperatorForMarket?: (
     marketId: string,
     address: string,
@@ -77,7 +80,10 @@ export type EmbeddedEvmSponsorshipDependencies = Readonly<{
     slug: string,
     address: string,
   ) => Promise<boolean>;
-  isKnownLimitlessNegRiskAdapter: (address: string) => Promise<boolean>;
+  isKnownLimitlessNegRiskAdapter: (
+    address: string,
+    marketId?: string,
+  ) => Promise<boolean>;
   isKnownLimitlessNegRiskRedemption: (
     adapterAddress: string,
     conditionId: string,
@@ -215,21 +221,9 @@ function isNonPayable(transaction: EmbeddedEthereumTransactionSpec): boolean {
   return transactionValue(transaction) === 0n;
 }
 
-async function isAllowedOperator(input: {
-  address: string;
-  staticOperators: Set<string>;
-  dependencies: EmbeddedEvmSponsorshipDependencies;
-}): Promise<boolean> {
-  const operator = normalizedAddress(input.address);
-  if (!operator) return false;
-  return (
-    input.staticOperators.has(operator.toLowerCase()) ||
-    (await input.dependencies.isKnownLimitlessMarket(operator))
-  );
-}
-
 async function validateErc20Call(input: {
   chainId: number;
+  admittedBuyMarketId?: string | null;
   dependencies: EmbeddedEvmSponsorshipDependencies;
   transaction: EmbeddedEthereumTransactionSpec;
 }): Promise<boolean> {
@@ -292,11 +286,13 @@ async function validateErc20Call(input: {
     input.chainId === BASE_CHAIN_ID &&
     addressesEqual(target, env.limitlessUsdcAddress)
   ) {
-    return isAllowedOperator({
-      address: spender,
-      staticOperators: limitlessOperators(),
-      dependencies: input.dependencies,
-    });
+    return (
+      limitlessOperators().has(spender.toLowerCase()) ||
+      input.dependencies.isKnownLimitlessMarket(
+        spender,
+        input.admittedBuyMarketId ?? input.transaction.limitlessMarketId,
+      )
+    );
   }
 
   return false;
@@ -340,9 +336,13 @@ async function validateApprovalForAll(input: {
         )) === true
       );
     }
+    const marketId = input.transaction.limitlessMarketId;
     return (
-      (await input.dependencies.isKnownLimitlessMarket(operator)) ||
-      (await input.dependencies.isKnownLimitlessNegRiskAdapter(operator))
+      (await input.dependencies.isKnownLimitlessMarket(operator, marketId)) ||
+      (await input.dependencies.isKnownLimitlessNegRiskAdapter(
+        operator,
+        marketId,
+      ))
     );
   }
   return false;
@@ -426,7 +426,10 @@ async function validateLimitlessProtocolCall(input: {
       amount &&
       (outcomeIndex === 0n || outcomeIndex === 1n) &&
       limit &&
-      (await input.dependencies.isKnownLimitlessMarket(target)),
+      (await input.dependencies.isKnownLimitlessMarket(
+        target,
+        input.transaction.limitlessMarketId,
+      )),
     );
   }
 
@@ -874,9 +877,12 @@ function fundingActionSignerMatches(
 async function isKnownLimitlessMarket(
   db: SponsorshipDb,
   address: string,
+  marketId?: string,
 ): Promise<boolean> {
   const normalized = normalizedAddress(address);
   if (!normalized) return false;
+  // A locator only narrows the legacy predicate. Keep the same address
+  // checks, never retry a scoped miss against a different market.
   const { rowCount } = await db.query(
     `
       select 1
@@ -885,13 +891,14 @@ async function isKnownLimitlessMarket(
         on event_row.id = market_row.event_id
        and event_row.venue = 'limitless'
       where market_row.venue = 'limitless'
+        ${marketId === undefined ? "" : "and market_row.id = $2"}
         and (
           lower(${LIMITLESS_MARKET_ADDRESS_SQL}) = lower($1)
           or lower(${LIMITLESS_EFFECTIVE_VENUE_EXCHANGE_SQL}) = lower($1)
         )
       limit 1
     `,
-    [normalized],
+    marketId === undefined ? [normalized] : [normalized, marketId],
   );
   return Boolean(rowCount);
 }
@@ -977,6 +984,7 @@ async function isLimitlessApprovalOperatorForMarket(
 async function isKnownLimitlessNegRiskAdapter(
   db: SponsorshipDb,
   adapterAddress: string,
+  marketId?: string,
 ): Promise<boolean> {
   const normalizedAdapter = normalizedAddress(adapterAddress);
   if (!normalizedAdapter) return false;
@@ -988,11 +996,14 @@ async function isKnownLimitlessNegRiskAdapter(
         on event_row.id = market_row.event_id
        and event_row.venue = 'limitless'
       where market_row.venue = 'limitless'
+        ${marketId === undefined ? "" : "and market_row.id = $2"}
         and nullif(btrim(market_row.condition_id), '') is not null
         and lower(${LIMITLESS_EFFECTIVE_VENUE_ADAPTER_SQL}) = lower($1)
       limit 1
     `,
-    [normalizedAdapter],
+    marketId === undefined
+      ? [normalizedAdapter]
+      : [normalizedAdapter, marketId],
   );
   return Boolean(rowCount);
 }
@@ -1083,7 +1094,8 @@ function defaultDependencies(
   return {
     isAuthorizedDestination: (address) =>
       isAuthorizedDestination(userId, address),
-    isKnownLimitlessMarket: (address) => isKnownLimitlessMarket(db, address),
+    isKnownLimitlessMarket: (address, marketId) =>
+      isKnownLimitlessMarket(db, address, marketId),
     isLimitlessApprovalOperatorForMarket: (marketId, address) =>
       isLimitlessApprovalOperatorForMarket(db, marketId, address),
     isLimitlessFeeModuleForMarket: async (slug, address) => {
@@ -1099,8 +1111,8 @@ function defaultDependencies(
         return false;
       }
     },
-    isKnownLimitlessNegRiskAdapter: (address) =>
-      isKnownLimitlessNegRiskAdapter(db, address),
+    isKnownLimitlessNegRiskAdapter: (address, marketId) =>
+      isKnownLimitlessNegRiskAdapter(db, address, marketId),
     isKnownLimitlessNegRiskRedemption: (adapterAddress, conditionId) =>
       isKnownLimitlessNegRiskRedemption(db, adapterAddress, conditionId),
     isSupportedBridgeToken: (chainId, address) =>
@@ -1142,6 +1154,7 @@ export function buildEmbeddedEvmTransactionFingerprint(input: {
 
 export async function assertEmbeddedEvmSponsorshipAllowed(input: {
   /** From a validated, owned preparation admission, never the wallet request. */
+  admittedBuyMarketId?: string | null;
   admittedSellMarketId?: string | null;
   chainId: number;
   dependencies?: EmbeddedEvmSponsorshipDependencies;
@@ -1196,6 +1209,7 @@ export async function assertEmbeddedEvmSponsorshipAllowed(input: {
           ))) ||
       (await validateErc20Call({
         chainId: input.chainId,
+        admittedBuyMarketId: input.admittedBuyMarketId,
         dependencies,
         transaction,
       })) ||

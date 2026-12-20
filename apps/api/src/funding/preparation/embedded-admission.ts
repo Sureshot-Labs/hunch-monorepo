@@ -133,6 +133,11 @@ export async function inspectEmbeddedPreparationAdmission(
   return {
     scope,
     acceptedReference,
+    buyMarketId:
+      run.request.purpose === "buy" &&
+      run.request.marketContextId?.startsWith("limitless:")
+        ? run.request.marketContextId
+        : null,
     sellMarketId:
       run.request.purpose === "sell" ? run.request.marketContextId : null,
   };

@@ -50,6 +50,7 @@ export type EmbeddedPrivyAuthorizationSignature = {
 };
 
 export type EmbeddedEthereumTransactionSpec = {
+  limitlessMarketId?: string;
   limitlessFeeMarketSlug?: string;
   id: string;
   label: string;

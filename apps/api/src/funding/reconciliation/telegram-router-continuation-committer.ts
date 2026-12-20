@@ -38,7 +38,7 @@ import {
 import { loadFundingLifecycleFactsForOperationInTransaction } from "../lifecycle/funding-lifecycle-facts-repository.js";
 import { deriveFundingLifecycle } from "../lifecycle/funding-lifecycle-projector.js";
 import { reduceFundingOperationInTransaction } from "./funding-reducer.js";
-import { resolveFundingPolicy } from "../policies/funding-policy-service.js";
+import { resolveStoredFundingPolicy } from "../policies/funding-policy-sidecar.js";
 import {
   buildPolymarketControllerApprovalActionValidation,
   buildPolymarketFundingActionValidation,
@@ -906,7 +906,7 @@ export async function runTelegramRouterContinuationCommitter(
         if (!lockedAuthorization.rows[0]) {
           throw new Error("Router continuation authorization changed");
         }
-        const currentPolicy = await resolveFundingPolicy(client);
+        const currentPolicy = await resolveStoredFundingPolicy(client);
         if (
           currentPolicy.runtime.creationMode !== "on" ||
           !currentPolicy.runtime.gates.quoteCreation ||

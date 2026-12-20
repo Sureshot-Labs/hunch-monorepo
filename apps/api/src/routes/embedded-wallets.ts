@@ -3264,6 +3264,7 @@ export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
             "This preparation is already submitted; read its status instead of signing again",
           );
         const sponsorship = await assertEmbeddedEvmSponsorshipAllowed({
+          admittedBuyMarketId: preparationAdmission?.buyMarketId,
           admittedSellMarketId: preparationAdmission?.sellMarketId,
           userId: user.id,
           signer: context.signer,
@@ -3389,6 +3390,7 @@ export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
             ),
           );
         const sponsorship = await assertEmbeddedEvmSponsorshipAllowed({
+          admittedBuyMarketId: preparationSubmission?.buyMarketId,
           admittedSellMarketId: preparationSubmission?.sellMarketId,
           userId: user.id,
           signer: context.signer,
