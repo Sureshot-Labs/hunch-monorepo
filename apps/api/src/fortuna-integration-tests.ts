@@ -334,7 +334,7 @@ try {
     "update fortuna_sources set configured_at=now()-interval '2 hours'",
   );
   await db.query(
-    "update fortuna_inbox set source_at=now()-interval '1 hour' where tweet_id=$1",
+    "update fortuna_inbox set original_text='**YES** [x](https://example.test)',source_at=now()-interval '1 hour' where tweet_id=$1",
     [id],
   );
   assert.deepEqual(await automate(db, [id], "mock", request), {
@@ -343,6 +343,14 @@ try {
     failed: 0,
   });
   assert.equal((await automate(db, [id], "mock", request)).published, 0);
+  assert.equal(
+    (
+      await db.query(
+        "select body from curated_feed_posts where status='published'",
+      )
+    ).rows[0].body,
+    "\\*\\*YES\\*\\* \\[x\\](https://example.test)",
+  );
   const extra = ["2130032910631878795", "2130032910631878796"];
   for (const nextId of extra) {
     await db.query(

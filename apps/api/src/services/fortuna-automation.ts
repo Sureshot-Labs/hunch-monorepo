@@ -10,6 +10,13 @@ import {
 } from "./curated-feed.js";
 import { SocialError } from "./social-primitives.js";
 
+// X text is literal. Mirror the plain-text branch of the admin curated-text codec.
+const tokens =
+  /\\([\\*~[\]])|\[((?:\\.|[^\\[\]\n])+)\]\((https?:\/\/[^\s()\\]+)\)|(?=\*|~~)(\*{0,3})((?:~~)?)((?:\\.|[^\\*~\n])+)\5\4/g;
+function literalBody(text: string) {
+  return text.search(tokens) === -1 ? text : text.replace(/[\\*~[\]]/g, "\\$&");
+}
+
 export const automationSchema = z
   .object({
     mode: z.enum(["review", "draft", "publish"]),
@@ -85,7 +92,7 @@ export async function automate(
       const marketId = matches.rows[0]?.id;
       if (matches.rows.length !== 1 || fingerprint(marketId) !== pick.signature)
         continue;
-      const body =
+      const copy =
         rule.copy === "original"
           ? lead.original_text
           : (
@@ -97,7 +104,9 @@ export async function automate(
                 request,
               )
             ).text;
-      if (!body || body.length > 4000) continue;
+      if (!copy) continue;
+      const body = literalBody(copy);
+      if (body.length > 4000) continue;
       const outcome = await tx(pool, async (db) => {
         const current = (
           await db.query(eligible + " for update of s,i for share of a", [
