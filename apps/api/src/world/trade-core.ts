@@ -81,6 +81,9 @@ function result(a: Attempt) {
   return {
     requestId: t.terms.requestId,
     state: a.state,
+    ...(a.state === "expired" && t.stopReason
+      ? { stopReason: t.stopReason }
+      : {}),
     signature: a.signature,
     actualOutput: a.actualOutput,
     terms: t.terms,
@@ -282,7 +285,7 @@ export function worldCore({
       a.state === "prepared" &&
       (await chain.height()) > a.ticket.lastValidBlockHeight
     ) {
-      await store.expire(s, id);
+      await store.expire(s, id, "quote_expired");
       return result(await get(s, id));
     }
     if (!["submitted", "review", "reviewed"].includes(a.state) || !a.signature)
@@ -329,7 +332,10 @@ export function worldCore({
     async function prepareDispatch() {
       const { terms, transaction, messageHash, lastValidBlockHeight } = ticket;
       await scope(s, terms.side);
-      if ((await chain.height()) > lastValidBlockHeight) return null;
+      if ((await chain.height()) > lastValidBlockHeight) {
+        await store.expire(s, id, "quote_expired");
+        return null;
+      }
       const freshMarket = await provider.market(terms.marketId);
       const freshMarketClose =
         Date.now() +
@@ -378,8 +384,7 @@ export function worldCore({
           );
         await scope(s, terms.side);
         if ((await chain.height()) > lastValidBlockHeight) {
-          await store.expire(s, id);
-          return false;
+          return "quote_expired" as const;
         }
         return store.claim(s, id, payload.signature, messageHash, terms, {
           ...available,
@@ -392,12 +397,24 @@ export function worldCore({
           throw e;
         return claim();
       });
-      return claimed ? payload : null;
+      if (claimed === true) return payload;
+      await store.expire(
+        s,
+        id,
+        claimed === "quote_expired" ? claimed : "preflight_failed",
+      );
+      return null;
     }
     const payload = await prepareDispatch().catch(async (error) => {
       // Before dispatch only: the guarded UPDATE never retires a concurrent
       // claimant's signature, including an uncertain database commit.
-      await store.expire(s, id);
+      await store.expire(
+        s,
+        id,
+        error instanceof WorldError && error.code === "simulation_not_ready"
+          ? "simulation_not_ready"
+          : "preflight_failed",
+      );
       if ((await get(s, id)).state !== "expired") return null;
       throw error;
     });
@@ -410,8 +427,6 @@ export function worldCore({
       } catch {
         /* Even a lost response must be reconciled by the original signature. */
       }
-    } else {
-      await store.expire(s, id);
     }
     return reconcile(s, id);
   }

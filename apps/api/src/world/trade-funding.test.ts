@@ -12,6 +12,7 @@ import test from "node:test";
 import { authority, program } from "./trade-signing.js";
 import { pinnedWorldPolicy } from "./trade-host.js";
 import orders from "./world-orders.live.json" with { type: "json" };
+import hourly from "./fixtures/world-btc-hourly.json" with { type: "json" };
 import { CASH } from "./catalog.js";
 import { tradeIntent } from "./trade-contract.js";
 import { withRelayClientSourceDebitPostcondition } from "../funding/execution/relay-client-source-debit.js";
@@ -43,6 +44,103 @@ function required<T>(value: T | undefined): T {
   if (value === undefined) throw Error("Missing World fixture data");
   return value;
 }
+// Unsigned 2026-12-21 WXBTC60M samples, synthetic wallet, opaque RecordId
+// erased. Only the relevant prefixes of the public pool accounts are kept.
+test("World hourly BTC: bind both pools, their vaults, action order and fees for BUY and SELL", async () => {
+  const policy = pinnedWorldPolicy({
+    lander: "LanderCPY8SMqLtqft8QHJSWe1efUTo8BSsqyGM6jXA",
+    router: "dflow-v4",
+    maxLamports: "1000000",
+  });
+  const states = new Map<string, { owner: string; data: Buffer }>();
+  for (const { address, owner, bytes, prefix } of hourly.accounts) {
+    const data = Buffer.alloc(bytes);
+    Buffer.from(prefix, "base64").copy(data);
+    states.set(address, { owner, data });
+  }
+  for (const [address, owner] of Object.entries(hourly.feeOwners)) {
+    const data = Buffer.alloc(175);
+    new PublicKey(CASH).toBuffer().copy(data);
+    new PublicKey(owner).toBuffer().copy(data, 32);
+    data[108] = 1;
+    states.set(address, { owner: TOKEN_2022_PROGRAM_ID.toBase58(), data });
+  }
+  for (const o of hourly.orders) {
+    const terms = { ...o.terms, ...tradeIntent.strip().parse(o.terms) };
+    const keys = o.keys.split(" ").map((i) => {
+      const meta = required(hourly.keys[Number(i)]);
+      return {
+        pubkey: new PublicKey(meta.slice(2)),
+        isSigner: meta[0] === "s",
+        isWritable: meta[1] === "w",
+      };
+    });
+    const data = Buffer.from(o.hex, "hex");
+    const route = new TransactionInstruction({
+      programId: required(keys[5]).pubkey,
+      keys,
+      data,
+    });
+    const verify = () =>
+      policy.verifyRoute({
+        instructions: [route],
+        terms,
+        feePayer: terms.wallet,
+        messageHash: "local",
+        minOut: o.min,
+        quotedOut: o.out,
+        cashLeg: o.cashLeg,
+        readAccount: async (key) => states.get(key) ?? null,
+      });
+    assert.equal(
+      await verify(),
+      true,
+      terms.side + terms.currency + terms.outcome,
+    );
+    const start = o.cashLeg && terms.side === "BUY" ? 36 : 12;
+    for (const index of [
+      7, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+    ]) {
+      const meta = required(keys[start + index]);
+      const original = meta.pubkey;
+      meta.pubkey = PublicKey.default;
+      assert.equal(await verify(), false, "account " + index);
+      meta.pubkey = original;
+    }
+    for (const [index, offset] of [
+      [3, 136],
+      [13, 48],
+      [17, 48],
+      [20, 40],
+      [20, 72],
+      [10, 0],
+    ] as const) {
+      const state = required(
+        states.get(required(keys[start + index]).pubkey.toBase58()),
+      );
+      const saved = Buffer.from(state.data);
+      state.data.writeUInt8(state.data.readUInt8(offset) ^ 1, offset);
+      assert.equal(await verify(), false, "binding " + index);
+      state.data = saved;
+      const owner = state.owner;
+      state.owner = PublicKey.default.toBase58();
+      assert.equal(await verify(), false, "owner " + index);
+      state.owner = owner;
+    }
+    const candidate = data.indexOf(
+      Buffer.from("390200000000000200", "hex"),
+      89,
+    );
+    assert.ok(candidate >= 89);
+    for (const offset of [5, 6, 7, 8, 9, 17, 18, 20]) {
+      const old = data.readUInt8(candidate + offset);
+      data.writeUInt8(old ^ 1, candidate + offset);
+      assert.equal(await verify(), false, "route " + offset);
+      data.writeUInt8(old, candidate + offset);
+    }
+  }
+});
+
 test("World v0 direct and multi-hop BUY/SELL: captured unsigned DFlow messages bind actual tokens and limits", async () => {
   const policy = pinnedWorldPolicy({
     lander: "LanderCPY8SMqLtqft8QHJSWe1efUTo8BSsqyGM6jXA",
