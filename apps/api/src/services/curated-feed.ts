@@ -211,7 +211,7 @@ function mapProfile(row: ProfileRow) {
 async function loadProfiles(db: DbQuery, ids: string[]) {
   if (!ids.length) return [];
   const { rows } = await db.query<ProfileRow>(
-    `select profile.*,asset.public_url as avatar_url
+    `select profile.*,coalesce(asset.public_url,(select avatar_url from fortuna_sources where handle=lower(profile.x_handle))) as avatar_url
       from curated_feed_profiles profile left join content_assets asset
         on asset.id=profile.avatar_asset_id and asset.status='ready'
       where profile.id=any($1::uuid[])`,
@@ -258,7 +258,7 @@ async function loadPosts(db: DbQuery, ids: string[], publicOnly: boolean) {
   if (!ids.length) return [];
   const { rows } = await db.query<PostRow>(
     `select post.*,${publicOnly ? "false" : "exists(select 1 from fortuna_inbox lead where lead.draft_id=post.id)"} as source_locked,${publicOnly ? "null" : "(select case when lead.from_feed then 'Fortuna Feed' else 'Fortuna Search' end from fortuna_inbox lead where lead.draft_id=post.id)"} as source_kind,post.published_at::text as published_at,post.updated_at::text as updated_at,
-       profile.display_name,profile.x_handle,profile.revision as profile_revision,asset.public_url as avatar_url,
+       profile.display_name,profile.x_handle,profile.revision as profile_revision,coalesce(asset.public_url,case when post.published_at is not null then post.source_avatar_url else (select avatar_url from fortuna_sources where handle=lower(profile.x_handle)) end) as avatar_url,
        case when market_row.id is not null then ${projection(!publicOnly)} end as live_market
      from curated_feed_posts post join curated_feed_profiles profile on profile.id=post.profile_id
      left join content_assets asset on asset.status='ready' and asset.id=
@@ -364,7 +364,16 @@ async function audit(
   action: string,
   entityId: string,
   revision: number,
+  automated = false,
 ) {
+  if (automated) {
+    await db.query(
+      `insert into content_audit_events(action,actor_kind,actor_label,metadata)
+      values($1,'system','Fortuna',jsonb_build_object('id',$2::uuid,'revision',$3::int,'configuredBy',$4::uuid))`,
+      [action, entityId, revision, actorId],
+    );
+    return;
+  }
   await db.query(
     `insert into content_audit_events(action,actor_kind,actor_admin_id,actor_label,metadata)
      values($1,'admin',$2,'admin:'||$2::uuid::text,jsonb_build_object('id',$3::uuid,'revision',$4::int))`,
@@ -464,36 +473,43 @@ export async function createCuratedPost(
   id: string,
   input: CuratedPostInput & { lead?: { id: string; hash: string } },
 ) {
+  return tx(pool, (db) => createCuratedInTransaction(db, actor, id, input));
+}
+export async function createCuratedInTransaction(
+  db: DbQuery,
+  actor: string,
+  id: string,
+  input: CuratedPostInput & { lead?: { id: string; hash: string } },
+  automated = false,
+) {
   const body = cleanBody(input.body);
-  return tx(pool, async (db) => {
-    const profile = await lockProfile(db, input.profileId);
-    if (profile.revision !== input.expectedProfileRevision)
-      throw new SocialError("curated_profile_revision_conflict", 409);
-    checkAttribution(input.sourceUrl, profile.x_handle);
-    const market = snapshot(await readCuratedMarket(db, input.marketId));
-    await db.query(
-      `insert into curated_feed_posts(id,profile_id,body,source_url,market_id,outcome_side,market_snapshot)
+  const profile = await lockProfile(db, input.profileId);
+  if (profile.revision !== input.expectedProfileRevision)
+    throw new SocialError("curated_profile_revision_conflict", 409);
+  checkAttribution(input.sourceUrl, profile.x_handle);
+  const market = snapshot(await readCuratedMarket(db, input.marketId));
+  await db.query(
+    `insert into curated_feed_posts(id,profile_id,body,source_url,market_id,outcome_side,market_snapshot)
        values($1,$2,$3,$4,$5,$6,$7)`,
-      [
-        id,
-        input.profileId,
-        body,
-        input.sourceUrl,
-        input.marketId,
-        input.side,
-        market,
-      ],
+    [
+      id,
+      input.profileId,
+      body,
+      input.sourceUrl,
+      input.marketId,
+      input.side,
+      market,
+    ],
+  );
+  if (input.lead) {
+    const result = await db.query(
+      `update fortuna_inbox set draft_id=$1 where tweet_id=$2 and content_hash=$3 and source_url=$4 and draft_id is null and not dismissed`,
+      [id, input.lead.id, input.lead.hash, input.sourceUrl],
     );
-    if (input.lead) {
-      const result = await db.query(
-        `update fortuna_inbox set draft_id=$1 where tweet_id=$2 and content_hash=$3 and source_url=$4 and draft_id is null and not dismissed`,
-        [id, input.lead.id, input.lead.hash, input.sourceUrl],
-      );
-      if (!result.rowCount) throw new SocialError("fortuna_changed", 409);
-    }
-    await audit(db, actor, "curated_post_created", id, 1);
-    return (await loadPosts(db, [id], false))[0];
-  });
+    if (!result.rowCount) throw new SocialError("fortuna_changed", 409);
+  }
+  await audit(db, actor, "curated_post_created", id, 1, automated);
+  return (await loadPosts(db, [id], false))[0];
 }
 
 type PostChange =
@@ -508,111 +524,123 @@ export async function changeCuratedPost(
   expected: number,
   change: PostChange,
 ) {
-  return tx(pool, async (db) => {
-    const {
-      rows: [current],
-    } = await db.query<PostRow>(
-      "select post.*,exists(select 1 from fortuna_inbox lead where lead.draft_id=post.id) as source_locked from curated_feed_posts post where post.id=$1 for update of post",
-      [id],
-    );
-    if (!current) throw new SocialError("curated_post_not_found", 404);
-    if (current.revision !== expected)
-      throw new SocialError("curated_revision_conflict", 409);
-    if (
-      current.status === "removed" ||
-      (change.kind === "publish" && current.status !== "draft")
-    )
-      throw new SocialError("curated_invalid_transition", 409);
-    if (
-      change.kind === "edit" &&
-      current.status === "published" &&
-      !change.canPublish
-    )
-      throw new SocialError("curated_publish_permission_required", 403);
-    const input =
-      change.kind === "edit"
-        ? change.input
-        : {
-            profileId: current.profile_id,
-            body: current.body,
-            sourceUrl: current.source_url,
-            marketId: current.market_id,
-            side: current.outcome_side,
-          };
-    if (
-      current.source_locked &&
-      (input.sourceUrl !== current.source_url ||
-        input.profileId !== current.profile_id)
-    )
-      throw new SocialError("fortuna_source_locked", 409);
-    const status =
-      change.kind === "publish"
-        ? "published"
-        : change.kind === "remove"
-          ? "removed"
-          : current.status;
-    let author = {
-      name: current.author_display_name,
-      handle: current.author_x_handle,
-      avatar: current.author_avatar_asset_id,
-    };
-    let market = current.market_snapshot;
-    if (change.kind !== "remove") {
-      const profile = await lockProfile(db, input.profileId);
-      const expectedProfileRevision =
-        change.kind === "publish"
-          ? change.expectedProfileRevision
-          : change.kind === "edit" &&
-              (status === "draft" || input.profileId !== current.profile_id)
-            ? change.input.expectedProfileRevision
-            : null;
-      if (
-        expectedProfileRevision !== null &&
-        profile.revision !== expectedProfileRevision
-      )
-        throw new SocialError("curated_profile_revision_conflict", 409);
-      if (
-        change.kind === "publish" ||
-        (status === "published" && input.profileId !== current.profile_id)
-      )
-        author = {
-          name: profile.display_name,
-          handle: profile.x_handle,
-          avatar: profile.avatar_asset_id,
+  return tx(pool, (db) =>
+    changeCuratedInTransaction(db, actor, id, expected, change),
+  );
+}
+export async function changeCuratedInTransaction(
+  db: DbQuery,
+  actor: string,
+  id: string,
+  expected: number,
+  change: PostChange,
+  automated = false,
+) {
+  const {
+    rows: [current],
+  } = await db.query<PostRow>(
+    "select post.*,exists(select 1 from fortuna_inbox lead where lead.draft_id=post.id) as source_locked from curated_feed_posts post where post.id=$1 for update of post",
+    [id],
+  );
+  if (!current) throw new SocialError("curated_post_not_found", 404);
+  if (current.revision !== expected)
+    throw new SocialError("curated_revision_conflict", 409);
+  if (
+    current.status === "removed" ||
+    (change.kind === "publish" && current.status !== "draft")
+  )
+    throw new SocialError("curated_invalid_transition", 409);
+  if (
+    change.kind === "edit" &&
+    current.status === "published" &&
+    !change.canPublish
+  )
+    throw new SocialError("curated_publish_permission_required", 403);
+  const input =
+    change.kind === "edit"
+      ? change.input
+      : {
+          profileId: current.profile_id,
+          body: current.body,
+          sourceUrl: current.source_url,
+          marketId: current.market_id,
+          side: current.outcome_side,
         };
-      checkAttribution(input.sourceUrl, author.handle ?? profile.x_handle);
-      if (change.kind === "publish" || input.marketId !== current.market_id)
-        market = snapshot(await readCuratedMarket(db, input.marketId));
-      input.body = cleanBody(input.body);
-    }
-    await db.query(
-      `update curated_feed_posts set profile_id=$2,body=$3,source_url=$4,market_id=$5,
+  if (
+    current.source_locked &&
+    (input.sourceUrl !== current.source_url ||
+      input.profileId !== current.profile_id)
+  )
+    throw new SocialError("fortuna_source_locked", 409);
+  const status =
+    change.kind === "publish"
+      ? "published"
+      : change.kind === "remove"
+        ? "removed"
+        : current.status;
+  let author = {
+    name: current.author_display_name,
+    handle: current.author_x_handle,
+    avatar: current.author_avatar_asset_id,
+  };
+  let market = current.market_snapshot;
+  if (change.kind !== "remove") {
+    const profile = await lockProfile(db, input.profileId);
+    const expectedProfileRevision =
+      change.kind === "publish"
+        ? change.expectedProfileRevision
+        : change.kind === "edit" &&
+            (status === "draft" || input.profileId !== current.profile_id)
+          ? change.input.expectedProfileRevision
+          : null;
+    if (
+      expectedProfileRevision !== null &&
+      profile.revision !== expectedProfileRevision
+    )
+      throw new SocialError("curated_profile_revision_conflict", 409);
+    if (
+      change.kind === "publish" ||
+      (status === "published" && input.profileId !== current.profile_id)
+    )
+      author = {
+        name: profile.display_name,
+        handle: profile.x_handle,
+        avatar: profile.avatar_asset_id,
+      };
+    checkAttribution(input.sourceUrl, author.handle ?? profile.x_handle);
+    if (change.kind === "publish" || input.marketId !== current.market_id)
+      market = snapshot(await readCuratedMarket(db, input.marketId));
+    input.body = cleanBody(input.body);
+  }
+  await db.query(
+    `update curated_feed_posts set profile_id=$2,body=$3,source_url=$4,market_id=$5,
        outcome_side=$6,market_snapshot=$7,author_display_name=$8,author_x_handle=$9,
        author_avatar_asset_id=$10,status=$11,revision=revision+1,updated_at=clock_timestamp(),
        published_at=case when $11='published' then coalesce(published_at,clock_timestamp()) else published_at end,
+       source_avatar_url=case when $11='published' and (published_at is null or profile_id<>$2::uuid) then (select avatar_url from fortuna_sources where handle=lower($9) and $10::uuid is null) else source_avatar_url end,
        published_xid=case when $11='published' then coalesce(published_xid,pg_current_xact_id()) else published_xid end
        where id=$1`,
-      [
-        id,
-        input.profileId,
-        input.body,
-        input.sourceUrl,
-        input.marketId,
-        input.side,
-        market,
-        author.name,
-        author.handle,
-        author.avatar,
-        status,
-      ],
-    );
-    await audit(
-      db,
-      actor,
-      `curated_post_${change.kind === "edit" ? "edited" : change.kind === "publish" ? "published" : "removed"}`,
+    [
       id,
-      expected + 1,
-    );
-    return (await loadPosts(db, [id], false))[0];
-  });
+      input.profileId,
+      input.body,
+      input.sourceUrl,
+      input.marketId,
+      input.side,
+      market,
+      author.name,
+      author.handle,
+      author.avatar,
+      status,
+    ],
+  );
+  await audit(
+    db,
+    actor,
+    `curated_post_${change.kind === "edit" ? "edited" : change.kind === "publish" ? "published" : "removed"}`,
+    id,
+    expected + 1,
+    automated,
+  );
+  return (await loadPosts(db, [id], false))[0];
 }

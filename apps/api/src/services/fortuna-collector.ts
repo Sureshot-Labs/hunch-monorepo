@@ -5,6 +5,7 @@ import { createFortunaClient, FortunaError } from "./fortuna.js";
 import { classify, activePolicy } from "./fortuna-ai.js";
 import { SocialError } from "./social-primitives.js";
 
+import { automate } from "./fortuna-automation.js";
 import { linkApproved } from "./fortuna-research.js";
 function avatar(value?: string | null) {
   return value &&
@@ -21,6 +22,9 @@ export const channels = [
   "bought",
   "position",
   "¢",
+  // Scoped lexical search requires a nonempty substring. Broaden recall beyond trading jargon.
+  ".",
+  "I",
 ];
 export function asHandle(raw: string) {
   const name = raw
@@ -187,6 +191,10 @@ export type Settings = {
 };
 type Job = { scheduled?: boolean; handle?: string; url?: string };
 type Summary = {
+  unique: number;
+  added: number;
+  authors: Record<string, number>;
+  automated?: { drafted: number; published: number; failed: number };
   scanned: number;
   ignored: number;
   pages: number;
@@ -200,6 +208,8 @@ async function collect(
   client: Client,
   job: Job,
   summary: Summary,
+  seen: Set<string>,
+  originals: Set<string>,
   now: Date,
 ) {
   if (job.url) {
@@ -263,6 +273,8 @@ async function collect(
   // Fixed, ordered groups keep page cursors valid and don't lose a daily sweep on a manual refresh.
   const entries = [...matched];
   for (let i = 0; i < entries.length; i += 20) {
+    const verified = new Set<string>();
+    let complete = true;
     const authors = new Map(entries.slice(i, i + 20));
     const accounts = [...authors.values()];
     const groupId = createHash("sha256")
@@ -313,7 +325,12 @@ async function collect(
               summary.ignored++;
               continue;
             }
-            await saveLead(db, p);
+            const stored = await saveLead(db, p);
+            if (stored && !p.fromFeed) verified.add(p.id);
+            if (!seen.has(p.id)) {
+              summary.authors[p.handle] = (summary.authors[p.handle] ?? 0) + 1;
+              seen.add(p.id);
+            }
             if (p.avatar)
               await db.query(
                 "update fortuna_sources set avatar_url=$2 where handle=$1 and avatar_url is distinct from $2",
@@ -357,11 +374,13 @@ async function collect(
               [channelId, progress],
             );
           }
+          complete = false;
           summary.issues.push(channel + ": " + issue(e));
           break;
         }
       }
     }
+    if (complete) for (const tweet of verified) originals.add(tweet);
   }
 }
 // The session owns the lock AND performs the writes. No transaction spans a network call.
@@ -412,12 +431,17 @@ export async function beginCheck(
   }
   const done = (async () => {
     const summary: Summary = {
+      unique: 0,
+      added: 0,
+      authors: Object.create(null),
       scanned: 0,
       ignored: 0,
       pages: 0,
       issues: [],
       classified: 0,
     };
+    const seen = new Set<string>();
+    const originals = new Set<string>();
     let cooldown: number | null = null;
     try {
       try {
@@ -426,6 +450,8 @@ export async function beginCheck(
           createFortunaClient(settings.apiKey, settings.request),
           job,
           summary,
+          seen,
+          originals,
           now,
         );
       } catch (e) {
@@ -434,6 +460,14 @@ export async function beginCheck(
           cooldown = Math.max(e.retryAfterMs ?? 60000, 1000);
       }
       try {
+        if (summary.imported) seen.add(summary.imported);
+        summary.unique = seen.size;
+        summary.added = (
+          await db.query(
+            "select count(*)::int as n from fortuna_inbox where tweet_id=any($1::text[]) and created_at>=(select started_at from fortuna_run where run_id=$2)",
+            [[...seen], id],
+          )
+        ).rows[0].n;
         if (job.url ? summary.imported : summary.pages > 0)
           summary.classified = await classify(
             db,
@@ -457,13 +491,27 @@ export async function beginCheck(
             id: summary.imported,
             handle: job.handle,
           });
+        if (job.scheduled && originals.size) {
+          summary.automated = await automate(
+            pool,
+            [...originals],
+            settings.aiKey,
+            settings.request,
+          );
+          if (summary.automated.failed)
+            summary.issues.push(
+              "automation: " + summary.automated.failed + " held for review",
+            );
+        }
       } catch (e) {
         summary.issues.push(issue(e));
       }
       await db.query(
-        `update fortuna_run set finished_at=now(),run_summary=$2,
- next_allowed_at=now()+$3::double precision*interval '1 millisecond' where run_id=$1`,
-        [id, summary, cooldown],
+        `with completed as (update fortuna_run set finished_at=now(),run_summary=$2,
+ next_allowed_at=now()+$3::double precision*interval '1 millisecond' where run_id=$1 returning *)
+ insert into fortuna_history(run_id,started_at,finished_at,scheduled,summary)
+ select run_id,started_at,finished_at,$4,run_summary from completed`,
+        [id, summary, cooldown, !!job.scheduled],
       );
       return summary;
     } finally {

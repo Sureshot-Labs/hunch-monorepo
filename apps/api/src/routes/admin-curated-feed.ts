@@ -45,6 +45,10 @@ import {
   beginCheck,
   type Settings,
 } from "../services/fortuna-collector.js";
+import {
+  automationSchema,
+  configureAutomation,
+} from "../services/fortuna-automation.js";
 import { suggestCopy } from "../services/fortuna-ai.js";
 type Permission = "content:read" | "content:write" | "content:publish";
 type Dependencies = {
@@ -170,6 +174,31 @@ export function registerAdminCuratedFeedRoutes(
         added: await addSources(db, req.body.handles),
       })),
   );
+  router.post(
+    path + "/automation",
+    {
+      preHandler: [write, publish],
+      schema: {
+        body: z
+          .object({
+            handle: z.string().max(15),
+            rule: automationSchema,
+            previous: z.iso.datetime().nullable(),
+          })
+          .strict(),
+      },
+    },
+    (req, res) =>
+      send(req, res, (id) =>
+        configureAutomation(
+          db,
+          id,
+          asHandle(req.body.handle),
+          req.body.rule,
+          req.body.previous,
+        ),
+      ),
+  );
   router.patch(
     path + "/sources",
     {
@@ -183,8 +212,8 @@ export function registerAdminCuratedFeedRoutes(
     (req, res) =>
       send(req, res, async () => {
         const saved = await db.query(
-          "update fortuna_sources set enabled=$2 where handle=$1",
-          [asHandle(req.body.handle), req.body.enabled],
+          "update fortuna_sources set enabled=$2, automation=case when $2 then automation end,configured_at=case when $2 then configured_at end,configured_by=case when $2 then configured_by end where handle=$1 and (automation is null or $3)",
+          [asHandle(req.body.handle), req.body.enabled, canPublish(req)],
         );
         if (!saved.rowCount) throw new SocialError("fortuna_not_found", 404);
         return { ok: true };
