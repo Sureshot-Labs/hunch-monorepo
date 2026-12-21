@@ -359,9 +359,11 @@ test("World settlement reaches later targeted receipts, limits parallelism and f
   );
   assert.equal(seen.length, 4);
   seen.length = 0;
+  const firstItem = items[0];
+  assert.ok(firstItem);
   assert.equal(
     await verifyRedemptions(
-      [...items, { ...items[0]!, tokenId: "world:other" }],
+      [...items, { ...firstItem, tokenId: "world:other" }],
       "owner",
       "mint",
       lookup,
@@ -370,7 +372,7 @@ test("World settlement reaches later targeted receipts, limits parallelism and f
   );
   assert.deepEqual(seen, ["1", "2", "3", "4", "5", "6", "7", "8"]);
   assert.equal(peak, 4);
-  const unidentified = { ...items[0]!, receiver: null };
+  const unidentified = { ...firstItem, receiver: null };
   assert.equal(
     await verifyRedemptions([unidentified], "owner", "mint", lookup),
     true,
@@ -448,6 +450,7 @@ test("confirmed simulation waits out RPC lag or a fresh blockhash without changi
     | "blockhash"
     | "crossedBlockhash"
     | "crossed"
+    | "skew"
     | "failed"
     | "other"
     | "stale" = "lag";
@@ -487,9 +490,10 @@ test("confirmed simulation waits out RPC lag or a fresh blockhash without changi
         });
       }
       const slot =
-        first &&
-        ((pre && reason === "crossed") ||
-          (!pre && reason === "crossedBlockhash"))
+        (reason === "skew" && pre && calls.length <= 4) ||
+        (first &&
+          ((pre && reason === "crossed") ||
+            (!pre && reason === "crossedBlockhash")))
           ? 101
           : 102;
       return Response.json({
@@ -524,6 +528,19 @@ test("confirmed simulation waits out RPC lag or a fresh blockhash without changi
       "simulateTransaction",
     ]);
   }
+  reason = "skew";
+  calls.length = 0;
+  const converged = await simulateSolanaPayer(input);
+  assert.ok(
+    converged && typeof converged === "object" && converged.cost === 10000n,
+  );
+  assert.equal(calls.length, 6);
+  calls.length = 0;
+  assert.equal(
+    await simulateSolanaPayer({ ...input, timeoutMs: 100 }),
+    "simulation_not_ready",
+  );
+  assert.equal(calls.length, 4);
   reason = "failed";
   calls.length = 0;
   assert.equal(await simulateSolanaPayer(input), null);

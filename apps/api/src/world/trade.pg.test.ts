@@ -3,6 +3,7 @@ import { tradeAccounts } from "./trade-simulation.js";
 import { resolveTradeMarketOutcomeIdentity } from "../services/api-trading-market-repo.js";
 import { worldAccess } from "./access.js";
 import { program } from "./trade-signing.js";
+import { WorldError } from "./trade-contract.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -209,7 +210,35 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
     /unapproved_route/,
   );
   assert.equal((await core.status(scope, invalid.requestId)).state, "expired");
+  assert.equal(
+    (await core.status(scope, invalid.requestId)).stopReason,
+    "preflight_failed",
+  );
   allowed = true;
+  const lagged = await core.prepare(scope, {
+    ...intent,
+    requestId: randomUUID(),
+  });
+  const delayed = worldCore({
+    ...options,
+    budget: async () => {
+      throw new WorldError("simulation_not_ready");
+    },
+  });
+  await assert.rejects(
+    delayed.submit(scope, lagged.requestId, f.sig),
+    /simulation_not_ready/,
+  );
+  const retired = await core.status(scope, lagged.requestId);
+  assert.equal(retired.state, "expired");
+  assert.equal(retired.stopReason, "simulation_not_ready");
+  assert.equal(retired.signature, null);
+  assert.equal(retired.transaction, undefined);
+  assert.equal(
+    (await core.submit(scope, lagged.requestId, f.sig)).stopReason,
+    "simulation_not_ready",
+  );
+  assert.equal(sends, 0);
   const unavailable = worldCore({
     ...options,
     chain: {
@@ -381,6 +410,10 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
   assert.equal((await restart.status(scope, id)).state, "submitted");
   height = 501;
   assert.equal((await restart.prepare(scope, more)).state, "expired");
+  assert.equal(
+    (await restart.prepare(scope, more)).stopReason,
+    "quote_expired",
+  );
   await restart.recover();
   assert.equal((await restart.status(scope, id)).state, "review");
   assert.equal(

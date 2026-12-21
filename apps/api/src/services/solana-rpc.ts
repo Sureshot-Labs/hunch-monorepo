@@ -1198,9 +1198,16 @@ export async function simulateSolanaPayer(
         throw error;
       },
     );
-    // A crossed slot boundary needs a new pair, not a wait.
-    if (result === "slot_changed") continue;
-    if (result !== "node_behind" && result !== "blockhash_pending")
+    // Retry an isolated boundary immediately. A load-balanced RPC can keep
+    // returning two different banks throughout a burst. In that case give
+    // the nodes a slot to converge before the last pair, within the same
+    // deadline. Never combine observations from different pairs or slots.
+    if (result === "slot_changed" && attempt === 0) continue;
+    if (
+      result !== "slot_changed" &&
+      result !== "node_behind" &&
+      result !== "blockhash_pending"
+    )
       return result;
     if (
       attempt + 1 === MAX_SIMULATION_READS ||

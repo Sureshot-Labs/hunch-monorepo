@@ -16,6 +16,8 @@ import type { WalletBudget } from "./trade-policy.js";
 import { ensure, type Terms, WorldError } from "./trade-contract.js";
 
 export type Ticket = {
+  // Only for retired, never-dispatched attempts. Do not persist provider errors.
+  stopReason?: "quote_expired" | "simulation_not_ready" | "preflight_failed";
   terms: Terms;
   transaction: string;
   messageHash: string;
@@ -218,11 +220,16 @@ export function tradeStore(pool: Pool) {
       ensure(row, "request_conflict");
       return row;
     },
-    async expire(s: Scope, id: string) {
+    async expire(
+      s: Scope,
+      id: string,
+      reason: NonNullable<Ticket["stopReason"]>,
+    ) {
       await pool.query(
-        `update world_trade_attempts set trade_state='expired',updated_at=now(),attempt_data=attempt_data-'transaction'
+        `update world_trade_attempts set trade_state='expired',updated_at=now(),
+         attempt_data=(attempt_data-'transaction') || jsonb_build_object('stopReason',$4::text)
        where ${where} and trade_state='prepared'`,
-        args(s, id),
+        [...args(s, id), reason],
       );
     },
     async acknowledge(s: Scope, id: string) {

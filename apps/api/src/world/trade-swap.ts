@@ -13,6 +13,7 @@ import {
 import { CASH } from "./catalog.js";
 import { USDC, type Terms } from "./trade-contract.js";
 import { authority, program, type AccountReader } from "./trade-signing.js";
+import { verifyPairedPools } from "./trade-paired-pools.js";
 
 const router = "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH";
 const eventAuthority = PublicKey.findProgramAddressSync(
@@ -145,17 +146,22 @@ export async function verifyWorldSwap(
   const count = b.readUInt32LE(pos);
   pos += 4;
   if (count < 1 || count > 2) return false;
-  // JanusFi flags=1 includes a read-only World group after the pool.
-  // Only the single grouped candidate layout has been verified.
+  // Each candidate is (kind, flags). The two-pool prediction route has
+  // seven + six accounts, unlike Janus' eight per pool and optional group.
   const grouped = count === 1 && b[pos + 1] === 1;
-  for (let i = 0; i < count; i++)
-    if (!take(grouped ? "0101" : "0100")) return false;
+  const paired = count === 2 && b[pos] === 0;
+  if (paired) {
+    if (!take("00000200")) return false;
+  } else {
+    for (let i = 0; i < count; i++)
+      if (!take(grouped ? "0101" : "0100")) return false;
+  }
   const flags = (buy ? 0xa0 : 0) | (t.outcome === "YES" ? 0x40 : 0) | 0x11;
   if (!legAmount(!bridged || !buy) || b[pos++] !== flags || pos + 4 > b.length)
     return false;
   const platformFeeScale = b.readUInt16LE(pos);
   const dflowFeeScale = b.readUInt16LE(pos + 2);
-  if (platformFeeScale !== 0 || dflowFeeScale !== (grouped ? 50 : 10))
+  if (platformFeeScale !== 0 || dflowFeeScale !== (grouped || paired ? 50 : 10))
     return false;
   pos += 4;
   if (bridged && !buy && !stable()) return false;
@@ -173,7 +179,8 @@ export async function verifyWorldSwap(
   const matches = (offset: number, values: (string | PublicKey)[]) =>
     values.every((v, i) => key(offset + i) === v.toString());
   const world = bridged && buy ? 36 : 12;
-  const worldEnd = 24 + 8 * count + (grouped ? 1 : 0);
+  const poolAccounts = paired ? 13 : 8 * count + (grouped ? 1 : 0);
+  const worldEnd = 24 + poolAccounts;
   const stableIndex = buy ? 12 : worldEnd;
   if (ix.keys.length !== worldEnd + (bridged ? 24 : 0)) return false;
   if (
@@ -217,7 +224,7 @@ export async function verifyWorldSwap(
     key(world + 11) !== router
   )
     return false;
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; !paired && i < count; i++) {
     const j = world + 12 + i * 8;
     if (key(j) !== janus) return false;
     const pool = ix.keys[j + 1]?.pubkey;
@@ -257,6 +264,11 @@ export async function verifyWorldSwap(
     )
       return false;
   }
+  if (paired)
+    return verifyPairedPools(
+      ix.keys.slice(world, world + 12 + poolAccounts),
+      readAccount,
+    );
   if (grouped) {
     const vault = ix.keys[world + 7]?.pubkey;
     return (
