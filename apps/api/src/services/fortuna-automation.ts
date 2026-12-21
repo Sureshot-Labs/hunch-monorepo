@@ -51,7 +51,7 @@ export async function configureAutomation(
 }
 
 // Only fresh originals observed by a scheduled sweep, never a URL import,
-// quote, reply, ambiguous event or an adjacent market. No automatic side.
+// quote, reply, ambiguous event or an adjacent market. Only original text can carry a side.
 const eligible = `select i.source_at,i.tweet_id,i.author_handle,i.content_hash,i.original_text,i.source_url,i.market_slugs,i.match_report,
  s.automation,s.configured_by,s.configured_at,(s.automation->>'dailyLimit')::int-(select count(*) from fortuna_inbox recent where recent.author_handle=s.handle and recent.automated_at>=date_trunc('day',now() at time zone 'UTC') at time zone 'UTC') as slots_left
  from fortuna_sources s join fortuna_inbox i on i.author_handle=s.handle
@@ -157,7 +157,15 @@ export async function automate(
             body,
             sourceUrl: lead.source_url,
             marketId,
-            side: null,
+            side:
+              rule.copy === "original" &&
+              (pick.side === "YES" || pick.side === "NO") &&
+              !lead.match_report.positions.some(
+                (p: { slug: string; side: string }) =>
+                  p.slug === pick.slug && p.side !== pick.side,
+              )
+                ? pick.side
+                : null,
             lead: { id: lead.tweet_id, hash: lead.content_hash },
           },
           true,

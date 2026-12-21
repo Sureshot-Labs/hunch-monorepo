@@ -486,11 +486,10 @@ export async function beginCheck(
             "update fortuna_inbox set decision='review' where tweet_id=$1 and decision='skip' and not dismissed and draft_id is null",
             [summary.imported],
           );
-        if (job.url ? summary.imported : summary.pages > 0)
-          await linkApproved(db, settings.aiKey, settings.request, {
-            id: summary.imported,
-            handle: job.handle,
-          });
+        const matchScope = { id: summary.imported, handle: job.handle };
+        const matching = job.url ? summary.imported : summary.pages > 0;
+        if (matching)
+          await linkApproved(db, settings.aiKey, settings.request, matchScope);
         if (job.scheduled && originals.size) {
           summary.automated = await automate(
             pool,
@@ -503,6 +502,12 @@ export async function beginCheck(
               "automation: " + summary.automated.failed + " held for review",
             );
         }
+        // Optional re-analysis must never delay or spend ahead of fresh posts.
+        if (matching)
+          await linkApproved(db, settings.aiKey, settings.request, {
+            ...matchScope,
+            legacy: true,
+          });
       } catch (e) {
         summary.issues.push(issue(e));
       }
