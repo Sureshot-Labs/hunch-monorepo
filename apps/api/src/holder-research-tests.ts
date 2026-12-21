@@ -1303,6 +1303,32 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           new Set([a.thesisKey]),
         ).map((x) => x.market.marketId);
       assert.deepEqual(rank(1), ["new"]);
+      const boosted = prioritizeHolderBooks(
+        [a, b],
+        [a, b],
+        [],
+        p,
+        now,
+        new Set(),
+        true,
+        undefined,
+        new Set([b.thesisKey]),
+      );
+      assert.equal(boosted[0]?.key, b.key);
+      assert.equal(
+        prioritizeHolderBooks(
+          [a, b],
+          [a, b],
+          [],
+          p,
+          now,
+          new Set([b.thesisKey]),
+          true,
+          undefined,
+          new Set([b.thesisKey]),
+        )[0]?.key,
+        a.key,
+      );
       const one = { ...p, maxCandidatesPerRun: 1, maxAgentCallsPerRun: 1 };
       const recent = new Set([a.thesisKey]);
       const pick = (items: (typeof a)[]) =>

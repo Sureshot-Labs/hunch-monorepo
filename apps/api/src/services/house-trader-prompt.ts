@@ -47,7 +47,12 @@ export function houseDecisionRequest(
               " Your entry is independent: publication, general profitability or large size alone give no edge. Test the strongest counterargument. For buy give a defensible conservative lower estimate of the selected side's win probability in probabilityFloorBps (0–10000; 6000 means 60%). Require it to exceed breakEvenBps after fees at your chosen size. Do not copy the ask, a historical win rate or add a mechanical offset. Name the specific evidence and why it outweighs the risk. If unsupported or a material conflict remains, skip and use 0."
             : "Exit: " +
               policy.aiExitInstruction +
-              " Reassess weakening source support; never sell just because of it. For grossOnly, remainingPct compares selected shares, not net exposure. A hedge is not proof of selling. Missing is unknown.",
+              " Reassess weakening source support; never sell just because of it. A hedge is not proof of selling. Missing is unknown.",
+      },
+      {
+        role: "system",
+        content:
+          "sourceMovement describes the weakest relative source, not a cluster total. Compare each source only to its own baseline (selected shares if grossOnly, otherwise net). Never attribute another wallet’s size to the representative. Shares are not dollars.",
       },
       {
         role: "user",

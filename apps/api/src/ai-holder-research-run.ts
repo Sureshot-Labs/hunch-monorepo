@@ -289,6 +289,7 @@ export type HolderResearchRunOptions = {
   jevBudgetAvailable?: boolean;
   jevMaxCalls?: number;
   previousJevMisses?: HolderJevMiss[];
+  previousCapacity?: string[];
   backgroundBudgetAvailable?: boolean;
   policyAtAdmission?: Awaited<ReturnType<typeof resolveHolderResearchPolicy>>;
   chatBudgetUsd?: number;
@@ -612,6 +613,7 @@ type HolderResearchRunReport = {
     durationMs: number;
   };
   selection: HolderResearchSelectionDiagnostics;
+  capacityDeferred?: string[];
   selectionRanks: Array<{
     thesisKey: string;
     telemetry: HolderResearchObservationCandidate["selectionTelemetry"];
@@ -2880,6 +2882,7 @@ export function prioritizeHolderBooks(
   recent: ReadonlySet<string>,
   jevAvailable = false,
   cacheReads?: ReadonlyMap<string, string | null>,
+  carry: ReadonlySet<string> = new Set(),
 ) {
   const capacity = policy.livePriceCheckMaxCandidatesPerRun;
   const baseline = new Set(ordinary.map((c) => c.key));
@@ -2996,7 +2999,25 @@ export function prioritizeHolderBooks(
     ...rotated.filter(repeats),
     ...ranked.filter((c) => c.researchOnly === "watch_move"),
   ];
+  const priority = new Map<string, number>();
+  for (const c of order) {
+    const distant = buildHolderResearchCandidateActionability(
+      c,
+      policy,
+    ).likelyFinalGateBlockers.includes("publish_horizon_too_long");
+    priority.set(
+      c.key,
+      repeats(c)
+        ? 3
+        : distant && !fresh(c)
+          ? 2
+          : carry.has(c.thesisKey) && !distant && !spareHolderLead(c)
+            ? 0
+            : 1,
+    );
+  }
   return order
+    .sort((a, b) => (priority.get(a.key) ?? 1) - (priority.get(b.key) ?? 1))
     .filter((c) => {
       if (seen.has(c.market.marketId)) return false;
       seen.add(c.market.marketId);
@@ -3387,7 +3408,9 @@ export async function runHolderResearch(
             // Look beyond the paid ballot before price/cache exclusions.
             // planHolderResearchBallot reapplies the real model limits.
             policy,
-            bookLookahead: policy.livePriceCheckMaxCandidatesPerRun * 2,
+            bookLookahead: beforeComparison
+              ? policy.livePriceCheckMaxCandidatesPerRun * 2
+              : poolCandidates.length,
             now: beforeComparison ? new Date() : observedAt,
             beforeComparison,
             lookahead: true,
@@ -3443,6 +3466,7 @@ export async function runHolderResearch(
       recent,
       !jevPreTriage.skippedReason,
       cacheReads,
+      new Set(options.previousCapacity),
     );
     let observationPool: HolderResearchObservationCandidate[] = [];
     let priceCheckCandidates = quotePriority;
@@ -4643,6 +4667,17 @@ export async function runHolderResearch(
       rankedCandidates,
       { limit: rankedCandidates.length, useV2: useV2Triage },
     );
+    const previousCapacity = new Set(options.previousCapacity);
+    const capacityDeferred = new Set<string>();
+    const investigations = new Set(
+      rankedFinal
+        .filter(
+          (e) =>
+            e.decision.action === "investigate" &&
+            !e.candidate.investigationReserve,
+        )
+        .map((e) => e.candidate.key),
+    );
     const finalCandidates = (["investigate", "watch"] as const)
       .flatMap((action) =>
         diverseFirst(
@@ -4658,7 +4693,13 @@ export async function runHolderResearch(
           const delayed = (c: HolderResearchCandidate) =>
             !protectedKeys.has(c.key) &&
             isUnchangedHolderResearchPublication(c);
-          return Number(delayed(a)) - Number(delayed(b));
+          return (
+            Number(delayed(a)) - Number(delayed(b)) ||
+            (action === "investigate"
+              ? Number(previousCapacity.has(b.thesisKey)) -
+                Number(previousCapacity.has(a.thesisKey))
+              : 0)
+          );
         }),
       )
       .sort((a, b) => Number(spareHolderLead(a)) - Number(spareHolderLead(b)));
@@ -4707,8 +4748,7 @@ export async function runHolderResearch(
     let remainingLiveChecks = policy.maxLiveChecksPerRun;
     const paidTheses = new Set<string>();
     for (const selectedCandidate of finalCandidates) {
-      if (finalModelCalls >= policy.maxAgentCallsPerRun) break;
-      if (publicationProgress.stopped) break;
+      if (publicationProgress.uncertain) break;
       // The public history predates this run. A saved pick already occupies
       // both sides of its market, even when another route nominated the other side.
       if (
@@ -4717,6 +4757,25 @@ export async function runHolderResearch(
         )
       ) {
         stops.set(selectedCandidate.key, "market_already_published_this_run");
+        continue;
+      }
+      if (
+        publicationProgress.hasPublishedEvent(selectedCandidate.market.eventId)
+      ) {
+        stops.set(selectedCandidate.key, "event_already_published_this_run");
+        continue;
+      }
+      if (
+        finalModelCalls >= policy.maxAgentCallsPerRun ||
+        publicationProgress.stopped
+      ) {
+        if (
+          investigations.has(selectedCandidate.key) &&
+          !paidTheses.has(selectedCandidate.thesisKey) &&
+          !previousCapacity.has(selectedCandidate.thesisKey) &&
+          capacityDeferred.size < policy.maxAgentCallsPerRun
+        )
+          capacityDeferred.add(selectedCandidate.thesisKey);
         continue;
       }
       // Bucket is a discovery route, not a distinct trading thesis.
@@ -5804,6 +5863,7 @@ export async function runHolderResearch(
         durationMs: Date.now() - startedAt,
       },
       selection: selectionDiagnostics,
+      capacityDeferred: [...capacityDeferred],
       selectionRanks: buildHolderResearchObservationPool({
         candidates,
         requiredCandidates: [],

@@ -11,6 +11,7 @@ import {
 // fills the reference is the published snapshot, not an alleged chain read.
 export const houseSourcesSql = `select n.id,n.source_id,m.event_id,m.metadata->'polymarketProtocol' as protocol,
  n.metrics->'socialInstrumentV1' as instrument,
+ coalesce(n.metrics#>>'{signalPerformance,primaryHolderWalletId}',n.model_meta#>>'{primary_holder_credentials,primaryHolder,walletId}') as representative_id,
  n.model_meta#>'{holderConvictionV1,samples}' is not null as verified,
  n.lineage#>'{decision_snapshot,publicComparisonPositions}' as snapshot_legs,
  w.address,src.payload
@@ -29,6 +30,7 @@ export const houseSourcesSql = `select n.id,n.source_id,m.event_id,m.metadata->'
 export function sourceMovement(
   observation: HolderObservation,
   reference: "snapshot" | "block",
+  representativeId?: string,
 ) {
   const worst = observation.samples.reduce((a, b) =>
     a.net / a.baseline < b.net / b.baseline ? a : b,
@@ -59,7 +61,16 @@ export function sourceMovement(
       Math.round(
         (worst.grossOnly ? worst.selected / worst.baseline : ratio) * 10000,
       ) / 100,
-    currentNetShares: worst.net,
+    currentNetShares: observation.samples.length === 1 ? worst.net : null,
+    sources: observation.samples.map((s) => ({
+      representative: representativeId ? s.walletId === representativeId : null,
+      weakest: s === worst,
+      baselineShares: s.baseline,
+      grossOnly: s.grossOnly,
+      selectedShares: s.selected,
+      oppositeShares: s.opposite,
+      netShares: s.net,
+    })),
   };
 }
 
@@ -82,6 +93,7 @@ export async function houseSourceMovements(
   const { rows } = await db.query(houseSourcesSql, [ids]);
   const refs = new Map<string, "snapshot" | "block">();
   const checks: SourceCheck[] = [];
+  const representatives = new Map<string, string>();
   for (const p of positions) {
     const records = rows.filter((r) => r.id === p.request.noteId);
     const first = records[0];
@@ -117,6 +129,8 @@ export async function houseSourceMovements(
     });
     if (!sources.length || sources.length !== records.length) continue;
     refs.set(p.id, first.verified ? "block" : "snapshot");
+    if (first.representative_id)
+      representatives.set(p.id, first.representative_id);
     checks.push({
       key: p.id,
       metadata: { polymarketProtocol: first.protocol },
@@ -127,7 +141,9 @@ export async function houseSourceMovements(
     });
   }
   const readings = await observeSources(checks, rpc);
-  for (const [id, read] of readings)
-    result.set(id, sourceMovement(read, refs.get(id)!));
+  for (const [id, read] of readings) {
+    const ref = refs.get(id);
+    if (ref) result.set(id, sourceMovement(read, ref, representatives.get(id)));
+  }
   return result;
 }
