@@ -324,6 +324,7 @@ try {
           {
             slug: "fixture-21",
             strength: "exact",
+            side: "YES",
             signature: fingerprint(mid),
           },
         ],
@@ -350,6 +351,14 @@ try {
       )
     ).rows[0].body,
     "\\*\\*YES\\*\\* \\[x\\](https://example.test)",
+  );
+  assert.equal(
+    (
+      await db.query(
+        "select outcome_side from curated_feed_posts where status='published'",
+      )
+    ).rows[0].outcome_side,
+    "YES",
   );
   const extra = ["2130032910631878795", "2130032910631878796"];
   for (const nextId of extra) {

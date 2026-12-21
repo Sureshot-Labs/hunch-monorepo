@@ -107,11 +107,17 @@ export async function inspectTraders(
   });
 }
 
+// Refresh legacy exact matches once, behind new posts. Never replace a
+// concurrent report or revisit an attached/dismissed post.
+const needsMatch = `(decision in ('intel','thesis','review') or (decision='skip' and from_feed and original_text not like '@%')) and (match_report is null or
+ (match_report#>>'{picks,0,strength}'='exact'
+ and not (match_report->'picks'->0 ? 'side')))`;
+
 export async function linkApproved(
   db: DbQuery,
   key: string,
   request: typeof fetch = fetch,
-  scope: { id?: string; handle?: string } = {},
+  scope: { id?: string; handle?: string; legacy?: boolean } = {},
 ) {
   const batch = await db.query<{
     tweet_id: string;
@@ -122,11 +128,11 @@ export async function linkApproved(
     decision: string;
   }>(
     `select tweet_id,content_hash,source_at,original_text,market_slugs,decision
- from fortuna_inbox where draft_id is null and not dismissed and match_report is null and
- (decision in ('intel','thesis','review') or (decision='skip' and from_feed and original_text not like '@%'))
+ from fortuna_inbox where draft_id is null and not dismissed and ${needsMatch}
  and ($1::text is null or tweet_id=$1) and ($2::text is null or author_handle=$2)
- order by created_at,tweet_id limit 30`,
-    [scope.id ?? null, scope.handle ?? null],
+ and (match_report is not null)=$3::boolean
+ order by created_at,tweet_id limit case when $3 then 3 else 30 end`,
+    [scope.id ?? null, scope.handle ?? null, !!scope.legacy],
   );
   if (!batch.rows.length) return;
   const handles = Array.from(
@@ -175,7 +181,7 @@ export async function linkApproved(
           )
         : [];
     await db.query(
-      "update fortuna_inbox set match_report=$3 where tweet_id=$1 and content_hash=$2 and not dismissed and draft_id is null and match_report is null",
+      `update fortuna_inbox set match_report=$3 where tweet_id=$1 and content_hash=$2 and not dismissed and draft_id is null and ${needsMatch}`,
       [
         row.tweet_id,
         row.content_hash,

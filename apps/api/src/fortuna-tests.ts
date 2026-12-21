@@ -2,6 +2,47 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createFortunaClient, FortunaError } from "./services/fortuna.js";
 
+import { choose, matchBody } from "./services/editorial-match.js";
+import type { Contract } from "./services/editorial-search.js";
+
+test("Jev: bind direction to exact contracts and fail closed on invalid choices", () => {
+  const input = {
+    text: "BTC wouldn't reach $95K but would dip to $35K",
+    at: "2026-12-18T19:20:00Z",
+    candidates: ["95", "35", "90", "100"].map(
+      (slug) => ({ slug, title: slug, event_title: "Bitcoin" }) as Contract,
+    ),
+  };
+  const body = matchBody(input, "typesafe/jev-1.16");
+  assert.ok(body.questions.c0?.criteria.exact_no);
+  const responses = Object.fromEntries(
+    ["exact_no", "exact_yes", "exact", "related"].map((choice, i) => [
+      "c" + i,
+      { type: "choice", choice },
+    ]),
+  );
+  assert.deepEqual(
+    choose(
+      { ...input, text: input.text + "x".repeat(2300) + " I flipped to YES" },
+      1,
+      responses,
+    ),
+    [{ slug: "95", strength: "exact", side: null }],
+  );
+  assert.deepEqual(choose(input, 4, responses), [
+    { slug: "95", strength: "exact", side: "NO" },
+    { slug: "35", strength: "exact", side: "YES" },
+    { slug: "90", strength: "exact", side: null },
+  ]);
+  assert.equal(
+    choose(input, 4, { ...responses, c2: { type: "choice", choice: "maybe" } }),
+    null,
+  );
+  assert.deepEqual(choose(input, 1, { c0: responses.c3 }), [
+    { slug: "95", strength: "related", side: null },
+  ]);
+});
+
 const key = "test-only-fortuna-credential";
 const query = { accounts: ["author"], since: 1700000000, until: 1800000000 };
 const thesis = {
