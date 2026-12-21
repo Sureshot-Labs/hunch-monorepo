@@ -65,6 +65,17 @@ export function createHolderResearchPublicationProgress(input: {
   return {
     stats,
     publishedDecisions,
+    hasPublishedEvent(eventId: string | null) {
+      return publishedDecisions.some(
+        ({ candidate }) =>
+          !eventId ||
+          !candidate.market.eventId ||
+          candidate.market.eventId === eventId,
+      );
+    },
+    get uncertain() {
+      return uncertainCommit;
+    },
     hasPublishedMarket(marketId: string) {
       return publishedDecisions.some(
         ({ candidate }) => candidate.market.marketId === marketId,
@@ -80,7 +91,12 @@ export function createHolderResearchPublicationProgress(input: {
       if (!stats || !input.persist) return;
       stats.considered += 1;
       if (decision.output.status !== "PUBLISH") return;
-      if (this.stopped) return;
+      if (
+        this.stopped ||
+        this.hasPublishedMarket(decision.candidate.market.marketId) ||
+        this.hasPublishedEvent(decision.candidate.market.eventId)
+      )
+        return;
       const result = await input.persist(decision);
       for (const key of [
         "persisted",

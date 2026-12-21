@@ -100,8 +100,23 @@ export function houseModelContextMessage(input: {
 }) {
   const { evidence, ...quoteFacts } = input.facts;
   const included: unknown[] = [];
-  const message = { ...input, facts: { ...quoteFacts, evidence: included } };
+  const message = {
+    ...input,
+    facts: { ...quoteFacts, evidence: included } as Record<string, unknown>,
+  };
   let encoded = JSON.stringify(message);
+  // Source detail is optional; never trim price, order terms or risk facts.
+  const movement = quoteFacts.sourceMovement;
+  if (
+    encoded.length > 8000 &&
+    movement &&
+    typeof movement === "object" &&
+    "sources" in movement &&
+    Array.isArray(movement.sources)
+  ) {
+    message.facts.sourceMovement = { ...movement, sources: undefined };
+    encoded = JSON.stringify(message);
+  }
   if (encoded.length > 8000) throw new Error("house_model_context_too_large");
   if (Array.isArray(evidence)) {
     for (const note of evidence) {

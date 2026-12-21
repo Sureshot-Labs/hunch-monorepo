@@ -48,6 +48,7 @@ type RunHistoryEntry = {
   triageChargedCostUsd?: number;
   jevChargedCostUsd?: number;
   rejectedJevSides?: HolderResearchRunOptions["previousJevMisses"];
+  capacityDeferred?: string[];
   result: "ok" | "dry_run" | "skipped" | "error";
 };
 
@@ -188,12 +189,22 @@ export async function runHolderResearchRunner(
     let jevMaxCalls = policy.maxCandidatesPerRun;
     let backgroundBudgetAvailable = true;
     let previousJevMisses: HolderResearchRunOptions["previousJevMisses"];
+    let previousCapacity: string[] | undefined;
     if (!args.ignoreBudget) {
       const now = Date.now();
       const history = (await readRunHistory(redis)).filter(
         (entry: RunHistoryEntry) => now - entry.ts <= 24 * 60 * 60 * 1_000,
       );
       const last = history[0];
+      if (
+        last?.result === "ok" &&
+        now - last.ts <= 90 * 60_000 &&
+        Array.isArray(last.capacityDeferred)
+      ) {
+        previousCapacity = last.capacityDeferred.filter(
+          (key) => typeof key === "string",
+        );
+      }
       if (last?.result === "ok" && Array.isArray(last.rejectedJevSides)) {
         previousJevMisses = last.rejectedJevSides.filter(
           (item) => item && typeof item.key === "string",
@@ -327,6 +338,7 @@ export async function runHolderResearchRunner(
       const report = await runHolderResearch(args, {
         policyAtAdmission: policyResult,
         previousJevMisses,
+        previousCapacity,
         chatBudgetUsd,
         onChatCost: (total) => {
           chatChargedCostUsd = total;
@@ -373,6 +385,7 @@ export async function runHolderResearchRunner(
           ...report.jevPreTriage.rejectedSides,
           ...report.jevPreTriage.deferredSides,
         ],
+        capacityDeferred: report.capacityDeferred,
         result: report.dryRun ? "dry_run" : "ok",
       };
       await redis

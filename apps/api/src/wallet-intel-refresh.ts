@@ -3530,12 +3530,14 @@ async function snapshotWalletTokenBalances(
             metadata jsonb
           )
         ),
+        -- Keep the hidden lookup parameterized: PG16 otherwise scans every
+        -- hidden token for every holding when the partial index is underestimated.
         eligible_rows as (
           select i.*
           from input_rows i
           join wallets w on w.id = i.wallet_id
-          where not exists (
-            select 1
+          left join lateral (
+            select true as suppressed
             from positions hp
             where hp.position_scope = 'own'
               and hp.is_hidden = true
@@ -3547,9 +3549,10 @@ async function snapshotWalletTokenBalances(
               and btrim(hp.wallet_address) <> ''
               and w.chain <> 'solana'
               and lower(hp.wallet_address) = lower(w.address)
-          )
-          and not exists (
-            select 1
+            limit 1
+          ) hidden_evm on true
+          left join lateral (
+            select true as suppressed
             from positions hp
             where hp.position_scope = 'own'
               and hp.is_hidden = true
@@ -3560,7 +3563,9 @@ async function snapshotWalletTokenBalances(
               and btrim(hp.wallet_address) <> ''
               and w.chain = 'solana'
               and hp.wallet_address = w.address
-          )
+            limit 1
+          ) hidden_sol on true
+          where hidden_evm.suppressed is null and hidden_sol.suppressed is null
         ),
         unsuppressed as (
           select wallet_id, venue, market_id, outcome_side, sum(shares) as shares,

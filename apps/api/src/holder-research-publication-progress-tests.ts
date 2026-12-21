@@ -36,7 +36,10 @@ function decision(
   status = "PUBLISH",
 ): HolderResearchPersistDecision {
   return {
-    candidate: { key, market: { marketId: key.split(":")[0] } },
+    candidate: {
+      key,
+      market: { marketId: key.split(":")[0], eventId: key.split(":")[0] },
+    },
     output: { status },
     modelMeta: {},
   } as HolderResearchPersistDecision;
@@ -102,6 +105,13 @@ await pair.record(decision("game:no"));
 assert.equal(pair.stopped, false);
 assert.equal(pair.hasPublishedMarket("game"), true);
 assert.equal(pair.hasPublishedMarket("another"), false);
+const neighbor = decision("another");
+neighbor.candidate.market.eventId = "game";
+await pair.record(neighbor);
+assert.equal(pair.hasPublishedEvent(null), true);
+assert.equal(pair.stopped, false);
+await pair.record(decision("other"));
+assert.equal(pair.stopped, true);
 assert.deepEqual(
   progress.publishedDecisions.map((item) => item.candidate.key),
   ["hormuz"],
