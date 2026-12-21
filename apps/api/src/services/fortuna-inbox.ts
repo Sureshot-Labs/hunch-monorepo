@@ -12,9 +12,9 @@ export async function inbox(
 ) {
   const [sources, run, posts, policy] = await Promise.all([
     db.query(
-      `select handle,enabled,avatar_url as "avatarUrl",(select count(*)::int from fortuna_inbox i where i.author_handle=s.handle and not i.dismissed and i.draft_id is null and (i.decision in ('thesis','intel','review') or (i.decision='skip' and i.from_feed and i.original_text not like '@%'))) as "inboxCount",(select count(*)::int from curated_feed_posts p where lower(p.author_x_handle)=s.handle and p.status='published') as "publishedCount",account_slug as "accountSlug",display_name as "displayName",checked_at as "checkedAt" from fortuna_sources s order by enabled desc,handle`,
+      `select handle,enabled,automation,configured_at as "configuredAt",(select max(source_at) from fortuna_inbox where author_handle=s.handle) as "latestPost",(select count(*)::int from fortuna_inbox where author_handle=s.handle) as "collected",avatar_url as "avatarUrl",(select count(*)::int from fortuna_inbox i where i.author_handle=s.handle and not i.dismissed and i.draft_id is null and (i.decision in ('thesis','intel','review') or (i.decision='skip' and i.from_feed and i.original_text not like '@%'))) as "inboxCount",(select count(*)::int from curated_feed_posts p where lower(p.author_x_handle)=s.handle and p.status='published') as "publishedCount",account_slug as "accountSlug",display_name as "displayName",checked_at as "checkedAt" from fortuna_sources s order by enabled desc,handle`,
     ),
-    db.query(`select r.run_id as id,r.started_at as "startedAt",r.finished_at as "finishedAt",r.next_allowed_at as "retryAt",r.run_summary as summary,
+    db.query(`select (select json_agg(h) from (select started_at as "startedAt",finished_at as "finishedAt",scheduled,summary from fortuna_history order by started_at desc limit 14) h) as history,r.run_id as id,r.started_at as "startedAt",r.finished_at as "finishedAt",r.next_allowed_at as "retryAt",r.run_summary as summary,
  exists(select 1 from pg_locks where locktype='advisory' and classid=73141 and objid=314 and objsubid=2 and granted and database=(select oid from pg_database where datname=current_database())) as running,
  coalesce((select spent_micros from fortuna_cost where billing_date=(now() at time zone 'UTC')::date),0) as micros
  from fortuna_run r where singleton`),

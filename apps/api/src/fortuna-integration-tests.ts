@@ -1,4 +1,9 @@
 // @api-integration
+import {
+  automate,
+  configureAutomation,
+} from "./services/fortuna-automation.js";
+import { fingerprint } from "./services/fortuna-research.js";
 import assert from "node:assert/strict";
 import { mentions, inspectTraders } from "./services/fortuna-research.js";
 import { createIntegrationTestPool } from "./test-database-target.js";
@@ -124,6 +129,13 @@ const config = { apiKey: "mock", aiKey: "mock", request };
 try {
   await db.query("create schema " + namespace);
   for (const name of [
+    "curated_feed_posts",
+    "curated_feed_profiles",
+    "content_audit_events",
+    "admin_accounts",
+    "unified_events",
+    "unified_markets",
+    "fortuna_history",
     "fortuna_run",
     "fortuna_sources",
     "fortuna_inbox",
@@ -274,6 +286,96 @@ try {
   await assert.rejects(beginCheck(db, config, {}, now), {
     code: "fortuna_not_due_or_no_sources",
   });
+  const actor = randomUUID();
+  await db.query(
+    "insert into admin_accounts(id,email,status,\"role\") values($1,'studio@example.test','active','sadmin')",
+    [actor],
+  );
+  const mid = "polymarket:123";
+  await db.query(
+    "insert into unified_events(id,venue,venue_event_id,title,status) values($1,'polymarket',$1,'Test','ACTIVE')",
+    [mid],
+  );
+  await db.query(
+    "insert into unified_markets(id,venue,venue_market_id,event_id,title,status,market_type,slug,close_time) values($1,'polymarket',$1,$1,'Test','ACTIVE','binary','fixture-21',now()+interval '1 day')",
+    [mid],
+  );
+  const rule = {
+    mode: "publish",
+    category: "both",
+    copy: "original",
+    dailyLimit: 1,
+    maxAgeHours: 24,
+  } as const;
+  await db.query("update fortuna_sources set enabled=true where handle=$1", [
+    handle,
+  ]);
+  await configureAutomation(db, actor, handle, rule, null);
+  await assert.rejects(configureAutomation(db, actor, handle, rule, null), {
+    code: "fortuna_changed",
+  });
+  await db.query(
+    "update fortuna_inbox set dismissed=false,is_quote=false,decision='intel',market_slugs='{}',match_report=$2 where tweet_id=$1",
+    [
+      id,
+      {
+        positions: [],
+        picks: [
+          {
+            slug: "fixture-21",
+            strength: "exact",
+            signature: fingerprint(mid),
+          },
+        ],
+      },
+    ],
+  );
+  await db.query(
+    "update fortuna_sources set configured_at=now()-interval '2 hours'",
+  );
+  await db.query(
+    "update fortuna_inbox set source_at=now()-interval '1 hour' where tweet_id=$1",
+    [id],
+  );
+  assert.deepEqual(await automate(db, [id], "mock", request), {
+    drafted: 0,
+    published: 1,
+    failed: 0,
+  });
+  assert.equal((await automate(db, [id], "mock", request)).published, 0);
+  const extra = ["2130032910631878795", "2130032910631878796"];
+  for (const nextId of extra) {
+    await db.query(
+      `insert into fortuna_inbox(tweet_id,author_handle,source_url,source_at,original_text,content_hash,from_feed,is_quote,market_slugs,decision,match_report)
+ select $2,author_handle,replace(source_url,tweet_id,$2),source_at,original_text,content_hash,false,false,market_slugs,decision,match_report from fortuna_inbox where tweet_id=$1`,
+      [id, nextId],
+    );
+  }
+  await db.query("update fortuna_sources set automation=$1", [
+    { ...rule, copy: "summary", mode: "draft" },
+  ]);
+  const spent = paid;
+  assert.equal((await automate(db, extra, "mock", request)).drafted, 0);
+  await db.query("update fortuna_sources set automation=$1", [
+    { ...rule, copy: "summary", mode: "draft", dailyLimit: 2 },
+  ]);
+  await db.query("update admin_accounts set status='disabled'");
+  assert.equal((await automate(db, extra, "mock", request)).drafted, 0);
+  assert.equal(paid, spent);
+  await db.query("update admin_accounts set status='active'");
+  await db.query("update fortuna_cost set spent_micros=0");
+  mode = "normal";
+  assert.deepEqual(await automate(db, extra, "mock", request), {
+    drafted: 1,
+    published: 0,
+    failed: 0,
+  });
+  assert.equal(paid, spent + 1);
+  assert.equal(
+    (await db.query("select body from curated_feed_posts where status='draft'"))
+      .rows[0].body,
+    "Draft only",
+  );
 } finally {
   try {
     await db.query("drop schema " + namespace + " cascade");
