@@ -34,6 +34,11 @@ export async function runWalletIntelDiscoveryQueue<T>(input: {
   const results = new Map<T, BackgroundPositionResult>();
   const errors = new Set<T>();
   const repairs = new Set<T>();
+  // Admission failures can affect an entire pass. Probe just one affected
+  // wallet after normal work; only fan back out on demonstrated recovery.
+  const admissionTail = new Map<T, number>();
+  let probed = false;
+  let probeTarget: T | undefined;
   let pageRetries = 0;
   const budgetMs = input.targets.length * input.sliceBudgetMs;
   let remainingMs = budgetMs,
@@ -64,6 +69,19 @@ export async function runWalletIntelDiscoveryQueue<T>(input: {
               const result = await input.discover(target, allowance);
               results.set(target, result);
               pageRetries += result.retries;
+              if (
+                input.repairTransient &&
+                !probed &&
+                result.status === "deferred" &&
+                result.reason === "upstream_error" &&
+                result.rateLimitSource === "shared_limiter" &&
+                result.httpStatus === 503 &&
+                (result.pages === 0 || result.checkpointAvailable)
+              )
+                admissionTail.set(
+                  target,
+                  now() + Math.max(0, result.retryAfterMs ?? 0),
+                );
               if (
                 input.repairTransient &&
                 !repairs.has(target) &&
@@ -99,6 +117,27 @@ export async function runWalletIntelDiscoveryQueue<T>(input: {
       ),
     );
     round = round.filter((target) => next.has(target));
+    if (round.length || !admissionTail.size || remainingMs <= 0) continue;
+    const eligible = [...admissionTail]
+      .filter(([, until]) => until <= now())
+      .map(([target]) => target);
+    if (!probed) {
+      probed = true;
+      probeTarget = eligible[0];
+      if (probeTarget !== undefined) {
+        admissionTail.delete(probeTarget);
+        repairs.add(probeTarget);
+        round = [probeTarget];
+      }
+    } else if (
+      probeTarget !== undefined &&
+      !errors.has(probeTarget) &&
+      results.get(probeTarget)?.status === "complete"
+    ) {
+      round = eligible;
+      for (const target of round) repairs.add(target);
+      admissionTail.clear();
+    }
   }
   return {
     results,

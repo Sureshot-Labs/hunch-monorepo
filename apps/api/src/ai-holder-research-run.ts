@@ -2978,7 +2978,14 @@ export function prioritizeHolderBooks(
     ).likelyFinalGateBlockers.includes("publish_horizon_too_long");
   const active = ready.filter((c) => !idleHorizon(c));
   const order = [
-    ...diverseFirst(first, policy.selectionEventDiversityEnabled),
+    ...diverseFirst(
+      [
+        ...first.filter(fresh),
+        ...first.filter((c) => !fresh(c) && c.discovery?.unseen24h),
+        ...first.filter((c) => !fresh(c) && !c.discovery?.unseen24h),
+      ],
+      policy.selectionEventDiversityEnabled,
+    ),
     ...recovery.filter(fresh),
     ...active.filter((c) => !first.includes(c) && !spareHolderLead(c)),
     ...probe.slice(0, Math.max(1, Math.floor(capacity / 4))),

@@ -6441,6 +6441,7 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
         select
           market_id,
           bool_or(coalesce(fresh_support,false)) as has_fresh_support,
+          bool_or(qualified_for_discovery and last_seen is null) as has_unseen_side,
           bool_or(coalesce(flow_lead,false)) filter(where holder_rank<=8) as has_flow_lead,
           max(move_usd) filter(where fresh_support and side='YES') as fresh_yes_usd,
           max(move_usd) filter(where fresh_support and side='NO') as fresh_no_usd,
@@ -6575,12 +6576,18 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
           th.fresh_no_usd >= greatest($14::numeric, coalesce(no.usd,0)*$16::numeric)
         )))
       order by
+        -- Prioritize credible leads before LIMIT, not just gross exposure.
+        -- This is a coarse ranking hint only: the exact category/side gates
+        -- and the final post-quote comparison remain authoritative.
+        (coalesce(yes.sharp_holders,0)+coalesce(no.sharp_holders,0)>0 or coalesce(st.has_watch,false)) desc,
         coalesce(th.has_fresh_support,false) desc,
         coalesce(th.has_flow_lead,false) desc,
+        coalesce(st.has_watch,false) desc,
+        coalesce(coalesce(um.close_time,um.expiration_time) between now() and now()+($19::numeric * interval '1 hour'),false) desc,
+        coalesce(th.has_unseen_side,false) desc,
         greatest(th.fresh_yes_usd,th.fresh_no_usd) desc nulls last,
         (coalesce(yes.sharp_holders, 0) + coalesce(no.sharp_holders, 0)) desc,
-        coalesce(st.has_watch,false) desc,
-        (coalesce(yes.usd, 0) + coalesce(no.usd, 0)) desc
+        (coalesce(yes.usd, 0) + coalesce(no.usd, 0)) desc, um.id
       limit $10::integer
     `,
     [
@@ -6602,6 +6609,10 @@ async function loadHolderResearchCandidateMarketsFromPositionSource(
       policy.minMeaningfulHolderPctDelta,
       Math.max(1, policy.contextCooldownHours),
       policy.pipelineV2Mode !== "off" && !policy.dryRun,
+      Math.max(
+        policy.maxPublishHorizonHours,
+        ...Object.values(policy.maxPublishHorizonHoursByCategory ?? {}),
+      ),
     ],
   );
 

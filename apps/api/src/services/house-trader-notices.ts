@@ -115,6 +115,8 @@ const reasons = new Map(
     invalid_orderbook: "The exchange prices couldn’t be verified.",
     fee_unavailable: "Couldn’t verify the trading fee.",
     amount_too_small: "Below the exchange minimum.",
+    exact_price_grid: "No order fits this budget at the exact price.",
+    budget_including_fees: "No valid order fits the budget including fees.",
     no_executable_size: "No order fit the budget at this price.",
     market_not_accepting_orders: "The market isn’t taking orders.",
     preflight_unavailable: "The trade checks couldn’t be completed.",

@@ -30,6 +30,7 @@ import {
 } from "./house-trader-trailing.js";
 import {
   houseExecutableBuyMenu,
+  houseSizeFailure,
   profitableHouseEntry,
 } from "./house-trader-buy-menu.js";
 import { houseSourceMovements } from "./house-trader-source.js";
@@ -561,13 +562,29 @@ export async function doTrade(
         decisionPolicy,
       );
       const tentative = samples.get(size) ?? samples.values().next().value;
-      if (!tentative)
+      if (!tentative) {
+        const failure = houseSizeFailure(
+          buyExamples.at(-1)?.reason,
+          oldBook.orderbook.asks,
+          Number(job.request.entry),
+          ceiling,
+          decisionPolicy,
+          !auto ||
+            job.result.sizeRecheck === true ||
+            job.reference != null ||
+            job.result.aiChoice != null,
+        );
         return finish(
           pool,
           job,
-          "skipped",
-          buyExamples.at(-1)?.reason ?? "no_executable_size",
+          failure.retry ? "queued" : "skipped",
+          failure.reason,
+          {
+            ...(failure.retry ? { sizeRecheck: true } : {}),
+            sizeDiagnostic: { ...failure, ceilingRaw: String(ceiling) },
+          },
         );
+      }
       const { decision: model, reason: unavailable } = await houseModel(
         pool,
         job,

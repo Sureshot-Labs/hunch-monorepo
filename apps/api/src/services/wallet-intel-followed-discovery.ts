@@ -88,6 +88,9 @@ export async function followedDiscoveryPass(input: {
             reason,
             pages: item?.pages,
             httpStatus: item?.httpStatus,
+            rateLimitSource: item?.rateLimitSource,
+            timeoutCause: item?.timeoutCause,
+            retryAfterMs: item?.retryAfterMs,
             parameter: item?.parameter,
             resumable: item?.checkpointAvailable,
           });

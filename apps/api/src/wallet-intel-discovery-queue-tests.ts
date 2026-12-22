@@ -7,6 +7,7 @@ import { walletIntelProtocolAddresses } from "./services/wallet-intel-protocol-a
 import { runWalletIntelDiscoveryQueue as queue } from "./services/wallet-intel-discovery-queue.js";
 import {
   discoverBackgroundPolymarketPositions as discover,
+  passDiscoveryStore,
   type BackgroundPositionResult,
 } from "./services/polymarket-background-positions.js";
 
@@ -33,6 +34,49 @@ const result = (
   responseFormat: null,
   ...extra,
 });
+for (const recovered of [true, false]) {
+  const calls: number[] = [];
+  const pass = await queue({
+    targets: [1, 2, 3],
+    concurrency: 1,
+    sliceBudgetMs: 100,
+    repairTransient: true,
+    now: () => 0,
+    discover: async (target) => {
+      calls.push(target);
+      if (recovered && calls.length > 3) return result();
+      return result({
+        status: "deferred",
+        reason: "upstream_error",
+        httpStatus: 503,
+        rateLimitSource: "shared_limiter",
+        retryAfterMs: target === 3 ? 5000 : 0,
+        pages: 0,
+        pagesThisSlice: 0,
+      });
+    },
+  });
+  assert.deepEqual(calls, recovered ? [1, 2, 3, 1, 2] : [1, 2, 3, 1]);
+  assert.equal(pass.summary.repairsRecovered, recovered ? 2 : 0);
+}
+{
+  const fallback = new Map<string, string>();
+  const store = passDiscoveryStore(
+    {
+      get: async () => "old",
+      set: async () => {
+        throw Error("timeout");
+      },
+      del: async () => {},
+    },
+    fallback,
+  );
+  await store.set("wallet", "new", { PX: 100 });
+  assert.equal(await store.get("wallet"), "new");
+  assert.equal(await store.get("other"), "old");
+  await store.del("wallet");
+  assert.equal(fallback.size, 0);
+}
 const order: string[] = [];
 {
   const attempts: string[] = [];
