@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   parseHolderPublicationPolicy,
   validatePendingHolderPublication,
+  sportsDeliveryBlocked,
 } from "./services/holder-publication-policy.js";
 import {
   diverseFirst,
@@ -15,6 +16,7 @@ import {
   missingSportsRecord,
   sportsRecordBlocker,
   alreadyReviewedBuy,
+  freshHolderLead,
   holderChangeBrief,
   holderDirectionalEvidence,
 } from "./services/holder-research.js";
@@ -72,6 +74,7 @@ import {
   maybeWriteDecisionCache,
   orderHolderResearchTriageLookahead,
   prioritizeHolderBooks,
+  holderNeedsDatedSource,
   exactRepeatBaseline,
   recentlyReviewedTheses,
   holderQuotePool,
@@ -222,6 +225,7 @@ import {
   readReplayDepth,
   replayDepths,
   replayModelAnswer,
+  replayInput,
   replaySnapshot,
 } from "./services/holder-research-replay.js";
 
@@ -3201,6 +3205,24 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         now: new Date("2026-10-01T10:30Z"),
       });
       assert.equal(alreadyReviewedBuy(late, seenCache), true);
+      const recentBuys = new Set([late.thesisKey]),
+        priorBuys = new Map([[late.thesisKey, JSON.stringify(seenCache)]]);
+      assert.equal(
+        freshHolderLead(
+          { ...late, hasMaterialActivitySincePublication: false },
+          recentBuys,
+          priorBuys,
+        ),
+        false,
+      );
+      assert.equal(
+        freshHolderLead(
+          { ...late, hasMaterialActivitySincePublication: true },
+          recentBuys,
+          priorBuys,
+        ),
+        true,
+      );
       assert.equal(
         alreadyReviewedBuy(
           {
@@ -9015,6 +9037,18 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       };
       assert.equal(validatePendingHolderPublication(delivery).allowed, true);
       assert.equal(
+        sportsDeliveryBlocked(delivery.note, delivery.side, delivery.policy),
+        false,
+      );
+      assert.equal(
+        sportsDeliveryBlocked(
+          { ...delivery.note, holderWalletId: "mismatch" },
+          delivery.side,
+          delivery.policy,
+        ),
+        true,
+      );
+      assert.equal(
         validatePendingHolderPublication({
           ...delivery,
           policy: parseHolderPublicationPolicy({
@@ -10609,6 +10643,37 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.match(prompt, /Recent failed pattern/);
       assert.doesNotMatch(prompt, /\n\s+"/);
       assert.match(buildHolderResearchTriageSystemPrompt(), /investigate/);
+      assert.match(
+        buildHolderResearchTriageSystemPrompt(),
+        /do not invent a missing specialist/,
+      );
+      assert.match(
+        buildHolderResearchTriageSystemPrompt(),
+        /needs_external_search false/,
+      );
+      const snapshot = replayInput(
+        {
+          walletId: "private-id",
+          addr: "sol-address",
+          displayName: "holder-name",
+          actor: { primaryHolder: { label: "holder-name" } },
+          note: "see https://example.com/secret",
+          price: 0.19,
+        },
+        "prompt",
+        ["a", "b"],
+        1,
+      );
+      assert.equal(snapshot.index, 1);
+      assert.doesNotMatch(
+        JSON.stringify(snapshot),
+        /private-id|example.com|holder-name|sol-address/,
+      );
+      assert.match(JSON.stringify(snapshot), /0.19/);
+      assert.match(
+        JSON.stringify(replayInput({ text: "a".repeat(33000) }, "abc")),
+        /"omitted":"size"/,
+      );
       assert.match(buildHolderResearchTriageSystemPrompt(), /flowProfile/);
 
       const parsed = parseHolderResearchTriageOutputV1(
@@ -13493,6 +13558,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           },
         },
       };
+      assert.equal(holderNeedsDatedSource(reviewed, p, now), true);
       const researchInput = buildHolderResearchExternalSearchInputV2(
         reviewed,
         p,
@@ -13553,6 +13619,7 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           })),
         },
       };
+      assert.equal(holderNeedsDatedSource(fresh, p, now), false);
       const activeHolder = fresh.market.holders.find(
         (entry) => entry.side === fresh.side,
       );

@@ -6,6 +6,8 @@ import {
   newDiscoveryMove,
 } from "./holder-research-discovery.js";
 import {
+  sportsDeliveryBlocked,
+  parseHolderPublicationPolicy,
   specialistQualification,
   sportsPositionQualification,
   type SportsPositionProof,
@@ -5525,11 +5527,26 @@ function markSelectedEvent(
   );
 }
 
+export function freshHolderLead(
+  c: HolderResearchCandidate,
+  recent?: ReadonlySet<string>,
+  cacheReads?: ReadonlyMap<string, string | null>,
+) {
+  if (c.hasMaterialActivitySincePublication) return true;
+  if (!c.discovery?.freshSupport && !c.discovery?.freshFlow) return false;
+  if (!recent?.has(c.thesisKey) || !cacheReads) return true;
+  return !alreadyReviewedBuy(
+    c,
+    parseHolderResearchCachedDecision(cacheReads.get(c.thesisKey) ?? null),
+  );
+}
+
 export function selectHolderResearchCandidates(
   candidates: HolderResearchCandidate[],
   policy: HolderResearchPolicy,
   now: Date = new Date(),
   recent?: ReadonlySet<string>,
+  cacheReads?: ReadonlyMap<string, string | null>,
 ): HolderResearchSelectionResult {
   const maxSelected = Math.min(
     policy.maxAgentCallsPerRun,
@@ -5585,10 +5602,7 @@ export function selectHolderResearchCandidates(
     (c) => !isUnchangedHolderResearchPublication(c),
   );
   const defer = (c: HolderResearchCandidate) =>
-    recent?.has(c.thesisKey) &&
-    !c.discovery?.freshSupport &&
-    !c.discovery?.freshFlow &&
-    !c.hasMaterialActivitySincePublication;
+    recent?.has(c.thesisKey) && !freshHolderLead(c, recent, cacheReads);
   const selectionPhases = [
     pending.filter((c) => !defer(c)),
     pending.filter(defer),
@@ -9382,7 +9396,45 @@ export async function persistHolderResearchNotes(
           continue;
         }
       }
+      const walletTargets = buildHolderResearchWalletTargets(
+        candidate,
+        decision.output.evidence_ids,
+        params.policy,
+      );
+      const leadTarget = walletTargets[0];
+      const sportsProofs = {
+        sportsSpecialistV1: sportsSpecialistProof(
+          candidate,
+          params.policy,
+          decision.output.evidence_ids,
+        ),
+        sportsPositionV1: sportsPositionProof(
+          candidate,
+          params.policy,
+          decision.output.evidence_ids,
+          publicationNow,
+        ),
+      };
       if (
+        (candidate.side &&
+          sportsDeliveryBlocked(
+            {
+              marketId: candidate.market.marketId,
+              marketSegment: classifyHolderResearchMarketSegment(
+                candidate.market,
+              ),
+              createdAt: publicationNow.toISOString(),
+              holderWalletId: leadTarget?.walletId,
+              holderSide: normalizeSide(leadTarget?.meta.side),
+              holderActorMode: leadTarget ? actorSummary.mode : null,
+              holderClusterSharpHolders:
+                actorSummary.cluster?.sharpHolders ?? null,
+              holderClusterSharpUsd: actorSummary.cluster?.sharpUsd ?? null,
+              metrics: sportsProofs,
+            },
+            candidate.side,
+            parseHolderPublicationPolicy(params.policy),
+          )) ||
         evaluateHolderResearchPublishRiskGates({
           candidate,
           policy: params.policy,
@@ -9655,17 +9707,7 @@ export async function persistHolderResearchNotes(
             telegramPresentation: presentation.presentation,
             telegramPresentationDiagnostics: presentation.diagnostics,
             telegramMarketIdentityV1: telegramMarketIdentity,
-            sportsSpecialistV1: sportsSpecialistProof(
-              candidate,
-              params.policy,
-              decision.output.evidence_ids,
-            ),
-            sportsPositionV1: sportsPositionProof(
-              candidate,
-              params.policy,
-              decision.output.evidence_ids,
-              publicationNow,
-            ),
+            ...sportsProofs,
             signalPriceSnapshotV1: signalPriceSnapshot,
             socialInstrumentV1: buildSocialInstrument({
               marketId: candidate.market.marketId,
@@ -9809,11 +9851,6 @@ export async function persistHolderResearchNotes(
         );
       }
 
-      const walletTargets = buildHolderResearchWalletTargets(
-        candidate,
-        decision.output.evidence_ids,
-        params.policy,
-      );
       for (const target of walletTargets) {
         await client.query(
           `

@@ -489,6 +489,42 @@ export function replaySnapshot(
   };
 }
 
+// Only private observation telemetry. Store each candidate once, never HTTP
+// envelopes, credentials or model metadata. A missing snapshot must not
+// prevent processing or make a partial ballot look complete.
+export function replayInput(
+  value: unknown,
+  prompt: string,
+  batch?: string[],
+  index?: number,
+) {
+  const base = { version: 1, promptHash: replayHash(prompt), batch, index };
+  try {
+    let redacted = false;
+    const mask = (s: string) => {
+      redacted = true;
+      return "ref:" + replayHash(s);
+    };
+    const json = JSON.stringify(value, (key, v) => {
+      if (typeof v !== "string") return v;
+      if (
+        /addr|name$|^label$|walletId|tokenId|secret|password|apiKey|authorization|url$/i.test(
+          key,
+        )
+      )
+        return mask(v);
+      return v.replace(
+        /https?:\/\/[^\s]+|0x[a-f0-9]{40,}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|\b[a-z0-9]{32,44}\b/gi,
+        mask,
+      );
+    });
+    if (Buffer.byteLength(json) > 32768) return { ...base, omitted: "size" };
+    return { ...base, redacted, data: JSON.parse(json) as unknown };
+  } catch {
+    return { ...base, omitted: "serialization" };
+  }
+}
+
 export function replayModelAnswer(
   mode: unknown,
   raw: string | undefined,
