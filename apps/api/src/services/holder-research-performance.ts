@@ -1231,6 +1231,37 @@ function aggregateItems(items: HolderResearchSignalPerformance[]) {
   };
 }
 
+// A long market often settles after the active audit window. Only revisit
+// delivered notes still marked open; never mix them into recent calibration.
+export async function settledHolderNoteIds(
+  client: DbQuery,
+  lookbackHours: number,
+  capacity: number,
+) {
+  if (capacity <= 0) return [];
+  const { rows } = await client.query<{ id: string }>(
+    `
+          select distinct n.id, n.created_at
+          from signal_bot_messages sbm
+          join ai_notes n on n.id=sbm.note_id
+          join ai_note_targets t on t.note_id=n.id and t.target_kind='market' and t.is_primary
+          join unified_markets m on m.id=n.metrics #>> '{signalPerformance,marketId}'
+          where t.target_id=m.id and sbm.message_kind='initial' and sbm.telegram_message_id is not null
+            and sbm.metrics->>'contentProfile' like 'telegram_signal%'
+            and coalesce(sbm.metrics->>'status','sent')='sent'
+            and sbm.sent_at >= now() - interval '180 days'
+            and n.created_at < now() - ($1::numeric * interval '1 hour')
+            and n.note_type='signal' and n.producer_type='holder_research'
+            and n.metrics #>> '{signalPerformance,state}'='open'
+            and m.status='CLOSED' and m.resolved_outcome in ('YES','NO')
+          order by n.created_at desc,n.id
+          limit $2::integer
+  `,
+    [lookbackHours, Math.min(capacity, 20)],
+  );
+  return rows.map((row) => row.id);
+}
+
 export async function auditHolderResearchSignalPerformance(
   client: DbQuery,
   options: HolderResearchPerformanceAuditOptions,

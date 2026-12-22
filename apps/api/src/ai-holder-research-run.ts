@@ -206,6 +206,7 @@ import {
 import { buildHolderResearchExternalFactReason } from "./services/signal-publication-contract.js";
 import {
   auditHolderResearchSignalPerformance,
+  settledHolderNoteIds,
   type HolderResearchPerformanceAuditResult,
 } from "./services/holder-research-performance.js";
 import {
@@ -5705,6 +5706,33 @@ export async function runHolderResearch(
         persistedAudit,
         args.includePerformanceReport,
       );
+      try {
+        const ids = await settledHolderNoteIds(
+          client,
+          policy.performanceAuditLookbackHours,
+          policy.performanceAuditMaxNotesPerRun - persistedAudit.considered,
+        );
+        if (ids.length) {
+          const settled = await auditHolderResearchSignalPerformance(client, {
+            noteIds: ids,
+            lookbackHours: policy.performanceAuditLookbackHours,
+            limit: ids.length,
+            includeOpen: false,
+            includeResolved: true,
+            persist: true,
+            approxEntryBeforeHours:
+              policy.performanceAuditApproxEntryBeforeHours,
+            approxEntryAfterHours: policy.performanceAuditApproxEntryAfterHours,
+          });
+          console.info("[holder-research] late settlements", {
+            considered: settled.considered,
+            written: settled.written,
+            errors: settled.errors,
+          });
+        }
+      } catch {
+        console.warn("[holder-research] late settlement check failed");
+      }
       const deliveredAudit = await auditHolderResearchSignalPerformance(
         client,
         {

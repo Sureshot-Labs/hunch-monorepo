@@ -11,6 +11,7 @@ import {
   isUnchangedHolderResearchPublication,
   holderDiscoveryPriority,
   holderChangeBrief,
+  holderEventExposure,
   holderDirectionalEvidence,
   holderResearchPublicPositions,
   isSharpHolder,
@@ -1078,6 +1079,18 @@ export async function chooseHolderResearchJevCandidates(input: {
                     sharpHolderCount:
                       features.selectedSide?.sharpHolderCount ?? 0,
                     sharpSideUsd: features.selectedSide?.sharpUsd ?? 0,
+                    sameEventPortfolios: candidate.market.holders
+                      .filter(
+                        (h) =>
+                          h.side === candidate.side &&
+                          isSharpHolder(h, input.policy),
+                      )
+                      .flatMap(
+                        (h) =>
+                          holderEventExposure(h, candidate.market.eventId) ??
+                          [],
+                      )
+                      .slice(0, 2),
                     belowHolderFloorContextOnlyNotVotes:
                       candidate.researchOnly === "watch_move"
                         ? undefined
@@ -1205,10 +1218,68 @@ export async function chooseHolderResearchJevCandidates(input: {
       votes.push(...results.map((v) => ({ ...v, round })));
     }
   };
-  await run(
-    input.candidates.filter((c) => !spareHolderLead(c)),
-    "primary",
-  );
+  const primary = input.candidates.filter((c) => !spareHolderLead(c));
+  // One choice per ballot. With two independent movers in a short queue,
+  // keep same-event alternatives competing, but give each story a vote.
+  // Reserve room for the original recheck and every lower-priority group.
+  const spareCalls = [
+    input.candidates.filter(
+      (c) =>
+        spareHolderLead(c) &&
+        !c.lowPriceReview &&
+        c.researchOnly !== "watch_move",
+    ),
+    input.candidates.filter((c) => c.lowPriceReview),
+    input.candidates.filter((c) => c.researchOnly === "watch_move"),
+  ].reduce((n, group) => n + Math.ceil(group.length / 4), 0);
+  const independent =
+    primary.length >= 2 &&
+    primary.length <= 4 &&
+    maxSelections >= 2 &&
+    maxCalls >= 3 + spareCalls
+      ? primary.filter(
+          (c) =>
+            c.market.eventId &&
+            canRecheckHolderLead(c, input.policy, input.now?.getTime()),
+        )
+      : [];
+  const first = independent[0];
+  const groups =
+    primary.every((c) => c.market.eventId) &&
+    independent
+      .slice(1)
+      .map(
+        ({ market }) =>
+          [
+            primary.filter((c) => c.market.eventId !== market.eventId),
+            primary.filter((c) => c.market.eventId === market.eventId),
+          ] as const,
+      )
+      .find(([left, right]) => {
+        if (!first || !left.includes(first)) return false;
+        const supporters = (group: typeof primary) =>
+          group.flatMap((c) =>
+            c.market.holders
+              .filter(
+                (h) => h.side === c.side && isSharpHolder(h, input.policy),
+              )
+              .map((h) => h.walletId),
+          );
+        const wallets = new Set(supporters(left));
+        const other = supporters(right);
+        return (
+          wallets.size > 0 &&
+          other.length > 0 &&
+          !other.some((id) => wallets.has(id)) &&
+          !left.some((a) =>
+            right.some((b) => a.market.marketId === b.market.marketId),
+          )
+        );
+      });
+  if (groups) {
+    const results = await Promise.all(groups.map(voteGroup));
+    votes.push(...results.map((v) => ({ ...v, round: "primary" as const })));
+  } else await run(primary, "primary");
   // At most one smaller ballot, only with a real proposal and remaining
   // capacity. Never turn 'none', invalid output or a transport error into a vote.
   if (room()) {

@@ -131,6 +131,7 @@ import {
   evaluateHolderResearchDecisionCache,
   enrichHolderResearchFirstObservedActivity,
   enrichHolderResearchHolderContext,
+  holderEventExposure,
   enrichHolderResearchLivePositions,
   holderResearchPublicPositions,
   enrichHolderPublicComparison,
@@ -190,6 +191,7 @@ import {
 } from "./services/runtime-policies.js";
 import {
   auditHolderResearchSignalPerformance,
+  settledHolderNoteIds,
   buildHolderResearchCalibrationMemoFromItems,
   resolveHolderResearchFinalYesProbability,
   resolveHolderResearchSignalQuote,
@@ -1708,6 +1710,86 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
             });
           },
         });
+      const independent = {
+        ...c,
+        key: "independent",
+        market: {
+          ...c.market,
+          eventId: "other-event",
+          marketId: "other-market",
+          holders: c.market.holders.map((h) => ({
+            ...h,
+            walletId: h.walletId + "2",
+          })),
+        },
+        comparisonPositions: [{ ...row, walletId: row.walletId + "2" }],
+      };
+      const ballots = async (
+        second: typeof c,
+        calls: number,
+        ...more: (typeof c)[]
+      ) =>
+        (
+          await chooseHolderResearchJevCandidates({
+            candidates: [
+              { ...c, market: { ...c.market, eventId: "first-event" } },
+              second,
+              ...more,
+            ],
+            maxSelections: 2,
+            maxCalls: calls,
+            policy: p,
+            apiKey: "fake",
+            now,
+            fetchImpl: async () =>
+              Response.json({
+                model: HOLDER_RESEARCH_JEV_MODEL,
+                usage: { cost: 0.0003 },
+                answers: {
+                  preselect: {
+                    type: "choice",
+                    choice: "none",
+                    confidence: 0.95,
+                    probabilities: { none: 0.95, A: 0.05 },
+                  },
+                },
+              }),
+          })
+        ).votes.map((v) => v.keys.length);
+      assert.deepEqual(await ballots(independent, 3), [1, 1]);
+      assert.deepEqual(await ballots(independent, 1), [2]);
+      assert.deepEqual(
+        await ballots(independent, 3, {
+          ...independent,
+          key: "shared",
+          market: {
+            ...independent.market,
+            eventId: "third",
+            marketId: "third-market",
+          },
+        }),
+        [3],
+      );
+      assert.deepEqual(
+        await ballots(
+          {
+            ...independent,
+            market: { ...independent.market, eventId: "first-event" },
+          },
+          3,
+        ),
+        [2],
+      );
+      assert.deepEqual(
+        await ballots(
+          {
+            ...c,
+            market: { ...c.market, marketId: "other", eventId: "other-event" },
+          },
+          3,
+        ),
+        [2],
+      );
       const limited = await choose(1);
       assert.equal(limited.votes.length, 1);
       assert.deepEqual(limited.selectedKeys, []);
@@ -3547,6 +3629,23 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         null,
       );
       assert.equal(first.market.holders[0]?.relatedOpenPositions.length, 0);
+      first.market.eventId = second.market.eventId = "event-A";
+      const other = sharpMinorityCandidate(p, {
+        marketId: "other",
+        eventId: "event-B",
+        holders: [holder("NO", { positionUsd: 100000 })],
+      });
+      const [enriched] = await enrichHolderResearchHolderContext(
+        db,
+        [first, other, second, second],
+        { ...p, maxHolderContextPositionsPerHolder: 1 },
+      );
+      const actor = enriched.market.holders[0];
+      const portfolio = holderEventExposure(actor, "event-A");
+      assert.equal(portfolio?.selectedShareOfShownUsd, 0.3333);
+      assert.equal(portfolio?.otherLegs.length, 1);
+      assert.equal(holderEventExposure(actor, null), undefined);
+      assert.equal(holderEventExposure(actor, "event-B"), undefined);
     },
   },
   {
@@ -5540,6 +5639,11 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
         persist: false,
       });
       assert.doesNotMatch(queries[0]?.sql ?? "", /n\.status = 'active'/);
+      assert.deepEqual(await settledHolderNoteIds(db, 168, 0), []);
+      assert.equal(queries.length, 1);
+      await settledHolderNoteIds(db, 168, 500);
+      assert.deepEqual(queries[1]?.params, [168, 20]);
+      assert.match(queries[1]?.sql ?? "", /telegram_message_id is not null/);
       assert.doesNotMatch(
         queries[0]?.sql ?? "",
         /n\.direction in \('up', 'down'\)/,
