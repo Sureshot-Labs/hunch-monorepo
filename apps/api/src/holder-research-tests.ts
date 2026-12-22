@@ -1309,6 +1309,35 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
           new Set([a.thesisKey]),
         ).map((x) => x.market.marketId);
       assert.deepEqual(rank(1), ["new"]);
+      const short = {
+        ...p,
+        maxPublishHorizonHours: 48,
+        livePriceCheckMaxCandidatesPerRun: 1,
+      };
+      const distant = longHorizonCandidate(short);
+      distant.market.marketId = "distant";
+      distant.thesisKey = "distant:NO";
+      distant.market.yesProbability = 0.92;
+      assert.deepEqual(
+        buildHolderResearchCandidateActionability(
+          distant,
+          short,
+        ).likelyFinalGateBlockers.sort(),
+        ["entry_price_below_publish_floor", "publish_horizon_too_long"],
+      );
+      const probeBooks = (jev: boolean, recent: string[]) =>
+        prioritizeHolderBooks(
+          [distant, a],
+          [a],
+          [],
+          short,
+          now,
+          new Set(recent),
+          jev,
+        );
+      assert.deepEqual(probeBooks(true, []), [a]);
+      assert.deepEqual(probeBooks(false, [a.thesisKey]), [a]);
+      assert.deepEqual(probeBooks(true, [a.thesisKey]), [distant]);
       const boosted = prioritizeHolderBooks(
         [a, b],
         [a, b],
@@ -1685,6 +1714,57 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       c.comparisonPositions = [row];
       assert.ok(canRecheckHolderLead(c, p));
+      const tight = {
+        ...p,
+        triageEnabled: true,
+        jevPreTriageEnabled: true,
+        maxCandidatesPerRun: 1,
+        triageBatchSize: 1,
+        triageMaxBatchesPerRun: 1,
+      };
+      const old = sharpMinorityCandidate(p, {
+        marketId: "old",
+        eventId: "old-event",
+      });
+      const repeat = {
+        ...old,
+        market: {
+          ...old.market,
+          previousNote: {
+            noteId: "previous",
+            title: "old",
+            createdAt: at,
+            cooldownUntil: null,
+            inputDigest: null,
+            walletTargets: [],
+            decisionSnapshot: buildHolderResearchDecisionSnapshot(old, p),
+          },
+        },
+      };
+      const ballot = planHolderResearchBallot([repeat], [c], tight);
+      assert.deepEqual(ballot.shortlist, [c]);
+      assert.deepEqual(seatHolderResearchBallot(ballot, [], new Set()), [
+        repeat,
+      ]);
+      assert.deepEqual(seatHolderResearchBallot(ballot, [c], new Set()), [c]);
+      assert.equal(
+        planHolderResearchBallot(
+          [repeat],
+          [{ ...c, comparisonPositions: [] }],
+          tight,
+        ).slots,
+        0,
+      );
+      assert.equal(
+        planHolderResearchBallot(
+          [repeat],
+          [c],
+          tight,
+          [],
+          new Set([repeat.key]),
+        ).slots,
+        0,
+      );
       const b = { ...c, key: "second" },
         sports = { ...c, key: "sport", researchOnly: "sports_lead" as const };
       const choose = (maxCalls: number) =>

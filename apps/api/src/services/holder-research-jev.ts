@@ -654,7 +654,7 @@ export function planHolderResearchBallot(
   );
   const free = availableHolderResearchJevSlots(baseline.length, policy);
   // Offer at most one occupied seat. Keep the original in place until a
-  // verified small mover actually wins Jev's vote, even on provider failure.
+  // verified mover actually wins Jev's vote, even on provider failure.
   const replaceable =
     !free && policy.triageEnabled && policy.jevPreTriageEnabled
       ? [...baseline]
@@ -665,8 +665,22 @@ export function planHolderResearchBallot(
               !protectedKeys.has(c.key),
           )
       : undefined;
-  const small = new Set(
-    reserves.filter((c) => relativeHolderLead(c, policy)).map((c) => c.key),
+  // A full ballot may trade one unchanged repeat for an independent,
+  // verified increase, but never for a speculative spare or a stale quote.
+  const priority = new Set(
+    reserves
+      .filter(
+        (c) =>
+          relativeHolderLead(c, policy) ||
+          (!c.researchOnly &&
+            !spareHolderLead(c) &&
+            canRecheckHolderLead(c, policy) &&
+            buildHolderResearchCandidateActionability(
+              c,
+              policy,
+            ).likelyFinalGateBlockers.includes("publish_horizon_too_long")),
+      )
+      .map((c) => c.key),
   );
   const markets = new Set(baseline.map((c) => c.market.marketId));
   const theses = new Set(baseline.map((c) => c.thesisKey));
@@ -674,7 +688,7 @@ export function planHolderResearchBallot(
     free || replaceable
       ? sportsLast(preferUnreviewedSides(reserves, previous, policy)).filter(
           (c) => {
-            if (!free && !small.has(c.key)) return false;
+            if (!free && !priority.has(c.key)) return false;
             if (
               theses.has(c.thesisKey) ||
               (!c.researchOnly && markets.has(c.market.marketId))
@@ -687,7 +701,7 @@ export function planHolderResearchBallot(
         )
       : [];
   const prioritized = alternatives.sort(
-    (a, b) => Number(small.has(b.key)) - Number(small.has(a.key)),
+    (a, b) => Number(priority.has(b.key)) - Number(priority.has(a.key)),
   );
   const shortlist = capHolderResearchJevEvents(
     prioritized,
@@ -698,7 +712,7 @@ export function planHolderResearchBallot(
   return {
     baseline,
     offer,
-    priorityKeys: small,
+    priorityKeys: priority,
     slots: free + Number(!!offer),
     shortlist,
   };
