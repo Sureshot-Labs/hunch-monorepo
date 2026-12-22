@@ -175,15 +175,50 @@ export function houseSizeFailure(
   ceiling: bigint,
   policy: HouseTraderPolicy,
   retried: boolean,
-) {
+): {
+  reason: string;
+  retry: boolean;
+  minimumNominalRaw?: string;
+  bestAsk?: number;
+  entry?: number;
+  adverseBps?: number;
+} {
   const best = asks.reduce(
     (p, x) => (x.size > 0 && x.price > 0 ? Math.min(p, x.price) : p),
     Infinity,
   );
-  if (reason !== "amount_too_small" || !Number.isFinite(best) || best >= 1)
+  if (!Number.isFinite(best) || best >= 1)
     return { reason: reason ?? "no_executable_size", retry: false };
-  if (adverseEntry(best, entry, policy.maxAdverseBps))
-    return { reason: "price_moved", retry: false };
+  const diagnostics = {
+    bestAsk: best,
+    entry,
+    adverseBps: Math.round((best - entry) * 10000),
+  };
+  if (
+    reason === "price_moved" ||
+    (reason === "amount_too_small" &&
+      adverseEntry(best, entry, policy.maxAdverseBps))
+  ) {
+    // One new book, before inference or submission only. Never change the
+    // order limit or revive an old signal. The normal worker rechecks age,
+    // revision, source and capacity on the next claim.
+    return {
+      ...diagnostics,
+      reason: "price_moved",
+      retry:
+        !retried &&
+        ceiling >= 1_000_000n &&
+        Number.isFinite(entry) &&
+        entry > 0 &&
+        entry < 1,
+    };
+  }
+  if (reason !== "amount_too_small")
+    return {
+      ...diagnostics,
+      reason: reason ?? "no_executable_size",
+      retry: false,
+    };
   if (ceiling < 1_000_000n) return { reason, retry: false };
   if (policy.slippageBps !== 0)
     return { reason: "budget_including_fees", retry: false };
@@ -193,6 +228,6 @@ export function houseSizeFailure(
     reason: minimum > ceiling ? "exact_price_grid" : "budget_including_fees",
     retry: !retried,
     minimumNominalRaw: String(minimum),
-    bestAsk: best,
+    ...diagnostics,
   };
 }

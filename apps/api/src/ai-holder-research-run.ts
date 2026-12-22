@@ -2943,10 +2943,14 @@ export function prioritizeHolderBooks(
         (b) =>
           !(
             jevAvailable &&
-            fresh(c) &&
             ((b === "research_only_side_exposure" &&
+              fresh(c) &&
               c.researchOnly === "fresh_small_side") ||
-              (b === "publish_horizon_too_long" && !c.researchOnly))
+              // A stale local price can hide a horizon-only Jev candidate.
+              // Non-movers are rotated behind live, actionable leads below.
+              (b === "publish_horizon_too_long" &&
+                !c.researchOnly &&
+                (fresh(c) || c.bucket === "sharp_side")))
           ),
       );
       return (
@@ -2956,7 +2960,9 @@ export function prioritizeHolderBooks(
             b === "entry_price_below_publish_floor" ||
             b === "action_price_too_high" ||
             b === "live_price_missing_side" ||
-            b === "live_price_too_high",
+            b === "live_price_too_high" ||
+            b === "live_price_stale" ||
+            b === "live_price_no_book",
         )
       );
     })
@@ -3036,6 +3042,7 @@ export function prioritizeHolderBooks(
     ...rotated.filter(repeats),
     ...ranked.filter((c) => c.researchOnly === "watch_move"),
   ];
+  const readyKeys = new Set(ready.map((c) => c.key));
   const priority = new Map<string, number>();
   for (const c of order) {
     const distant = buildHolderResearchCandidateActionability(
@@ -3045,9 +3052,11 @@ export function prioritizeHolderBooks(
     priority.set(
       c.key,
       repeats(c)
-        ? 3
+        ? 4
         : distant && !fresh(c)
-          ? 2
+          ? readyKeys.has(c.key)
+            ? 2
+            : 3
           : carry.has(c.thesisKey) && !distant && !spareHolderLead(c)
             ? 0
             : 1,

@@ -434,6 +434,7 @@ try {
   );
   assert.ok(!menu.samples.has(100_000_000n));
   for (const [price, minimum] of [
+    [0.883, "8830000"],
     [0.958, "4790000"],
     [0.662, "3310000"],
     [0.73, "1460000"],
@@ -451,6 +452,20 @@ try {
     assert.equal(failure(false).retry, true);
     assert.equal(failure(true).retry, false);
     assert.equal(failure(false, price - 0.01).reason, "price_moved");
+    assert.equal(failure(false, price - 0.01).retry, true);
+    const moved = (retry: boolean, size: number) =>
+      houseSizeFailure(
+        "price_moved",
+        [{ price, size }],
+        price - 0.01,
+        1500000n,
+        { ...houseTraderDefault, maxAdverseBps: 0 },
+        retry,
+      );
+    assert.equal(moved(false, 100).retry, true);
+    assert.equal(moved(true, 100).retry, false);
+    assert.equal(moved(false, 0).retry, false);
+    assert.equal(moved(false, 100).adverseBps, 100);
   }
   const odd = houseExecutableBuyMenu(
     {
