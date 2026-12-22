@@ -756,6 +756,8 @@ export function buildHolderResearchTriageSystemPrompt(): string {
   return [
     "You are a holder-research triage analyst for Hunch.",
     "Return exactly one JSON object matching holder_research_triage_v1.",
+    "Use only blockers explicitly supplied by triageGate. When triageGate.canLikelyPublish is true and blockers are empty, do not invent a missing specialist or cluster requirement. You may still skip on the merits; distinguish weak evidence from a failed gate.",
+    "Skip when the only rationale is generic possible news, asking for rules already present, or unchanged exposure. An investigation needs a specific observable change or distinctive credible position. Generic future developments are not a question. Send a well supported informative positioning thesis directly to synthesis without a search when holder data suffice (action investigate, needs_external_search false). Otherwise request search only with one concrete test that could change the decision, or skip. Do not rank by outcome or require news for a strong holder thesis. Respect the supplied blockers.",
     "Your job is to rank which deterministic holder candidates deserve deeper research, not to decide publication.",
     HOLDER_TRIAGE_PUBLICATION_CONTEXT,
     HOLDER_CHANGE_GUIDANCE,

@@ -63,8 +63,21 @@ export function specialistQualification(value: unknown) {
   ]);
 }
 
+type SportsNote = Pick<
+  SignalBotNote,
+  | "marketId"
+  | "marketSegment"
+  | "holderWalletId"
+  | "holderSide"
+  | "holderActorMode"
+  | "holderClusterSharpHolders"
+  | "holderClusterSharpUsd"
+  | "metrics"
+  | "createdAt"
+>;
+
 function matchesSportsProof(
-  note: SignalBotNote,
+  note: SportsNote,
   side: "YES" | "NO",
   policy: ReturnType<typeof parseHolderPublicationPolicy>,
 ) {
@@ -126,6 +139,21 @@ export async function loadHolderPublicationPolicy(db: DbQuery) {
   const row = await fetchActiveRuntimePolicy(db, "holder_research");
   return parseHolderPublicationPolicy(row?.payload);
 }
+export function sportsDeliveryBlocked(
+  note: SportsNote,
+  side: "YES" | "NO",
+  policy: ReturnType<typeof parseHolderPublicationPolicy>,
+) {
+  return Boolean(
+    policy.singleGameSportsClusterOnly &&
+    note.marketSegment?.endsWith("_game") &&
+    (note.holderActorMode !== "sharp_cluster" ||
+      (note.holderClusterSharpHolders ?? 0) < 2 ||
+      (note.holderClusterSharpUsd ?? 0) < policy.minSidePositionUsd) &&
+    !matchesSportsProof(note, side, policy),
+  );
+}
+
 export function validatePendingHolderPublication(input: {
   note: SignalBotNote;
   policy: ReturnType<typeof parseHolderPublicationPolicy>;
@@ -134,14 +162,7 @@ export function validatePendingHolderPublication(input: {
 }) {
   const { note, policy } = input;
   // The delivery reader recomputes marketSegment using current taxonomy.
-  if (
-    policy.singleGameSportsClusterOnly &&
-    note.marketSegment?.endsWith("_game") &&
-    (note.holderActorMode !== "sharp_cluster" ||
-      (note.holderClusterSharpHolders ?? 0) < 2 ||
-      (note.holderClusterSharpUsd ?? 0) < policy.minSidePositionUsd) &&
-    !matchesSportsProof(note, input.side, policy)
-  ) {
+  if (sportsDeliveryBlocked(note, input.side, policy)) {
     return { allowed: false, reason: "single_game_sports_cluster_required" };
   }
   const saved = note.metrics?.holderPublicationComparisonV1 as

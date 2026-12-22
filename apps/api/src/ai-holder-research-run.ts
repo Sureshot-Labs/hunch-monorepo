@@ -141,7 +141,7 @@ import {
   recheckSportsSpecialist,
   missingSportsRecord,
   sportsRecordBlocker,
-  alreadyReviewedBuy,
+  freshHolderLead,
   buildHolderResearchTriageCandidatePromptJson,
   buildHolderResearchTriageCandidatePromptJsonV2,
   enrichHolderResearchHolderContext,
@@ -200,6 +200,7 @@ import {
   replayDepths,
   replayHash,
   replayModelAnswer,
+  replayInput,
   replaySnapshot,
   replaySource,
 } from "./services/holder-research-replay.js";
@@ -253,6 +254,7 @@ type HolderResearchRunPerformanceAuditReport =
   | null;
 
 type HolderResearchModelDecision = {
+  replay?: ReturnType<typeof replayInput>;
   candidate: HolderResearchCandidate;
   output: HolderResearchAgentOutputV1;
   modelMeta: Record<string, unknown>;
@@ -268,6 +270,7 @@ type HolderResearchTriageDecision = HolderResearchTriageDecisionV2 & {
 };
 
 type HolderResearchTriageModelResult = {
+  inputs: ReturnType<typeof replayInput>[];
   decisions: HolderResearchTriageDecision[];
   cost: ResolvedCost;
   modelMeta: Record<string, unknown>;
@@ -1329,6 +1332,25 @@ function normalizeExternalResearchResult(
   };
 }
 
+// Jev nomination alone does not require search. Preserve the one path
+// where an independently dated source is required for publication.
+export function holderNeedsDatedSource(
+  candidate: HolderResearchCandidate,
+  policy: HolderResearchPolicy,
+  now = new Date(),
+) {
+  if (!candidate.jevPreTriage) return false;
+  const blockers = buildHolderResearchCandidateActionability(
+    candidate,
+    policy,
+  ).likelyFinalGateBlockers;
+  return (
+    blockers.length === 1 &&
+    blockers[0] === "publish_horizon_too_long" &&
+    !assessHolderResearchHorizonException({ candidate, policy, now })
+  );
+}
+
 export async function runExternalResearch(params: {
   candidate: HolderResearchCandidate;
   policy: HolderResearchPolicy;
@@ -2305,7 +2327,20 @@ async function callHolderResearchTriageModel(params: {
         providerCostUsdTicks: provider.providerCostUsdTicks,
       });
 
+    const batchKeys = params.candidates.map((c) => c.key);
     return {
+      inputs: candidateJson.map((candidate, index) =>
+        replayInput(
+          {
+            candidate,
+            calibration: params.useV2 ? undefined : params.calibrationMemo,
+            maxInvestigate: params.maxInvestigate,
+          },
+          userPrompt,
+          batchKeys,
+          index,
+        ),
+      ),
       decisions,
       cost,
       modelMeta: {
@@ -2574,6 +2609,7 @@ async function callHolderResearchModel(params: {
       candidate: params.candidate,
       output,
       cost,
+      replay: replayInput({ candidateJson, allowedEvidenceIds }, userPrompt),
       rawReason: parsedOutput.rationale,
       rawCodes:
         "reason_codes" in parsedOutput ? parsedOutput.reason_codes : undefined,
@@ -2887,15 +2923,8 @@ export function prioritizeHolderBooks(
 ) {
   const capacity = policy.livePriceCheckMaxCandidatesPerRun;
   const baseline = new Set(ordinary.map((c) => c.key));
-  const fresh = (c: HolderResearchCandidate) => {
-    if (c.hasMaterialActivitySincePublication) return true;
-    if (!c.discovery?.freshSupport && !c.discovery?.freshFlow) return false;
-    if (!recent.has(c.thesisKey) || !cacheReads) return true;
-    return !alreadyReviewedBuy(
-      c,
-      parseHolderResearchCachedDecision(cacheReads.get(c.thesisKey) ?? null),
-    );
-  };
+  const fresh = (c: HolderResearchCandidate) =>
+    freshHolderLead(c, recent, cacheReads);
   const priceRecovery = candidates
     .filter((c) => {
       if (
@@ -3626,6 +3655,7 @@ export async function runHolderResearch(
     const finalDepths: typeof screeningDepths = new Map();
     const finalChecks = new Map<string, HolderResearchCandidate>();
     const finalRefresh = new Map<string, string>();
+    const triageInputs = new Map<string, ReturnType<typeof replayInput>>();
     const triageHashes = new Map<string, unknown>();
     const stops = new Map<string, string>();
     const withPrices = applyHolderResearchScreeningQuotes(candidates, checked);
@@ -3661,6 +3691,7 @@ export async function runHolderResearch(
       selectionPolicy,
       observedAt,
       recent,
+      cacheReads,
     );
     if (policy.singleGameSportsClusterOnly) {
       toolCalls.push({
@@ -4532,8 +4563,10 @@ export async function runHolderResearch(
         }
         triage.calls += 1;
         triageCost = addResolvedCosts(triageCost, result.cost);
-        for (const c of batch)
+        for (const [index, c] of batch.entries()) {
           triageHashes.set(c.key, result.modelMeta.instructionsHash);
+          triageInputs.set(c.key, result.inputs[index]);
+        }
 
         const decisionsByKey = new Map(
           result.decisions.map((decision) => [decision.key, decision]),
@@ -4930,14 +4963,16 @@ export async function runHolderResearch(
           requestDepth("high"),
           finalDepths,
         );
-      const researchNeed = triageDecision?.research_need ?? "none";
+      const requested = triageDecision?.research_need ?? "none";
+      const researchNeed =
+        requested === "none" && holderNeedsDatedSource(candidate, policy)
+          ? "news_timing"
+          : requested;
       let externalResearch: ExternalResearchResult | null = null;
       if (
         policy.externalSearchEnabled &&
         externalSearchCalls < policy.maxExternalSearchCallsPerRun &&
-        (policy.forceExternalSearchForInvestigations ||
-          researchNeed !== "none" ||
-          candidate.jevPreTriage != null)
+        (policy.forceExternalSearchForInvestigations || researchNeed !== "none")
       ) {
         externalResearch = normalizeExternalResearchResult(
           await runExternalResearch({
@@ -5506,6 +5541,8 @@ export async function runHolderResearch(
               ? {
                   model: policy.triageModel,
                   instructionsHash: triageHashes.get(key) ?? null,
+                  input: triageInputs.get(key),
+                  researchNeed: triageResult.research_need,
                   action: triageResult.action,
                   raw: triageRaw
                     ? {
@@ -5565,6 +5602,7 @@ export async function runHolderResearch(
               ? {
                   model: policy.model,
                   instructionsHash: decision.modelMeta.instructionsHash ?? null,
+                  input: decision.replay,
                   ...replayModelAnswer(
                     decision.modelMeta.mode,
                     decision.rawStatus,

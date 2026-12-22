@@ -1,6 +1,6 @@
 import type { Pool } from "@hunch/infra";
 
-import { fetchActiveRuntimePolicy } from "../../repos/runtime-policies.js";
+import { fetchActiveRuntimePolicy } from "@hunch/db";
 import {
   FUNDING_POLICY_KEY,
   fundingPolicyRevision,
