@@ -24,6 +24,7 @@ import {
   releaseFundingReservationForProvenLimitlessTerminalRejection,
 } from "../funding/persistence/funding-evidence-repository.js";
 import { canonicalJsonHash } from "../funding/persistence/canonical.js";
+import { fundedAmmFingerprint } from "../funding/reconciliation/limitless-amm-evidence.js";
 import { fetchFundingOperationForUser } from "../funding/persistence/funding-operation-repository.js";
 import { requireLimitlessFeeFundingWallet } from "../funding/planner/limitless-fee-preflight.js";
 import { buildFundingTradeConsumerIntent } from "../funding/persistence/funding-trade-consumer-intent.js";
@@ -93,6 +94,7 @@ import {
 import {
   fetchErc1155BalancesByOwner,
   fetchErc1155IsApprovedForAll,
+  fetchEvmCall,
   fetchEvmCode,
 } from "./polygon-rpc.js";
 import { fetchLimitlessOnchainSnapshot } from "./limitless-onchain.js";
@@ -5938,7 +5940,7 @@ export async function resolveLimitlessFundingMarketId(
     : null;
 }
 
-async function buildLimitlessAmmFundingHandoffSubmission(input: {
+async function buildLimitlessAmmFundingSubmission(input: {
   amountUsdRaw: string;
   marketAddress: string;
   marketId: string;
@@ -6059,14 +6061,13 @@ export async function claimLimitlessAmmFundingTrade(input: {
       },
     };
   }
-  const canonicalFingerprint = canonicalJsonHash({
+  const canonicalFingerprint = fundedAmmFingerprint({
     amountUsdRaw: input.body.amountUsdRaw,
-    executionPath: "limitless_amm",
-    marketAddress: input.body.marketAddress.toLowerCase(),
+    marketAddress: input.body.marketAddress,
     marketId,
-    signer: input.signer.toLowerCase(),
-    tokenId: normalizeLimitlessScopedTokenId(input.body.tokenId),
-    transactionData: input.body.transactionData.toLowerCase(),
+    signer: input.signer,
+    tokenId: input.body.tokenId,
+    transactionData: input.body.transactionData,
   });
   const directHandoffBinding =
     input.body.telegramAppHandoffId &&
@@ -6076,17 +6077,15 @@ export async function claimLimitlessAmmFundingTrade(input: {
           planFingerprint: input.body.telegramAppHandoffPlanFingerprint,
         }
       : null;
-  const directHandoffSubmission = directHandoffBinding
-    ? await buildLimitlessAmmFundingHandoffSubmission({
-        amountUsdRaw: input.body.amountUsdRaw,
-        marketAddress: input.body.marketAddress,
-        marketId,
-        pool: input.pool,
-        signer: input.signer,
-        tokenId: input.body.tokenId,
-        transactionData: input.body.transactionData,
-      })
-    : null;
+  const directHandoffSubmission = await buildLimitlessAmmFundingSubmission({
+    amountUsdRaw: input.body.amountUsdRaw,
+    marketAddress: input.body.marketAddress,
+    marketId,
+    pool: input.pool,
+    signer: input.signer,
+    tokenId: input.body.tokenId,
+    transactionData: input.body.transactionData,
+  });
   if (
     directHandoffBinding &&
     (!directHandoffSubmission || !input.assertTelegramAppHandoffV2Scope)
@@ -6097,11 +6096,19 @@ export async function claimLimitlessAmmFundingTrade(input: {
       payload: { error: "Telegram handoff is no longer valid for this trade" },
     };
   }
+  // Simulate the exact, market-bound buy before taking a fresh claim. A
+  // previous ambiguous submission must still win over a new preflight error.
+  const preflightError = await checkFundedAmmBuy({
+    submission: directHandoffSubmission,
+    marketAddress: input.body.marketAddress,
+    data: input.body.transactionData,
+  });
   try {
     const claim = await claimFundingTradeAttemptForVenueConsumer(input.pool, {
       canonicalFingerprint,
       consumerIntent,
       executionPath: "limitless_amm",
+      freshSubmissionError: preflightError,
       handoff:
         directHandoffBinding &&
         directHandoffSubmission &&
@@ -6141,12 +6148,77 @@ export async function claimLimitlessAmmFundingTrade(input: {
       },
     };
   } catch (error) {
+    if (preflightError && error === preflightError) {
+      return {
+        ok: false as const,
+        statusCode: 409,
+        payload: {
+          code: "limitless_amm_preflight_failed",
+          error: preflightError.message,
+        },
+      };
+    }
     return {
       ok: false as const,
       statusCode: 409,
       payload: toPublicFundingTradeError(error),
     };
   }
+}
+
+export async function checkFundedAmmBuy(
+  input: {
+    submission: Pick<
+      TelegramAppHandoffV2DirectTradeSubmission,
+      "signer" | "receiveRaw"
+    > | null;
+    marketAddress: string;
+    data: string;
+  },
+  simulate = fetchEvmCall,
+  readCode = fetchEvmCode,
+): Promise<Error | undefined> {
+  // buy(uint256,uint256,uint256): selector and three fixed-size words.
+  if (!input.submission || input.data.length !== 2 + 8 + 3 * 64) {
+    return new Error(
+      "Could not verify the market for this buy. No order was sent.",
+    );
+  }
+  try {
+    const result = await simulate({
+      from: input.submission.signer,
+      to: input.marketAddress,
+      data: input.data,
+      rpcUrl: env.baseRpcUrl,
+      timeoutMs: env.baseRpcTimeoutMs,
+      maxAttempts: 1,
+      bypassInflight: true,
+    });
+    if (
+      typeof result === "string" &&
+      /^0x[0-9a-f]{64}$/i.test(result) &&
+      BigInt(result) >= BigInt(input.submission.receiveRaw)
+    )
+      return;
+    // Void-returning pools enforce minOutcomeTokens in the call itself.
+    // An address with no code also returns 0x, so check the contract first.
+    if (result === "0x") {
+      const code = await readCode({
+        address: input.marketAddress,
+        rpcUrl: env.baseRpcUrl,
+        timeoutMs: env.baseRpcTimeoutMs,
+        bypassCache: true,
+        maxAttempts: 1,
+      });
+      if (typeof code === "string" && /^0x(?:[0-9a-f]{2})+$/i.test(code))
+        return;
+    }
+  } catch {
+    // Never log or expose provider errors or classify a later send by its text.
+  }
+  return new Error(
+    "Could not simulate this buy. No order was sent. Refresh the quote and try again.",
+  );
 }
 
 export async function recordLimitlessAmmFundingTradeOutcome(input: {

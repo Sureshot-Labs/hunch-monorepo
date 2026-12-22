@@ -39,6 +39,7 @@ import {
   type FundingReceiptPollOptions,
 } from "./funding-evidence-repair-state.js";
 import { canonicalJsonEqual } from "../persistence/canonical.js";
+import { inspectStalledAmmBuy } from "./limitless-amm-evidence.js";
 import { loadFundingEvidenceRepairSnapshot } from "../persistence/funding-evidence-repair-repository.js";
 import {
   assertFundingEvidenceRepairFence,
@@ -1189,6 +1190,9 @@ const RECONCILIATION_ACTIVE_STATUSES = new Set<FundingOperationState["status"]>(
   ["in_progress", "reconcile_required"],
 );
 export const DEFAULT_FUNDING_RECONCILIATION_TERMINAL_TIMEOUT_MS = 90_000;
+// After both the reservation and AMM claim have expired, the funding route
+// cannot produce a missing buy hash. Late evidence wakes the job immediately.
+const STALLED_AMM_RECHECK_MS = 60 * 60_000;
 // Receipt application and the operation reducer run in separate durable
 // passes. Give the reducer two ordinary polls to consume already-finalized
 // action evidence, but never suppress a genuinely missing postcondition.
@@ -2664,6 +2668,37 @@ async function processLease(
             now: options.now,
           });
           return "requeued";
+        }
+        // A planned but unused source action can outlive a finalized credit.
+        // It cannot supply the order hash after the consumer lease expires.
+        if (
+          reduction.finalState.status === "ready" &&
+          reduction.finalState.stage === "ready_for_consumer" &&
+          !schedulingWaitState.awaitingProviderReference &&
+          (!schedulingWaitState.broadcastEvidenceActiveUntil ||
+            schedulingWaitState.broadcastEvidenceActiveUntil <= options.now)
+        ) {
+          const evidence = await inspectStalledAmmBuy(
+            pool,
+            lease.operationId,
+            options.now,
+          );
+          if (evidence) {
+            await finishFundingReconciliationLease(pool, {
+              jobId: lease.jobId,
+              leaseOwner: lease.leaseOwner,
+              leaseToken: lease.leaseToken,
+              result: {
+                kind: "error",
+                errorCode: evidence,
+                errorSummary:
+                  "Expired Limitless AMM buy requires order verification. Do not retry.",
+                dueAt: new Date(options.now.getTime() + STALLED_AMM_RECHECK_MS),
+              },
+              now: options.now,
+            });
+            return "requeued";
+          }
         }
         await finishFundingReconciliationLease(pool, {
           jobId: lease.jobId,

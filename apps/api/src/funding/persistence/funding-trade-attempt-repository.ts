@@ -17,6 +17,7 @@ import {
   type RetainedLimitlessClobSubmission,
 } from "../../services/limitless-clob-evidence-identity.js";
 import { legacyEvidencePollingPausedSql } from "../legacy/evidence-polling-control.js";
+import { wakeFundingReconciliationInTransaction } from "./funding-operation-repository.js";
 import {
   deriveFundingLifecycle,
   type FundingLifecycleProjection,
@@ -554,7 +555,8 @@ export async function findLimitlessFundedRecoveryId(
         ? limitlessClobOrderStructHash(row.signed_fields)
         : row.legacy_struct_hash) === input.orderStructHash.toLowerCase(),
   );
-  return matches.length === 1 ? `hunch-funded-${matches[0]!.id}` : null;
+  const match = matches.length === 1 ? matches[0] : null;
+  return match ? `hunch-funded-${match.id}` : null;
 }
 
 /** Status-only view of the exact attempt even after acceptance replaces its
@@ -1143,6 +1145,15 @@ export async function recordFundingTradeAttemptOutcomeInTransaction(
       const enrichedRow = enriched.rows[0];
       if (enrichedRow) {
         const enrichedAttempt = mapAttempt(enrichedRow);
+        if (
+          enrichedAttempt.executionPath === "limitless_amm" &&
+          enrichedAttempt.state === "ambiguous"
+        ) {
+          await wakeFundingReconciliationInTransaction(client, {
+            operationId: enrichedAttempt.operationId,
+            wakeDuringLease: true,
+          });
+        }
         await appendOperationEvidence(enrichedAttempt.operationId);
         return enrichedAttempt;
       }
@@ -1204,6 +1215,15 @@ export async function recordFundingTradeAttemptOutcomeInTransaction(
     );
   }
   const recordedAttempt = mapAttempt(row);
+  if (
+    recordedAttempt.executionPath === "limitless_amm" &&
+    attempt.claimLeaseUntil <= (input.now ?? new Date())
+  ) {
+    await wakeFundingReconciliationInTransaction(client, {
+      operationId: recordedAttempt.operationId,
+      wakeDuringLease: true,
+    });
+  }
   await appendOperationEvidence(recordedAttempt.operationId);
   return recordedAttempt;
 }
@@ -1763,7 +1783,17 @@ export async function acceptFundingTradeAttemptInTransaction(
       "funding trade attempt could not be accepted",
     );
   }
-  return mapAttempt(acceptedRow);
+  const acceptedAttempt = mapAttempt(acceptedRow);
+  if (
+    acceptedAttempt.executionPath === "limitless_amm" &&
+    acceptedAttempt.claimLeaseUntil <= (input.now ?? new Date())
+  ) {
+    await wakeFundingReconciliationInTransaction(client, {
+      operationId: acceptedAttempt.operationId,
+      wakeDuringLease: true,
+    });
+  }
+  return acceptedAttempt;
 }
 
 export async function hasUnresolvedFundingTradeAttemptInTransaction(

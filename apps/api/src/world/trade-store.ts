@@ -53,6 +53,8 @@ export type Outcome =
 const cols = `attempt_data as ticket, trade_state as state, tx_signature as signature, actual_output::text as "actualOutput"`;
 const where = "user_id=$1 and wallet_address=$2 and request_id=$3";
 const args = (s: Scope, id: string) => [s.userId, s.wallet, id];
+const unsignedPreparation = `trade_state='prepared' and tx_signature is null
+  and jsonb_typeof(attempt_data->'lastValidBlockHeight')='number'`;
 function locations(s: Scope, mints: string[]) {
   return mints
     .map((assetId) => {
@@ -219,6 +221,33 @@ export function tradeStore(pool: Pool) {
       const row = result.rows[0] ?? (await find(s, t.requestId));
       ensure(row, "request_conflict");
       return row;
+    },
+    async hasUnsignedPreparations() {
+      const result = await pool.query(
+        `select 1 from world_trade_attempts where ${unsignedPreparation} limit 1`,
+      );
+      return result.rows.length > 0;
+    },
+    async expireUnsignedBefore(finalizedHeight: number) {
+      if (!Number.isSafeInteger(finalizedHeight) || finalizedHeight <= 0)
+        throw new Error("Invalid finalized block height");
+      // Same row lock as claim(). Never wait on, or modify, an in-flight submit.
+      const result = await pool.query(
+        `with expired_preparations as (
+           select user_id,request_id from world_trade_attempts
+           where ${unsignedPreparation}
+             and attempt_data->'lastValidBlockHeight' < to_jsonb($1::bigint)
+           order by attempt_data->'lastValidBlockHeight',user_id,request_id
+           limit 50 for update skip locked
+         )
+         update world_trade_attempts wa set trade_state='expired',updated_at=now(),
+           attempt_data=(wa.attempt_data-'transaction') || '{"stopReason":"quote_expired"}'::jsonb
+         from expired_preparations ep
+         where wa.user_id=ep.user_id and wa.request_id=ep.request_id
+           and wa.trade_state='prepared' and wa.tx_signature is null`,
+        [finalizedHeight],
+      );
+      return result.rowCount ?? 0;
     },
     async expire(
       s: Scope,

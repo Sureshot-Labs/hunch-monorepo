@@ -282,7 +282,12 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
     tokenId: worldId(market.accounts[CASH].noMint),
     outputMint: market.accounts[CASH].noMint,
   };
-  await store.save(scope, { ...old.ticket, terms: other });
+  // Keep the other outcome valid across the expiry sweep for the late debit check.
+  await store.save(scope, {
+    ...old.ticket,
+    terms: other,
+    lastValidBlockHeight: 502,
+  });
   let reads = 0;
   const staleSnapshot = worldCore({
     ...options,
@@ -408,7 +413,30 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
     },
   };
   assert.equal((await restart.status(scope, id)).state, "submitted");
+  height = 500;
+  assert.equal(await restart.expireUnsigned(), 0);
+  assert.equal((await store.find(scope, more.requestId))?.state, "prepared");
   height = 501;
+  const submitting = await db.connect();
+  try {
+    await submitting.query("begin");
+    await submitting.query(
+      "select 1 from world_trade_attempts where user_id=$1 and request_id=$2 for update",
+      [scope.userId, more.requestId],
+    );
+    await restart.expireUnsigned();
+    assert.equal((await store.find(scope, more.requestId))?.state, "prepared");
+  } finally {
+    await submitting.query("rollback");
+    submitting.release();
+  }
+  assert.equal(await restart.expireUnsigned(), 1);
+  assert.equal(await restart.expireUnsigned(), 0);
+  const cleaned = await store.find(scope, more.requestId);
+  assert.equal(cleaned?.state, "expired");
+  assert.equal(cleaned?.ticket.transaction, undefined);
+  assert.equal(cleaned?.ticket.stopReason, "quote_expired");
+  assert.equal((await store.find(scope, id))?.state, "submitted");
   assert.equal((await restart.prepare(scope, more)).state, "expired");
   assert.equal(
     (await restart.prepare(scope, more)).stopReason,
@@ -684,7 +712,17 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
   ).rows[0];
   assert.equal(Number(closed.size), 0);
   assert.equal(Number(closed.realized_pnl), 0.990123);
-  const app = Fastify();
+  const warnings: string[] = [];
+  const app = Fastify({
+    logger: {
+      level: "warn",
+      stream: {
+        write: (line: string) => {
+          warnings.push(line);
+        },
+      },
+    },
+  });
   t.after(() => app.close());
   registerWorldRoutes(app, restart, async (req) => {
     if (req.headers["x-hunch-wallet"] === scope.wallet)
@@ -694,6 +732,37 @@ test("PG16: concurrent signing, lost ack, restart, exact receipt and retention",
       });
   });
   const path = "/trade/world/orders/" + id;
+  const badQuote = await app.inject({
+    url: "/trade/world/quote",
+    method: "POST",
+    headers: { "x-hunch-wallet": scope.wallet },
+    payload: { ...intent, amountRaw: "invalid", signature: "never-log-this" },
+  });
+  assert.equal(badQuote.statusCode, 409);
+  const lastWarning = () => {
+    const line = warnings.at(-1);
+    assert.ok(line);
+    return JSON.parse(line);
+  };
+  const diagnostic = lastWarning();
+  assert.equal(diagnostic.userId, scope.userId);
+  assert.equal(diagnostic.marketId, intent.marketId);
+  assert.equal(diagnostic.tradeRequestId, id);
+  assert.equal(diagnostic.stage, "quote");
+  assert.equal(diagnostic.reason, "bad_request");
+  await app.inject({
+    url: "/trade/world/prepare",
+    method: "POST",
+    headers: { "x-hunch-wallet": scope.wallet },
+    payload: {
+      ...intent,
+      marketId: "world:" + scope.wallet,
+      amountRaw: "invalid",
+    },
+  });
+  assert.equal(lastWarning().marketId, undefined);
+  assert.ok(!warnings.join("").includes(scope.wallet));
+  assert.ok(!warnings.join("").includes("never-log-this"));
   assert.equal((await app.inject({ url: path })).statusCode, 401);
   const status = await app.inject({
     url: path,
