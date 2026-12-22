@@ -194,7 +194,11 @@ export async function buildApp(
   await registerRoutes(app, world);
   if (world || runRecovery) {
     // Independent single-flight loops: delayed rewards can never stall a receipt.
-    function scheduleWorldJob(label: string, work: () => Promise<number>) {
+    function scheduleWorldJob(
+      label: string,
+      work: () => Promise<number>,
+      intervalMs = 5000,
+    ) {
       let active: Promise<void> | undefined;
       const timer = setInterval(() => {
         if (active) return;
@@ -212,15 +216,26 @@ export async function buildApp(
           .finally(() => {
             active = undefined;
           });
-      }, 5000);
+      }, intervalMs);
       timer.unref();
       app.addHook("onClose", async () => {
         clearInterval(timer);
         await active;
       });
     }
-    if (world)
+    if (world) {
       scheduleWorldJob("receipts", async () => (await world.recover()).errors);
+      scheduleWorldJob(
+        "unsigned-expiry",
+        async () => {
+          const expired = await world.expireUnsigned();
+          if (expired)
+            app.log.info({ expired }, "World unsigned preparations expired");
+          return 0;
+        },
+        60_000,
+      );
+    }
     scheduleWorldJob("network", () =>
       recoverNetworkPayments(pool, {
         rpcUrls: env.solanaRpcUrls,

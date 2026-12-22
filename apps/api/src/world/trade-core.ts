@@ -726,6 +726,10 @@ export function worldCore({
       await scope(s, "ACCOUNT");
       return activityWithCredits(s, await provider.activity(s.wallet, cursor));
     },
+    async expireUnsigned() {
+      if (!(await store.hasUnsignedPreparations())) return 0;
+      return store.expireUnsignedBefore(await chain.height());
+    },
     // Bounded background read repair. There is deliberately no route back to submit.
     async recover() {
       const due = await store.due();

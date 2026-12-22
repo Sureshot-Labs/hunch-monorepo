@@ -952,6 +952,7 @@ export async function fetchErc1155BalancesForOwnerTokenPairs(inputs: {
 export async function fetchEvmCode(inputs: {
   rpcUrl: string;
   timeoutMs: number;
+  maxAttempts?: number;
   address: string;
   bypassCache?: boolean;
 }): Promise<string> {
@@ -964,6 +965,7 @@ export async function fetchEvmCode(inputs: {
       ethRpcRequest<string>({
         rpcUrl: inputs.rpcUrl,
         timeoutMs: inputs.timeoutMs,
+        maxAttempts: inputs.maxAttempts,
         method: "eth_getCode",
         params: [address, "latest"],
         inflightNamespace: inputs.bypassCache ? "fresh" : null,
@@ -974,16 +976,20 @@ export async function fetchEvmCode(inputs: {
 export async function fetchEvmCall(inputs: {
   rpcUrl: string;
   timeoutMs: number;
+  from?: string;
+  maxAttempts?: number;
   to: string;
   data: string;
   bypassInflight?: boolean;
 }): Promise<string> {
   const to = ethers.getAddress(inputs.to);
+  const sender = inputs.from ? { from: ethers.getAddress(inputs.from) } : {};
   return ethRpcRequest<string>({
     rpcUrl: inputs.rpcUrl,
     timeoutMs: inputs.timeoutMs,
+    maxAttempts: inputs.maxAttempts,
     method: "eth_call",
-    params: [{ to, data: inputs.data }, "latest"],
+    params: [{ ...sender, to, data: inputs.data }, "latest"],
     inflightNamespace: inputs.bypassInflight ? "fresh" : null,
   });
 }

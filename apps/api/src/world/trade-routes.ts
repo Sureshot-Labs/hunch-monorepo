@@ -43,13 +43,22 @@ export function registerWorldRoutes(
           // Keep the refusal diagnosable without logging request payloads,
           // wallet addresses, RPC URLs or provider exception messages.
           if (path === "prepare" || path === "submit" || path === "quote") {
-            const side = z
-              .object({ side: z.enum(["BUY", "SELL"]) })
-              .safeParse(req.body);
+            const body = req.body as Partial<Record<string, unknown>> | null;
+            const marketId =
+              path === "submit"
+                ? undefined
+                : z
+                    .string()
+                    .max(134)
+                    .regex(/^world:[A-Z0-9]{1,28}(?:-[A-Z0-9.]{1,30})+$/)
+                    .safeParse(body?.marketId).data;
             req.log.warn(
               {
+                userId: req.user.id,
                 stage: path,
-                side: side.success ? side.data.side : undefined,
+                tradeRequestId: z.uuid().safeParse(body?.requestId).data,
+                marketId,
+                side: z.enum(["BUY", "SELL"]).safeParse(body?.side).data,
                 reason:
                   e instanceof WorldError
                     ? e.code

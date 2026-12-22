@@ -15,6 +15,10 @@ import type { PoolClient } from "pg";
 
 import "../../../integration-test-database-guard.js";
 import {
+  fundedAmmFingerprint,
+  inspectStalledAmmBuy,
+} from "../../reconciliation/limitless-amm-evidence.js";
+import {
   FundingMergeConflictError,
   mergeUsers,
   type UserRow as MergeUserRow,
@@ -6191,9 +6195,10 @@ async function testWorldCredit(
     )
   ).rows[0];
   assert.equal(credit.location_id, locationId);
+  assert.ok(base.reservations);
   const competing = {
     ...base,
-    reservations: base.reservations!.map((r) => ({
+    reservations: base.reservations.map((r) => ({
       ...r,
       networkId: asset.networkId,
       assetId: asset.assetId,
@@ -8512,7 +8517,7 @@ async function testTransactionalPersistenceContracts(): Promise<void> {
 }
 
 async function testFundedLimitlessReconciliation(
-  scenario: "race" | "delayed" | "legacy-timeout",
+  scenario: "race" | "delayed" | "legacy-timeout" | "amm",
 ): Promise<void> {
   const setup = await pool.connect();
   let userId = "";
@@ -8659,6 +8664,123 @@ async function testFundedLimitlessReconciliation(
         externalReference: clientOrderId,
       } as const;
       const missingFeeAllowance = new Error("fee allowance is missing");
+      if (scenario === "amm") {
+        const ammCall = {
+          amountUsdRaw: consumerIntent.spend.raw,
+          marketAddress: "0x" + "2".repeat(40),
+          marketId,
+          signer: "0x" + "3".repeat(40),
+          tokenId,
+          transactionData: "0x1234",
+        };
+        const ammClaim = {
+          ...claimInput,
+          executionPath: "limitless_amm" as const,
+          canonicalFingerprint: fundedAmmFingerprint(ammCall),
+          externalReference: null,
+        };
+        const simulationFailure = new Error("preflight failed");
+        await assert.rejects(
+          claimFundingTradeAttemptInTransaction(setup, {
+            ...ammClaim,
+            freshSubmissionError: simulationFailure,
+          }),
+          (error) => error === simulationFailure,
+        );
+        const amm = await claimFundingTradeAttemptInTransaction(
+          setup,
+          ammClaim,
+        );
+        assert.equal(amm.attempt.attemptNumber, 1);
+        await markFundingTradeAttemptSubmissionStartedInTransaction(setup, {
+          userId,
+          operationId,
+          reservationId,
+          attemptId: amm.attempt.id,
+          claimToken: amm.attempt.claimToken,
+        });
+        const unknownBuy = {
+          userId,
+          attemptId: amm.attempt.id,
+          outcome: "ambiguous" as const,
+          broadcastMayHaveOccurred: true,
+        };
+        await recordFundingTradeAttemptOutcomeInTransaction(setup, unknownBuy);
+        const existingBuy = await claimFundingTradeAttemptInTransaction(setup, {
+          ...ammClaim,
+          freshSubmissionError: simulationFailure,
+        });
+        assert.equal(existingBuy.claimed, false);
+        assert.equal(existingBuy.attempt.state, "ambiguous");
+        assert.equal(
+          await inspectStalledAmmBuy(setup, operationId, new Date()),
+          null,
+        );
+        const afterExpiry = new Date(Date.now() + 24 * 60 * 60_000);
+        assert.equal(
+          await inspectStalledAmmBuy(setup, operationId, afterExpiry),
+          "limitless_amm_missing_hash",
+        );
+        await setup.query(
+          "update funding_reconciliation_jobs set priority=10000 where operation_id=$1",
+          [operationId],
+        );
+        await setup.query("commit");
+        const reconciliation = await runFundingReconciliationBatch(pool, {
+          workerId: opaque("stalled-amm"),
+          limit: 1,
+          now: afterExpiry,
+        });
+        assert.equal(reconciliation.requeued, 1);
+        const schedule = async () =>
+          (
+            await setup.query(
+              "select due_at,last_error_code from funding_reconciliation_jobs where operation_id=$1",
+              [operationId],
+            )
+          ).rows[0];
+        const slowJob = await schedule();
+        assert.equal(slowJob.last_error_code, "limitless_amm_missing_hash");
+        assert.equal(slowJob.due_at.getTime() - afterExpiry.getTime(), 3600000);
+        await recordFundingTradeAttemptOutcome(pool, {
+          ...unknownBuy,
+          externalReference: "0x" + "a".repeat(64),
+        });
+        assert.ok(
+          (await schedule()).due_at <= new Date(),
+          "late transaction evidence must wake the worker",
+        );
+        const rpc = {
+          transaction: async () => ({
+            chainId: 8453n,
+            from: ammCall.signer,
+            to: ammCall.marketAddress,
+            value: 0n,
+            data: ammCall.transactionData,
+          }),
+          receipt: async () => ({
+            succeeded: true,
+            blockNumber: 1,
+            blockHash: "0x1",
+            logs: [],
+          }),
+        };
+        assert.equal(
+          await inspectStalledAmmBuy(setup, operationId, afterExpiry, rpc),
+          "limitless_amm_receipt_found",
+        );
+        assert.equal(
+          await inspectStalledAmmBuy(setup, operationId, afterExpiry, {
+            ...rpc,
+            transaction: async () => ({
+              ...(await rpc.transaction()),
+              data: "0x1235",
+            }),
+          }),
+          "limitless_amm_unverified_reference",
+        );
+        return;
+      }
       await assert.rejects(
         claimFundingTradeAttemptInTransaction(setup, {
           ...claimInput,
@@ -10486,6 +10608,10 @@ console.log(
 await testTransactionalPersistenceContracts();
 console.log(
   "[funding-persistence-integration-tests] ok ownership, evidence, accounting, reducer, and leases",
+);
+await testFundedLimitlessReconciliation("amm");
+console.log(
+  "[funding-persistence-integration-tests] ok AMM preflight, expired buy backoff and late evidence wake",
 );
 await testFundedLimitlessReconciliation("delayed");
 console.log(
