@@ -304,6 +304,7 @@ export async function houseBuyEligibility(
   db: DbQuery,
   a: Account,
   job: Action,
+  onWindowMiss?: (diagnostic: Record<string, unknown>) => void,
 ) {
   if (!a.active || !a.settings || a.revision !== job.revision)
     return "strategy_changed_or_paused";
@@ -350,8 +351,15 @@ export async function houseBuyEligibility(
     minutes <= 0 ||
     minutes < a.settings.minCloseMinutes ||
     minutes > a.settings.maxCloseMinutes
-  )
+  ) {
+    onWindowMiss?.({
+      closesAt: source.closes?.toISOString() ?? null,
+      minutesRemaining: source.closes ? Math.floor(minutes) : null,
+      minMinutes: a.settings.minCloseMinutes,
+      maxMinutes: a.settings.maxCloseMinutes,
+    });
     return "market_outside_close_window";
+  }
   if (
     a.settings.categories.length &&
     !a.settings.categories.includes(source.category ?? "")

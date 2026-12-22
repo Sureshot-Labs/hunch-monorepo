@@ -137,6 +137,7 @@ export type HolderResearchEvidence = {
 };
 
 export type HolderResearchRelatedPosition = {
+  eventId?: string | null;
   marketId: string;
   marketTitle: string;
   eventTitle: string | null;
@@ -800,6 +801,7 @@ type HolderResearchMarketRow = {
 };
 
 type HolderResearchRelatedPositionRow = {
+  event_id?: string | null;
   wallet_id: string;
   market_id: string;
   market_title: string | null;
@@ -7513,6 +7515,7 @@ function relatedPositionFromRow(
     marketId: row.market_id,
     marketTitle: row.market_title ?? row.market_id,
     eventTitle: row.event_title,
+    eventId: row.event_id ?? null,
     side,
     positionUsd,
     yesProbability: calculateYesProbability(row),
@@ -7539,6 +7542,7 @@ async function loadHolderResearchRelatedPositionRowsFromSource(
         select
           position.wallet_id::text as wallet_id,
           position.market_id,
+          um.event_id,
           um.title as market_title,
           ue.title as event_title,
           position.side,
@@ -7549,7 +7553,10 @@ async function loadHolderResearchRelatedPositionRowsFromSource(
           um.best_ask,
           um.last_price,
           row_number() over (
-            partition by position.wallet_id
+            partition by position.wallet_id, case when um.event_id in (
+              select candidate_market.event_id from unified_markets candidate_market
+              where candidate_market.id = any($4::text[])
+            ) then um.event_id end
             order by position.position_usd desc, position.market_id
           ) as position_rank
         from source_position_rows position
@@ -7563,6 +7570,7 @@ async function loadHolderResearchRelatedPositionRowsFromSource(
         wallet_id,
         market_id,
         market_title,
+        event_id,
         event_title,
         side,
         position_usd,
@@ -7684,6 +7692,7 @@ export async function enrichHolderResearchHolderContext(
         marketId: candidate.market.marketId,
         marketTitle: candidate.market.marketTitle,
         eventTitle: candidate.market.eventTitle,
+        eventId: candidate.market.eventId,
         side: holder.side,
         positionUsd: holder.positionUsd,
         yesProbability: candidate.market.yesProbability,
@@ -7706,6 +7715,8 @@ export async function enrichHolderResearchHolderContext(
         .filter((position) => position.marketId !== candidate.market.marketId)
         .sort(
           (a, b) =>
+            Number(!!b.eventId && b.eventId === candidate.market.eventId) -
+              Number(!!a.eventId && a.eventId === candidate.market.eventId) ||
             b.positionUsd - a.positionUsd ||
             a.marketId.localeCompare(b.marketId) ||
             a.side.localeCompare(b.side),
@@ -7984,9 +7995,38 @@ function selectPromptHoldersV2(
   return strongestOpposing ? [...selected, strongestOpposing] : selected;
 }
 
+// Only compare legs of the same wallet and event. A multi-leg portfolio
+// does not prove a hedge, especially for nested dates or price levels.
+export function holderEventExposure(
+  holder: HolderResearchHolder,
+  eventId: string | null,
+) {
+  if (!eventId || !(holder.positionUsd > 0)) return undefined;
+  const legs = holder.relatedOpenPositions.filter(
+    (p) => p.eventId === eventId && p.positionUsd > 0,
+  );
+  if (!legs.length) return undefined;
+  const otherUsd = legs.reduce((sum, p) => sum + p.positionUsd, 0);
+  return {
+    selectedUsd: holder.positionUsd,
+    selectedShareOfShownUsd: Number(
+      (holder.positionUsd / (holder.positionUsd + otherUsd)).toFixed(4),
+    ),
+    otherLegs: legs.map((p) => ({
+      market: p.marketTitle.slice(0, 120),
+      side: p.side,
+      usd: p.positionUsd,
+      at: p.snapshotAt,
+    })),
+    interpretation:
+      "Partial event exposure by marked value. Compare alternatives before inferring conviction. Not proof of a hedge or independent support.",
+  };
+}
+
 function compactPromptHolderV2(
   holder: HolderResearchHolder,
   policy: HolderResearchPolicy,
+  eventId: string | null,
 ) {
   const displayName = holderPromptDisplayName(holder);
   const normalizedDisplayName = displayName?.toLowerCase() ?? null;
@@ -8028,7 +8068,9 @@ function compactPromptHolderV2(
     positionSnapshotAt: holder.positionSnapshotAt,
     activityContext: holderResearchPromptActivityContext(holder),
     specialization: compactHolderResearchSpecializationV2(holder, policy),
+    eventExposure: holderEventExposure(holder, eventId),
     relatedPositions: holder.relatedOpenPositions
+      .filter((p) => !eventId || p.eventId !== eventId)
       .slice(0, 2)
       .map((position) => ({
         title: position.marketTitle,
@@ -8165,6 +8207,10 @@ export function buildHolderResearchTriageCandidatePromptJsonV2(
       ? [
           {
             side: holder.side,
+            eventExposure: holderEventExposure(
+              holder,
+              candidate.market.eventId,
+            ),
             specialization: compactHolderResearchSpecializationV2(
               holder,
               policy,
@@ -8201,7 +8247,7 @@ export function buildHolderResearchCandidatePromptJsonV2(
     presentation: contracts.presentation.presentation,
     evidenceMetrics: contracts.evidenceMetrics,
     holders: selectPromptHoldersV2(candidate, policy).map((holder) =>
-      compactPromptHolderV2(holder, policy),
+      compactPromptHolderV2(holder, policy, candidate.market.eventId),
     ),
     evidence: buildHolderResearchPromptEvidenceRecordsV2(candidate, policy).map(
       ({ sourceId: _sourceId, ...evidence }) => ({

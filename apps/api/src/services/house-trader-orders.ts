@@ -471,8 +471,11 @@ export async function doTrade(
     return finish(pool, job, "skipped", "strategy_changed_or_paused");
   const side = job.kind === "buy" ? "BUY" : "SELL";
   if (side === "BUY") {
-    const reason = await houseBuyEligibility(pool, a, job);
-    if (reason) return finish(pool, job, "skipped", reason);
+    const diagnostics: Record<string, unknown> = {};
+    const reason = await houseBuyEligibility(pool, a, job, (details) => {
+      diagnostics.closeWindow = details;
+    });
+    if (reason) return finish(pool, job, "skipped", reason, diagnostics);
   }
   if (
     !(await venueLifecycleAllowsTradingAction(pool, "polymarket", side, {
