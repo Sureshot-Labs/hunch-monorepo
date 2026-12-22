@@ -15,6 +15,35 @@ export interface PositionDiscoveryStore {
   set(key: string, value: string, options: { PX: number }): Promise<unknown>;
   del(key: string): Promise<unknown>;
 }
+// Scoped to one scheduled pass. Large cursors can outlive a Redis timeout;
+// keep only failed writes, bounded across owners. Never synthesize a page.
+export function passDiscoveryStore(
+  remote: PositionDiscoveryStore | null,
+  fallback: Map<string, string>,
+): PositionDiscoveryStore {
+  return {
+    get: async (key) => fallback.get(key) ?? (remote ? remote.get(key) : null),
+    set: async (key, value, options) => {
+      fallback.delete(key);
+      if (remote) {
+        try {
+          return await remote.set(key, value, options);
+        } catch {
+          /* same-pass continuation only */
+        }
+      }
+      let bytes = Buffer.byteLength(value);
+      for (const saved of fallback.values()) bytes += Buffer.byteLength(saved);
+      if (bytes > 32 * 1024 * 1024) throw Error("position_checkpoint_capacity");
+      fallback.set(key, value);
+    },
+    del: async (key) => {
+      fallback.delete(key);
+      return remote?.del(key);
+    },
+  };
+}
+
 type Token = {
   tokenId: string;
   averagePrice: string | null;

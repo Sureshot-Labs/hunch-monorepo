@@ -3,6 +3,7 @@ import { getDataApiAdmission } from "./polymarket-data-api-admission-runtime.js"
 import {
   discoverBackgroundPolymarketPositions,
   loadBackgroundPositionConfig,
+  passDiscoveryStore,
   type PositionDiscoveryStore,
 } from "./polymarket-background-positions.js";
 
@@ -14,6 +15,7 @@ export async function discoverWalletIntelPositions(input: {
   baseUrl: string;
   protocolAddresses: readonly string[];
   walletBudgetMs?: number;
+  passFallback?: Map<string, string>;
 }) {
   const redis = await getDedicatedRedis("wallet-position-discovery", {
     connectDeadlineMs: 1000,
@@ -47,7 +49,9 @@ export async function discoverWalletIntelPositions(input: {
     : null;
   return discoverBackgroundPolymarketPositions({
     ...input,
-    store,
+    store: input.passFallback
+      ? passDiscoveryStore(store, input.passFallback)
+      : store,
     config: {
       ...loadBackgroundPositionConfig(),
       ...(input.walletBudgetMs === undefined

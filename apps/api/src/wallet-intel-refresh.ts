@@ -2205,6 +2205,7 @@ async function collectFollowedWalletSnapshotRows(
     );
   }
 
+  const passFallback = new Map<string, string>();
   const discovery = await followedDiscoveryPass({
     addresses: followedSnapshotWallets
       .filter((r) => r.chain === "polygon")
@@ -2215,6 +2216,7 @@ async function collectFollowedWalletSnapshotRows(
     discover: (owner, walletBudgetMs) =>
       discoverWalletIntelPositions({
         owner,
+        passFallback,
         walletBudgetMs,
         baseUrl: env.polymarketDataApiBase,
         protocolAddresses: protocolWalletExclusions(),

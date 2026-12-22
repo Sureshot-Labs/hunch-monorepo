@@ -27,7 +27,10 @@ import {
   sellQuote as houseSellQuote,
 } from "./services/house-trader-orders.js";
 import { houseTraderDefault } from "./services/house-trader-policy.js";
-import { houseExecutableBuyMenu } from "./services/house-trader-buy-menu.js";
+import {
+  houseExecutableBuyMenu,
+  houseSizeFailure,
+} from "./services/house-trader-buy-menu.js";
 import { shouldReviewHouseAiExit } from "./services/house-trader-runner.js";
 
 const realNow = Date.now;
@@ -430,6 +433,25 @@ try {
     "inside available depth",
   );
   assert.ok(!menu.samples.has(100_000_000n));
+  for (const [price, minimum] of [
+    [0.958, "4790000"],
+    [0.662, "3310000"],
+    [0.73, "1460000"],
+  ] as const) {
+    const failure = (retry: boolean, entry: number = price) =>
+      houseSizeFailure(
+        "amount_too_small",
+        [{ price, size: 200 }],
+        entry,
+        1500000n,
+        { ...houseTraderDefault, slippageBps: 0, maxAdverseBps: 0 },
+        retry,
+      );
+    assert.equal(failure(false).minimumNominalRaw, minimum);
+    assert.equal(failure(false).retry, true);
+    assert.equal(failure(true).retry, false);
+    assert.equal(failure(false, price - 0.01).reason, "price_moved");
+  }
   const odd = houseExecutableBuyMenu(
     {
       ...slimBook,

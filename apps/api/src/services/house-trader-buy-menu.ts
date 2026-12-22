@@ -165,3 +165,34 @@ export function houseExecutableBuyMenu(
     .map(([, row]) => row);
   return { buyExamples, samples };
 }
+
+// A strict FOK can miss the cent/share grid even with plenty of liquidity.
+// Re-check only before the model or any order, never loosen the price cap.
+export function houseSizeFailure(
+  reason: string | undefined,
+  asks: readonly { price: number; size: number }[],
+  entry: number,
+  ceiling: bigint,
+  policy: HouseTraderPolicy,
+  retried: boolean,
+) {
+  const best = asks.reduce(
+    (p, x) => (x.size > 0 && x.price > 0 ? Math.min(p, x.price) : p),
+    Infinity,
+  );
+  if (reason !== "amount_too_small" || !Number.isFinite(best) || best >= 1)
+    return { reason: reason ?? "no_executable_size", retry: false };
+  if (adverseEntry(best, entry, policy.maxAdverseBps))
+    return { reason: "price_moved", retry: false };
+  if (ceiling < 1_000_000n) return { reason, retry: false };
+  if (policy.slippageBps !== 0)
+    return { reason: "budget_including_fees", retry: false };
+  const step = exactBuyNotionalStep(String(best));
+  const minimum = ((1_000_000n + step - 1n) / step) * step;
+  return {
+    reason: minimum > ceiling ? "exact_price_grid" : "budget_including_fees",
+    retry: !retried,
+    minimumNominalRaw: String(minimum),
+    bestAsk: best,
+  };
+}

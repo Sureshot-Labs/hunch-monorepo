@@ -1380,6 +1380,29 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       );
       assert.equal(books.length, 16);
       assert.equal(books[0].thesisKey, ordinary[16].thesisKey);
+      const competing = ordinary.map((c, i) => ({
+        ...c,
+        hasMaterialActivitySincePublication: false,
+        discovery: {
+          freshSupport: i === 8,
+          unseen24h: i === 16,
+          increased: i === 8 ? 1 : 0,
+          reduced: 0,
+          estimatedIncreaseUsd: null,
+          latestIncreaseAt: null,
+        },
+      }));
+      assert.deepEqual(
+        prioritizeHolderBooks(
+          [],
+          competing,
+          [],
+          { ...p, livePriceCheckMaxCandidatesPerRun: 2 },
+          now,
+          new Set(),
+        ).map((c) => c.key),
+        [ordinary[8].key, ordinary[16].key],
+      );
     },
   },
   {
@@ -6386,6 +6409,11 @@ const tests: Array<{ name: string; run: () => void | Promise<void> }> = [
       assert.equal(queryParams[13], p.minMeaningfulHolderUsdDelta);
       assert.equal(queryParams[14], p.jevPreTriageEnabled && p.triageEnabled);
       assert.equal(queryParams[15], p.minMeaningfulHolderPctDelta);
+      assert.equal(queryParams[18], p.maxPublishHorizonHours);
+      assert.match(
+        querySql,
+        /has_unseen_side,false\) desc[\s\S]*limit \$10::integer/,
+      );
       assert.ok(
         querySql.indexOf("limit $11::integer") <
           querySql.indexOf("join wallets w"),
