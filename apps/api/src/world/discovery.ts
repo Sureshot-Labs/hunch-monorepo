@@ -157,6 +157,7 @@ export function worldDiscoveryQuery(i: FeedInputs) {
     m.status as market_status,m.open_time as market_open_time,m.close_time as market_close_time,
     m.expiration_time as market_expiration_time,m.volume_24h,m.volume_total,m.volume_total as volume_display,
     m.open_interest,m.liquidity,m.liquidity as liquidity_display,
+    market_change.change_24h,
     y.best_bid as best_bid_yes,y.best_ask as best_ask_yes,y.ts as top_ts_yes,
     n.best_bid as best_bid_no,n.best_ask as best_ask_no,n.ts as top_ts_no,
     m.outcomes,m.token_yes,m.token_no,m.slug as market_slug,m.category as market_category,
@@ -164,6 +165,8 @@ export function worldDiscoveryQuery(i: FeedInputs) {
   from world_page p join world_candidates c on c.${i.view === "markets" ? "market_key" : "event_id"}=p.page_key
   join unified_markets m on m.id=c.market_key
   join unified_events e on e.id=c.event_id
+  left join unified_market_change_24h market_change
+    on market_change.market_id=m.id and market_change.calculation_version=2
   ${tops}
   order by p.page_score ${sort} nulls last,p.page_key,c.ranking_value ${sort} nulls last,c.market_key`;
   return { sql, values };

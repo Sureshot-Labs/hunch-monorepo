@@ -1,3 +1,5 @@
+import { RELAY_PINNED_ASSETS } from "../../funding-providers/relay/mappings.js";
+import { isWorldCollateral } from "./retained-solana-assets.js";
 import {
   resolveKnownAccountAsset,
   resolveKnownAccountAssetSymbol,
@@ -338,8 +340,21 @@ export async function listFundingReceiveOptions(input: {
     }),
   );
   const firstByAsset = new Map<string, ReceiveOptionCandidate>();
+  // An unavailable adapter does not revoke a user's receive policy.
+  const worldEnabled = destinationAccess.worldReceiveEnabled === true;
   for (const discovery of discoveries) {
-    for (const candidate of discovery) {
+    for (const route of discovery) {
+      // Generic Add Funds selects an asset, not a trade or a bridge. Retain
+      // World collateral at the verified receiver even when only a routed
+      // candidate exists. The opaque option binds this handling at open.
+      const retain =
+        isWorldCollateral(route.asset) &&
+        (worldEnabled ||
+          route.asset.assetId === RELAY_PINNED_ASSETS.solanaCash);
+      const candidate =
+        retain && route.handling === "automatic_conversion"
+          ? { ...route, handling: "direct" as const }
+          : route;
       const key = canonicalAssetKey(candidate.asset);
       const existing = firstByAsset.get(key);
       // One public option represents one exact asset+network. Prefer a route

@@ -152,8 +152,10 @@ export async function planWorldSources(
     if (
       projection.freshness !== "fresh" ||
       !(Date.parse(projection.expiresAt) > Date.now())
-    )
+    ) {
+      if (missing === undefined) throw Error("world_quote_unavailable");
       return null;
+    }
     const matches = projection.sourceOptions.filter((o) => {
       if (
         o.amountMode !== "exact_input" ||

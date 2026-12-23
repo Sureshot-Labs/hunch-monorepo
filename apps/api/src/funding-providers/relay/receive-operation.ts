@@ -17,7 +17,11 @@ import {
   sameAsset,
 } from "../../funding/domain/asset-identity.js";
 import type { DelegatedFundingPreBroadcastDecision } from "../../funding/execution/delegated-funding-capability.js";
-import { fundingSubjectLookupHmac } from "../../funding/persistence/canonical.js";
+import {
+  canonicalJsonHash,
+  fundingSubjectLookupHmac,
+} from "../../funding/persistence/canonical.js";
+import { observeOwnedWalletAssetBalance } from "../../funding/reconciliation/owned-wallet-asset-balance.js";
 import {
   commitFundingOperationInTransaction,
   createFundingQuoteInTransaction,
@@ -456,6 +460,49 @@ function destinationAddress(destination: ResolvedRouteDestination): string {
   return address;
 }
 
+// A token-first receive session watches the incoming asset only. Its cursor
+// cannot prove an increase of a different token at the bridge destination.
+export async function receiveDestinationBaseline(
+  destination: Pick<ResolvedRouteDestination, "target" | "requiredAsset">,
+  observerId: string,
+  observe = observeOwnedWalletAssetBalance,
+) {
+  const { target, requiredAsset: asset } = destination;
+  if (
+    target.kind !== "owned_location" ||
+    !sameAsset(target.location.asset, asset) ||
+    observerId !== "relay_owned_destination_observation_v1"
+  ) {
+    throw new Error("Unobservable Relay receive destination");
+  }
+  const address = string(target.location.details.address);
+  if (!address) throw new Error("Missing Relay receive account");
+  const locationId = target.location.locationId;
+  const baselineRaw = await observe({
+    networkId: asset.networkId,
+    asset,
+    destinationAddress: address,
+  });
+  if (!/^\d+$/.test(baselineRaw))
+    throw new Error("Invalid destination balance");
+  const baselineAsOf = new Date().toISOString();
+  return {
+    observerId,
+    locationId,
+    asset: { ...asset },
+    baselineRaw,
+    baselineAsOf,
+    baselineRevision: canonicalJsonHash({
+      observerId,
+      locationId,
+      address,
+      asset,
+      baselineRaw,
+      baselineAsOf,
+    }),
+  };
+}
+
 function exactInputRoute(route: RuntimeRoute): RelayRouteSpec {
   return { ...resolveRelayRouteSpec(route), quoteMode: "exact_input" };
 }
@@ -622,6 +669,10 @@ export function createRelayReceiveReceiptDispositionResolver(
           return null;
         }
         const sourceAmount = confirmedSourceAmount;
+        const destinationObservation = await receiveDestinationBaseline(
+          frozen.destination,
+          route.destinationObserverId,
+        );
         const delegatedProfileId =
           typeof receiptTarget.telegramAutomationPolicy?.profileId === "string"
             ? receiptTarget.telegramAutomationPolicy.profileId
@@ -695,6 +746,7 @@ export function createRelayReceiveReceiptDispositionResolver(
             maximumSourceRaw: sourceAmount.raw,
           },
           supportMetadata: {
+            destinationObservation,
             fundingReceiveReceiptId: receiptTarget.receipt.receiptId,
             fundingReceiveObservationRevision:
               receiptTarget.receipt.observationRevision,

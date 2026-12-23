@@ -1,6 +1,7 @@
 #!/usr/bin/env tsx
 
 import assert from "node:assert/strict";
+import { CASH } from "../../../world/cash.js";
 import type { Pool } from "@hunch/infra";
 
 import type {
@@ -260,6 +261,48 @@ await test("omits a destination whose discovery cannot establish a manual receiv
     tokenKey: RECEIVE_OPTION_TOKEN_KEY,
   });
   assert.deepEqual(catalog.candidates, []);
+});
+
+await test("generic Solana deposit retains CASH and pilot USDC without changing legacy USDC", async () => {
+  const poly = destination("poly", "polymarket");
+  const cash = { ...SOLANA_USDC, assetId: CASH };
+  for (const pilot of [false, true]) {
+    const option = manualReceiveOption({
+      id: "poly",
+      targetId: "solana",
+      assets: [cash, SOLANA_USDC],
+    });
+    const ingress = option.ingress!;
+    const routed = {
+      ...option,
+      ingress: {
+        ...ingress,
+        receiveTargets: ingress.receiveTargets!.map((t) => ({
+          ...t,
+          acceptedAssets: t.acceptedAssets.map((a) => ({
+            ...a,
+            handling: "automatic_conversion" as const,
+          })),
+        })),
+      },
+    };
+    const catalog = await listFundingReceiveOptions({
+      runtime: {
+        destinationAccess: async () => ({
+          // A pilot must retain collateral even during a World outage.
+          options: [poly],
+          worldReceiveEnabled: pilot,
+        }),
+        liquidity: async () => liquidity([routed]),
+      } as never,
+      userId: USER_ID,
+      tokenKey: RECEIVE_OPTION_TOKEN_KEY,
+    });
+    assert.deepEqual(
+      catalog.candidates.map((c) => c.option.handling),
+      ["direct", pilot ? "direct" : "automatic_conversion"],
+    );
+  }
 });
 
 await test("advertises Card only for its exact supported asset variant", async () => {

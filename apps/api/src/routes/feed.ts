@@ -139,6 +139,25 @@ function filterCachedFeedBodyForVenues(
   try {
     const parsed = JSON.parse(body) as unknown;
     if (!isRecord(parsed) || !Array.isArray(parsed.data)) return null;
+    // A cached page can straddle a short World book's deadline. Refill
+    // the whole page so neither the cursor nor the representative drifts.
+    const now = Date.now();
+    if (
+      allowedVenues.has("world") &&
+      parsed.data.some(
+        (event) =>
+          isRecord(event) &&
+          Array.isArray(event.markets) &&
+          event.markets.some(
+            (market: unknown) =>
+              isRecord(market) &&
+              market.venue === "world" &&
+              typeof market.closeTime === "string" &&
+              Date.parse(market.closeTime) <= now,
+          ),
+      )
+    )
+      return null;
     let changed = false;
     const data = parsed.data.flatMap((event) => {
       if (!isRecord(event) || !Array.isArray(event.markets)) {

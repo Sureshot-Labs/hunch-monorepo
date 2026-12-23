@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { receiveDestinationBaseline } from "./receive-operation.js";
+import { destinationObservationEvidence } from "../../funding/reconciliation/owned-route-destination-observer.js";
 
 import type { Pool } from "@hunch/infra";
 
@@ -226,6 +228,45 @@ assert.deepEqual(await accepted.execution.decision(db, target()), {
   kind: "allowed",
 });
 assert.equal(queryCount, 2);
+
+const ownedDestination = {
+  target: {
+    kind: "owned_location" as const,
+    location: {
+      kind: "wallet" as const,
+      locationId: "location_destination_12345678",
+      accountId: USER_ID,
+      asset: DESTINATION,
+      details: { address: ADDRESS },
+    },
+  },
+  requiredAsset: DESTINATION,
+};
+const observerId = "relay_owned_destination_observation_v1";
+const destinationObservation = await receiveDestinationBaseline(
+  ownedDestination,
+  observerId,
+  async (request) => {
+    assert.equal(request.destinationAddress, ADDRESS);
+    assert.deepEqual(request.asset, DESTINATION);
+    return "246801";
+  },
+);
+assert.equal(
+  destinationObservationEvidence({ destinationObservation }, null, null)
+    .baselineRaw,
+  "246801",
+);
+await assert.rejects(
+  receiveDestinationBaseline(ownedDestination, observerId, async () => {
+    throw new Error("unavailable");
+  }),
+  /unavailable/,
+);
+await assert.rejects(
+  receiveDestinationBaseline(ownedDestination, "wrong", async () => "0"),
+  /Unobservable/,
+);
 
 const malformedEvm = target();
 const malformedEvmCase = {

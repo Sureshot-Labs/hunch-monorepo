@@ -40,6 +40,7 @@ const OWNED_ROUTE_DESTINATION_OBSERVER_ID =
 export type OwnedRouteDestinationTarget = Readonly<{
   operationId: string;
   worldDestination?: boolean;
+  receiptBound?: boolean;
   providerSegments: readonly Readonly<{
     segmentId: string;
     ordinal: number;
@@ -1113,6 +1114,17 @@ async function loadTarget(
       0n,
     )
   ).toString();
+  const receiptBound =
+    typeof row.operation_support_metadata.fundingReceiveReceiptId === "string";
+  // Legacy token-first sessions may not have captured a destination
+  // baseline. Leave them to the provider's canonical receipt reconciliation.
+  if (
+    receiptBound &&
+    !row.operation_support_metadata.destinationObservation &&
+    !row.planner_snapshot &&
+    !row.receive_destination_observation
+  )
+    return null;
   const baseline = destinationObservationEvidence(
     row.operation_support_metadata,
     row.planner_snapshot,
@@ -1242,6 +1254,7 @@ async function loadTarget(
     purpose: row.purpose,
     marketId: row.market_id,
     worldDestination: details?.venueId === "world",
+    receiptBound,
     venueBindingOptionId: requiredString(
       row.operation_support_metadata.venueBindingOptionId ??
         row.venue_binding_snapshot.venueBindingOptionId,
@@ -1618,11 +1631,12 @@ export class OwnedRouteDestinationObserver {
       );
       return { destinationsPolled: 1, destinationSatisfied };
     }
-    // A wallet balance delta cannot identify a World Relay leg. Only a
-    // canonical destination event linked to a provider tx may credit it.
+    // A wallet balance delta cannot identify a receive conversion or a
+    // World Relay leg. Only a canonical event linked to a provider tx can.
     if (
-      target.worldDestination &&
-      target.asset.networkId === "solana:mainnet" &&
+      (target.receiptBound ||
+        (target.worldDestination &&
+          target.asset.networkId === "solana:mainnet")) &&
       target.providerSegments.length > 0
     ) {
       return { destinationsPolled: 1, destinationSatisfied: false };

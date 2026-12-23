@@ -34,10 +34,25 @@ export const worldPrice = z
   .nullable();
 const price = worldPrice.optional();
 const metric = z.number().nonnegative().nullish();
+// Optional provider copy must not invalidate an otherwise tradeable book.
+const descriptionText = z
+  .string()
+  .trim()
+  .min(1)
+  .max(32768)
+  .optional()
+  .catch(undefined);
+function description(...parts: (string | null | undefined)[]) {
+  const lines = parts
+    .map((part) => part?.trim())
+    .filter((line): line is string => !!line);
+  return [...new Set(lines)].join("\n\n") || undefined;
+}
 const common = {
   ticker,
   title: z.string().max(4096),
   subtitle: text,
+  description: descriptionText,
   imageUrl: text,
   marketKind: text,
   volume: metric,
@@ -57,6 +72,8 @@ export const eventSchema = z.object({
 });
 export const marketSchema = z.object({
   ...common,
+  rulesPrimary: descriptionText,
+  rulesSecondary: descriptionText,
   updatedAt: unix,
   eventTicker: ticker,
   marketType: text,
@@ -112,7 +129,7 @@ export function mapEvent(e: WorldEvent): UnifiedEventRow {
     venue_event_id: e.ticker,
     title: e.title,
     category: e.category ?? undefined,
-    description: e.subtitle ?? undefined,
+    description: description(e.description, e.subtitle),
     series_key: e.seriesTicker ?? undefined,
     image: e.imageUrl ?? undefined,
     status: "ACTIVE",
@@ -155,7 +172,12 @@ export function mapMarket(m: WorldMarket): UnifiedMarketRow {
     venue_market_id: m.ticker,
     event_id: worldId(m.eventTicker),
     title: m.title,
-    description: m.subtitle ?? undefined,
+    description: description(
+      m.description,
+      m.rulesPrimary,
+      m.rulesSecondary,
+      m.subtitle,
+    ),
     market_type: m.marketType ?? "binary",
     image: m.imageUrl ?? undefined,
     status: resolved ? "SETTLED" : closed ? "CLOSED" : "ACTIVE",
