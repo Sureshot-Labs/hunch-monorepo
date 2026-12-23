@@ -13,7 +13,7 @@ import { computeAcceptingOrders } from "../lib/market-availability.js";
 import { CASH, mapMarket, marketSchema, worldId } from "./catalog.js";
 import { worldClient } from "./client.js";
 import { fixtureEvent, fixtureMarket } from "./fixtures.js";
-import { mapEvent } from "./catalog.js";
+import { eventSchema, mapEvent } from "./catalog.js";
 import { normalizeRedemptionStatus } from "../services/redemption-status.js";
 
 test("World preserves provider rule text without synthesizing absent descriptions", () => {
@@ -35,6 +35,60 @@ test("World preserves provider rule text without synthesizing absent description
       .description,
     "Event",
   );
+});
+
+test("World renders typed rule dictionaries and names the official settlement sources", () => {
+  const parsed = marketSchema.parse({
+    ...fixtureMarket(1),
+    yesBid: null,
+    noBid: null,
+    yesAsk: null,
+    noAsk: null,
+    subtitle: "",
+    rulesPrimary: {
+      template: "Resolves Yes if {candidate} wins {event}.",
+      tokens: {
+        candidate: { type: "string", value: "Liverpool" },
+        event: { type: "string", value: "Hull City vs Liverpool" },
+      },
+    },
+    rulesSecondary: {
+      template: "At {closeTime}.",
+      tokens: { closeTime: { type: "timestamp", value: 1798750800 } },
+    },
+  });
+  assert.equal(
+    mapMarket(parsed).description,
+    "Resolves Yes if Liverpool wins Hull City vs Liverpool.\n\nAt 2026-12-31 21:00:00 UTC.",
+  );
+  const event = eventSchema.parse({
+    ...fixtureEvent(1),
+    subtitle: "",
+    settlementSources: [
+      { name: "Chainlink", url: "https://chain.link/" },
+      { name: "NHL" },
+      { name: "NHL" },
+    ],
+  });
+  assert.equal(
+    mapEvent(event).description,
+    "Settlement sources: Chainlink, NHL",
+  );
+  for (const token of [
+    null,
+    { type: "timestamp", value: -1 },
+    { type: "unknown", value: "x" },
+  ]) {
+    const book = marketSchema.parse({
+      ...fixtureMarket(1),
+      yesBid: null,
+      noBid: null,
+      yesAsk: null,
+      noAsk: null,
+      rulesPrimary: { template: "If {team} wins.", tokens: { team: token } },
+    });
+    assert.equal(book.rulesPrimary, undefined);
+  }
 });
 
 test("legacy policy survives missing World; catalog cannot enable execution", () => {

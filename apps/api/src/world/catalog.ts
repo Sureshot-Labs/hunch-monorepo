@@ -35,11 +35,48 @@ export const worldPrice = z
 const price = worldPrice.optional();
 const metric = z.number().nonnegative().nullish();
 // Optional provider copy must not invalidate an otherwise tradeable book.
-const descriptionText = z
-  .string()
-  .trim()
-  .min(1)
-  .max(32768)
+const MAX_COPY = 32768;
+const providerText = z.string().trim().min(1).max(MAX_COPY);
+const descriptionText = providerText.optional().catch(undefined);
+const ruleValue = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("string"), value: providerText }),
+  z.object({ type: z.literal("timestamp"), value: unix }),
+]);
+// World sends an independent dictionary per rule. Render it once, as
+// text. Never display partial terms if a required value cannot be read.
+const ruleText = z
+  .union([
+    providerText,
+    z
+      .object({
+        template: providerText,
+        tokens: z.record(z.string(), z.unknown()).optional(),
+      })
+      .transform(({ template, tokens }) => {
+        let remaining = MAX_COPY;
+        const result = template.replace(
+          /\{([^{}]+)\}/g,
+          (placeholder, key: string) => {
+            if (!tokens || !Object.hasOwn(tokens, key) || remaining < 0)
+              return placeholder;
+            const token = ruleValue.safeParse(tokens[key]);
+            if (!token.success) return placeholder;
+            const value =
+              token.data.type === "timestamp"
+                ? new Date(token.data.value * 1000)
+                    .toISOString()
+                    .replace("T", " ")
+                    .replace(".000Z", " UTC")
+                : token.data.value;
+            remaining -= value.length;
+            return remaining >= 0 ? value : placeholder;
+          },
+        );
+        return result.length <= MAX_COPY && !/[{}]/.test(result)
+          ? result
+          : undefined;
+      }),
+  ])
   .optional()
   .catch(undefined);
 function description(...parts: (string | null | undefined)[]) {
@@ -62,6 +99,11 @@ const common = {
 };
 export const eventSchema = z.object({
   ...common,
+  settlementSources: z
+    .array(z.object({ name: z.string().trim().min(1).max(256) }))
+    .max(32)
+    .optional()
+    .catch(undefined),
   updatedAt: unix.nullish(),
   seriesTicker: text,
   category: text,
@@ -72,8 +114,8 @@ export const eventSchema = z.object({
 });
 export const marketSchema = z.object({
   ...common,
-  rulesPrimary: descriptionText,
-  rulesSecondary: descriptionText,
+  rulesPrimary: ruleText,
+  rulesSecondary: ruleText,
   updatedAt: unix,
   eventTicker: ticker,
   marketType: text,
@@ -123,13 +165,18 @@ const instant = (seconds: number | null | undefined) =>
   seconds == null ? undefined : new Date(seconds * 1000);
 
 export function mapEvent(e: WorldEvent): UnifiedEventRow {
+  const sources = [...new Set(e.settlementSources?.map((s) => s.name))];
   return {
     id: worldId(e.ticker),
     venue: "world",
     venue_event_id: e.ticker,
     title: e.title,
     category: e.category ?? undefined,
-    description: description(e.description, e.subtitle),
+    description: description(
+      e.description,
+      e.subtitle,
+      sources.length ? "Settlement sources: " + sources.join(", ") : undefined,
+    ),
     series_key: e.seriesTicker ?? undefined,
     image: e.imageUrl ?? undefined,
     status: "ACTIVE",
