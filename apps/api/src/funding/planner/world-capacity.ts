@@ -2,6 +2,7 @@ import { formatUnits, parseUnits } from "ethers";
 
 const SOURCE_CONCURRENCY = 3;
 const MAX_QUOTE_CORRECTIONS = 3;
+const cent = 10_000n;
 const worldUi = (raw: bigint) => formatUnits(raw, 6).replace(/\.0$/, "");
 // Sizing is in micro-dollars for every source. Only Relay's validated
 // minimum is credit; the spot valuation never authorizes or credits a debit.
@@ -127,6 +128,30 @@ export async function quoteWorldSources<T extends SizingSource>(
         );
         if (left) return [...parts.slice(0, -1), left, rightPart];
         continue;
+      }
+      // A capped leg is requoted on review. Do not promise its last
+      // fractional cent if another verified leg can cover that fraction.
+      // Keep the exact split as fallback for wallets at their combined cap.
+      let tail = remaining;
+      const rounded = parts.map((part) => {
+        const whole = (part.minimum / cent) * cent;
+        if (!whole || whole < minimumDestination) return part;
+        tail += part.minimum - whole;
+        return { ...part, minimum: whole };
+      });
+      if (tail > remaining && tail <= available) {
+        const cover = await quoteWorldShortfall(
+          tail,
+          available,
+          fetchQuote,
+          minimumDestination,
+          (amount) => debitUi(candidate, amount),
+        ).catch(() => {
+          // Failure of the optional larger preview must not hide an exact fit.
+          unavailable = true;
+          return null;
+        });
+        if (cover) return [...rounded, cover];
       }
       const match = await quoteWorldShortfall(
         remaining,
@@ -307,8 +332,6 @@ export type Capacity = {
   swapInput?: SwapInput;
   initialUsdc: bigint;
 };
-const cent = 10_000n;
-
 // A single order spends one mint. Convert only a verified deficit; never
 // extrapolate a successful smaller quote to an unquoted amount.
 export async function planWorldBuy(

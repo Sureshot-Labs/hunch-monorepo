@@ -25,6 +25,64 @@ const terms = {
   outcome: "YES",
 } as const;
 const out = "5000191";
+test("Manifest CASH/USDC: pin both directions, global vault and instruction bytes", async () => {
+  for (const reverse of [false, true]) {
+    const t = reverse
+      ? {
+          ...terms,
+          currency: "CASH" as const,
+          inputMint: CASH,
+          outputMint: USDC,
+        }
+      : terms;
+    const output = reverse ? "4997812" : out;
+    const minimumAmount = reverse ? "4947833" : "4950189";
+    const instructions = cashSwapInstructions(t, output, "manifest")
+      .slice(0, 2)
+      .map((ix) => ({
+        programId: ix.programId.toBase58(),
+        data: ix.data.toString("hex"),
+        keys: ix.keys.map((k) => ({ pubkey: k.pubkey.toBase58() })),
+      }));
+    const raw = {
+      details: {
+        currencyIn: { amount: t.amountRaw },
+        currencyOut: { amount: output, minimumAmount },
+      },
+      steps: [{ data: { instructions } }],
+    };
+    assert.equal(parseCashQuote(t, raw).route, "manifest");
+    const msg = cashSwapMessage(
+      t,
+      output,
+      "11111111111111111111111111111111",
+      "manifest",
+    );
+    assert.equal(
+      sha(msg.serialize()),
+      reverse
+        ? "10178772f3e9f2a5def3be54b5fb9e6d4c1f84a15391c6fe6b847191cf350a74"
+        : "4e3897ef9dae6030fcd5224f750a1d16ba9c49cc01beb26059cbeaf911b33141",
+    );
+    const transaction = Buffer.from(
+      new VersionedTransaction(msg).serialize(),
+    ).toString("base64");
+    const inspected = await inspectOrder(
+      t,
+      {
+        transaction,
+        lastValidBlockHeight: 1,
+        minOutAmount: minimumAmount,
+        outAmount: output,
+      },
+      async () => null,
+      { lander: "unused", verifyRoute: async () => false },
+    );
+    assert.equal(inspected.messageHash, sha(msg.serialize()));
+    instructions[1]!.keys[23]!.pubkey = terms.wallet;
+    assert.throws(() => parseCashQuote(t, raw), /unapproved_route/);
+  }
+});
 test("CASH → USDC binds Token-2022 fee, direction, tick arrays and output account", () => {
   const reverse = {
     ...terms,
