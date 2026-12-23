@@ -11,7 +11,10 @@ import { deriveExecutionGas } from "../../../account-value/execution-gas.js";
 
 import type { AccountValueReadModel } from "../../../account-value/runtime-service.js";
 import { stableWalletAssetLocationIdentity } from "../../../account-value/canonical.js";
-import { RELAY_PINNED_ASSETS } from "../../../funding-providers/relay/mappings.js";
+import {
+  RELAY_PINNED_ASSETS,
+  RELAY_ROUTE_SPECS,
+} from "../../../funding-providers/relay/mappings.js";
 import type { FundingRuntimePolicy } from "../../policies/funding-policy.js";
 import type {
   AssetRef,
@@ -27,6 +30,7 @@ import {
   buildPolymarketPreRouteHandoffSteps,
   deriveProductionRelayEligibleSourceFacts,
   filterRelayEligibleSourceFactsForExecutionProfile,
+  relayPlanningRoute,
   restrictRelayRoutesToExecutionProfile,
   resolveProductionOwnedSourceExecution,
 } from "../../planner/production-source-planner.js";
@@ -44,6 +48,31 @@ import {
   buildExactUsdcWithdrawalAction,
 } from "../../execution/direct-withdrawal-transfer.js";
 import { fundingEconomicSourceReservations } from "../../persistence/funding-operation-repository.js";
+
+{
+  const pusd = RELAY_ROUTE_SPECS["polygon-pusd-to-solana-usdc"]!;
+  const automatic = { exactInputFallbackOnSourceCap: true } as const;
+  assert.equal(
+    relayPlanningRoute(pusd, "world", automatic).quoteMode,
+    "expected_output",
+  );
+  assert.equal(
+    relayPlanningRoute(pusd, "world", {
+      ...automatic,
+      quoteModeOverride: "exact_input",
+    }).quoteMode,
+    "exact_input",
+  );
+  assert.equal(relayPlanningRoute(pusd, "world", {}).quoteMode, "exact_input");
+  assert.equal(relayPlanningRoute(pusd, "kalshi", automatic), pusd);
+  const base = RELAY_ROUTE_SPECS["base-usdc-to-solana-usdc"]!;
+  assert.equal(relayPlanningRoute(base, "world", automatic), base);
+  assert.equal(
+    relayPlanningRoute(base, "world", { quoteModeOverride: "exact_input" })
+      .quoteMode,
+    "exact_input",
+  );
+}
 
 const NOW = "2026-07-24T12:00:00.000Z";
 const ACCOUNT_ID = "account_source_planner_12345678";
