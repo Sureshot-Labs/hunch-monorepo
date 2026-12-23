@@ -12,8 +12,30 @@ import { inferPriceRefreshVenue } from "@hunch/infra";
 import { computeAcceptingOrders } from "../lib/market-availability.js";
 import { CASH, mapMarket, marketSchema, worldId } from "./catalog.js";
 import { worldClient } from "./client.js";
-import { fixtureMarket } from "./fixtures.js";
+import { fixtureEvent, fixtureMarket } from "./fixtures.js";
+import { mapEvent } from "./catalog.js";
 import { normalizeRedemptionStatus } from "../services/redemption-status.js";
+
+test("World preserves provider rule text without synthesizing absent descriptions", () => {
+  const row = fixtureMarket(1);
+  const market = marketSchema.parse({
+    ...row,
+    yesBid: "0.35",
+    noAsk: "0.65",
+    noBid: null,
+    yesAsk: null,
+    rulesPrimary: " Main ",
+    rulesSecondary: "Details",
+    subtitle: "Main",
+  });
+  assert.equal(mapMarket(market).description, "Main\n\nDetails");
+  assert.equal(mapMarket({ ...row, subtitle: null }).description, undefined);
+  assert.equal(
+    mapEvent({ ...fixtureEvent(1), description: "Event", subtitle: " " })
+      .description,
+    "Event",
+  );
+});
 
 test("legacy policy survives missing World; catalog cannot enable execution", () => {
   const { world, ...venues } = DEFAULT_VENUE_LIFECYCLE_POLICY.venues;

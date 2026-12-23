@@ -30,6 +30,48 @@ import type { Store, Ticket } from "./trade-store.js";
 import { verifyRedemptions, worldCore } from "./trade-core.js";
 import { outcome, redemptionCredit } from "./trade-receipt.js";
 
+test("World Max distinguishes empty balances from unavailable sources and preserves local funds", async () => {
+  const f = sample(false, { currency: "USDC", side: "BUY" });
+  let unavailable = false;
+  let local = 0n;
+  const core = worldCore({
+    policy: f.policy,
+    admit: async () => {},
+    now: () => fixtureTime * 1000,
+    sources: async () => {
+      if (unavailable) throw Error("offline");
+      return [];
+    },
+    store: {
+      recent: async () => [],
+      held: async () => () => 0n,
+    } as unknown as Store,
+    provider: {
+      ...worldProvider("fixture"),
+      market: async () => f.market,
+      positions: async () => {
+        throw Error("offline");
+      },
+      order: async () => f.order,
+    },
+    chain: {
+      account: f.account,
+      holdings: async () => [{ mint: USDC, amount: local, decimals: 6 }],
+      height: async () => 499,
+      receipt: async () => null,
+    },
+    budget: async () => {
+      throw Error("unexpected execution");
+    },
+  });
+  const max = () => core.capacity(f.scope, f.intent, "max", []);
+  assert.equal((await max()).plan, null);
+  unavailable = true;
+  await assert.rejects(max(), /portfolio_unavailable/);
+  local = BigInt(f.intent.amountRaw);
+  assert.ok((await max()).plan);
+});
+
 test("SELL uses actual CASH/USDC credit, not quote; failure and missing data remain distinct", async () => {
   for (const currency of ["CASH", "USDC"] as const) {
     const f = sample(false, { currency, side: "SELL", outcome: "NO" });

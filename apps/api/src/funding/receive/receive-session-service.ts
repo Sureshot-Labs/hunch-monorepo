@@ -1,7 +1,10 @@
 import { tx, type Pool, type PoolClient } from "@hunch/infra";
 
 import { stableOpaqueId } from "../../account-value/canonical.js";
-import { SOLANA_RETAINED_USDC_ASSET } from "./retained-solana-assets.js";
+import {
+  isWorldCollateral,
+  SOLANA_RETAINED_USDC_ASSET,
+} from "./retained-solana-assets.js";
 import type {
   AssetRef,
   ExternalIngressInstruction,
@@ -411,6 +414,7 @@ export class FundingReceiveSessionService {
       venueBindingOptionId: string;
       selectedReceiveTargetId?: string | null;
       selectedReceiveAsset?: AssetRef | null;
+      retainSelectedCollateral?: boolean;
       selectedReceiveTarget?: Readonly<{
         networkId: string;
         destinationAddress: string;
@@ -443,6 +447,9 @@ export class FundingReceiveSessionService {
       destinationOptionId: resolved.destinationOptionId,
       venueBindingOptionId: resolved.venueBindingOptionId,
       selectedReceiveAsset: resolved.option.asset,
+      retainSelectedCollateral:
+        resolved.option.handling === "direct" &&
+        isWorldCollateral(resolved.option.asset),
       selectedReceiveTarget: resolved.receiveTarget,
     };
   }
@@ -605,8 +612,13 @@ export class FundingReceiveSessionService {
     const variants = rawVariants
       .map(parseDirectIngressObservationVariant)
       .map((variant) =>
-        ownerChannel === "telegram" &&
-        sameAsset(variant.asset, SOLANA_RETAINED_USDC_ASSET) &&
+        ((ownerChannel === "telegram" &&
+          sameAsset(variant.asset, SOLANA_RETAINED_USDC_ASSET)) ||
+          (ownerChannel === "web" &&
+            "receiveOptionId" in request &&
+            resolvedRequest.retainSelectedCollateral &&
+            resolvedRequest.selectedReceiveAsset &&
+            sameAsset(variant.asset, resolvedRequest.selectedReceiveAsset))) &&
         variant.completion.kind === "child_funding_operation"
           ? {
               ...variant,

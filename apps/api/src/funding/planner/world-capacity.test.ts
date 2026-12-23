@@ -26,6 +26,17 @@ test("Max uses verified minimum even when four larger sources are blocked", asyn
   assert.equal(best[0]?.minimum, BigInt(1800000));
 });
 
+test("Max distinguishes provider errors from a valid empty set of sources", async () => {
+  await assert.rejects(
+    verifiedQuotes([1, 2], async (i) => {
+      if (i === 1) throw Error("timeout");
+      return null;
+    }),
+    /world_quote_unavailable/,
+  );
+  assert.deepEqual(await verifiedQuotes([1], async () => null), []);
+});
+
 test("one World Max only sums independent minimum credits and the verified swap floor", async () => {
   const b = BigInt;
   const routes = await verifiedQuotes(["a", "a", "b"], async (componentId) => ({

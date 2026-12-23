@@ -280,19 +280,21 @@ export async function verifiedQuotes<T>(
   quote: (item: T) => Promise<WorldProbe | null>,
 ) {
   const results = new Map<string, WorldTopUp>();
+  let unavailable = false;
   for (let i = 0; i < candidates.length; i += SOURCE_CONCURRENCY) {
     const quotes = await Promise.allSettled(
       candidates.slice(i, i + SOURCE_CONCURRENCY).map(quote),
     );
-    for (const q of quotes)
-      if (
-        q.status === "fulfilled" &&
-        q.value &&
-        !q.value.belowFloor &&
-        !results.has(q.value.componentId)
-      )
+    for (const q of quotes) {
+      if (q.status === "rejected") {
+        unavailable = true;
+        continue;
+      }
+      if (q.value && !q.value.belowFloor && !results.has(q.value.componentId))
         results.set(q.value.componentId, q.value);
+    }
   }
+  if (!results.size && unavailable) throw Error("world_quote_unavailable");
   return [...results.values()];
 }
 

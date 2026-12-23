@@ -342,6 +342,18 @@ const waitingForObservation = new OwnedRouteDestinationObserver({
     throw new Error("an absent observation must not persist");
   },
 });
+const receiptBoundObserver = new OwnedRouteDestinationObserver({
+  loadTarget: async () => ({ ...target, receiptBound: true }),
+  observe: async () => {
+    throw new Error(
+      "Unrelated deposits cannot complete a pending receive conversion",
+    );
+  },
+});
+assert.deepEqual(
+  await receiptBoundObserver.pollOperation({} as Pool, target.operationId),
+  { destinationsPolled: 1, destinationSatisfied: false },
+);
 assert.deepEqual(
   await waitingForObservation.pollOperation({} as Pool, target.operationId),
   { destinationsPolled: 1, destinationSatisfied: false },

@@ -562,11 +562,15 @@ export function worldCore({
       // A provider outage must not remove local buying power. Re-plan the
       // rounded target: quoting Max itself for Half can fail on thin books.
       const preset = mode !== "amount";
+      let sourcesUnavailable = false;
       const cap = preset
         ? await combineWorldFunds(
             cash,
             usdc,
-            await topUp().catch(() => []),
+            await topUp().catch(() => {
+              sourcesUnavailable = true;
+              return [];
+            }),
             convert,
             true,
           )
@@ -575,7 +579,12 @@ export function worldCore({
       const amount = cap
         ? (cap.total / (mode === "half" ? 2n : 1n) / cents) * cents
         : BigInt(intent.amountRaw);
-      if (amount <= 0n) return { plan: null };
+      if (amount <= 0n) {
+        // A failed remote lookup with no usable local fallback is unknown,
+        // not proof the account needs another deposit.
+        ensure(!sourcesUnavailable, "portfolio_unavailable");
+        return { plan: null };
+      }
       const direct = amount <= cash || amount <= usdc;
       const plan = direct
         ? {

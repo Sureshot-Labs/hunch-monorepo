@@ -399,6 +399,7 @@ export class FundingPlanningRuntime {
     Readonly<{
       options: readonly FundingDestinationOption[];
       policyDisabledOptions: readonly FundingDestinationOption[];
+      worldReceiveEnabled?: boolean;
     }>
   > {
     const inspection = this.preparationRuntime.listDestinationOptions(
@@ -437,6 +438,10 @@ export class FundingPlanningRuntime {
             )
           : options,
       policyDisabledOptions,
+      worldReceiveEnabled: fundingVenueReceiveEnabled(
+        resolvedPolicy.runtime,
+        "world",
+      ),
     };
   }
 
