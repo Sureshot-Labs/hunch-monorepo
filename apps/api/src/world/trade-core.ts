@@ -35,6 +35,7 @@ import {
   assemble,
   assertMarket,
   inspectOrder,
+  sizeWorldCashBuy,
   type AccountReader,
   type SigningPolicy,
 } from "./trade-signing.js";
@@ -233,7 +234,7 @@ export function worldCore({
     // Discard it and revalidate one fresh unsigned quote against the same
     // intent. Never retry a save, signature, submission or balance movement.
     async function inspectFreshQuote() {
-      const quote = await order(terms, true);
+      const quote = sizeWorldCashBuy(terms, await order(terms, true));
       validateOrder(terms, quote);
       const inspected = await inspectOrder(terms, quote, chain.account, policy);
       return { quote, inspected };

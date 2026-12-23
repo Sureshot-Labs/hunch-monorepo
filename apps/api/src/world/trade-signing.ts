@@ -1,9 +1,10 @@
 import { ASSOCIATED_TOKEN_PROGRAM_ID } from "@solana/spl-token";
-import { cashSwapMessage } from "./cash-swap.js";
+import { cashSwapMessage, manifestProgram } from "./cash-swap.js";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import {
   AddressLookupTableAccount,
   AddressLookupTableProgram,
+  ComputeBudgetProgram,
   PublicKey,
   TransactionMessage,
   VersionedTransaction,
@@ -105,6 +106,59 @@ function decode(encoded: string) {
   return tx;
 }
 
+// The direct CASH router also invokes Janus. Its 200k default can run out
+// mid-CPI (~262k observed). Give those two programs one default budget each,
+// keeping the total priority payment at or below the original quote.
+// Only unsigned previews are normalized, before route checks and simulation.
+export function sizeWorldCashBuy(terms: Terms, quote: WorldOrder): WorldOrder {
+  if (
+    !quote.transaction ||
+    terms.side !== "BUY" ||
+    terms.currency !== "CASH" ||
+    terms.cashConversion
+  )
+    return quote;
+  const tx = decode(quote.transaction);
+  if (tx.signatures.some((s) => s.some((v) => v !== 0))) return quote;
+  const msg = tx.message;
+  const budget = msg.compiledInstructions.filter((ix) =>
+    msg.staticAccountKeys[ix.programIdIndex]?.equals(
+      ComputeBudgetProgram.programId,
+    ),
+  );
+  const limitIx = budget.find((ix) => ix.data[0] === 2 && ix.data.length === 5);
+  const priceIx = budget.find((ix) => ix.data[0] === 3 && ix.data.length === 9);
+  const defaultUnits = 200_000;
+  if (
+    budget.length !== 2 ||
+    !limitIx ||
+    !priceIx ||
+    Buffer.from(limitIx.data).readUInt32LE(1) !== defaultUnits
+  )
+    return quote;
+  const price = Buffer.from(priceIx.data).readBigUInt64LE(1);
+  limitIx.data = ComputeBudgetProgram.setComputeUnitLimit({
+    units: defaultUnits * 2,
+  }).data;
+  priceIx.data = ComputeBudgetProgram.setComputeUnitPrice({
+    microLamports: price / 2n,
+  }).data;
+  return {
+    ...quote,
+    transaction: Buffer.from(tx.serialize()).toString("base64"),
+  };
+}
+
+// The program key selects the template, never the trusted accounts. Compare
+// the complete recompiled message both on preparation and on submission.
+function cashRoute(tx: VersionedTransaction) {
+  return tx.message.staticAccountKeys.some(
+    (k) => k.toBase58() === manifestProgram,
+  )
+    ? "manifest"
+    : "whirlpool";
+}
+
 export async function inspectOrder(
   terms: Terms,
   quote: Pick<
@@ -129,6 +183,7 @@ export async function inspectOrder(
       terms,
       quote.outAmount,
       msg.recentBlockhash,
+      cashRoute(tx),
     );
     ensure(
       BigInt(quote.minOutAmount) === (BigInt(quote.outAmount) * 99n) / 100n &&
@@ -263,6 +318,7 @@ export async function assemble(
               conversion.terms,
               conversion.out,
               tx.message.recentBlockhash,
+              cashRoute(tx),
             ).serialize(),
           ).equals(bytes)
       : signers.length === 2 &&

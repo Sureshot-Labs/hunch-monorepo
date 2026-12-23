@@ -118,6 +118,42 @@ test("World manual and Half spend only the gap, in either direction; no conversi
   );
 });
 
+test("a split Buy covers a capped source's fractional cent on a verified final leg", async () => {
+  const plan = (polygon: bigint, rejectRounded = false) =>
+    quoteWorldSources(
+      4_000_000n,
+      [
+        { componentId: "base", availableRaw: "3030274" },
+        { componentId: "polygon", availableRaw: String(polygon) },
+      ],
+      async ({ componentId, availableRaw }, raw) => {
+        assert.ok(raw <= BigInt(availableRaw));
+        if (rejectRounded && raw === 1080000n) throw Error("quote unavailable");
+        return {
+          componentId,
+          amountUi: formatUnits(raw, 6).replace(/\.0$/, ""),
+          minimum: raw - (componentId === "base" ? 104472n : 50000n),
+        };
+      },
+      500000n,
+    );
+  const split = await plan(1740000n);
+  assert.deepEqual(split, [
+    { componentId: "base", amountUi: "3.030274", minimum: 2920000n },
+    { componentId: "polygon", amountUi: "1.13", minimum: 1080000n },
+  ]);
+  assert.ok(split[0]!.minimum <= 2925799n); // next live quote
+  assert.deepEqual(
+    (await plan(1124198n)).map((x) => x.minimum),
+    [2925802n, 1074198n],
+  );
+  assert.deepEqual(await plan(1124197n), []);
+  assert.deepEqual(
+    (await plan(1740000n, true)).map((x) => x.minimum),
+    [2925802n, 1074198n],
+  );
+});
+
 test("SOL Max remains manually quotable across a fixed fee with a conservative spot estimate", async () => {
   const sol = solBudget(1000000000n, 1000000000n, "59");
   assert.ok(sol);

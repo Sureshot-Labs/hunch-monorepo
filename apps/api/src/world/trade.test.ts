@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Keypair } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram,
+  Keypair,
+  TransactionMessage,
+  VersionedTransaction,
+} from "@solana/web3.js";
 import bs58 from "bs58";
 import { CASH } from "./catalog.js";
 import { fixtureTime } from "./fixtures.js";
@@ -14,6 +19,7 @@ import {
   program,
   assertMarket,
   inspectOrder,
+  sizeWorldCashBuy,
   assemble,
 } from "./trade-signing.js";
 import {
@@ -29,6 +35,53 @@ import { simulateSolanaPayer } from "../services/solana-rpc.js";
 import type { Store, Ticket } from "./trade-store.js";
 import { verifyRedemptions, worldCore } from "./trade-core.js";
 import { outcome, redemptionCredit } from "./trade-receipt.js";
+
+test("direct CASH Buy makes room for Janus without increasing the quoted priority fee", () => {
+  const f = sample(false, { currency: "CASH" });
+  const msg = TransactionMessage.decompile(f.msg);
+  const cost = 6363n;
+  msg.instructions.unshift(
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 200000 }),
+    ComputeBudgetProgram.setComputeUnitPrice({ microLamports: cost }),
+  );
+  const tx = new VersionedTransaction(msg.compileToV0Message());
+  const quote = {
+    ...f.order,
+    transaction: Buffer.from(tx.serialize()).toString("base64"),
+  };
+  const sized = sizeWorldCashBuy(f.terms, quote);
+  const decoded = VersionedTransaction.deserialize(
+    Buffer.from(sized.transaction!, "base64"),
+  );
+  const [limitIx, priceIx] = decoded.message.compiledInstructions;
+  const units = BigInt(Buffer.from(limitIx!.data).readUInt32LE(1));
+  assert.ok(units >= 262242n);
+  assert.ok(
+    units * Buffer.from(priceIx!.data).readBigUInt64LE(1) <= 200000n * cost,
+  );
+  assert.deepEqual(
+    decoded.message.compiledInstructions.slice(2),
+    VersionedTransaction.deserialize(
+      tx.serialize(),
+    ).message.compiledInstructions.slice(2),
+  );
+  assert.equal(sizeWorldCashBuy(f.terms, sized), sized);
+  assert.equal(
+    sizeWorldCashBuy({ ...f.terms, currency: "USDC" }, quote),
+    quote,
+  );
+  assert.equal(sizeWorldCashBuy({ ...f.terms, side: "SELL" }, quote), quote);
+  assert.equal(
+    sizeWorldCashBuy({ ...f.terms, cashConversion: true }, quote),
+    quote,
+  );
+  tx.signatures[0]![0] = 1;
+  const signed = {
+    ...quote,
+    transaction: Buffer.from(tx.serialize()).toString("base64"),
+  };
+  assert.equal(sizeWorldCashBuy(f.terms, signed), signed);
+});
 
 test("World Max distinguishes empty balances from unavailable sources and preserves local funds", async () => {
   const f = sample(false, { currency: "USDC", side: "BUY" });
