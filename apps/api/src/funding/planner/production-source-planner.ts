@@ -21,6 +21,7 @@ import {
 import {
   isRelayPinnedStableAsset,
   RELAY_PINNED_ASSETS,
+  type RelayRouteSpec,
   resolveRelayRouteSpec,
 } from "../../funding-providers/relay/mappings.js";
 import {
@@ -374,6 +375,29 @@ type SourceQuoteSizing = Readonly<{
   minimumDestinationRaw: string;
   quoteModeOverride?: "exact_input";
 }>;
+
+// A World shortfall is a destination minimum. Grossing up the nominal
+// pUSD debit for slippage alone misses Relay's fixed transfer fee. Let
+// Relay size that debit within the owned cap. A confirmed spend, Max
+// discovery or a capped composite contribution must remain exact input.
+export function relayPlanningRoute(
+  route: RelayRouteSpec,
+  venue: string | null | undefined,
+  source: Pick<
+    RelayEligibleSourceFact,
+    "quoteModeOverride" | "exactInputFallbackOnSourceCap"
+  >,
+): RelayRouteSpec {
+  if (source.quoteModeOverride === "exact_input")
+    return { ...route, quoteMode: "exact_input" };
+  if (
+    venue === "world" &&
+    route.routeId === "polygon-pusd-to-solana-usdc" &&
+    source.exactInputFallbackOnSourceCap
+  )
+    return { ...route, quoteMode: "expected_output" };
+  return route;
+}
 
 function balanceCappedExactInputSizing(
   spendableRaw: bigint,
@@ -1703,11 +1727,11 @@ export class ProductionFundingSourcePlanner {
         timeoutMs: Math.min(input.timeoutMs, 10_000),
       }),
     );
-    const mappedRelayRoute = resolveRelayRouteSpec(input.route);
-    const relayRoute =
-      input.source.quoteModeOverride === "exact_input"
-        ? { ...mappedRelayRoute, quoteMode: "exact_input" as const }
-        : mappedRelayRoute;
+    const relayRoute = relayPlanningRoute(
+      resolveRelayRouteSpec(input.route),
+      input.destination.venueId,
+      input.source,
+    );
     const quoteSourceAmount =
       relayRoute.quoteMode === "expected_output"
         ? {
