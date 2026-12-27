@@ -1089,7 +1089,13 @@ export class FundingPlanner {
         ? (["cash_availability_unknown"] as const)
         : []),
       ...valuationReasons,
-      ...applicableSourceBlockers,
+      // One World input below Relay's minimum must not mark an otherwise
+      // funded plan as short. Only the aggregate decision below can do that.
+      ...(input.request.consumerIntent?.venueId === "world"
+        ? applicableSourceBlockers.filter(
+            (reason) => reason !== "insufficient_liquidity",
+          )
+        : applicableSourceBlockers),
       ...(shortfallWithoutRoute ? (["insufficient_liquidity"] as const) : []),
     ];
     const requiredActions = [
