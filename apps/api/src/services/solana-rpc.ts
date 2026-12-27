@@ -791,8 +791,12 @@ export async function fetchSolanaSignatureReceiptStatus(inputs: {
     method: "getSignatureStatuses",
     params: [[inputs.signature], { searchTransactionHistory: true }],
   });
-  const entry = Array.isArray(result.value) ? result.value[0] : null;
-  if (!entry) return null;
+  if (!Array.isArray(result.value) || result.value.length !== 1)
+    throw new Error("Missing Solana signature status");
+  const entry = result.value[0];
+  if (entry === null) return null;
+  if (!entry || typeof entry !== "object")
+    throw new Error("Invalid Solana signature status");
   const confirmationStatus = entry.confirmationStatus ?? "processed";
   if (
     confirmationStatus !== "processed" &&

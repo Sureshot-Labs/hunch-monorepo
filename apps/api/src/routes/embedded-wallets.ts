@@ -1,5 +1,6 @@
 import {
   beginNetworkPayment,
+  bindExternalDispatch,
   startNetworkDispatch,
   paymentKey,
   refuseNetworkPayment,
@@ -24,7 +25,7 @@ import {
   VersionedTransaction,
 } from "@solana/web3.js";
 
-import { createAuthMiddleware } from "../auth.js";
+import { AuthService, createAuthMiddleware } from "../auth.js";
 import { FundingPersistenceError } from "../funding/persistence/funding-operation-repository.js";
 import {
   assertEmbeddedExecutionScope,
@@ -106,7 +107,10 @@ import {
 import { resolveAuthAccessPolicy } from "../services/runtime-policies.js";
 import {
   networkReview,
+  NetworkRouteUnavailable,
+  unavailableNetworkRoute,
   prepareNetworkPayment,
+  signExternalNetworkPayment,
   estimateNetworkPaymentAfterFunding,
   type GasInput,
 } from "../world/network-relay.js";
@@ -130,6 +134,7 @@ import {
 } from "../funding/execution/solana-funding-payment.js";
 import {
   simulateSelfPaidPrefund,
+  sendSolanaRawTransaction,
   fetchSolanaPayerRent,
   fetchSolanaBalanceLamports,
   fetchSolanaFinalizedBlockHeight,
@@ -331,7 +336,8 @@ type SolanaPrefundPreparedCacheEntry = {
   minOutLamports: string;
   maxOutLamports: string;
   transactionDigest: string;
-  request: EmbeddedPrivyAuthorizationRequest;
+  request?: EmbeddedPrivyAuthorizationRequest;
+  externalTransaction?: string;
   providerPayload: unknown;
   relayAction?: SvmTransactionAction;
   relayCiphertext?: string;
@@ -1859,7 +1865,12 @@ function parseSolanaPrefundPreparedEntry(
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!isRecord(parsed) || !isRecord(parsed.request)) return null;
+    if (
+      !isRecord(parsed) ||
+      isRecord(parsed.request) ===
+        (typeof parsed.externalTransaction === "string")
+    )
+      return null;
     if (
       typeof parsed.userId !== "string" ||
       typeof parsed.signer !== "string" ||
@@ -2256,6 +2267,26 @@ export async function validateEmbeddedSolanaSponsorshipAtExecute(inputs: {
   }
 }
 
+async function assertExternalWorldWallet(
+  userId: string,
+  signer: string,
+  operation: SolanaPrefundOperation,
+) {
+  if (!worldPrefund(operation))
+    throw Error("Unsupported external prefund operation.");
+  const wallet = await AuthService.getUserWalletByAddress(userId, signer);
+  if (
+    !wallet?.isVerified ||
+    wallet.walletType !== "solana" ||
+    wallet.walletAddress !== signer ||
+    wallet.isInternalWallet ||
+    wallet.walletSource === "embedded" ||
+    wallet.walletSource === "smart" ||
+    wallet.privyWalletId
+  )
+    throw Error("Connect the selected external Solana wallet.");
+}
+
 async function prepareSolanaPrefundRequest(
   inputs: PrefundAccess & {
     user: NonNullable<FastifyRequest["user"]>;
@@ -2264,11 +2295,13 @@ async function prepareSolanaPrefundRequest(
     marketId?: string | null;
     amountInRaw: string;
     worldCurrency?: GasInput;
+    externalWallet?: boolean;
     executionKey: string;
     log: RouteLogger;
   },
 ): Promise<{
-  request: EmbeddedPrivyAuthorizationRequest;
+  request?: EmbeddedPrivyAuthorizationRequest;
+  externalTransaction?: string;
   providerPayload: unknown;
   relayAction?: SvmTransactionAction;
   relayCiphertext?: string;
@@ -2280,6 +2313,12 @@ async function prepareSolanaPrefundRequest(
   transactionDigest: string;
 }> {
   await checkWorldPrefundAccess(inputs, inputs.operation);
+  if (inputs.externalWallet)
+    await assertExternalWorldWallet(
+      inputs.user.id,
+      inputs.signer,
+      inputs.operation,
+    );
   const prefundPolicyEnabled = await resolveSolanaPrefundPolicyEnabled();
   if (!prefundPolicyEnabled) {
     throw new Error("Solana prefund is disabled.");
@@ -2356,11 +2395,16 @@ async function prepareSolanaPrefundRequest(
     const target =
       readiness.floor.targetSolLamports - readiness.solBalanceLamports;
     if (balance <= 0n || target > topUpBounds.maxOutLamports)
-      throw Error("Network route unavailable.");
-    const context = await resolveEmbeddedSolanaWalletContext({
-      user: inputs.user,
-      signer: inputs.signer,
-    });
+      throw new NetworkRouteUnavailable("Network route unavailable.");
+    const context = inputs.externalWallet
+      ? null
+      : await resolveEmbeddedSolanaWalletContext({
+          user: inputs.user,
+          signer: inputs.signer,
+        });
+    const sponsored = !inputs.externalWallet && readiness.feeOnly;
+    if (!context && readiness.solBalanceLamports <= 0n)
+      throw new NetworkRouteUnavailable("SOL needed for the first fee.");
     const payment = await prepareNetworkPayment(
       {
         wallet: inputs.signer,
@@ -2371,28 +2415,30 @@ async function prepareSolanaPrefundRequest(
         maxOutput: topUpBounds.maxOutLamports,
       },
       { rpcUrls: env.solanaRpcUrls, timeoutMs: env.solanaRpcTimeoutMs },
-      readiness.feeOnly,
+      sponsored,
     );
-    const request = buildEmbeddedSolanaSignAndSendRequest({
-      context,
-      executionKey: inputs.executionKey,
-      referenceId: paymentKey(
-        { userId: inputs.user.id, wallet: inputs.signer },
-        inputs.executionKey,
-      ),
-      transaction: {
-        id: "solana-prefund",
-        label: "Relay · " + currency + " → SOL",
-        transaction: payment.transaction,
-        encoding: "base64",
-        sponsor: readiness.feeOnly,
-      },
-      embeddedSolanaSponsorshipEnabled: readiness.feeOnly,
-    });
-    const userFee = readiness.feeOnly
+    const request = !context
+      ? undefined
+      : buildEmbeddedSolanaSignAndSendRequest({
+          context,
+          executionKey: inputs.executionKey,
+          referenceId: paymentKey(
+            { userId: inputs.user.id, wallet: inputs.signer },
+            inputs.executionKey,
+          ),
+          transaction: {
+            id: "solana-prefund",
+            label: "Relay · " + currency + " → SOL",
+            transaction: payment.transaction,
+            encoding: "base64",
+            sponsor: sponsored,
+          },
+          embeddedSolanaSponsorshipEnabled: sponsored,
+        });
+    const userFee = sponsored
       ? 0n
       : await assertSelfPaidPrefund(
-          request,
+          request ?? payment.transaction,
           readiness.solBalanceLamports,
           payment.quote.minimumOutputRaw,
           readiness.floor.minSolLamports,
@@ -2403,11 +2449,12 @@ async function prepareSolanaPrefundRequest(
         ...payment.review,
         userFeeLamports: userFee.toString(),
       },
+      externalTransaction: context ? undefined : payment.transaction,
       relayAction: payment.action,
       relayCiphertext: protectNetworkReference(
         payment.quote.requestId,
         payment.action,
-        context.walletId,
+        context?.walletId ?? inputs.signer,
       ),
       exactInput: payment.quote.sourceAmountRaw.toString(),
       estimatedOutLamports: payment.quote.expectedOutputRaw,
@@ -2530,14 +2577,18 @@ function parsePreparedPrefundLamports(value: string, label: string): bigint {
 // WSOL creation followed by CloseAccount can refund a sponsor's rent to the trader.
 // Never infer eligibility from the caller-selected operation, including cached requests.
 async function assertSelfPaidPrefund(
-  request: EmbeddedPrivyAuthorizationRequest,
+  request: EmbeddedPrivyAuthorizationRequest | string,
   balance: bigint,
   minimumOutput: bigint,
   floor: bigint,
   simulate = simulateSelfPaidPrefund,
 ) {
-  const body = request.input.body;
-  const transaction = readEmbeddedSolanaPreparedTransaction(request);
+  const body =
+    typeof request === "string" ? { sponsor: false } : request.input.body;
+  const transaction =
+    typeof request === "string"
+      ? request
+      : readEmbeddedSolanaPreparedTransaction(request);
   if (
     !isRecord(body) ||
     body.sponsor !== false ||
@@ -2562,7 +2613,7 @@ async function assertSelfPaidPrefund(
     balance < fee ||
     balance + minimumOutput - fee < floor
   )
-    throw new Error(
+    throw new NetworkRouteUnavailable(
       "Network conversion cannot cover costs. Refresh the quote.",
     );
   return fee;
@@ -2585,6 +2636,7 @@ async function validateSolanaPrefundPreparedEntryForExecute(
     signer: string;
     entry: SolanaPrefundPreparedCacheEntry;
     signedRequestIds: string[];
+    externalSignature?: string;
     log: RouteLogger;
   },
 ) {
@@ -2602,14 +2654,27 @@ async function validateSolanaPrefundPreparedEntryForExecute(
       "Prepared Solana prefund does not match the selected wallet.",
     );
   }
-  if (!inputs.signedRequestIds.includes(inputs.entry.request.id)) {
+  const { request, externalTransaction } = inputs.entry;
+  if (externalTransaction) {
+    if (request || !inputs.externalSignature || inputs.signedRequestIds.length)
+      throw Error("Invalid external signature request.");
+    await assertExternalWorldWallet(
+      inputs.user.id,
+      inputs.signer,
+      inputs.entry.operation,
+    );
+  } else if (
+    inputs.externalSignature ||
+    !request ||
+    !inputs.signedRequestIds.includes(request.id)
+  ) {
     throw new Error(
       "Solana prefund signature does not match the prepared request.",
     );
   }
-  const requestDigest = getPreparedSolanaTransactionDigest(
-    inputs.entry.request,
-  );
+  const requestDigest = externalTransaction
+    ? digestSolanaTransactionPayload(externalTransaction)
+    : request && getPreparedSolanaTransactionDigest(request);
   if (!requestDigest || requestDigest !== inputs.entry.transactionDigest) {
     throw new Error("Prepared Solana prefund transaction digest changed.");
   }
@@ -2695,10 +2760,10 @@ async function validateSolanaPrefundPreparedEntryForExecute(
   }
   if (relay) {
     const action = inputs.entry.relayAction;
-    const transaction = readEmbeddedSolanaPreparedTransaction(
-      inputs.entry.request,
-    );
-    const body = inputs.entry.request.input.body;
+    const transaction =
+      externalTransaction ??
+      (request && readEmbeddedSolanaPreparedTransaction(request));
+    const body = request ? request.input.body : { sponsor: false };
     if (
       !inputs.entry.relayCiphertext ||
       Date.now() >= relay.deadline * 1000 ||
@@ -2742,8 +2807,10 @@ async function validateSolanaPrefundPreparedEntryForExecute(
       };
     }
   }
+  const prepared = request ?? externalTransaction;
+  if (!prepared) throw Error("Missing network payment.");
   const fee = await assertSelfPaidPrefund(
-    inputs.entry.request,
+    prepared,
     readiness.solBalanceLamports,
     decodedMinOutLamports,
     readiness.floor.minSolLamports,
@@ -2974,6 +3041,7 @@ export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
           marketId: request.body.marketId,
           amountInRaw: request.body.amountInRaw,
           worldCurrency: request.body.worldCurrency,
+          externalWallet: request.body.externalWallet,
           executionKey,
           log: app.log,
         });
@@ -2991,6 +3059,7 @@ export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
           maxOutLamports: prepared.maxOutLamports.toString(),
           transactionDigest: prepared.transactionDigest,
           request: prepared.request,
+          externalTransaction: prepared.externalTransaction,
           providerPayload: prepared.providerPayload,
           relayAction: prepared.relayAction,
           relayCiphertext: prepared.relayCiphertext,
@@ -3014,9 +3083,22 @@ export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
           estimatedOutLamports: prepared.estimatedOutLamports.toString(),
           transactionDigest: prepared.transactionDigest,
           quote: prepared.providerPayload,
-          requests: [prepared.request],
+          requests: prepared.request ? [prepared.request] : [],
+          externalTransaction: prepared.externalTransaction,
         });
       } catch (error) {
+        if (request.body.externalWallet) {
+          const code = unavailableNetworkRoute(error)
+            ? "network_route_unavailable"
+            : "network_quote_failed";
+          app.log.warn(
+            { userId: user.id, signer: signerRaw, code },
+            "External World network quote unavailable",
+          );
+          return reply
+            .code(400)
+            .send({ error: "External World network quote unavailable.", code });
+        }
         const debug = getSolanaPrefundRouteDebug(error);
         app.log.error(
           { error, debug, userId: user.id, signer: signerRaw },
@@ -3098,11 +3180,21 @@ export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
                 user,
                 signer,
                 entry,
+                externalSignature: request.body.externalSignature,
                 signedRequestIds: request.body.signedRequests.map(
                   (signedRequest) => signedRequest.id,
                 ),
                 log: app.log,
               });
+            const externalSignature = request.body.externalSignature;
+            const signedPayment =
+              externalSignature && entry.externalTransaction
+                ? signExternalNetworkPayment(
+                    entry.externalTransaction,
+                    signer,
+                    externalSignature,
+                  )
+                : undefined;
             await recordSolanaPrefundAttempt({
               signer,
               log: app.log,
@@ -3126,7 +3218,12 @@ export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
                 pool,
                 { userId: user.id, wallet: signer },
                 request.body.executionKey,
-                entry.relayCiphertext,
+                externalSignature
+                  ? bindExternalDispatch(entry.relayCiphertext, signer, {
+                      signature: externalSignature,
+                      lastValidBlockHeight: review.lastValidBlockHeight,
+                    })
+                  : entry.relayCiphertext,
                 review.currency === "CASH" ? CASH : env.solanaUsdcMint,
                 entry.amountInRaw,
                 review.minimum,
@@ -3157,29 +3254,50 @@ export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
                 throw error;
               }
             };
-            const signatures = await executeEmbeddedSolanaTransactionRequests({
-              requests: [entry.request],
-              ...(worldPrefund(entry.operation)
-                ? {
-                    dispatch: {
-                      beforeDispatch,
-                      authorizationRefused: () =>
-                        refuseNetworkPayment(
-                          pool,
-                          scope,
-                          request.body.executionKey,
-                        ),
-                    },
-                  }
-                : {}),
-              signatures: request.body.signedRequests,
-            });
+            let signatures: string[];
+            if (signedPayment && externalSignature) {
+              await beforeDispatch();
+              // Never replace a blockhash or retry with a different signature.
+              // Recovery has the signature even if this RPC response is lost.
+              const sent = await sendSolanaRawTransaction({
+                rpcUrls: env.solanaRpcUrls.slice(0, 1),
+                timeoutMs: env.solanaRpcTimeoutMs,
+                signedTransaction: signedPayment,
+                skipPreflight: false,
+                maxRetries: 0,
+              });
+              if (sent !== externalSignature)
+                throw Error("Network transfer status unknown.");
+              signatures = [sent];
+            } else {
+              if (!entry.request || externalSignature)
+                throw Error("Wrong network signature mode.");
+              signatures = await executeEmbeddedSolanaTransactionRequests({
+                requests: [entry.request],
+                ...(worldPrefund(entry.operation)
+                  ? {
+                      dispatch: {
+                        beforeDispatch,
+                        authorizationRefused: () =>
+                          refuseNetworkPayment(
+                            pool,
+                            scope,
+                            request.body.executionKey,
+                          ),
+                      },
+                    }
+                  : {}),
+                signatures: request.body.signedRequests,
+              });
+            }
             if (!signatures[0]?.trim()) {
               throw new Error(
                 "Solana prefund did not return a transaction hash.",
               );
             }
-            if (worldPrefund(entry.operation))
+            // External dispatch is journaled before send. Record its source
+            // separately only when observed, not on mere RPC acceptance.
+            if (worldPrefund(entry.operation) && !externalSignature)
               await recordNetworkSignature(
                 pool,
                 { userId: user.id, wallet: signer },
@@ -3205,6 +3323,15 @@ export const embeddedWalletRoutes: FastifyPluginAsync<PrefundAccess> = async (
         reply.header("Content-Type", "application/json; charset=utf-8");
         return reply.send(result);
       } catch (error) {
+        if (request.body.externalSignature) {
+          app.log.warn(
+            { userId: user.id, signer: signerRaw },
+            "External World network dispatch not confirmed",
+          );
+          return reply
+            .code(isEmbeddedExecutionInProgressError(error) ? 409 : 400)
+            .send({ error: "Check the network transfer status." });
+        }
         app.log.error(
           {
             error,

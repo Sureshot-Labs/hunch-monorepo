@@ -16,6 +16,8 @@ import {
 import {
   parseFinalizedSolanaOwnedTokenChange,
   fetchSolanaParsedTransaction,
+  fetchSolanaFinalizedBlockHeight,
+  fetchSolanaSignatureReceiptStatus,
 } from "../services/solana-rpc.js";
 import { RelayClient } from "../funding-providers/relay/client.js";
 import {
@@ -43,6 +45,9 @@ const depositInstruction = z.object({
 });
 const protectedPayment = z.object({
   walletId: z.string().min(1),
+  external: z
+    .object({ signature, lastValidBlockHeight: z.number().int().positive() })
+    .optional(),
   requestId: z.string().regex(/^0x[0-9a-f]{64}$/i),
   instructionHash: z.string().length(64),
 });
@@ -79,6 +84,29 @@ export function protectNetworkReference(
     getCredentialsEncryptionKey(),
   );
 }
+function readNetworkReference(ciphertext: string) {
+  const ref = decryptCredentialsString(
+    ciphertext,
+    getCredentialsEncryptionKey(),
+  );
+  ensure(ref.startsWith("world-network:"), "invalid_reference");
+  return protectedPayment.parse(JSON.parse(ref.slice("world-network:".length)));
+}
+
+export function bindExternalDispatch(
+  ciphertext: string,
+  wallet: string,
+  external: NonNullable<z.infer<typeof protectedPayment>["external"]>,
+) {
+  const proof = readNetworkReference(ciphertext);
+  ensure(!proof.external && proof.walletId === wallet, "invalid_reference");
+  return encryptCredentialsString(
+    "world-network:" +
+      JSON.stringify(protectedPayment.parse({ ...proof, external })),
+    getCredentialsEncryptionKey(),
+  );
+}
+
 export type Payment = {
   payment_key: string;
   wallet_address: string;
@@ -183,10 +211,13 @@ export async function findNetworkPayment(db: Pool, s: Scope, key?: string) {
   return result.rows[0];
 }
 export async function refuseNetworkPayment(db: Pool, s: Scope, key: string) {
+  return releaseUnseenPayment(db, paymentKey(s, key));
+}
+async function releaseUnseenPayment(db: Pool, id: string) {
   await db.query(
     `update world_network_payments set payment_state='failed',resolved_at=now()
       where payment_key=$1 and payment_state='pending' and source_signature is null`,
-    [paymentKey(s, key)],
+    [id],
   );
 }
 
@@ -196,9 +227,12 @@ export async function recordNetworkSignature(
   key: string,
   tx: string,
 ) {
+  return rememberSource(db, paymentKey(s, key), tx);
+}
+async function rememberSource(db: Pool, id: string, tx: string) {
   await db.query(
     "update world_network_payments set source_signature=$2 where payment_key=$1 and source_signature is null and payment_state='pending' and dispatch_started_at is not null",
-    [paymentKey(s, key), signature.parse(tx)],
+    [id, signature.parse(tx)],
   );
 }
 
@@ -207,6 +241,43 @@ export function hasNetworkCredit(row: Payment, id: string, receipt: unknown) {
   return credit !== false && credit >= BigInt(row.minimum_lamports);
 }
 type NetworkStatus = Awaited<ReturnType<RelayClient["status"]>>;
+
+// An expired blockhash alone says nothing about a previous dispatch. Release
+// only when Relay is still missing the deposit AND history and a second
+// finalized read agree. An unavailable provider leaves the reservation intact.
+export async function absentExternalDeposit(
+  requestId: string,
+  status: NetworkStatus,
+  lastValidBlockHeight: number,
+  finalizedHeight: () => Promise<number>,
+  history: () => Promise<{ confirmationStatus: string } | null>,
+  readAgain: () => Promise<unknown>,
+  remember: () => Promise<void>,
+) {
+  if (
+    (status.requestId != null && status.requestId !== requestId) ||
+    [status.originChainId, status.destinationChainId].some(
+      (id) => id != null && id !== RELAY_SOLANA_CHAIN_ID,
+    ) ||
+    status.status !== "waiting" ||
+    status.inTxHashes?.length ||
+    status.txHashes?.length
+  )
+    return false;
+  if ((await finalizedHeight()) <= lastValidBlockHeight) return false;
+  const observed = await history();
+  if (observed !== null) {
+    if (
+      observed.confirmationStatus === "confirmed" ||
+      observed.confirmationStatus === "finalized"
+    )
+      await remember();
+    return false;
+  }
+  if ((await readAgain()) === null) return true;
+  await remember();
+  return false;
+}
 function matchesDeposit(instructions: unknown[], expectedHash: string) {
   return (
     instructions.filter((value) => {
@@ -369,15 +440,19 @@ export async function recoverNetworkPayments(
   const read = (id: string) => readNetworkReceipt(rpc, id);
   const results = await Promise.allSettled(
     page.rows.map(async (row) => {
-      const ref = decryptCredentialsString(
-        row.request_ciphertext,
-        getCredentialsEncryptionKey(),
-      );
-      ensure(ref.startsWith("world-network:"), "invalid_reference");
-      const proof = protectedPayment.parse(
-        JSON.parse(ref.slice("world-network:".length)),
-      );
-      if (!row.source_signature) {
+      const proof = readNetworkReference(row.request_ciphertext);
+      const previouslySeen = !!row.source_signature;
+      // Unlike Privy, a sign-only wallet gives us the exact signature
+      // before dispatch. It survives a transport timeout or process crash.
+      if (proof.external) {
+        ensure(
+          proof.walletId === row.wallet_address &&
+            (!row.source_signature ||
+              row.source_signature === proof.external.signature),
+          "invalid_reference",
+        );
+        row.source_signature = proof.external.signature;
+      } else if (!row.source_signature) {
         // Lookup can only supply a candidate locator. Chain evidence still has
         // to match the instruction signed for this exact Relay deposit.
         const { listPrivyTransactionsByReference } =
@@ -396,7 +471,9 @@ export async function recoverNetworkPayments(
       }
       // A finalized failure is not ambiguous, even if the solver has never
       // observed the failed deposit. Never infer failure from a missing tx.
+      let relayStatus: NetworkStatus | undefined;
       if (row.source_signature) {
+        const receipt = await read(row.source_signature);
         const failed = z
           .object({
             transaction: z.object({
@@ -407,7 +484,7 @@ export async function recoverNetworkPayments(
               err: z.union([z.string(), z.object({}).passthrough()]),
             }),
           })
-          .safeParse(await read(row.source_signature));
+          .safeParse(receipt);
         if (
           failed.success &&
           failed.data.transaction.signatures[0] === row.source_signature &&
@@ -423,11 +500,39 @@ export async function recoverNetworkPayments(
           });
           return;
         }
+        if (proof.external && !previouslySeen && receipt != null) {
+          await rememberSource(db, row.payment_key, row.source_signature);
+        }
+        if (proof.external && !previouslySeen && receipt === null) {
+          const source = row.source_signature;
+          const pinned = { ...rpc, rpcUrls: rpc.rpcUrls.slice(0, 1) };
+          relayStatus = await client.status(proof.requestId);
+          if (relayStatus.inTxHashes?.includes(source))
+            await rememberSource(db, row.payment_key, source);
+          if (
+            await absentExternalDeposit(
+              proof.requestId,
+              relayStatus,
+              proof.external.lastValidBlockHeight,
+              () => fetchSolanaFinalizedBlockHeight(pinned),
+              () =>
+                fetchSolanaSignatureReceiptStatus({
+                  ...pinned,
+                  signature: source,
+                }),
+              () => readNetworkReceipt(pinned, source),
+              () => rememberSource(db, row.payment_key, source),
+            )
+          ) {
+            await releaseUnseenPayment(db, row.payment_key);
+            return;
+          }
+        }
       }
       const settled = await inspectNetworkSettlement(
         row,
         proof,
-        await client.status(proof.requestId),
+        relayStatus ?? (await client.status(proof.requestId)),
         read,
       );
       if (settled) await finishNetworkPayment(db, row, settled);
