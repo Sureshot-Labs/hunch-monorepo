@@ -31,6 +31,7 @@ import {
   deriveProductionRelayEligibleSourceFacts,
   filterRelayEligibleSourceFactsForExecutionProfile,
   relayPlanningRoute,
+  relayRouteRejection,
   restrictRelayRoutesToExecutionProfile,
   resolveProductionOwnedSourceExecution,
 } from "../../planner/production-source-planner.js";
@@ -2719,6 +2720,23 @@ assert.deepEqual(
   ).routes.map((route) => route.routeId),
   ["base-usdc-to-polygon-pusd"],
 );
+
+for (const mode of ["exact_input", "expected_output"] as const) {
+  const reason = (venue = "world", code = "AMOUNT_TOO_LOW", raw = "18400") =>
+    relayRouteRejection(venue, code, mode, raw, "18400");
+  assert.equal(
+    reason(),
+    mode === "exact_input"
+      ? "insufficient_liquidity"
+      : "provider_quote_rejected",
+  );
+  assert.equal(reason("world", "OTHER"), "provider_quote_rejected");
+  assert.equal(
+    reason("world", "AMOUNT_TOO_LOW", "100"),
+    "provider_quote_rejected",
+  );
+  assert.equal(reason("limitless"), "provider_quote_rejected");
+}
 
 const shortageRequest = {
   purpose: "trade_shortfall",

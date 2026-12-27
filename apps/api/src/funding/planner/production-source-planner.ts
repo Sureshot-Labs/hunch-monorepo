@@ -399,6 +399,23 @@ export function relayPlanningRoute(
   return route;
 }
 
+// A rejected quote doesn't normally prove anything about a balance. Only
+// report a route minimum when Relay saw the full usable input for this source.
+export function relayRouteRejection(
+  venue: string | null | undefined,
+  code: string | null,
+  mode: RelayRouteSpec["quoteMode"],
+  inputRaw: string,
+  maximumRaw: string,
+) {
+  return venue === "world" &&
+    code === "AMOUNT_TOO_LOW" &&
+    mode === "exact_input" &&
+    inputRaw === maximumRaw
+    ? "insufficient_liquidity"
+    : "provider_quote_rejected";
+}
+
 function balanceCappedExactInputSizing(
   spendableRaw: bigint,
   canCoverRequiredOutput: boolean,
@@ -1769,7 +1786,13 @@ export class ProductionFundingSourcePlanner {
           });
           return {
             kind: "rejected",
-            reasonCode: "provider_quote_rejected",
+            reasonCode: relayRouteRejection(
+              input.destination.venueId,
+              error.providerErrorCode,
+              relayRoute.quoteMode,
+              quoteSourceAmount.raw,
+              input.source.maximumSourceRaw,
+            ),
           };
         }
         console.warn("[funding-relay] quote unavailable", {
