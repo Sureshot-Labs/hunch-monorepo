@@ -554,6 +554,7 @@ test("confirmed simulation waits out RPC lag or a fresh blockhash without changi
     timeoutMs: 2000,
     addresses: ["payer"],
     transaction: "unsigned",
+    walletAtaCreations: [undefined],
     minContextSlot: 100,
   };
   t.mock.method(
@@ -570,6 +571,7 @@ test("confirmed simulation waits out RPC lag or a fresh blockhash without changi
         assert.equal(method, "simulateTransaction");
         assert.equal(params[0], input.transaction);
         assert.equal(params[1].sigVerify, false);
+        assert.equal(params[1].innerInstructions, true);
         assert.equal(params[1].replaceRecentBlockhash, undefined);
       }
       if (

@@ -1,6 +1,7 @@
 import { CASH } from "../world/cash.js";
 import { PublicKey } from "@solana/web3.js";
 import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
   TOKEN_2022_PROGRAM_ID,
 } from "@solana/spl-token";
@@ -1028,6 +1029,57 @@ export async function simulateSelfPaidPrefund(input: {
   return BigInt(fee.value);
 }
 
+// The World router can create the user's CASH and outcome ATAs inside
+// the swap. Only trust the failed instruction's parsed CPI chain, never
+// a pool account or a lamport error from an unrelated instruction.
+function nestedWalletRent(
+  inner: unknown,
+  index: number,
+  addresses: readonly string[],
+  before: readonly unknown[],
+) {
+  if (!Array.isArray(inner)) return null;
+  const group = inner.find((g: unknown) => isRecord(g) && g.index === index);
+  if (!isRecord(group) || !Array.isArray(group.instructions)) return null;
+  const instructions: unknown[] = group.instructions;
+  const system = instructions.at(-1);
+  const parent = instructions
+    .slice()
+    .reverse()
+    .find((ix) => isRecord(ix) && ix.stackHeight === 2);
+  if (
+    !isRecord(parent) ||
+    parent.programId !== ASSOCIATED_TOKEN_PROGRAM_ID.toBase58() ||
+    !isRecord(parent.parsed) ||
+    !["create", "createIdempotent"].includes(String(parent.parsed.type)) ||
+    !isRecord(parent.parsed.info) ||
+    !isRecord(system) ||
+    system.stackHeight !== 3 ||
+    system.programId !== "11111111111111111111111111111111" ||
+    !isRecord(system.parsed) ||
+    system.parsed.type !== "createAccount" ||
+    !isRecord(system.parsed.info)
+  )
+    return null;
+  const ata = parent.parsed.info;
+  const creation = system.parsed.info;
+  if (
+    !addresses[0] ||
+    ata.source !== addresses[0] ||
+    ata.wallet !== addresses[0] ||
+    creation.source !== addresses[0] ||
+    typeof ata.account !== "string" ||
+    ata.account !== creation.newAccount ||
+    addresses.indexOf(ata.account) < 1 ||
+    before[addresses.indexOf(ata.account)] !== null ||
+    typeof creation.lamports !== "number" ||
+    !Number.isSafeInteger(creation.lamports) ||
+    creation.lamports <= 0
+  )
+    return null;
+  return BigInt(creation.lamports);
+}
+
 // Distinguish a System CPI rent shortfall while creating a verified ATA
 // from Custom(1) inside the swap (which can mean insufficient token funds).
 export function walletAtaRentShortfall(
@@ -1036,6 +1088,7 @@ export function walletAtaRentShortfall(
   addresses: readonly string[],
   before: readonly unknown[],
   walletAtaCreations?: readonly (string | undefined)[],
+  innerInstructions?: unknown,
 ) {
   if (
     !walletAtaCreations ||
@@ -1045,22 +1098,37 @@ export function walletAtaRentShortfall(
   )
     return false;
   const [index, detail] = err.InstructionError;
-  if (!Number.isSafeInteger(index) || !isRecord(detail) || detail.Custom !== 1)
+  if (
+    !Number.isSafeInteger(index) ||
+    index < 0 ||
+    index >= walletAtaCreations.length ||
+    !isRecord(detail) ||
+    detail.Custom !== 1
+  )
     return false;
   const target = walletAtaCreations[index];
-  if (!target || before[addresses.indexOf(target)] !== null) return false;
+  const rent = target
+    ? null
+    : nestedWalletRent(innerInstructions, index, addresses, before);
+  if (target ? before[addresses.indexOf(target)] !== null : rent === null)
+    return false;
   const system = "Program 11111111111111111111111111111111";
   return logs.some((line, i) => {
     if (
       typeof line !== "string" ||
-      logs[i - 1] !== system + " invoke [2]" ||
+      logs[i - 1] !== system + (target ? " invoke [2]" : " invoke [3]") ||
       !String(logs[i + 1]).startsWith(system + " failed:")
     )
       return false;
     const match = /^Transfer: insufficient lamports (\d+), need (\d+)/.exec(
       line,
     );
-    return !!match?.[1] && !!match[2] && BigInt(match[1]) < BigInt(match[2]);
+    return (
+      !!match?.[1] &&
+      !!match[2] &&
+      BigInt(match[1]) < BigInt(match[2]) &&
+      (rent === null || BigInt(match[2]) === rent)
+    );
   });
 }
 
@@ -1101,6 +1169,7 @@ async function simulatePayerAtSlot(input: {
           sigVerify: false,
           commitment: "confirmed",
           minContextSlot: input.minContextSlot,
+          innerInstructions: !!input.walletAtaCreations,
           accounts: { encoding: "base64", addresses: input.addresses },
         },
       ],
@@ -1134,6 +1203,7 @@ async function simulatePayerAtSlot(input: {
       input.addresses,
       pre.value,
       input.walletAtaCreations,
+      post.value.innerInstructions,
     ) ||
     err === "AccountNotFound" ||
     (isRecord(err) && "InsufficientFundsForRent" in err)
