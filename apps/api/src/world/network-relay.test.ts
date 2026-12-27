@@ -362,6 +362,66 @@ test("Privy source recovery accepts only one transaction bound to this wallet, n
     assert.equal(findPrivySource(rows, "w", "k"), null);
 });
 
+test("World USDC Max: distinguish router-created CASH ATA rent from swap failures", () => {
+  const err = { InstructionError: [2, { Custom: 1 }] };
+  const system = "11111111111111111111111111111111";
+  const logs = [
+    "Program " + system + " invoke [3]",
+    "Transfer: insufficient lamports 413363, need 780225",
+    "Program " + system + " failed: custom program error: 0x1",
+  ];
+  const ata = {
+    stackHeight: 2,
+    programId: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+    parsed: {
+      type: "create",
+      info: { wallet: "owner", source: "owner", account: "cash" },
+    },
+  };
+  const create = {
+    stackHeight: 3,
+    programId: system,
+    parsed: {
+      type: "createAccount",
+      info: { source: "owner", newAccount: "cash", lamports: 780225 },
+    },
+  };
+  const matches = (instructions: unknown[], index = 2, cash: unknown = null) =>
+    walletAtaRentShortfall(
+      err,
+      logs,
+      ["owner", "usdc", "shares", "cash"],
+      [{}, {}, null, cash],
+      [undefined, undefined, undefined],
+      [{ index, instructions }],
+    );
+  const trace = [ata, { stackHeight: 3 }, create];
+  assert.ok(matches(trace));
+  assert.equal(matches(trace, 1), false);
+  assert.equal(matches(trace, 2, {}), false);
+  assert.equal(matches([create]), false);
+  assert.equal(matches([ata, create, {}]), false);
+  assert.equal(matches([{ ...ata, programId: "other" }, create]), false);
+  for (const change of [
+    { source: "pool" },
+    { newAccount: "shares" },
+    { lamports: 1 },
+  ])
+    assert.equal(
+      matches([
+        ata,
+        {
+          ...create,
+          parsed: {
+            ...create.parsed,
+            info: { ...create.parsed.info, ...change },
+          },
+        },
+      ]),
+      false,
+    );
+});
+
 test("Only a validated missing wallet ATA with a failed System rent transfer requests SOL", () => {
   const err = { InstructionError: [1, { Custom: 1 }] };
   const system = "Program 11111111111111111111111111111111";
