@@ -72,6 +72,9 @@ export const embeddedWalletErrorResponseSchema = z.object({
 
 export const solanaPrefundErrorResponseSchema = z.object({
   error: z.string(),
+  code: z
+    .enum(["network_route_unavailable", "network_quote_failed"])
+    .optional(),
 });
 
 export const solanaPrefundOperationSchema = z.enum([
@@ -130,6 +133,7 @@ export const solanaReadinessBodySchema = z.object({
 });
 
 export const solanaPrefundPrepareBodySchema = z.object({
+  externalWallet: z.literal(true).optional(),
   worldCurrency: z.enum(["CASH", "USDC"]).optional(),
   walletAddress: z.string().trim().min(1).optional(),
   operation: solanaPrefundOperationSchema,
@@ -137,11 +141,21 @@ export const solanaPrefundPrepareBodySchema = z.object({
   amountInRaw: zSolanaBigintString,
 });
 
-export const solanaPrefundExecuteBodySchema = z.object({
-  walletAddress: z.string().trim().min(1).optional(),
-  executionKey: embeddedExecutionKeySchema,
-  signedRequests: z.array(embeddedPrivyAuthorizationSignatureSchema).min(1),
-});
+export const solanaPrefundExecuteBodySchema = z
+  .object({
+    walletAddress: z.string().trim().min(1).optional(),
+    executionKey: embeddedExecutionKeySchema,
+    signedRequests: z.array(embeddedPrivyAuthorizationSignatureSchema),
+    externalSignature: z
+      .string()
+      .regex(/^[1-9A-HJ-NP-Za-km-z]{64,88}$/)
+      .optional(),
+  })
+  .refine(
+    (value) =>
+      Boolean(value.externalSignature) === (value.signedRequests.length === 0),
+    "Expected one signature mode",
+  );
 
 export const solanaReadinessResponseSchema = z.object({
   estimatedNetworkUsdcRaw: zSolanaBigintString.optional(),
@@ -163,6 +177,7 @@ export const solanaReadinessResponseSchema = z.object({
 });
 
 export const solanaPrefundPrepareResponseSchema = z.object({
+  externalTransaction: z.string().max(1644).optional(),
   ok: z.boolean(),
   signer: z.string(),
   executionKey: embeddedExecutionKeySchema,

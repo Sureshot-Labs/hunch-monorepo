@@ -1,9 +1,15 @@
 import { rejectDisabledRelayCapabilities } from "../funding-providers/relay/schemas.js";
 import { solanaSolverDeadline } from "../funding-providers/relay/world-quote-v3.js";
-import { VersionedTransaction } from "@solana/web3.js";
+import { PublicKey, VersionedTransaction } from "@solana/web3.js";
+import bs58 from "bs58";
+import { validSignature } from "./trade-signing.js";
 import { z } from "zod";
 import type { SvmTransactionAction } from "../funding/domain/types.js";
-import { RelayClient } from "../funding-providers/relay/client.js";
+import {
+  RelayClient,
+  RelayClientError,
+  isRelayQuoteRejectedError,
+} from "../funding-providers/relay/client.js";
 import {
   RELAY_SOLANA_CHAIN_ID,
   SOLANA_USDC,
@@ -20,6 +26,28 @@ import { CASH } from "./cash.js";
 import { ensure } from "./trade-contract.js";
 
 export type GasInput = "USDC" | "CASH";
+
+// Accept only a detached signature. Both the exact Relay instruction and
+// the recent blockhash come from the server's previously validated message.
+export function signExternalNetworkPayment(
+  unsigned: string,
+  signer: string,
+  signature: string,
+) {
+  const tx = VersionedTransaction.deserialize(Buffer.from(unsigned, "base64"));
+  const key = new PublicKey(signer);
+  const bytes = bs58.decode(signature);
+  ensure(
+    tx.version === 0 &&
+      tx.signatures.length === 1 &&
+      tx.signatures[0].every((b) => b === 0) &&
+      tx.message.staticAccountKeys[0].equals(key) &&
+      validSignature(key, tx.message.serialize(), bytes),
+    "invalid_signature",
+  );
+  tx.addSignature(key, bytes);
+  return Buffer.from(tx.serialize()).toString("base64");
+}
 type GasRequest = {
   wallet: string;
   currency: GasInput;
@@ -92,6 +120,15 @@ export const networkReview = z.strictObject({
   deadline: z.number().int().positive(),
   lastValidBlockHeight: z.number().int().positive(),
 });
+export class NetworkRouteUnavailable extends Error {}
+
+export function unavailableNetworkRoute(error: unknown) {
+  return (
+    error instanceof NetworkRouteUnavailable ||
+    (error instanceof RelayClientError && isRelayQuoteRejectedError(error))
+  );
+}
+
 async function quoteNetworkPayment(request: GasRequest) {
   const client = new RelayClient({ apiKey: process.env.RELAY_API_KEY ?? "" });
   const raw = await client.solanaConversion({
@@ -108,10 +145,19 @@ async function quoteNetworkPayment(request: GasRequest) {
     explicitDeposit: true,
     useDepositAddress: false,
   });
-  const { quote, action } = readNetworkPayment(request, raw);
+  let route: ReturnType<typeof readNetworkPayment>;
+  try {
+    route = readNetworkPayment(request, raw);
+  } catch (error) {
+    // A provider reply exists but isn't executable under this wallet's
+    // debit cap and instruction policy. Transport errors are not shortfalls.
+    throw new NetworkRouteUnavailable("Network route unavailable.", {
+      cause: error,
+    });
+  }
   const deadline = solanaSolverDeadline(raw);
   ensure(deadline * 1000 > Date.now(), "network_quote_changed");
-  return { quote, action, deadline };
+  return { ...route, deadline };
 }
 
 // An indicative cost only. With no USDC yet we cannot simulate the debit.

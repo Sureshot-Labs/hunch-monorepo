@@ -3,10 +3,59 @@ import { SOLANA_MAINNET_CAIP2 } from "../lib/chain-identifiers.js";
 import { findPrivySource } from "./network-payments.js";
 import {
   instructionHash,
+  absentExternalDeposit,
   inspectNetworkSettlement,
   readNetworkReceipt,
   type Payment,
 } from "./network-payments.js";
+test("expired external deposit needs consistent negative Relay and chain evidence", async () => {
+  const missing = async () => null;
+  let observed = 0;
+  const waiting = { status: "waiting", requestId: "example" } as const;
+  const check = (
+    patch: Partial<Parameters<typeof absentExternalDeposit>[1]> = {},
+    height = 101,
+    history: () => Promise<{ confirmationStatus: string } | null> = missing,
+    readAgain: () => Promise<unknown> = missing,
+  ) =>
+    absentExternalDeposit(
+      "example",
+      { ...waiting, ...patch },
+      100,
+      async () => height,
+      history,
+      readAgain,
+      async () => {
+        observed++;
+      },
+    );
+  assert.equal(await check(), true);
+  assert.equal(await check({}, 100), false);
+  assert.equal(await check({ status: "success" }), false);
+  assert.equal(await check({ requestId: "unrelated" }), false);
+  assert.equal(await check({ inTxHashes: ["deposit"] }), false);
+  assert.equal(await check({ txHashes: ["delivery"] }), false);
+  assert.equal(
+    await check({}, 101, async () => ({ confirmationStatus: "processed" })),
+    false,
+  );
+  assert.equal(
+    await check({}, 101, missing, async () => ({ slot: 10 })),
+    false,
+  );
+  assert.equal(observed, 1);
+  assert.equal(
+    await check({}, 101, async () => ({ confirmationStatus: "finalized" })),
+    false,
+  );
+  assert.equal(observed, 2);
+  await assert.rejects(
+    check({}, 101, async () => {
+      throw Error("timeout");
+    }),
+    /timeout/,
+  );
+});
 import { findWithdrawalOwner } from "../funding/reconciliation/relay-destination-receipts.js";
 import bs58 from "bs58";
 import { solanaConversionQuote } from "../funding-providers/relay/world-quote-v3.js";
@@ -19,7 +68,87 @@ import { CASH } from "./cash.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { readNetworkPayment } from "./network-relay.js";
+import {
+  readNetworkPayment,
+  signExternalNetworkPayment,
+  unavailableNetworkRoute,
+} from "./network-relay.js";
+import { RelayClientError } from "../funding-providers/relay/client.js";
+
+test("only an unavailable route suggests a different source or SOL deposit", () => {
+  const http = (status: number) =>
+    new RelayClientError("response", "http_error", status === 429, status);
+  assert.equal(unavailableNetworkRoute(http(400)), true);
+  assert.equal(unavailableNetworkRoute(http(401)), false);
+  assert.equal(unavailableNetworkRoute(http(429)), false);
+  assert.equal(unavailableNetworkRoute(new Error("timeout")), false);
+});
+import {
+  Keypair,
+  TransactionMessage,
+  VersionedTransaction,
+} from "@solana/web3.js";
+import { solanaPrefundExecuteBodySchema } from "../schemas/embedded-wallets.js";
+
+test("external network payment binds the wallet, message, and signature mode", () => {
+  const payer = Keypair.generate();
+  const wallet = payer.publicKey.toBase58();
+  const build = () =>
+    new VersionedTransaction(
+      new TransactionMessage({
+        payerKey: payer.publicKey,
+        recentBlockhash: Keypair.generate().publicKey.toBase58(),
+        instructions: [],
+      }).compileToV0Message(),
+    );
+  const encode = (tx: VersionedTransaction) =>
+    Buffer.from(tx.serialize()).toString("base64");
+  const tx = build();
+  const unsigned = encode(tx);
+  tx.sign([payer]);
+  const signature = bs58.encode(tx.signatures[0]);
+  assert.equal(
+    signExternalNetworkPayment(unsigned, wallet, signature),
+    encode(tx),
+  );
+  assert.throws(() =>
+    signExternalNetworkPayment(encode(build()), wallet, signature),
+  );
+  assert.throws(() =>
+    signExternalNetworkPayment(
+      unsigned,
+      Keypair.generate().publicKey.toBase58(),
+      signature,
+    ),
+  );
+  assert.throws(() =>
+    signExternalNetworkPayment(encode(tx), wallet, signature),
+  );
+  const body = { executionKey: "test", signedRequests: [] };
+  const embedded = {
+    ...body,
+    signedRequests: [{ id: "id", signature: "embedded" }],
+  };
+  assert.equal(solanaPrefundExecuteBodySchema.safeParse(body).success, false);
+  assert.equal(
+    solanaPrefundExecuteBodySchema.safeParse(embedded).success,
+    true,
+  );
+  assert.equal(
+    solanaPrefundExecuteBodySchema.safeParse({
+      ...body,
+      externalSignature: signature,
+    }).success,
+    true,
+  );
+  assert.equal(
+    solanaPrefundExecuteBodySchema.safeParse({
+      ...embedded,
+      externalSignature: signature,
+    }).success,
+    false,
+  );
+});
 import { isRelaySolanaSponsorAction } from "../funding-providers/relay/solana-sponsorship.js";
 
 // Unsigned V3 responses: public sample wallet, no credentials, signatures

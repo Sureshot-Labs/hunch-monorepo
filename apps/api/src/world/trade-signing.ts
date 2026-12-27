@@ -267,7 +267,11 @@ export async function inspectOrder(
   };
 }
 
-function validSignature(who: PublicKey, bytes: Uint8Array, sig: Uint8Array) {
+export function validSignature(
+  who: PublicKey,
+  bytes: Uint8Array,
+  sig: Uint8Array,
+) {
   return (
     sig.length === 64 &&
     PublicKey.isOnCurve(who.toBytes()) &&
