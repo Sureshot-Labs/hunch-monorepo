@@ -5,7 +5,7 @@ import { createFortunaClient, FortunaError } from "./fortuna.js";
 import { classify, activePolicy } from "./fortuna-ai.js";
 import { SocialError } from "./social-primitives.js";
 
-import { automate } from "./fortuna-automation.js";
+import { automate, type ObservedPosts } from "./fortuna-automation.js";
 import { linkApproved } from "./fortuna-research.js";
 function avatar(value?: string | null) {
   return value &&
@@ -209,7 +209,7 @@ async function collect(
   job: Job,
   summary: Summary,
   seen: Set<string>,
-  originals: Set<string>,
+  originals: ObservedPosts,
   now: Date,
 ) {
   if (job.url) {
@@ -272,9 +272,13 @@ async function collect(
   const end = Math.floor(now.getTime() / 1000);
   // Fixed, ordered groups keep page cursors valid and don't lose a daily sweep on a manual refresh.
   const entries = [...matched];
+  const rejected = new Set<string>();
+  const reject = (id: string) => {
+    rejected.add(id);
+    originals.delete(id);
+  };
   for (let i = 0; i < entries.length; i += 20) {
-    const verified = new Set<string>();
-    let complete = true;
+    const verified: ObservedPosts = new Map();
     const authors = new Map(entries.slice(i, i + 20));
     const accounts = [...authors.values()];
     const groupId = createHash("sha256")
@@ -316,6 +320,35 @@ async function collect(
           summary.pages++;
           for (const item of data.items) {
             const p = normalizePost(item, authors);
+            if (!p) {
+              // A retweet / attribution conflict must not be rescued by a
+              // less detailed record for the same tweet on another channel.
+              const source = asTweet(
+                ("external_id" in item ? item.url : item.source_url) ?? "",
+              );
+              if (source) reject(source.id);
+              if ("external_id" in item) reject(item.external_id);
+            } else {
+              // Check all sightings, even if the upsert declines a conflicting
+              // author or the record is outside this channel's shorter window.
+              const prior = verified.get(p.id) ?? originals.get(p.id);
+              const at = Date.parse(p.at);
+              if (
+                prior &&
+                (prior.url !== p.url ||
+                  prior.at !== at ||
+                  prior.hash !== p.hash)
+              ) {
+                reject(p.id);
+              } else if (!prior || !p.fromFeed) {
+                verified.set(p.id, {
+                  url: p.url,
+                  hash: p.hash,
+                  at,
+                  fromFeed: p.fromFeed,
+                });
+              }
+            }
             summary.scanned++;
             if (
               !p ||
@@ -325,8 +358,7 @@ async function collect(
               summary.ignored++;
               continue;
             }
-            const stored = await saveLead(db, p);
-            if (stored && !p.fromFeed) verified.add(p.id);
+            if (!(await saveLead(db, p))) reject(p.id);
             if (!seen.has(p.id)) {
               summary.authors[p.handle] = (summary.authors[p.handle] ?? 0) + 1;
               seen.add(p.id);
@@ -374,13 +406,14 @@ async function collect(
               [channelId, progress],
             );
           }
-          complete = false;
           summary.issues.push(channel + ": " + issue(e));
           break;
         }
       }
     }
-    if (complete) for (const tweet of verified) originals.add(tweet);
+    for (const [id, post] of verified) {
+      if (seen.has(id) && !rejected.has(id)) originals.set(id, post);
+    }
   }
 }
 // The session owns the lock AND performs the writes. No transaction spans a network call.
@@ -441,7 +474,7 @@ export async function beginCheck(
       classified: 0,
     };
     const seen = new Set<string>();
-    const originals = new Set<string>();
+    const originals: ObservedPosts = new Map();
     let cooldown: number | null = null;
     try {
       try {
@@ -468,34 +501,49 @@ export async function beginCheck(
             [[...seen], id],
           )
         ).rows[0].n;
-        if (job.url ? summary.imported : summary.pages > 0)
-          summary.classified = await classify(
-            db,
-            settings.aiKey,
-            settings.request,
-            {
-              id: summary.imported,
-              handle: job.handle,
-              onProgress: (count) => {
-                summary.classified = count;
-              },
-            },
-          );
-        if (summary.imported)
-          await db.query(
-            "update fortuna_inbox set decision='review' where tweet_id=$1 and decision='skip' and not dismissed and draft_id is null",
-            [summary.imported],
-          );
         const matchScope = { id: summary.imported, handle: job.handle };
         const matching = job.url ? summary.imported : summary.pages > 0;
-        if (matching)
-          await linkApproved(db, settings.aiKey, settings.request, matchScope);
+        let analysisComplete = false;
+        try {
+          if (matching)
+            summary.classified = await classify(
+              db,
+              settings.aiKey,
+              settings.request,
+              {
+                id: summary.imported,
+                handle: job.handle,
+                onProgress: (count) => {
+                  summary.classified = count;
+                },
+              },
+            );
+          if (summary.imported)
+            await db.query(
+              "update fortuna_inbox set decision='review' where tweet_id=$1 and decision='skip' and not dismissed and draft_id is null",
+              [summary.imported],
+            );
+          if (matching)
+            await linkApproved(
+              db,
+              settings.aiKey,
+              settings.request,
+              matchScope,
+            );
+          analysisComplete = true;
+        } catch (e) {
+          // An unrelated AI failure must not discard already screened,
+          // matched items. Do not recover a lost lock or broken DB session.
+          if (!(e instanceof SocialError)) throw e;
+          summary.issues.push(issue(e));
+        }
         if (job.scheduled && originals.size) {
           summary.automated = await automate(
             pool,
-            [...originals],
+            originals,
             settings.aiKey,
             settings.request,
+            summary.issues,
           );
           if (summary.automated.failed)
             summary.issues.push(
@@ -503,7 +551,7 @@ export async function beginCheck(
             );
         }
         // Optional re-analysis must never delay or spend ahead of fresh posts.
-        if (matching)
+        if (matching && analysisComplete)
           await linkApproved(db, settings.aiKey, settings.request, {
             ...matchScope,
             legacy: true,

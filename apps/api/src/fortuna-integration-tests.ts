@@ -2,6 +2,8 @@
 import {
   automate,
   configureAutomation,
+  sameFortunaStory,
+  type ObservedPosts,
 } from "./services/fortuna-automation.js";
 import { fingerprint } from "./services/fortuna-research.js";
 import assert from "node:assert/strict";
@@ -300,6 +302,10 @@ try {
     "insert into unified_markets(id,venue,venue_market_id,event_id,title,status,market_type,slug,close_time) values($1,'polymarket',$1,$1,'Test','ACTIVE','binary','fixture-21',now()+interval '1 day')",
     [mid],
   );
+  await db.query("update unified_markets set outcomes=$1 where id=$2", [
+    JSON.stringify(["Yes", "No"]),
+    mid,
+  ]);
   const rule = {
     mode: "publish",
     category: "both",
@@ -338,12 +344,27 @@ try {
     "update fortuna_inbox set original_text='**YES** [x](https://example.test)',source_at=now()-interval '1 hour' where tweet_id=$1",
     [id],
   );
-  assert.deepEqual(await automate(db, [id], "mock", request), {
+  async function run(ids: string[], issues: string[] = []) {
+    const proofs: ObservedPosts = new Map();
+    const leads = await db.query(
+      "select tweet_id,source_url,source_at,content_hash,from_feed from fortuna_inbox where tweet_id=any($1::text[])",
+      [ids],
+    );
+    for (const lead of leads.rows)
+      proofs.set(lead.tweet_id, {
+        hash: lead.content_hash,
+        url: lead.source_url,
+        at: +lead.source_at,
+        fromFeed: lead.from_feed,
+      });
+    return automate(db, proofs, "mock", request, issues);
+  }
+  assert.deepEqual(await run([id]), {
     drafted: 0,
     published: 1,
     failed: 0,
   });
-  assert.equal((await automate(db, [id], "mock", request)).published, 0);
+  assert.equal((await run([id])).published, 0);
   assert.equal(
     (
       await db.query(
@@ -372,27 +393,195 @@ try {
     { ...rule, copy: "summary", mode: "draft" },
   ]);
   const spent = paid;
-  assert.equal((await automate(db, extra, "mock", request)).drafted, 0);
+  assert.equal((await run(extra)).drafted, 0);
   await db.query("update fortuna_sources set automation=$1", [
     { ...rule, copy: "summary", mode: "draft", dailyLimit: 2 },
   ]);
   await db.query("update admin_accounts set status='disabled'");
-  assert.equal((await automate(db, extra, "mock", request)).drafted, 0);
+  assert.equal((await run(extra)).drafted, 0);
   assert.equal(paid, spent);
   await db.query("update admin_accounts set status='active'");
   await db.query("update fortuna_cost set spent_micros=0");
   mode = "normal";
-  assert.deepEqual(await automate(db, extra, "mock", request), {
+  const held: string[] = [];
+  assert.equal((await run(extra, held)).drafted, 0);
+  assert.ok(held.some((note) => note.includes("similar story")));
+  assert.equal(paid, spent);
+  await db.query(
+    "update fortuna_inbox set original_text='Different news regarding this event: the top wallet just sold its position.' where tweet_id=$1",
+    [extra[1]],
+  );
+  const closed = "polymarket:124";
+  await db.query(
+    "insert into unified_markets(id,venue,venue_market_id,event_id,title,status,market_type,slug,close_time) values($1,'polymarket',$1,$2,'Closed','ACTIVE','binary','closed-market',now()-interval '1 day')",
+    [closed, mid],
+  );
+  await db.query(
+    "update fortuna_inbox set source_at=now()-interval '25 minutes',match_report=$2 where tweet_id=$1",
+    [
+      extra[0],
+      {
+        positions: [],
+        picks: [
+          {
+            slug: "closed-market",
+            strength: "exact",
+            signature: fingerprint(closed),
+          },
+        ],
+      },
+    ],
+  );
+  assert.deepEqual(await run(extra, held), {
     drafted: 1,
     published: 0,
     failed: 0,
   });
+  assert.ok(held.some((note) => note.includes("market not open")));
   assert.equal(paid, spent + 1);
   assert.equal(
     (await db.query("select body from curated_feed_posts where status='draft'"))
       .rows[0].body,
     "Draft only",
   );
+  // Feed-only commentary is verified against the current scheduled sweep.
+  // A failure on another channel must not silence an independent author.
+  const story =
+    "我的 No 经历了过山车式的颠簸，Trump 终究还是要签了（No +104%）。口袋否决的窗口已过，新闻交易压低了价格。";
+  assert.ok(
+    sameFortunaStory(
+      story + " https://t.co/a",
+      story.replace("104", "105") + " https://t.co/b",
+    ),
+  );
+  assert.ok(
+    !sameFortunaStory(
+      story,
+      "I closed my position after the new announcement.",
+    ),
+  );
+  const replayId = "2130032910631878801";
+  const replayUrl = "https://x.com/" + handle + "/status/" + replayId;
+  const clock = new Date();
+  const feedPost = {
+    ...thesis,
+    source_url: replayUrl,
+    posted_at: new Date(+clock - 1200000).toISOString(),
+    source_content: story,
+    match: {
+      ...thesis.match,
+      market: { ...thesis.match.market, slug: "fixture-21" },
+    },
+  };
+  const makePost = (tweet: string, body: string) => ({
+    ...feedPost,
+    source_url: replayUrl.replace(replayId, tweet),
+    source_content: body,
+    posted_at: new Date(+clock - 600000).toISOString(),
+  });
+  const conflict = makePost(
+    "2130032910631878802",
+    "A different contract thesis about international trade with its own analysis.",
+  );
+  const retweet = makePost(
+    "2130032910631878803",
+    "Another position was liquidated this morning. Trader withdrew the remaining funds.",
+  );
+  const related = makePost(
+    "2130032910631878804",
+    "This is adjacent but lacks the deadline needed to identify the exact election.",
+  );
+  const reply = makePost(
+    "2130032910631878805",
+    "@alice Agree with the original thread above.",
+  );
+  const truncated = makePost(
+    "2130032910631878806",
+    "The election date was confirmed… https://t.co/a",
+  );
+  const reports = [feedPost, conflict, retweet, related, reply, truncated];
+  for (const entry of reports) {
+    const verified = normalizePost(entry);
+    assert.ok(verified);
+    await saveLead(db, verified);
+    await db.query(
+      "update fortuna_inbox set decision='thesis',match_report=(select jsonb_set(match_report,'{picks,0,strength}',to_jsonb($3::text)) from fortuna_inbox where tweet_id=$1) where tweet_id=$2",
+      [id, verified.id, entry === related ? "related" : "exact"],
+    );
+  }
+  await db.query("update unified_markets set outcomes=$1 where id=$2", [
+    JSON.stringify(["Paul", "Doumbé"]),
+    mid,
+  ]);
+  await db.query("update fortuna_sources set automation=$1", [
+    { ...rule, dailyLimit: 9 },
+  ]);
+  await db.query(
+    "update fortuna_run set next_allowed_at=null,scheduled_slot=null",
+  );
+  const sweep: typeof fetch = async (target, init) => {
+    const u = new URL(String(target));
+    if (u.pathname.endsWith("/feed"))
+      return Response.json({
+        data: [
+          ...reports,
+          { ...conflict, source_content: "Conflicting copy from Feed." },
+        ].map((thesis) => ({ thesis })),
+        page,
+      });
+    if (u.searchParams.get("q") === "wallet")
+      return new Response("", { status: 500 });
+    if (u.searchParams.get("types") === "posts")
+      return Response.json({
+        results: {
+          posts: {
+            data: [
+              {
+                post: {
+                  ...post,
+                  url: null,
+                  external_id: "2130032910631878803",
+                  theses: [{ repost: { kind: "retweet" } }],
+                },
+              },
+            ],
+            page,
+          },
+        },
+      });
+    return request(target, init);
+  };
+  const fixture = { ...config, request: sweep };
+  assert.equal(
+    (await (await beginCheck(db, fixture, {}, clock)).done).automated,
+    undefined,
+  );
+  const check = await (
+    await beginCheck(db, fixture, { scheduled: true }, clock)
+  ).done;
+  assert.ok(check.issues.includes("wallet: fortuna_http"));
+  assert.ok(check.issues.some((x) => x.includes("needs one exact market")));
+  assert.ok(check.issues.some((x) => x.includes("reply or incomplete")));
+  assert.equal(
+    (
+      await db.query(
+        "select outcome_side from curated_feed_posts where source_url=$1",
+        [replayUrl],
+      )
+    ).rows[0].outcome_side,
+    null,
+  );
+  assert.equal(check.automated?.published, 1, JSON.stringify(check));
+  assert.equal(
+    (
+      await db.query(
+        "select body from curated_feed_posts where source_url=$1 and status='published'",
+        [replayUrl],
+      )
+    ).rows[0].body,
+    story,
+  );
+  assert.equal((await run([replayId])).published, 0);
 } finally {
   try {
     await db.query("drop schema " + namespace + " cascade");
